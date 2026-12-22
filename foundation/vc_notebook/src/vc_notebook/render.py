@@ -12,8 +12,10 @@ import re
 from urllib.parse import unquote, urlsplit, quote
 
 from .cells import CHECK_MIME
-from .kernel import source_digest
-from .catalog import asset, read_notebook, revision
+from .rule import is_rule, state as rule_state
+from .catalog import asset, read_notebook, revision, source_digest
+
+VERDICTS = {"passed": "Passed", "failed": "Failed", "error": "Could not be checked", "changed": "Changed since it was checked", "unchecked": "Not checked yet"}
 
 
 def _text(value):
@@ -204,7 +206,16 @@ class Document:
         else:
             content = _pre(text)
         key = escape(str(cell.get("id", i)))
+        if is_rule(cell):
+            content, kind = self.rule(cell) + content, "code rule"
         return f'<section class="cell {kind}" data-cell="{key}" data-cell-index="{i}">{content}</section>'
+
+    def rule(self, cell):
+        """The heading of the experiment's rule: its verdict, and whether it was set before there were results."""
+        r = rule_state(cell, asset(self.library.root, self.name).parent)
+        when = f"Set {r['defined'][:16].replace('T', ' ')}, " + ("after there were results" if r["after_results"] else "before there were results") if r["defined"] else "Not recorded when it was set"
+        return (f'<div class="ruleHead"><strong id="pass-fail-rule">Pass/fail rule</strong><span class="verdict {r["verdict"]}">{VERDICTS[r["verdict"]]}</span>'
+                f'<span class="ruleWhen{" after" if r["after_results"] else ""}">{escape(when)}</span></div>')
 
     def render(self):
         if self.name not in self.library.pages:

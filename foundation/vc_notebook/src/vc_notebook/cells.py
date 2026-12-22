@@ -5,6 +5,7 @@ NumPy). As a script it runs a command when the GPU is free, in one queue with th
 python cells.py --free 24 -- COMMAND
 """
 
+import ast
 import base64
 import fcntl
 import json
@@ -40,6 +41,14 @@ def bundle(value):
     return {**data, "text/plain": repr(value)}
 
 
+def run_cell(code, name, ns):
+    """Run code. The value of a last expression that does not end in a semicolon is returned."""
+    tree = ast.parse(code, name, "exec")
+    last = ast.Expression(tree.body.pop().value) if tree.body and isinstance(tree.body[-1], ast.Expr) and not code.rstrip().endswith(";") else None
+    exec(compile(tree, name, "exec"), ns)
+    return None if last is None else eval(compile(last, name, "eval"), ns)
+
+
 def pyplot_figures():
     """The figures a cell left open in pyplot, closed."""
     plt = sys.modules.get("matplotlib.pyplot")
@@ -63,6 +72,10 @@ def judge(label, value, low=None, high=None):
     text = number(flat[0]) if len(flat) == 1 else "[" + ", ".join(number(v) for v in flat[:12]) + (", …]" if len(flat) > 12 else "]")
     limits = f"{number(low)} to {number(high)}" if None not in (low, high) else f"at least {number(low)}" if low is not None else f"at most {number(high)}" if high is not None else ""
     return dict(label=str(label), passed=passed, value=text, limits=limits)
+
+
+def check_text(result):
+    return f"{'PASS' if result['passed'] else 'FAIL'} {result['label']}: {result['value']}" + (f" (expected {result['limits']})" if result["limits"] else "")
 
 
 # The GPU queue. Whoever holds the lock file has the turn; it is released when its process ends.
@@ -180,7 +193,7 @@ def install(ns, call, emit):
     def check(label, value, low=None, high=None, *, stop=True):
         """Show whether a value lies within its limits (or is true). A failure stops the cells that follow, unless stop=False."""
         result = judge(label, value, low, high)
-        text = f"{'PASS' if result['passed'] else 'FAIL'} {label}: {result['value']}" + (f" (expected {result['limits']})" if result["limits"] else "")
+        text = check_text(result)
         emit({CHECK_MIME: result, "text/plain": text})
         if stop and not result["passed"]:
             raise CheckFailed(text)

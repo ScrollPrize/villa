@@ -20,6 +20,7 @@ import numpy as np
 
 from .blind import Ballots
 from .catalog import Library, asset, checked, revision, set_state
+from .rule import write as write_rule
 from .render import Document
 
 WEB = Path(__file__).with_name("web")
@@ -339,6 +340,16 @@ class _Request(BaseHTTPRequestHandler):
                 with self.server.lock:
                     self.server.updated = float("-inf")      # the next catalog must show it
                 return self.json({"state": payload["state"]})
+            if path == "/api/rule":
+                entry = library.entries[payload["experiment"]]
+                if not (entry["page"] or "").endswith(".ipynb"):
+                    raise ValueError("Only an experiment with a notebook can hold a rule")
+                if self.server.executor.status(entry["page"])["running"]:
+                    raise ValueError("Wait until the cells have run, or stop them, before you change the rule")
+                write_rule(asset(library.root, entry["page"]), str(payload["source"]))
+                with self.server.lock:
+                    self.server.updated = float("-inf")
+                return self.json({})
             rel = library.canonical(str(payload.get("path", "")))
             if rel not in library.pages:
                 raise FileNotFoundError(rel)
@@ -408,6 +419,7 @@ def main():
     parser.add_argument("--python", metavar="[LABEL=]PATH", action="append", default=[],
                         help="register an extra Python in the execution environment selector: a path, or ssh://[user@]host/path on another machine")
     parser.add_argument("--run", metavar="EXPERIMENT", help="run every code cell of this experiment (its ID or notebook path) in a new kernel, save the outputs, then exit")
+    parser.add_argument("--check-rule", metavar="EXPERIMENT", help="evaluate this experiment's pass/fail rule on its published results, save the verdict, then exit")
     parser.add_argument("--env", metavar="LABEL", default="", help="with --run: the environment whose label starts so (default: the first)")
     parser.add_argument("--stop-kernels", action="store_true",
                         help="first end the kernels that earlier viewers of this study left running")
@@ -439,6 +451,15 @@ def main():
             library = Library(args.root)
             library.validate(textures=args.textures)
             print(f"Validated {len(library.entries)} experiments and {len(library.runs)} comparisons.")
+            return
+        if args.check_rule:
+            from .kernel import check_rule
+            library = Library(args.root)
+            page = library.entries[args.check_rule]["page"] if args.check_rule in library.entries else args.check_rule
+            verdict = check_rule(args.root, page)
+            print("Rule:", verdict)
+            if verdict != "passed":
+                raise SystemExit(1)
             return
         if args.run:
             from .kernel import run_notebook

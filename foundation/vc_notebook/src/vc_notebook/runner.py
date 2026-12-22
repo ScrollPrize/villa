@@ -38,7 +38,7 @@ def _place(root: Path, suffix: str) -> Path:
 def _version() -> str:
     """Of the code a runner was started with."""
     here = Path(__file__).parent
-    return hashlib.sha256(b"".join((here / n).read_bytes() for n in ("runner.py", "kernel.py", "cells.py", "publish.py", "catalog.py", "images.py"))).hexdigest()[:16]
+    return hashlib.sha256(b"".join((here / n).read_bytes() for n in ("runner.py", "kernel.py", "rule.py", "cells.py", "publish.py", "catalog.py", "images.py"))).hexdigest()[:16]
 
 
 def serve(root: Path) -> None:

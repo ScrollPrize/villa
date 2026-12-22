@@ -41,6 +41,7 @@
       </div>
       <div class="libraryControls">
         <select id="state" aria-label="Filter by state"></select>
+        <select id="verdict" aria-label="Filter by pass/fail rule" hidden></select>
         <select id="sort" aria-label="Sort experiments">
           <option value="date">Sort: Date</option>
           <option value="updated">Sort: Last updated</option>
@@ -71,6 +72,13 @@
     </div>
     <div id="studyPath" hidden></div>
     <div id="studyState" hidden></div>
+    <form id="ruleEditor" hidden>
+      <label for="ruleSource">Pass/fail rule</label>
+      <p>A formula that is true or false, or Python that calls <code>check(label, value, low, high)</code>. <code>results["scores"]</code> is
+        <code>results/scores.json</code> or <code>.csv</code>, and <code>image("images/a.tif")</code> a slice. It is checked when the cells have run.</p>
+      <textarea id="ruleSource" rows="6" spellcheck="false" placeholder='results["scores"]["fit"] > 1.1 * results["scores"]["fbp"]'></textarea>
+      <div><button class="primary">Save rule</button><button type="button" id="ruleCancel">Cancel</button><button type="button" id="ruleRemove">Remove rule</button></div>
+    </form>
     <input id="search" type="search" aria-label="Filter experiments" placeholder="Find a question, method or specimen…" hidden>
     <div id="matches" hidden></div>
     <div id="document"></div>

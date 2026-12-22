@@ -12,7 +12,7 @@ const date = s => s.slice(0, 16).replace('T', ' ');
 const format = e => date(e.date) + '  ·  ' + e.title;
 const pageLink = page => at('/read/' + page.split('/').map(encodeURIComponent).join('/'));
 const assetLink = page => (saved ? 'content/files/' : '/files/') + page.split('/').map(encodeURIComponent).join('/');
-let stateFilter = query.get('state') || '';
+let stateFilter = query.get('state') || '', verdictFilter = query.get('rule') || '';
 const familyUrl = (id, search = '', sort = '', section = '') => {
     const params = new URLSearchParams();
     if (section) params.set('section', section);
@@ -20,6 +20,7 @@ const familyUrl = (id, search = '', sort = '', section = '') => {
     if (search) params.set('q', search);
     if (sort && sort !== 'date') params.set('sort', sort);
     if (stateFilter) params.set('state', stateFilter);
+    if (verdictFilter) params.set('rule', verdictFilter);
     return at('/notebook' + (params.size ? '?' + params : ''));
 };
 const element = (tag, text) => Object.assign(document.createElement(tag), {textContent:text});
@@ -83,7 +84,7 @@ function updateExecUI() {
         const btn = sec.querySelector('.cellRun:not(.cellRunFrom)');
         if (btn) {
             btn.disabled = running || !execEnvs.length;
-            btn.textContent = isThis ? 'Running' : '▶ Run';
+            btn.textContent = isThis ? 'Running' : btn.dataset.label || '▶ Run';
             sec.querySelector('.cellRunFrom').disabled = btn.disabled;
         }
     }
@@ -115,6 +116,47 @@ function wireCellRunButtons() {
         input.append(actions);
     }
     updateExecUI();
+}
+
+// The rule cell is checked, not run in the kernel, and it is edited here: writing it first is what makes it worth something.
+function wireRule() {
+    const editable = !!(catalog?.execEnabled && execToken && active && page === active.page && page.endsWith('.ipynb') && active.rule !== undefined);
+    const cell = $('document').querySelector('.cell.rule'), editor = $('ruleEditor');
+    if (!editable) return;
+    const button = (text, click) => Object.assign(element('button', text), {type: 'button', className: 'ruleButton', onclick: click});
+    const open = () => {
+        $('ruleSource').value = cell?.querySelector('pre code').textContent || '';
+        $('ruleRemove').hidden = !cell;
+        editor.hidden = false;
+        editor.scrollIntoView({block: 'center'});
+        $('ruleSource').focus();
+    };
+    const save = async source => {
+        try {
+            notice('');
+            await postExec('rule', {experiment: active.id, source});
+            editor.hidden = true;
+            await renderPage(true);
+        } catch (e) { notice(e.message); }
+    };
+    if (cell) {
+        const index = Number(cell.dataset.cellIndex), run = cell.querySelector('.cellRun:not(.cellRunFrom)');
+        run.dataset.label = '▶ Check';
+        run.title = 'Check the rule on the published results';
+        cell.querySelector('.cellRunFrom').hidden = true;
+        cell.querySelector('.ruleHead').append(button('Edit', open));
+        run.onclick = () => runCells([index]);
+    } else {
+        $('studyState').hidden = false;
+        $('studyState').append(button('Add pass/fail rule', open));
+    }
+    $('ruleCancel').onclick = () => { editor.hidden = true; };
+    $('ruleRemove').onclick = () => { if (confirm('Remove this rule and its result from the notebook?')) save(''); };
+    editor.onsubmit = event => {
+        event.preventDefault();
+        if ($('ruleSource').value.trim()) save($('ruleSource').value);
+        else notice('Write a rule first, or remove it.');
+    };
 }
 
 async function pollExec() {
@@ -275,6 +317,28 @@ function stateChoice(entries) {
     select.value = stateFilter;
 }
 
+// The verdict of an experiment's own pass/fail rule. "open" is every rule without a valid verdict.
+const VERDICTS = {passed: 'Passed', failed: 'Failed', error: 'Rule could not be checked', changed: 'Check rule again', unchecked: 'Rule not checked yet'};
+const settled = e => e.rule && (['passed', 'failed'].includes(e.rule.verdict) ? e.rule.verdict : 'open');
+const byRule = e => !verdictFilter || (settled(e) || 'none') === verdictFilter;
+
+function verdictBadge(e) {
+    if (!e.rule) return null;
+    const a = link(VERDICTS[e.rule.verdict], expUrl(e) + '#pass-fail-rule');
+    a.className = 'verdict ' + e.rule.verdict;
+    const when = e.rule.defined && `Rule set ${date(e.rule.defined)}, ${e.rule.after_results ? 'after' : 'before'} there were results.`;
+    a.title = [when, e.rule.checked && `Checked ${date(e.rule.checked)}.`].filter(Boolean).join(' ');
+    return a;
+}
+
+function verdictChoice(entries) {
+    const select = $('verdict'), n = v => entries.filter(e => (settled(e) || 'none') === v).length;
+    select.hidden = !verdictFilter && !catalog.experiments.some(e => e.rule);
+    select.replaceChildren(new Option('Any rule result', ''), ...[['passed', 'Passed'], ['failed', 'Failed'], ['open', 'Not checked'], ['none', 'No rule']]
+        .map(([v, label]) => new Option(`${label} (${n(v)})`, v)));
+    select.value = verdictFilter;
+}
+
 function hiddenChoice(entries) {
     const hidden = entries.filter(e => hiding(e).length);
     const labels = [...new Set(hidden.flatMap(e => hiding(e).map(t => t.label)))];
@@ -317,6 +381,8 @@ function studyRow(e, sortMode = 'date', showFamily = false) {
         images.setAttribute('aria-label', 'Compare images for ' + e.title);
         side.append(images);
     } else side.append(element('small', 'Notebook only'));
+    const verdict = verdictBadge(e);
+    if (verdict) side.append(verdict);
     const state = stateBadge(e, browse);
     if (state) side.append(state);
     row.append(side);
@@ -330,7 +396,7 @@ function browse() {
     $('conclusionsTab').href = familyUrl(selected?.id, search, sortMode, 'conclusions');
     const byKey = e => Date.parse((sortMode === 'updated' || sortMode === 'updated-flat') ? (e.updated || e.date) : e.date) || 0;
     const matches = [...matching(search)].sort((a, b) => byKey(b) - byKey(a));
-    const entries = matches.filter(e => listed(e) && inState(e));
+    const entries = matches.filter(e => listed(e) && inState(e) && byRule(e));
     const inFamily = (e, fid) => e.family === fid || (fid && e.family.startsWith(fid + '/'));
     const directGroups = new Map(catalog.families.map(f => [f.id, []]));
     const subtreeGroups = new Map(catalog.families.map(f => [f.id, []]));
@@ -343,7 +409,8 @@ function browse() {
     const visible = selected ? (subtreeGroups.get(selected.id) || []) : entries;
     const here = matches.filter(e => !selected || inFamily(e, selected.id));
     hiddenChoice(here);
-    stateChoice(here.filter(listed));
+    stateChoice(here.filter(e => listed(e) && byRule(e)));
+    verdictChoice(here.filter(e => listed(e) && inState(e)));
     const count = visible.reduce((sum,e) => sum + e.comparisons.length, 0);
     $('collection').textContent = selected?.title || 'All experiments';
     $('totals').textContent = plural(visible.length, 'experiment') + ' · ' + plural(count, 'comparison');
@@ -413,7 +480,7 @@ function browse() {
         }
     }
     if (!visible.length) {
-        root.append(element('p', here.some(listed) ? 'No experiment here has this state. ' : here.length ? 'Every experiment here is hidden by its tag. ' : 'No experiments match this search. '), link('Clear filters', '/notebook'));
+        root.append(element('p', here.some(listed) ? 'No experiment here has this state or rule result. ' : here.length ? 'Every experiment here is hidden by its tag. ' : 'No experiments match this search. '), link('Clear filters', '/notebook'));
     }
 }
 
@@ -555,6 +622,8 @@ async function renderPage(refresh = false) {
         $('download').textContent = 'Download ' + page.split('.').pop() + ' ↓';
         $('download').href = assetLink(page);
         wireCellRunButtons();
+        wireRule();
+        updateExecUI();
     } else {
         const h1 = document.createElement('h1');
         h1.textContent = active?.title || catalog.title;
@@ -705,6 +774,11 @@ async function start() {
         };
         $('state').onchange = () => {
             stateFilter = $('state').value;
+            history.replaceState(null, '', familyUrl(query.get('family'), $('filter').value, $('sort')?.value || 'date'));
+            browse();
+        };
+        $('verdict').onchange = () => {
+            verdictFilter = $('verdict').value;
             history.replaceState(null, '', familyUrl(query.get('family'), $('filter').value, $('sort')?.value || 'date'));
             browse();
         };

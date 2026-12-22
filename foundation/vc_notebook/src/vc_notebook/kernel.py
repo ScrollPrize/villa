@@ -16,7 +16,8 @@ from threading import Lock, Thread
 from time import monotonic
 from urllib.parse import urlsplit
 
-from .catalog import asset, edit_notebook, read_notebook
+from . import rule as rules
+from .catalog import asset, edit_notebook, read_notebook, source_digest, source_of
 from .publish import publish
 
 _CELLS = Path(__file__).with_name("cells.py").read_text(encoding="utf-8")      # the functions every kernel gives its cells
@@ -143,7 +144,7 @@ def discover_envs(root: Path, extra_pythons: list[str] | tuple[str, ...] = ()) -
 # One JSON object a line. In: {"code"}, {"interrupt"} or {"reply", "id"}; the end of the input ends the worker, even within a cell.
 # Out: {"stream", "text"} as it is printed, {"display"} and {"request", "id"} from cells.py, then {"done", "outputs"}.
 _WORKER = r"""
-import ast, io, json, linecache, os, queue, signal, sys, threading, traceback, types
+import io, json, linecache, os, queue, signal, sys, threading, traceback, types
 
 os.environ.setdefault("MPLBACKEND", "Agg")
 
@@ -200,12 +201,6 @@ helpers = types.ModuleType("vc_notebook_cells")
 exec(compile(CELLS, "<vc_notebook cells>", "exec"), helpers.__dict__)
 after = helpers.install(ns, call, lambda data: send(display=data))
 
-def run(code, name):
-    tree = ast.parse(code, name, "exec")
-    last = ast.Expression(tree.body.pop().value) if tree.body and isinstance(tree.body[-1], ast.Expr) and not code.rstrip().endswith(";") else None
-    exec(compile(tree, name, "exec"), ns)
-    return None if last is None else eval(compile(last, name, "eval"), ns)
-
 while True:
     try:
         code = cells.get()
@@ -217,7 +212,7 @@ while True:
     linecache.cache[name] = (len(code), None, code.splitlines(keepends=True), name)
     try:
         busy.set()
-        value = run(code, name)
+        value = helpers.run_cell(code, name, ns)
         if value is not None:
             outputs.append({"output_type": "execute_result", "execution_count": count, "data": helpers.bundle(value), "metadata": {}})
         for data in helpers.pyplot_figures():
@@ -484,15 +479,6 @@ class _WorkerSession:
             self.proc.kill()
 
 
-def source_of(cell: dict) -> str:
-    source = cell.get("source", "")
-    return "".join(source) if isinstance(source, list) else source
-
-
-def source_digest(cell: dict) -> str:
-    return hashlib.sha256(source_of(cell).encode()).hexdigest()[:16]
-
-
 def _find(book: dict, key) -> dict | None:
     """The code cell with this ID (or, without one, at this index): cells may move while others run."""
     cells = book["cells"]
@@ -511,6 +497,7 @@ class ExecutionManager:
         self.env_list(extra_pythons)
         self._lock = Lock()
         self._sessions: dict[str, tuple[str, _JupyterSession | _WorkerSession]] = {}
+        self._rules: dict[str, rules.RuleRun] = {}
         self._state: dict[str, dict] = {}
 
     def env_list(self, pythons: list[str] | tuple[str, ...] = ()) -> list[dict]:
@@ -583,6 +570,8 @@ class ExecutionManager:
         ]
         if not valid_indices:
             raise ValueError("No valid code cells selected")
+        # The rule judges what the other cells publish, so it comes last wherever it stands.
+        valid_indices.sort(key=lambda i: rules.is_rule(book["cells"][i]))
         keys = {i: book["cells"][i].get("id") or i for i in valid_indices}
         with self._lock:
             cur = self._state.get(rel_path)
@@ -600,8 +589,13 @@ class ExecutionManager:
 
         def worker():
             try:
-                env, sess = self._get_or_start(rel_path, env_id, nb_path.parent)
+                if any(rules.is_rule(c) for c in book["cells"]):
+                    edit_notebook(nb_path, lambda book: rules.note_definition(book, nb_path.parent))      # before these cells give results
+                failed = False
                 for ci in valid_indices:
+                    if rules.is_rule(book["cells"][ci]):
+                        break
+                    env, sess = self._get_or_start(rel_path, env_id, nb_path.parent)
                     with self._lock:
                         st = self._state.get(rel_path, {})
                         if not st.get("running") or st.get("interrupted"):
@@ -634,7 +628,10 @@ class ExecutionManager:
                         on_cell(keys[ci], ec, outs, ran)
                     # Stop Run-All if a cell raised an error
                     if any(o.get("output_type") == "error" for o in outs):
+                        failed = True
                         break
+                if not failed:
+                    self._check_rule(rel_path, nb_path, asked=any(rules.is_rule(book["cells"][i]) for i in valid_indices), on_cell=on_cell)
             except Exception as exc:
                 with self._lock:
                     self._state[rel_path]["error"] = str(exc)
@@ -650,9 +647,36 @@ class ExecutionManager:
             thread.join()
         return self.status(rel_path)
 
+    def _check_rule(self, rel_path: str, nb_path: Path, asked: bool, on_cell=None) -> None:
+        """Evaluate the notebook's rule if it was asked for, or if it or what it read has changed since its last verdict."""
+        book = read_notebook(nb_path)
+        cell = rules.find(book)
+        if cell is None or not source_of(cell).strip() or (not asked and rules.state(cell, nb_path.parent)["verdict"] in ("passed", "failed")):
+            return
+        index = next(i for i, c in enumerate(book["cells"]) if c is cell)
+        key = cell.get("id") or index
+        with self._lock:
+            st = self._state[rel_path]
+            if st.get("interrupted") or not st.get("running"):
+                return
+            run = self._rules[rel_path] = rules.RuleRun(source_of(cell), nb_path.parent)
+            st.update(cell_index=index, cell_started=monotonic())
+        ran = {"environment": "Rule", "started": datetime.now().astimezone().isoformat(timespec="seconds"), "source": source_digest(cell)}
+        try:
+            self._write_cell_result(nb_path, key, None, [])
+            result, outputs = run.result()
+        finally:
+            run.interrupt()
+            with self._lock:
+                self._rules.pop(rel_path, None)
+        ran.update(result, seconds=round(monotonic() - self._state[rel_path]["cell_started"], 1))
+        self._write_cell_result(nb_path, key, None, outputs, ran)
+        if on_cell:
+            on_cell(key, None, outputs, ran)
+
     def interrupt(self, rel_path: str) -> dict:
         with self._lock:
-            sess = self._sessions.get(rel_path)
+            sess = self._rules.get(rel_path) and ("", self._rules[rel_path]) or self._sessions.get(rel_path)
             if rel_path in self._state:
                 self._state[rel_path]["interrupted"] = True
                 self._state[rel_path]["queue"] = []
@@ -663,6 +687,8 @@ class ExecutionManager:
     def restart(self, rel_path: str) -> dict:
         with self._lock:
             sess = self._sessions.pop(rel_path, None)
+            if rel_path in self._rules:
+                self._rules[rel_path].interrupt()
             if rel_path in self._state:
                 self._state[rel_path]["running"] = False
                 self._state[rel_path]["cell_index"] = None
@@ -677,6 +703,23 @@ class ExecutionManager:
             self._sessions.clear()
         for _, sess in items:
             sess.shutdown()
+
+
+def check_rule(root: Path, page: str, report=print) -> str:
+    """Evaluate an experiment's rule on its published results and save the verdict: passed, failed or error."""
+    manager, said = ExecutionManager(root), []
+    index = next((i for i, c in enumerate(read_notebook(asset(manager.root, page))["cells"]) if rules.is_rule(c)), None)
+    if index is None:
+        raise ValueError(f"{page} has no rule")
+
+    def on_cell(key, count, outputs, ran):
+        said.append(ran["verdict"])
+        for o in outputs:
+            report("".join(o.get("text") or o.get("data", {}).get("text/plain") or "\n".join(o.get("traceback", []))).rstrip("\n"))
+    state = manager.run_cells(page, [index], "", wait=True, on_cell=on_cell)
+    if state["error"] or not said:
+        raise RuntimeError(state["error"] or "The rule is empty")
+    return said[0]
 
 
 def run_notebook(root: Path, page: str, env: str = "", pythons: list[str] | tuple[str, ...] = (), report=print) -> bool:

@@ -717,6 +717,49 @@ def test_cells_show_check_and_publish(tmp_path, monkeypatch, kind):
         assert "expected 0.9 to 1.1" in html and "<strong>b</strong>" in html
 
 
+def test_rule_is_set_first_and_judges_published_results(tmp_path):
+    from vc_notebook import kernel
+    from vc_notebook.catalog import Library
+
+    page, name = tmp_path / "experiments" / "a" / "experiment.ipynb", "experiments/a/experiment.ipynb"
+    book(page, metadata={"id": "a", "title": "A"}, cells=[markdown("# A"), code("work", "publish_file('results/scores.json', {'fit': 3, 'fbp': 2})")])
+    rule = lambda: Library(tmp_path).entries["a"]["rule"]
+    cell = lambda: next(c for c in json.loads(page.read_text())["cells"] if c.get("id") == "rule")
+    recheck = lambda: kernel.check_rule(tmp_path, name, lambda text: None)
+    with running(tmp_path, allow_exec=True, pythons=[f"Here={sys.executable}"]) as get:
+        token = re.search(r'vc-exec-token" content="([^"]+)"', get("/notebook")[1].decode())[1]
+        post = lambda url, status, **body: get(url, status, method="POST", body=json.dumps(body).encode(), headers={"X-VC-Token": token})[1]
+        send = lambda source, status=200: post("/api/rule", status, experiment="a", source=source)
+        assert rule() is None
+        assert b"Line 1" in send("1 +", 400)
+        send("s = results['scores']\ns['fit'] > 1.2 * s['fbp']")
+        assert [c.get("id") for c in json.loads(page.read_text())["cells"]] == ["heading", "rule", "work"]
+        assert rule()["verdict"] == "unchecked" and rule()["defined"] and rule()["after_results"] is False
+        env = json.loads(get("/api/envs")[1])["envs"][0]["id"]
+        run = lambda *cells: json.loads(post("/api/exec", 200, path=name, cells=cells, env=env, wait=True))
+        assert run(1)["error"] is None and rule()["verdict"] == "error" and "there are: none" in cell()["outputs"][-1]["evalue"]
+        assert run(2)["error"] is None and rule()["verdict"] == "passed"      # checked by itself after the cells have run
+        assert json.loads(get("/api/catalog")[1])["experiments"][0]["rule"]["verdict"] == "passed"
+        html = json.loads(get("/api/page?" + urlencode({"path": name}))[1])["html"]
+        assert "code rule" in html and "before there were results" in html and 'class="verdict passed"' in html
+        (page.parent / "results" / "scores.json").write_text('{"fit": 1, "fbp": 2}')
+        assert rule()["verdict"] == "changed"
+        assert recheck() == "failed" and rule()["verdict"] == "failed"
+        send("check('fit', results['scores']['fit'], high=1); check('fbp', results['scores']['fbp'], 2, 2)")
+        assert rule()["verdict"] == "changed" and rule()["after_results"] is True
+        assert recheck() == "passed" and len(cell()["outputs"]) == 2
+        for source, said in (("results['scores']['fit']", "not true or false"), ("x = 1", "judged nothing"), ("results['none']", "there are: scores"), ("import os; os._exit(1)", "without a verdict")):
+            send(source)
+            assert recheck() == "error" and said in cell()["outputs"][-1]["evalue"]
+        send("")
+        assert rule() is None and len(json.loads(page.read_text())["cells"]) == 2
+    saved = json.loads(page.read_text())
+    saved["cells"] += [dict(code(i, "True"), metadata={"tags": ["rule"]}) for i in ("r1", "r2")]
+    page.write_text(json.dumps(saved))
+    with pytest.raises(ValueError, match="one rule"):
+        notebook.validate(tmp_path)
+
+
 def test_check_judges_values():
     from vc_notebook.cells import judge
 

@@ -48,7 +48,7 @@ header:has(#comparisonField:not([hidden])){column-gap:16px}
 #totals div,#studyPath{user-select:all}
 #studyPath{color:var(--muted);font:12px/1.6 var(--mono);margin-bottom:12px}
 .libraryControls{display:flex;gap:10px;align-items:center;flex-wrap:wrap;justify-content:flex-end;flex:1;min-width:260px}
-#sort,#state{font-size:13px;padding:10px 10px;background:var(--panel);color:var(--text)}
+#sort,#state,#verdict{font-size:13px;padding:10px 10px;background:var(--panel);color:var(--text)}
 #filter{font-size:14px;cursor:text;padding:11px 14px;width:min(100%,320px);background:var(--panel)}
 #groups{overflow-wrap:anywhere}
 #groups h2{display:flex;align-items:baseline;gap:12px;font-size:20px;letter-spacing:-.018em;font-weight:600;margin:34px 0 9px}
@@ -59,6 +59,23 @@ header:has(#comparisonField:not([hidden])){column-gap:16px}
 .study a{text-decoration:none}
 .studyBody a{color:var(--text);font-size:16px;font-weight:570;letter-spacing:-.01em}
 .study p{margin-top:4px;color:#b0bfcc;font-size:14px;line-height:1.6}
+.verdict{display:inline-block;padding:1px 8px;border-radius:4px;font-size:12px;font-weight:650;line-height:1.5;text-decoration:none;color:#a4b1be;background:#262e36}
+.verdict.passed{color:#0d1f18;background:#6fd3ae}
+.verdict.failed{color:#2a0d0b;background:#f08a80}
+.verdict.error,.verdict.changed{color:#f0c38b;background:#3b2a12}
+.ruleHead{display:flex;flex-wrap:wrap;align-items:center;gap:6px 12px;padding:9px 14px;border-bottom:1px solid #313b46;background:#1b232b;font-size:13.5px}
+.ruleWhen{color:var(--muted);font-size:12.5px}
+.ruleWhen.after{color:#e8b960}
+.ruleButton{font-size:12px;padding:2px 10px}
+.ruleHead .ruleButton{margin-left:auto}
+#studyState{display:flex;align-items:center;gap:10px}
+#studyState[hidden]{display:none}
+#ruleEditor{margin:0 0 18px;padding:13px 14px;border:1px solid var(--edge);border-radius:5px;background:var(--panel);font-size:13.5px}
+#ruleEditor label{font-weight:650}
+#ruleEditor p{margin:5px 0 9px;color:#b0bfcc;line-height:1.55}
+#ruleEditor textarea{display:block;box-sizing:border-box;width:100%;margin-bottom:9px;padding:9px;border:1px solid var(--edge);border-radius:4px;background:#0f1419;color:var(--text);font:13px/1.55 var(--mono);resize:vertical}
+#ruleEditor div{display:flex;gap:8px}
+#ruleRemove{margin-left:auto}
 .studySide{display:grid;justify-items:end;align-content:start;gap:7px}
 .studySide a,.study small{text-align:right;font-size:13px;white-space:nowrap}
 .study small{color:var(--muted)}
@@ -220,6 +237,8 @@ article .code,.markdown>pre,.cell.raw{margin:20px 0;background:#0d1116;border:1p
 @media(prefers-reduced-motion:reduce){.code.running .prompt::after,.notebookSection.busy>summary::after,#execStatus.running::before{animation-duration:4s}}
 article:has(#execBox:not([hidden])) :is(h2,h3,summary){scroll-margin-top:72px}
 article .code.running{border-color:var(--accent);box-shadow:0 0 0 1px #8edbc244}
+.output .check{max-width:none}
+.rule .prompt{display:none}
 .check{padding:7px 11px;border-left:3px solid;border-radius:3px;font-size:13.5px}
 .check b{margin-right:5px}
 .check small{color:var(--muted)}
@@ -292,7 +311,7 @@ pre :is(.o,.p){color:#9aacba}
  #familyLink{font-size:13px;line-height:1.5}
  .libraryTop{align-items:stretch;flex-direction:column;gap:14px}
  .libraryControls{justify-content:stretch}
- #sort,#state,#filter{width:100%;font-size:16px}
+ #sort,#state,#verdict,#filter{width:100%;font-size:16px}
  .study{padding:15px 0}
  #groups h2{margin-top:22px}
  #comparisonField{flex-basis:100%;display:flex;align-items:center;font-size:10px}

@@ -232,6 +232,31 @@ rebuild an older one.
 to the title and filters by it. A server started with `--allow-exec` also changes it: choose a state on the experiments page or
 at the top of the experiment, and it is written to the notebook.
 
+### Pass/fail rule
+
+An experiment can hold one rule that judges its published results. Write it before there are results: **Add pass/fail rule** at
+the top of the experiment, on a server started with `--allow-exec`, or a code cell with the cell tag `rule`. It is a formula
+
+```python
+results["scores"]["fit"]["fidelity"] > 1.1 * results["scores"]["fbp"]["fidelity"]
+```
+
+or Python that calls `check`, and passes if every check does:
+
+```python
+scores = results["scores"]
+check("detail over FBP", scores["fit"]["fidelity"] / scores["fbp"]["fidelity"], low=1.1)
+check("brightness at the edge", image("images/02-fit.tif")[:, :32].mean() / image("images/01-fbp.tif")[:, :32].mean(), .98, 1.02)
+```
+
+`results["scores"]` is `results/scores.json`, or the rows of `results/scores.csv`. `image`, `np`, `math`, `display` and `markdown`
+are there too, and other modules can be imported. The rule runs in the viewer's own Python and sees files, not the variables of
+the kernel, so the cells must publish what it needs with `publish_file`.
+
+It is checked after the cells have run without an error, with its **Check** button, or with `--check-rule EXPERIMENT`, which
+exits with status 1 unless it passes. The experiments page shows and filters by the verdict. The notebook records when the rule
+got its present text and whether there were results by then. A verdict no longer counts once the rule or a file it read has changed.
+
 ### Tag an experiment
 
 `metadata.vc_tomography.tags` on an experiment notebook puts tags next to its title on the experiments page.

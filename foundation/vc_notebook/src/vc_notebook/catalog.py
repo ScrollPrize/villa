@@ -9,6 +9,7 @@ import re
 from collections import Counter, defaultdict
 from datetime import datetime, timezone
 from functools import lru_cache
+import hashlib
 from pathlib import Path, PurePosixPath
 from urllib.parse import quote
 
@@ -46,6 +47,15 @@ def read_notebook(path):
     return book
 
 
+def source_of(cell: dict) -> str:
+    source = cell.get("source", "")
+    return "".join(source) if isinstance(source, list) else source
+
+
+def source_digest(cell: dict) -> str:
+    return hashlib.sha256(source_of(cell).encode()).hexdigest()[:16]
+
+
 def edit_notebook(path, change):
     """Read a notebook, let change(book) alter it, and replace the file at once. One edit at a time, also between the viewer
     and the kernels' process: each holds a lock on the notebook's folder."""
@@ -64,15 +74,17 @@ def edit_notebook(path, change):
 
 @lru_cache(maxsize=256)
 def _metadata(path, version):
+    from .rule import find
     if path.suffix.lower() == ".ipynb":
         book = read_notebook(path)
         meta = book.get("metadata", {}).get("vc_tomography", {})
+        rule = find(book)
         text = "\n".join("".join(c.get("source", "")) for c in book["cells"] if c["cell_type"] == "markdown")
     else:
-        meta = {}
+        meta, rule = {}, None
         text = path.read_text(encoding="utf-8")
     heading = re.search(r"^#\s+(.+)$", text, re.M)
-    return {"title": heading[1].strip() if heading else "", **meta}
+    return {"title": heading[1].strip() if heading else "", **meta, "_rule": rule}
 
 
 def metadata(path):
@@ -352,6 +364,7 @@ class Library:
 
     def _add(self, entry, default_id):
         meta = metadata(self.root / entry.page) if entry.page else {}
+        from .rule import state as rule_state
         name = meta.get("id") or default_id
         if not isinstance(name, str) or name in self.entries:
             raise ValueError(f"invalid or duplicate experiment id {name}")
@@ -384,7 +397,8 @@ class Library:
             comparisons.append(record)
         self.entries[name] = dict(id=name, family=entry.family, directory=entry.directory, page=entry.page, notes=entry.notes,
                                   title=meta.get("title") or _name(name), date=date, updated=updated, comparisons=comparisons,
-                                  question=meta.get("question", ""), summary=meta.get("summary", ""), tags=_tags(meta), state=_state(meta))
+                                  question=meta.get("question", ""), summary=meta.get("summary", ""), tags=_tags(meta), state=_state(meta),
+                                  rule=rule_state(meta["_rule"], self.root / entry.directory) if meta.get("_rule") else None)
         self.runs.update(runs)
 
     def _referenced(self, ref, loaded):
