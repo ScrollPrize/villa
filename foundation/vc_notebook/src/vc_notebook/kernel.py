@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import queue
 import shlex
+import shutil
 import subprocess
 import sys
 from threading import Lock, Thread
@@ -16,6 +17,9 @@ from time import monotonic
 from urllib.parse import urlsplit
 
 from .catalog import asset, edit_notebook, read_notebook
+from .publish import publish
+
+_CELLS = Path(__file__).with_name("cells.py").read_text(encoding="utf-8")      # the functions every kernel gives its cells
 
 
 def _has_ipykernel(python_exe: str) -> bool:
@@ -61,7 +65,7 @@ def discover_envs(root: Path, extra_pythons: list[str] | tuple[str, ...] = ()) -
     """Discover selectable local Python environments for opt-in notebook execution."""
     root = Path(root).resolve()
     candidates: list[tuple[str | None, Path | str]] = []
-    seen: set[Path] = set()
+    seen: set[Path | str] = set()
 
     def add(path_like: str | Path, label: str | None = None) -> None:
         p = Path(path_like)
@@ -80,6 +84,9 @@ def discover_envs(root: Path, extra_pythons: list[str] | tuple[str, ...] = ()) -
         else:
             lbl, path_s = None, spec
         if path_s.startswith("ssh://"):
+            if path_s in seen:
+                continue
+            seen.add(path_s)
             candidates.append((lbl and lbl.strip() or urlsplit(path_s).hostname, path_s))
             _worker_command(path_s)      # refuses a malformed address now, not at the first cell
         else:
@@ -120,11 +127,11 @@ def discover_envs(root: Path, extra_pythons: list[str] | tuple[str, ...] = ()) -
         pass
 
     envs = []
-    for idx, (lbl, exe) in enumerate(candidates):
+    for lbl, exe in candidates:
         remote = isinstance(exe, str)
         use_jupyter = not remote and has_jc and _has_ipykernel(str(exe))
         envs.append({
-            "id": f"env-{idx}",
+            "id": "env-" + hashlib.sha256(str(exe).encode()).hexdigest()[:12],      # the same in every viewer
             "label": (lbl if remote else _label_for_python(exe, lbl)) + (" · Jupyter" if use_jupyter else " · Python"),
             "python": str(exe),
             "kind": "jupyter" if use_jupyter else "python",
@@ -133,10 +140,12 @@ def discover_envs(root: Path, extra_pythons: list[str] | tuple[str, ...] = ()) -
 
 
 # The worker of environments without ipykernel and of other machines: needs only Python's standard library.
-# One JSON object a line. In: {"code"} or {"interrupt"}; the end of the input ends the worker, even within a cell.
-# Out: {"stream", "text"} as it is printed, then {"done", "outputs"}.
+# One JSON object a line. In: {"code"}, {"interrupt"} or {"reply", "id"}; the end of the input ends the worker, even within a cell.
+# Out: {"stream", "text"} as it is printed, {"display"} and {"request", "id"} from cells.py, then {"done", "outputs"}.
 _WORKER = r"""
-import ast, io, json, linecache, os, queue, signal, sys, threading, traceback
+import ast, io, json, linecache, os, queue, signal, sys, threading, traceback, types
+
+os.environ.setdefault("MPLBACKEND", "Agg")
 
 wire = os.fdopen(os.dup(1), "w", encoding="utf-8")
 os.dup2(2, 1)      # what compiled code prints must not end up between the messages
@@ -158,7 +167,7 @@ class Stream(io.TextIOBase):
             send(stream=self.stream, text=text)
         return len(text)
 
-cells = queue.Queue()
+cells, replies = queue.Queue(), queue.Queue()
 busy = threading.Event()
 
 def listen(source):
@@ -166,6 +175,8 @@ def listen(source):
         message = json.loads(raw)
         if "code" in message:
             cells.put(message["code"])
+        elif "reply" in message:
+            replies.put(message)
         elif busy.is_set():
             signal.pthread_kill(threading.main_thread().ident, signal.SIGINT)
     os._exit(0)
@@ -174,7 +185,20 @@ threading.Thread(target=listen, args=(sys.stdin,), daemon=True).start()
 sys.stdin = open(os.devnull)
 sys.stdout, sys.stderr = Stream("stdout"), Stream("stderr")
 ns = {"__name__": "__main__"}
-count = 0
+count = asked = 0
+
+def call(request):
+    global asked
+    asked += 1
+    send(request=request, id=asked)
+    while True:
+        message = replies.get()
+        if message["id"] == asked:      # not one that an interrupted cell no longer waited for
+            return message["reply"]
+
+helpers = types.ModuleType("vc_notebook_cells")
+exec(compile(CELLS, "<vc_notebook cells>", "exec"), helpers.__dict__)
+after = helpers.install(ns, call, lambda data: send(display=data))
 
 def run(code, name):
     tree = ast.parse(code, name, "exec")
@@ -195,7 +219,9 @@ while True:
         busy.set()
         value = run(code, name)
         if value is not None:
-            outputs.append({"output_type": "execute_result", "execution_count": count, "data": {"text/plain": [repr(value)]}, "metadata": {}})
+            outputs.append({"output_type": "execute_result", "execution_count": count, "data": helpers.bundle(value), "metadata": {}})
+        for data in helpers.pyplot_figures():
+            send(display=data)
     except SystemExit as exc:
         outputs.append({"output_type": "stream", "name": "stderr", "text": [f"SystemExit: {exc}\n"]})
     except BaseException as exc:
@@ -203,23 +229,65 @@ while True:
         while tb is not None and not tb.tb_frame.f_code.co_filename.startswith("<cell"):
             tb = tb.tb_next      # leave out the worker's own frames
         outputs.append({"output_type": "error", "ename": type(exc).__name__, "evalue": str(exc),
-                        "traceback": "".join(traceback.format_exception(type(exc), exc, tb)).splitlines()})
+                        "traceback": [str(exc)] if isinstance(exc, helpers.CheckFailed) else "".join(traceback.format_exception(type(exc), exc, tb)).splitlines()})
     finally:
         busy.clear()
+        after()
     send(done=count, outputs=outputs)
-"""
+""".replace("CELLS", repr(_CELLS), 1)
+
+# The same functions in a Jupyter kernel. It asks through input(), which the notebook's process answers.
+_ASK = "vc_notebook:"
+_JUPYTER = """
+def _vc_notebook():
+    import json, types
+    from IPython import get_ipython
+    from IPython.display import display
+    shell = get_ipython()
+    helpers = types.ModuleType("vc_notebook_cells")
+    exec(compile(CELLS, "<vc_notebook cells>", "exec"), helpers.__dict__)
+    after = helpers.install(shell.user_ns, lambda request: json.loads(shell.kernel.raw_input(ASK + json.dumps(request))),
+                            lambda data: display(data, raw=True))
+    shell.events.register("post_run_cell", lambda *_: after())
+_vc_notebook()
+del _vc_notebook
+""".replace("CELLS", repr(_CELLS), 1).replace("ASK", repr(_ASK), 1)
+
+
+def _fetch(python: str, source: str, target: str) -> None:
+    """Copy a file that a kernel wrote, from its machine."""
+    if not python.startswith("ssh://"):
+        shutil.copyfile(source, target)
+        return
+    with open(target, "wb") as f:
+        done = subprocess.run([*_ssh(python), shlex.join(["cat", "--", source])], stdin=subprocess.DEVNULL, stdout=f, stderr=subprocess.PIPE)
+    if done.returncode:
+        raise OSError("Could not copy the file: " + done.stderr.decode(errors="replace").strip())
+
+
+def _answer(request: dict, python: str, notebook: Path | None) -> dict:
+    """The reply to a cell that asks for something on this machine."""
+    if notebook is None:
+        return {"error": "There is no notebook to publish to"}
+    try:
+        return {"result": publish(request, notebook, lambda source, target: _fetch(python, source, target))}
+    except Exception as exc:      # the cell's to handle: the kernel goes on
+        return {"error": f"{type(exc).__name__}: {exc}"}
 
 
 def _worker_command(python: str) -> list[str]:
     """The worker's command line. python: a local path, or ssh://[user@]host[:port]/path of a Python on another machine."""
     if not python.startswith("ssh://"):
         return [python, "-u", "-c", _WORKER]
+    return [*_ssh(python), shlex.join([urlsplit(python).path, "-u", "-c", _WORKER])]
+
+
+def _ssh(python: str) -> list[str]:
     url = urlsplit(python)
     if not url.hostname or url.hostname.startswith("-") or len(url.path) < 2:
         raise ValueError(f"Expected ssh://[user@]host[:port]/path/to/python, not {python}")
     host = f"{url.username}@{url.hostname}" if url.username else url.hostname
-    return ["ssh", "-T", "-o", "BatchMode=yes", "-o", "ServerAliveInterval=30", *(["-p", str(url.port)] if url.port else []),
-            "--", host, shlex.join([url.path, "-u", "-c", _WORKER])]
+    return ["ssh", "-T", "-o", "BatchMode=yes", "-o", "ServerAliveInterval=30", *(["-p", str(url.port)] if url.port else []), "--", host]
 
 
 def _split_lines(text: str) -> list[str]:
@@ -251,9 +319,12 @@ class _JupyterSession:
         self.kc = self.km.client()
         self.kc.start_channels()
         self.kc.wait_for_ready(timeout=30)
+        _, outputs = self.execute(_JUPYTER, silent=True)
+        if any(o["output_type"] == "error" for o in outputs):
+            raise RuntimeError("The kernel did not start: " + "\n".join(outputs[-1]["traceback"]))
 
-    def execute(self, code: str, on_output=None) -> tuple[int | None, list[dict]]:
-        msg_id = self.kc.execute(code, store_history=True, allow_stdin=False)
+    def execute(self, code: str, on_output=None, notebook: Path | None = None, silent: bool = False) -> tuple[int | None, list[dict]]:
+        msg_id = self.kc.execute(code, store_history=not silent, allow_stdin=True)
         outputs: list[dict] = []
         exec_count: int | None = None
         idle = False
@@ -304,6 +375,14 @@ class _JupyterSession:
                     if on_output:
                         on_output(exec_count, outputs)
 
+            try:
+                asked = self.kc.get_stdin_msg(timeout=0)
+                prompt = asked["content"].get("prompt", "")
+                if asked.get("parent_header", {}).get("msg_id") == msg_id:      # \x04 ends any other input() with EOFError
+                    self.kc.input(json.dumps(_answer(json.loads(prompt[len(_ASK):]), self.python_exe, notebook)) if prompt.startswith(_ASK) else "\x04")
+            except queue.Empty:
+                pass
+
             if not reply_done:
                 try:
                     reply = self.kc.get_shell_msg(timeout=0.05)
@@ -334,6 +413,7 @@ class _WorkerSession:
     """A stateful plain Python worker, here or on another machine."""
 
     def __init__(self, python: str, cwd: Path):
+        self.python = python
         self.proc = subprocess.Popen(
             _worker_command(python), cwd=str(cwd), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             text=True, encoding="utf-8", errors="replace", bufsize=1, env=dict(os.environ, PYTHONUNBUFFERED="1"),
@@ -354,7 +434,7 @@ class _WorkerSession:
             self.proc.stdin.write(json.dumps(message) + "\n")
             self.proc.stdin.flush()
 
-    def execute(self, code: str, on_output=None) -> tuple[int | None, list[dict]]:
+    def execute(self, code: str, on_output=None, notebook: Path | None = None) -> tuple[int | None, list[dict]]:
         outputs: list[dict] = []
         try:
             self._send(code=code)
@@ -374,7 +454,16 @@ class _WorkerSession:
                 message = json.loads(line)
                 if "done" in message:
                     return message["done"], outputs + message["outputs"]
-                _merge_stream(outputs, message["stream"], message["text"])
+                if "request" in message:
+                    try:
+                        self._send(reply=_answer(message["request"], self.python, notebook), id=message["id"])
+                    except OSError:
+                        pass
+                    continue
+                if "display" in message:
+                    outputs.append({"output_type": "display_data", "data": message["display"], "metadata": {}})
+                else:
+                    _merge_stream(outputs, message["stream"], message["text"])
             if on_output:
                 on_output(None, outputs)
 
@@ -416,14 +505,29 @@ class ExecutionManager:
 
     def __init__(self, root: Path, extra_pythons: list[str] | tuple[str, ...] = ()):
         self.root = Path(root).resolve()
-        self.envs = discover_envs(self.root, extra_pythons)
-        self._env_by_id = {e["id"]: e for e in self.envs}
+        self.pythons: list[str] = []
+        self.envs: list[dict] = []
+        self._discover = Lock()
+        self.env_list(extra_pythons)
         self._lock = Lock()
         self._sessions: dict[str, tuple[str, _JupyterSession | _WorkerSession]] = {}
         self._state: dict[str, dict] = {}
 
-    def env_list(self) -> list[dict]:
-        return list(self.envs)
+    def env_list(self, pythons: list[str] | tuple[str, ...] = ()) -> list[dict]:
+        """The environments, with those of these pythons added."""
+        with self._discover:
+            new = [p for p in pythons if p not in self.pythons]
+            if new or not self.envs:
+                found = discover_envs(self.root, [*new, *self.pythons])
+                self.pythons = [*new, *self.pythons]
+                self.envs, self._env_by_id = found, {e["id"]: e for e in found}
+            return list(self.envs)
+
+    def kernels(self) -> list[dict]:
+        """The notebooks that have a kernel or are starting one, and whether a cell is running."""
+        with self._lock:
+            running = {page for page, st in self._state.items() if st.get("running")}
+            return [{"page": page, "running": page in running} for page in sorted(running | self._sessions.keys())]
 
     def status(self, rel_path: str) -> dict:
         with self._lock:
@@ -523,7 +627,7 @@ class ExecutionManager:
                             except OSError:
                                 pass
 
-                    ec, outs = sess.execute(source_of(cell), on_output=on_partial)
+                    ec, outs = sess.execute(source_of(cell), on_output=on_partial, notebook=nb_path)
                     ran["seconds"] = round(monotonic() - began, 1)
                     self._write_cell_result(nb_path, keys[ci], ec, outs, ran)
                     if on_cell:

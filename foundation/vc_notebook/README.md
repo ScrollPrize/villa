@@ -45,6 +45,45 @@ python -m vc_notebook ./study --run EXPERIMENT --env GPU --python "GPU=ssh://me@
 `EXPERIMENT` is an experiment's ID or the notebook's path in the study. The command stops at the first cell that
 fails and exits with status 1.
 
+The kernels run in a process of their own, so they outlive the viewer: close or restart it and the next viewer of the
+same study shows the running cell again. The process ends after ten minutes without a kernel. `--stop-kernels` ends the
+kernels first, which is also how they get the code of a newer `vc_notebook`. Closing the viewer does not free the memory
+that a kernel holds; **Restart** does.
+
+### Functions for cells
+
+Every kernel, also on another machine, has these functions. The other machine does not need `vc_notebook`.
+
+| Function | What it does |
+| --- | --- |
+| `display(value, ...)` | Shows figures, images, tables and anything else. Figures left open in pyplot appear by themselves. |
+| `markdown(text)` | Shows Markdown, for example a table. |
+| `check(label, value, low, high)` | Shows green if the value, or every value of an array, lies within the limits, and red if not. Without limits the value itself must be true. A failure stops the cells that follow, unless `stop=False`. |
+| `publish_image("images/a.tif", array)` | Saves an array with `save_image`, whose `pixel_um`, `pyramid`, `scale` and `offset` it takes. A `uint8` array may also go to `images/` or `previews/` as PNG. |
+| `publish_file("results/a.json", value)` | Saves text, bytes, a list or dict as JSON, or the file that a `pathlib.Path` names. |
+| `publish_comparison(id, label, images, window=..., regions=...)` | Shows published images side by side in the viewer: writes `results/ID.json` and enters it in the notebook. The same ID replaces the comparison. |
+| `gpu(free_gb)` | Waits for the GPU of the machine the cell runs on, see below. |
+
+```python
+gpu(20)
+volume = reconstruct(scan)
+check("noise over expected", noise(volume), .9, 1.1)
+publish_image("images/01-fbp.tif", volume[0], pixel_um=2.4)
+publish_comparison("fbp", "FBP", ["images/01-fbp.tif"], window={"level": .1, "width": .4})
+```
+
+Files are copied to the notebook's folder on the viewer's machine. Only `images/`, `previews/` and `results/` can be written.
+
+`gpu(free_gb)` takes a turn, which the cell keeps until it ends, and then waits until that much memory is free. It says what it
+is waiting for, and **Stop** ends the wait. Jobs outside notebooks join the same queue through `cells.py`, which needs only Python:
+
+```sh
+python src/vc_notebook/cells.py --free 20 -- python train.py
+```
+
+A job that does neither is seen only by the memory it holds, and can still take memory after the turn began. Memory that a
+kernel keeps after its cell counts as used for everyone else.
+
 Without `--allow-exec` or `--votes` (see [Blind voting](#blind-voting)), the server remains strictly
 read-only (`POST` returns `501`). With `--allow-exec`,
 the server discovers local `.venv`/`venv` interpreters and registered Jupyter kernelspecs, runs

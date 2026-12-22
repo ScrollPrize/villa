@@ -220,6 +220,13 @@ article .code,.markdown>pre,.cell.raw{margin:20px 0;background:#0d1116;border:1p
 @media(prefers-reduced-motion:reduce){.code.running .prompt::after,.notebookSection.busy>summary::after,#execStatus.running::before{animation-duration:4s}}
 article:has(#execBox:not([hidden])) :is(h2,h3,summary){scroll-margin-top:72px}
 article .code.running{border-color:var(--accent);box-shadow:0 0 0 1px #8edbc244}
+.check{padding:7px 11px;border-left:3px solid;border-radius:3px;font-size:13.5px}
+.check b{margin-right:5px}
+.check small{color:var(--muted)}
+.check.passed{border-color:#4fb892;background:#14291f}
+.check.passed b{color:#8edbc2}
+.check.failed,.check.stopped{border-color:#e0635a;background:#331a19}
+.check.failed b{color:#ff9d94}
 .output{background:#151c23;border-top:1px solid #313b46;color:#d5e7ec}
 .output pre{max-height:510px}
 .output>:is(p,img){margin:12px}

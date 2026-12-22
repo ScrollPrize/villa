@@ -257,7 +257,7 @@ class _Request(BaseHTTPRequestHandler):
         if path == "/api/envs":
             if self.server.executor is None:
                 return self.json({"enabled": False, "envs": []})
-            return self.json({"enabled": True, "envs": self.server.executor.env_list()})
+            return self.json({"enabled": True, "envs": self.server.executor.env_list(), "notice": self.server.executor.outdated()})
         if path == "/api/exec/status":
             if self.server.executor is None:
                 return self.json({"running": False})
@@ -387,8 +387,8 @@ def create_server(root, port, textures, extensions, *, allow_exec=False, pythons
     server.ballots = Ballots(votes) if votes else None
     server.updated = monotonic()
     if allow_exec:
-        from .kernel import ExecutionManager
-        server.executor = ExecutionManager(library.root, pythons)
+        from .runner import RunnerClient
+        server.executor = RunnerClient(library.root, pythons)
     else:
         server.executor = None
     server.exec_token = secrets.token_urlsafe(32) if allow_exec or votes else ""
@@ -409,6 +409,8 @@ def main():
                         help="register an extra Python in the execution environment selector: a path, or ssh://[user@]host/path on another machine")
     parser.add_argument("--run", metavar="EXPERIMENT", help="run every code cell of this experiment (its ID or notebook path) in a new kernel, save the outputs, then exit")
     parser.add_argument("--env", metavar="LABEL", default="", help="with --run: the environment whose label starts so (default: the first)")
+    parser.add_argument("--stop-kernels", action="store_true",
+                        help="first end the kernels that earlier viewers of this study left running")
     parser.add_argument("--votes", metavar="DIR", type=Path,
                         help="enable blind voting and append the votes to CSV files in this directory")
     parser.add_argument("--export", metavar="DIR", type=Path,
@@ -445,6 +447,10 @@ def main():
             if not run_notebook(args.root, page, args.env, args.python, report=lambda text: print(text, flush=True)):
                 raise SystemExit(1)
             return
+        if args.stop_kernels:
+            from .runner import stop_kernels
+            for kernel in stop_kernels(args.root):
+                print("Ended the kernel of", kernel["page"], "while a cell was running" if kernel["running"] else "")
         with create_server(args.root, args.port, args.textures, dict(x.split("=", 1) for x in args.extension),
                            allow_exec=args.allow_exec, pythons=args.python, votes=args.votes) as server:
             mode = " (execution enabled)" if args.allow_exec else ""

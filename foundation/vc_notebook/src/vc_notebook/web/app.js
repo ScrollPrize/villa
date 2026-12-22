@@ -159,6 +159,7 @@ async function initExec() {
     try {
         const info = await request('envs');
         execEnvs = info.envs || [];
+        if (info.notice) notice(info.notice);
         const sel = $('envSelect');
         sel.replaceChildren(...execEnvs.map(e => {
             const opt = new Option(e.label, e.id);

@@ -10,7 +10,6 @@ from collections import Counter, defaultdict
 from datetime import datetime, timezone
 from functools import lru_cache
 from pathlib import Path, PurePosixPath
-from threading import Lock
 from urllib.parse import quote
 
 from . import check_image, discover
@@ -47,17 +46,20 @@ def read_notebook(path):
     return book
 
 
-_editing = Lock()
-
-
 def edit_notebook(path, change):
-    """Read a notebook, let change(book) alter it, and replace the file at once. One edit at a time in this process."""
-    with _editing:
+    """Read a notebook, let change(book) alter it, and replace the file at once. One edit at a time, also between the viewer
+    and the kernels' process: each holds a lock on the notebook's folder."""
+    import fcntl
+    folder = os.open(path.parent, os.O_RDONLY)
+    try:
+        fcntl.flock(folder, fcntl.LOCK_EX)
         book = read_notebook(path)
         change(book)
         tmp = path.with_suffix(path.suffix + ".edit.tmp")
         tmp.write_text(json.dumps(book, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
         os.replace(tmp, path)
+    finally:
+        os.close(folder)
 
 
 @lru_cache(maxsize=256)

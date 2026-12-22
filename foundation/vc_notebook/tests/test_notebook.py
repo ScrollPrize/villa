@@ -4,9 +4,14 @@ import base64
 from contextlib import contextmanager
 from http.client import HTTPConnection
 import json
+import os
+from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
+import tempfile
+import time
 from threading import Thread
 from urllib.parse import urlencode
 
@@ -16,6 +21,14 @@ import tifffile
 from vc_reader import images
 
 import vc_notebook as notebook
+
+
+@pytest.fixture(autouse=True)
+def own_runners(monkeypatch):
+    """Kernel runners of tests keep their sockets apart from the user's."""
+    with tempfile.TemporaryDirectory(prefix="vcn-") as folder:
+        monkeypatch.setenv("XDG_RUNTIME_DIR", folder)
+        yield
 
 
 def book(path, *, metadata=None, cells=()):
@@ -245,7 +258,8 @@ def test_family_names_disambiguate_default_ids_but_explicit_ids_must_be_unique(t
 
 
 @contextmanager
-def running(root, **kwargs):
+def running(root, *, keep=False, **kwargs):
+    from vc_notebook.runner import stop_kernels
     pytest.importorskip("markdown_it")
     pytest.importorskip("pygments")
     with notebook.make_server(root, port=0, **kwargs) as server:
@@ -266,6 +280,8 @@ def running(root, **kwargs):
         try:
             yield get
         finally:
+            if not keep:
+                stop_kernels(root)
             server.shutdown()
             thread.join()
 
@@ -596,7 +612,7 @@ def test_worker_streams_interrupts_and_reports(tmp_path):
         count, out = worker.execute("import os, time\nprint('first', flush=True)\ntime.sleep(.3)\nprint('second')\n7 * 6",
                                     on_output=lambda _, o: seen.append((time.monotonic(), "".join(o[0]["text"]))))
         assert count == 1 and [o["output_type"] for o in out] == ["stream", "execute_result"]
-        assert out[0]["text"] == ["first\n", "second\n"] and out[1]["data"]["text/plain"] == ["42"]
+        assert out[0]["text"] == ["first\n", "second\n"] and out[1]["data"]["text/plain"] == "42"
         assert seen[-1][0] - next(t for t, text in seen if text.startswith("first")) > .2      # shown before the cell ended
         _, out = worker.execute("os.write(1, b'from compiled code\\n'); x = 5; x;")      # past sys.stdout, and no value after ';'
         assert all(o["output_type"] == "stream" for o in out)
@@ -605,7 +621,7 @@ def test_worker_streams_interrupts_and_reports(tmp_path):
         _, out = worker.execute("time.sleep(20)")
         assert out[-1]["ename"] == "KeyboardInterrupt" and time.monotonic() - began < 5
         _, out = worker.execute("x")
-        assert out[-1]["data"]["text/plain"] == ["5"]      # the variables outlive the interrupt
+        assert out[-1]["data"]["text/plain"] == "5"      # the variables outlive the interrupt
         _, out = worker.execute("def f():\n    return 1 / 0\nf()")
         trace = "\n".join(out[-1]["traceback"])
         assert out[-1]["ename"] == "ZeroDivisionError" and "return 1 / 0" in trace and "<string>" not in trace
@@ -651,6 +667,123 @@ def test_run_a_notebook_records_where_cells_ran(tmp_path, monkeypatch):
         assert "edited since it ran" in json.loads(get("/api/page?" + urlencode({"path": name}))[1])["html"]
     with pytest.raises(ValueError, match="No environment"):
         kernel.run_notebook(tmp_path, name, "elsewhere", [])
+
+
+def code(i, source):
+    return dict(id=i, cell_type="code", metadata={}, execution_count=None, outputs=[], source=source)
+
+
+@pytest.mark.parametrize("kind", ["python", "jupyter"])
+def test_cells_show_check_and_publish(tmp_path, monkeypatch, kind):
+    from vc_notebook import kernel
+    from vc_notebook.catalog import Library
+
+    if kind == "python":
+        monkeypatch.setattr(kernel, "_has_ipykernel", lambda python: False)
+    else:
+        pytest.importorskip("jupyter_client")
+        pytest.importorskip("ipykernel")
+    page, name = tmp_path / "experiments" / "a" / "experiment.ipynb", "experiments/a/experiment.ipynb"
+    book(tmp_path / "NOTEBOOK.ipynb", cells=[markdown("# Study")])
+    png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+    book(page, metadata={"id": "a", "title": "A"}, cells=[
+        markdown("# A"),
+        code("show", f"import base64\nclass Plot:\n    def _repr_png_(self): return base64.b64decode('{png}')\ndisplay(Plot())\nmarkdown('| a |\\n| - |\\n| **b** |')\nPlot()"),
+        code("publish", "import numpy as np\nimage = np.arange(12, dtype='f4').reshape(3, 4)\npublish_image('images/one.tif', image, pixel_um=2.4)\n"
+                        "publish_image('images/two.tif', image + 1)\npublish_file('results/scores.json', {'x': [1, 2]})\n"
+                        "publish_comparison('slices', 'Slices', ['images/one.tif', {'src': 'images/two.tif', 'label': 'Second'}], window={'level': 5, 'width': 10})"),
+        code("refuse", "for path in ('../x.json', '/tmp/x.json', 'experiment.ipynb', 'results/x.py', 'results/../../x.json'):\n"
+                       "    try: publish_file(path, 'x'); print('published', path)\n    except RuntimeError as e: print('refused')\n"
+                       "try: publish_comparison('gone', 'Gone', ['images/none.tif'])\nexcept RuntimeError as e: print(e)"),
+        code("pass", "check('near one', [0.99, 1.02], .9, 1.1); check('only noted', 3, high=2, stop=False)"),
+        code("fail", "check('noise', 0.5, .9, 1.1)"),
+        code("after", "print('must not run')")])
+    assert kernel.run_notebook(tmp_path, name, "here", [f"Here={sys.executable}"], lambda text: None) is False
+    saved = json.loads(page.read_text())
+    out = {c.get("id"): c.get("outputs") for c in saved["cells"]}
+    assert ["image/png" in o["data"] for o in out["show"]] == [True, False, True] and "text/markdown" in out["show"][1]["data"]
+    assert all(o["output_type"] != "error" for o in out["publish"]), out["publish"]
+    assert np.array_equal(images.read(page.parent / "images" / "two.tif"), np.arange(1, 13, dtype="f4").reshape(3, 4))
+    assert json.loads((page.parent / "results" / "scores.json").read_text()) == {"x": [1, 2]}
+    text = "".join("".join(o["text"]) for o in out["refuse"])
+    assert text.count("refused") == 5 and "published" not in text.replace("is not published yet", "") and "none.tif is not published" in text
+    assert out["fail"][-1]["ename"] == "CheckFailed" and out["after"] == []
+    library = Library(tmp_path)
+    assert [i["label"] for i in library.comparison("a", "slices")["images"]] == ["one", "Second"] and not library.errors
+    assert not [p for p in page.parent.rglob("*") if p.name.endswith(".tmp")]
+    with running(tmp_path) as get:
+        html = json.loads(get("/api/page?" + urlencode({"path": name}))[1])["html"]
+        assert html.count('class="check passed"') == 1 and html.count('class="check failed"') == 2 and html.count("check stopped") == 1
+        assert "expected 0.9 to 1.1" in html and "<strong>b</strong>" in html
+
+
+def test_check_judges_values():
+    from vc_notebook.cells import judge
+
+    passed = lambda *a, **k: judge("x", *a, **k)["passed"]
+    assert passed(1, 1, 1) and passed(np.array([[1., 2.], [3., 4.]]), 1, 4) and passed(True) and passed(5, low=2)
+    assert not passed(np.array([1., np.nan]), 0, 2) and not passed(float("nan")) and not passed([]) and not passed([1, 0]) and not passed(3, high=2)
+    assert judge("x", list(range(20)), 0)["value"].endswith("11, …]")
+
+
+def test_kernels_outlive_the_viewer(tmp_path):
+    from vc_notebook.runner import stop_kernels
+
+    page, name = tmp_path / "experiments" / "a" / "experiment.ipynb", "experiments/a/experiment.ipynb"
+    book(page, metadata={"id": "a", "title": "A"}, cells=[
+        code("long", "import os, time\nfrom pathlib import Path\nx = 5\nprint('begun', flush=True)\nwhile not Path('go').exists(): time.sleep(.05)\nprint('done')"), code("later", "x")])
+
+    def send(get, path, **body):
+        token = re.search(r'vc-exec-token" content="([^"]+)"', get("/notebook")[1].decode())[1]
+        return json.loads(get(path, 200, method="POST", body=json.dumps(dict(body, path=name)).encode(), headers={"X-VC-Token": token})[1])
+
+    status = lambda get: json.loads(get("/api/exec/status?" + urlencode({"path": name}))[1])
+    with running(tmp_path, keep=True, allow_exec=True, pythons=[f"First={sys.executable}"]) as get:
+        env = json.loads(get("/api/envs")[1])["envs"][0]
+        assert send(get, "/api/exec", cells=[0, 1], env=env["id"])["running"]
+        until = time.monotonic() + 20
+        while "begun" not in page.read_text().split('"source"')[0] and time.monotonic() < until:
+            time.sleep(.05)
+    try:
+        with running(tmp_path, allow_exec=True) as get:      # another viewer, after the first one ended
+            assert status(get)["running"] and status(get)["cell_index"] == 0
+            assert env in json.loads(get("/api/envs")[1])["envs"]
+            (page.parent / "go").touch()
+            while status(get)["running"] and time.monotonic() < until:
+                time.sleep(.05)
+            first, second = json.loads(page.read_text())["cells"]
+            assert "".join(first["outputs"][0]["text"]) == "begun\ndone\n" and "".join(second["outputs"][0]["data"]["text/plain"]) == "5"
+            get("/api/exec/status?" + urlencode({"path": "experiments/none.ipynb"}), 404)
+    finally:
+        assert stop_kernels(tmp_path) == []      # ended with the second viewer's test
+
+
+def test_gpu_queue_waits_for_the_turn_and_for_memory(tmp_path):
+    from vc_notebook import cells
+
+    index, lock = 97, Path("/tmp/vc_notebook-gpu97.lock")
+    (tmp_path / "free").write_text("4096")
+    tool = tmp_path / "nvidia-smi"
+    tool.write_text(f"#!/bin/sh\ncase \"$*\" in *compute-apps*) echo '1, 20480, /opt/other/python';; *) cat {tmp_path}/free;; esac\n")
+    tool.chmod(0o755)
+    env = dict(os.environ, PATH=f"{tmp_path}:" + os.environ["PATH"])
+    run = lambda *command: subprocess.Popen([sys.executable, cells.__file__, "--gpu", str(index), "--free", "8", *command], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        first = run("--", "sh", "-c", f"echo first >> {tmp_path}/order; sleep 1; echo end >> {tmp_path}/order")
+        time.sleep(1)
+        assert not (tmp_path / "order").exists()      # 4 GB are free
+        (tmp_path / "free").write_text("10240")
+        until = time.monotonic() + 15
+        while not (tmp_path / "order").exists() and time.monotonic() < until:
+            time.sleep(.05)
+        second = run("--", "sh", "-c", f"echo second >> {tmp_path}/order")
+        assert "needs 8 GB, used by 20.0 GB python (1)" in first.communicate(timeout=20)[1]
+        assert "another cell or job has its turn" in second.communicate(timeout=20)[1]
+        assert (tmp_path / "order").read_text().split() == ["first", "end", "second"]
+        (tmp_path / "free").write_text("1024")
+        assert run("--timeout", "1", "--", "true").wait(timeout=20) != 0
+    finally:
+        lock.unlink(missing_ok=True)
 
 
 def test_image_id_enforcement_and_cross_comparison_consistency(tmp_path):

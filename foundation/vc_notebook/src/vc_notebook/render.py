@@ -11,6 +11,7 @@ import posixpath
 import re
 from urllib.parse import unquote, urlsplit, quote
 
+from .cells import CHECK_MIME
 from .kernel import source_digest
 from .catalog import asset, read_notebook, revision
 
@@ -146,9 +147,16 @@ class Document:
     def output(self, item):
         if item.get("output_type") == "stream":
             return _pre(item.get("text", ""))
+        if item.get("output_type") == "error" and item.get("ename") == "CheckFailed":
+            return '<p class="check stopped">Stopped here: the check failed, so the cells after this one did not run.</p>'
         if item.get("output_type") == "error":
             return _pre("\n".join(item.get("traceback") or [item.get("evalue", "Error")]))
         data = item.get("data", {})
+        if CHECK_MIME in data:
+            c = data[CHECK_MIME]
+            passed = c.get("passed") is True
+            return (f'<p class="check {"passed" if passed else "failed"}"><b>{"Pass" if passed else "Fail"}</b> {escape(str(c.get("label", "")))}: '
+                    f'<code>{escape(str(c.get("value", "")))}</code>' + (f' <small>expected {escape(str(c["limits"]))}</small>' if c.get("limits") else "") + "</p>")
         for mime in IMAGE_TYPES:
             if mime in data:
                 src = _inline_image(mime, data[mime])
