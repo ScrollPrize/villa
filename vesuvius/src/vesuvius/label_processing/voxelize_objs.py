@@ -374,8 +374,8 @@ def _sampling_blocks(grid, max_edge=0.0, low=None, high=None):
     with the number of stretched cells and of cells left out.
 
     Quarter-voxel spacing needs four steps per voxel of the longest edge. One density for the
-    whole surface is fine while its edges are alike. A few edges that jump across a gap would
-    make it thousands of times too dense everywhere, so then every block gets its own.
+    whole surface is fine while its edges are alike. A few long edges make it far too dense
+    everywhere else, so every block gets its own when that saves most of the samples.
     Cells with an edge longer than ``max_edge`` voxels are left out when it is positive.
     Blocks that cannot reach the box from ``low`` to ``high`` (XYZ) are dropped.
     """
@@ -391,12 +391,16 @@ def _sampling_blocks(grid, max_edge=0.0, low=None, high=None):
                      else np.maximum(length[:-1], length[1:]))
     some_edges = np.concatenate(some_edges)
     limit = 8 * max(float(np.median(some_edges)) if some_edges.size else 0.0, 1.0)
-    if not (0 < max_edge < max(longest)) and max(longest) <= limit:
-        return [(0, 0, rows, cols, *(max(1, int(math.ceil(length * 4))) for length in longest))], 0, 0
+    peaks = [_block_reduce(edges, np.maximum) for edges in cells]
+    steps = [max(1, int(math.ceil(length * 4))) for length in longest]
+    # Samples needed block by block, with stretched blocks cell by cell.
+    by_block = np.where(np.maximum(*peaks) <= limit, 64 * np.ceil(peaks[0] * 4) * np.ceil(peaks[1] * 4),
+                        _block_reduce(np.ceil(cells[0] * 4) * np.ceil(cells[1] * 4), np.add)).sum()
+    if not (0 < max_edge < max(longest)) and rows * cols * steps[0] * steps[1] <= 8 * by_block:
+        return [(0, 0, rows, cols, *steps)], 0, 0
 
     cell_longest = np.maximum(*cells)
     left_out = cell_longest > max_edge if max_edge > 0 else np.zeros((rows, cols), dtype=bool)
-    peaks = [_block_reduce(edges, np.maximum) for edges in cells]
     keep = np.maximum(*peaks) > 0
     if low is not None:
         # Vertices of the block and of the blocks around it hold every bicubic control point.
@@ -450,7 +454,7 @@ def process_surface(surface_path, include_normals, include_surface_frame,
     """Sample bicubic patches into sparse voxels, without constructing a mesh.
 
     Sample each stored axis at quarter-voxel spacing estimated from its longest
-    transformed grid edge, or block by block when a few edges are far longer. This is point-based coverage, not an exact voxel/patch
+    transformed grid edge, or block by block when a few long edges would dominate the cost. This is point-based coverage, not an exact voxel/patch
     intersection test. UV metadata scale does not rescale XYZ coordinate values.
     Each voxel keeps its nearest sample (stable ties); optional directions come
     from that same bicubic patch. Work on at most 256 x 256 queries at a time;
