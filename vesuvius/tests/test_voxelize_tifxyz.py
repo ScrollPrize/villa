@@ -185,3 +185,63 @@ def test_chunks_too_large_for_the_native_writer_still_downsample(tmp_path, monke
     expected = np.zeros((41, 33, 21), np.uint16)
     expected[3, 2:7, 2:7] = 1
     assert_pyramid(output, expected)
+
+
+def write_plane_with_gap(path, gap):
+    """Two flat halves of one grid whose middle cells jump ``gap`` voxels in x."""
+    row, col = np.mgrid[:20, :40].astype(np.float32)
+    xyz = np.stack((col + 2 + gap * (col >= 20), row + 2, np.full_like(row, 2)), axis=-1)
+    tifxyz.write(path, tifxyz.Surface(xyz), tile=16)
+    return path
+
+
+def test_a_few_long_edges_do_not_set_the_density_everywhere(tmp_path, capsys):
+    path = write_plane_with_gap(tmp_path / 'gap', 200)
+    grid = tifxyz.read(path).xyz.copy()
+    blocks, stretched, left_out = voxelizer._sampling_blocks(grid)
+    samples = sum((rows * a + 1) * (cols * b + 1) for _, _, rows, cols, a, b in blocks)
+    assert samples < 39 * 201 * 4 * 19 * 4 / 20
+    assert (stretched, left_out) == (19, 0)
+
+    shape = (5, 25, 260)
+    ids, _, _ = voxelizer.process_surface(path, False, False, None, shape)
+    expected = np.zeros(shape, bool)
+    expected[2, 2:22, 2:242] = True  # the cells across the gap are still covered
+    np.testing.assert_array_equal(ids, np.flatnonzero(expected))
+    assert '19 cells have edges over 8 times the median' in capsys.readouterr().out
+
+    ids, _, _ = voxelizer.process_surface(path, False, False, None, shape, max_edge=50)
+    expected[2, 2:22, 22:222] = False
+    np.testing.assert_array_equal(ids, np.flatnonzero(expected))
+
+
+def test_alike_edges_keep_one_density(tmp_path):
+    grid = tifxyz.read(write_surface(tmp_path / 'curved', curved=True)).xyz.copy()
+    assert len(voxelizer._sampling_blocks(grid)[0]) == 1
+
+
+def test_merging_in_ranges_changes_nothing(tmp_path, monkeypatch):
+    path = write_plane_with_gap(tmp_path / 'gap', 200)
+    whole = sample(path, shape=(5, 25, 260))
+    monkeypatch.setattr(voxelizer, 'MERGE_VOXELS', 300)
+    for one, other in zip(whole, sample(path, shape=(5, 25, 260))):
+        np.testing.assert_array_equal(one, other)
+
+
+@pytest.mark.parametrize('chunk_size', [0, 4])
+def test_every_level_is_a_decimation_of_level_zero(tmp_path, monkeypatch, chunk_size):
+    write_surface(tmp_path / 'in' / 'a', curved=True)
+    write_surface(tmp_path / 'in' / 'b')
+    outputs = [tmp_path / name for name in ('labels.zarr', 'normals.zarr', 'frames.zarr')]
+    monkeypatch.setattr(sys, 'argv', [
+        'voxelize', str(tmp_path / 'in'), '--spatial-shape', '9', '11', '13', '--num_workers', '2',
+        '--chunk_size', str(chunk_size), '--output_normals', '--output_surface_frame',
+        '--output_path', str(outputs[0]), '--normals_output_path', str(outputs[1]),
+        '--surface_frame_output_path', str(outputs[2])])
+    voxelizer.main()
+    for output in outputs:
+        previous = np.asarray(open_zarr(output / '0')[:])
+        assert previous.any()
+        for level in range(1, voxelizer.PYRAMID_LEVELS):
+            previous = previous[::2, ::2, ::2]
+            np.testing.assert_array_equal(np.asarray(open_zarr(output / str(level))[:]), previous)
