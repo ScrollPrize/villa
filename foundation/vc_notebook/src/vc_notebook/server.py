@@ -398,7 +398,9 @@ def main():
     parser.add_argument("--allow-exec", action="store_true",
                         help="enable opt-in loopback cell execution via a selected Python/Jupyter environment")
     parser.add_argument("--python", metavar="[LABEL=]PATH", action="append", default=[],
-                        help="register an extra Python executable in the execution environment selector")
+                        help="register an extra Python in the execution environment selector: a path, or ssh://[user@]host/path on another machine")
+    parser.add_argument("--run", metavar="EXPERIMENT", help="run every code cell of this experiment (its ID or notebook path) in a new kernel, save the outputs, then exit")
+    parser.add_argument("--env", metavar="LABEL", default="", help="with --run: the environment whose label starts so (default: the first)")
     parser.add_argument("--votes", metavar="DIR", type=Path,
                         help="enable blind voting and append the votes to CSV files in this directory")
     parser.add_argument("--export", metavar="DIR", type=Path,
@@ -427,6 +429,13 @@ def main():
             library = Library(args.root)
             library.validate(textures=args.textures)
             print(f"Validated {len(library.entries)} experiments and {len(library.runs)} comparisons.")
+            return
+        if args.run:
+            from .kernel import run_notebook
+            library = Library(args.root)
+            page = library.entries[args.run]["page"] if args.run in library.entries else args.run
+            if not run_notebook(args.root, page, args.env, args.python, report=lambda text: print(text, flush=True)):
+                raise SystemExit(1)
             return
         with create_server(args.root, args.port, args.textures, dict(x.split("=", 1) for x in args.extension),
                            allow_exec=args.allow_exec, pythons=args.python, votes=args.votes) as server:

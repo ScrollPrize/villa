@@ -63,7 +63,7 @@ function updateExecUI() {
     const status = $('execStatus');
     status.className = running ? 'running' : (execState.error ? 'error' : '');
     if (running) {
-        status.textContent = busyCell != null ? `Running cell ${busyCell + 1}…` : 'Starting kernel…';
+        status.textContent = busyCell != null ? `Running cell ${busyCell + 1}…${execState.elapsed ? ` ${Math.round(execState.elapsed)} s` : ''}` : 'Starting kernel…';
     } else if (execState.error) {
         status.textContent = 'Error: ' + execState.error;
     } else if (execState.active_env) {
@@ -80,6 +80,7 @@ function updateExecUI() {
         if (btn) {
             btn.disabled = running || !execEnvs.length;
             btn.textContent = isThis ? 'Running…' : '▶ Run';
+            sec.querySelector('.cellRunFrom').disabled = btn.disabled;
         }
     }
 }
@@ -96,7 +97,13 @@ function wireCellRunButtons() {
         btn.textContent = '▶ Run';
         btn.title = 'Run this code cell';
         btn.onclick = () => runCells([idx]);
-        input.append(btn);
+        const from = document.createElement('button');
+        from.type = 'button';
+        from.className = 'cellRun cellRunFrom';
+        from.textContent = '▶ From here';
+        from.title = 'Run this code cell and all below it';
+        from.onclick = () => runCells(codeCells().filter(n => n >= idx));
+        input.append(btn, from);
     }
     updateExecUI();
 }
@@ -121,6 +128,9 @@ async function pollExec() {
         notice(e.message);
     }
 }
+
+const codeCells = () => [...$('document').querySelectorAll('section.cell.code')]
+    .map(s => Number(s.dataset.cellIndex)).filter(n => !Number.isNaN(n));
 
 async function runCells(indices) {
     if (!page || !indices.length) return;
@@ -150,12 +160,7 @@ async function initExec() {
         if (saved && execEnvs.some(e => e.id === saved)) sel.value = saved;
         else if (execEnvs.length) sel.value = execEnvs[0].id;
         sel.onchange = () => localStorage.setItem('vc_notebook_env', sel.value);
-        $('runAll').onclick = () => {
-            const indices = [...$('document').querySelectorAll('section.cell.code')]
-                .map(s => Number(s.dataset.cellIndex))
-                .filter(n => !Number.isNaN(n));
-            runCells(indices);
-        };
+        $('runAll').onclick = () => runCells(codeCells());
         $('stopKernel').onclick = async () => {
             try {
                 execState = await postExec('interrupt', {path: page});

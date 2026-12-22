@@ -24,6 +24,26 @@ pass `--allow-exec` (and optionally `--python [LABEL=]PATH` for extra interprete
 python -m vc_notebook ./study --port 8624 --allow-exec
 ```
 
+Give `ssh://[user@]host/path/to/python` to run cells on another machine:
+
+```sh
+python -m vc_notebook ./study --allow-exec --python "GPU=ssh://me@gpubox/home/me/venv/bin/python"
+```
+
+The path may name a script that sets up variables and ends in `exec python "$@"`. The machine needs Python and a
+login without a password. Cells start in its home directory, and the notebook and its outputs stay here.
+
+Each code cell has **Run** and **From here**. Output appears while the cell runs, **Stop** interrupts the cell and
+keeps the variables, and **Restart** ends the kernel. Below the source the reader shows where the cell ran, when and
+for how long, and marks a cell that was edited since. To run a whole notebook in a new kernel without a browser:
+
+```sh
+python -m vc_notebook ./study --run EXPERIMENT --env GPU --python "GPU=ssh://me@gpubox/home/me/venv/bin/python"
+```
+
+`EXPERIMENT` is an experiment's ID or the notebook's path in the study. The command stops at the first cell that
+fails and exits with status 1.
+
 Without `--allow-exec` or `--votes` (see [Blind voting](#blind-voting)), the server remains strictly
 read-only (`POST` returns `501`). With `--allow-exec`,
 the server discovers local `.venv`/`venv` interpreters and registered Jupyter kernelspecs, runs

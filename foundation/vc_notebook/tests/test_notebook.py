@@ -550,6 +550,75 @@ def test_opt_in_cell_execution_security_and_jupyter_kernel(tmp_path):
         assert errs and errs[0]["ename"] == "NameError"
 
 
+def test_worker_streams_interrupts_and_reports(tmp_path):
+    import sys
+    import time
+    from threading import Timer
+    from vc_notebook.kernel import _WorkerSession, _worker_command
+
+    seen = []
+    worker = _WorkerSession(sys.executable, tmp_path)
+    try:
+        count, out = worker.execute("import os, time\nprint('first', flush=True)\ntime.sleep(.3)\nprint('second')\n7 * 6",
+                                    on_output=lambda _, o: seen.append((time.monotonic(), "".join(o[0]["text"]))))
+        assert count == 1 and [o["output_type"] for o in out] == ["stream", "execute_result"]
+        assert out[0]["text"] == ["first\n", "second\n"] and out[1]["data"]["text/plain"] == ["42"]
+        assert seen[-1][0] - next(t for t, text in seen if text.startswith("first")) > .2      # shown before the cell ended
+        _, out = worker.execute("os.write(1, b'from compiled code\\n'); x = 5; x;")      # past sys.stdout, and no value after ';'
+        assert all(o["output_type"] == "stream" for o in out)
+        Timer(.4, worker.interrupt).start()
+        began = time.monotonic()
+        _, out = worker.execute("time.sleep(20)")
+        assert out[-1]["ename"] == "KeyboardInterrupt" and time.monotonic() - began < 5
+        _, out = worker.execute("x")
+        assert out[-1]["data"]["text/plain"] == ["5"]      # the variables outlive the interrupt
+        _, out = worker.execute("def f():\n    return 1 / 0\nf()")
+        trace = "\n".join(out[-1]["traceback"])
+        assert out[-1]["ename"] == "ZeroDivisionError" and "return 1 / 0" in trace and "<string>" not in trace
+        _, out = worker.execute("os._exit(3)")
+        assert out[-1]["ename"] == "KernelDied"
+        assert worker.execute("1")[1][-1]["ename"] == "KernelDied"
+    finally:
+        worker.shutdown()
+    assert worker.proc.poll() is not None
+
+    worker = _WorkerSession(sys.executable, tmp_path)
+    Timer(.5, worker.shutdown).start()      # ends within a cell: a remote job must not go on alone
+    assert worker.execute("import time; time.sleep(20)")[1][-1]["ename"] == "KernelDied"
+
+    command = _worker_command("ssh://me@gpubox:2222/opt/my env/python")
+    assert command[0] == "ssh" and command[-2] == "me@gpubox" and command[-1].startswith("'/opt/my env/python' -u -c ")
+    assert command[command.index("-p") + 1] == "2222"
+    for bad in ("ssh://gpubox", "ssh:///python", "ssh://-oProxyCommand=x/python"):
+        with pytest.raises(ValueError):
+            _worker_command(bad)
+
+
+def test_run_a_notebook_records_where_cells_ran(tmp_path, monkeypatch):
+    import sys
+    from vc_notebook import kernel
+
+    monkeypatch.setattr(kernel, "_has_ipykernel", lambda python: False)
+    page = tmp_path / "experiments" / "a" / "experiment.ipynb"
+    code = lambda i, source: dict(id=i, cell_type="code", metadata={}, execution_count=9, outputs=[dict(output_type="stream", name="stdout", text=["old\n"])], source=source)
+    book(page, metadata={"id": "a", "title": "A"}, cells=[markdown("# A"), code("one", "x = 1; print('new')"), code("two", "raise ValueError(x)"), code("three", "x")])
+    lines, name = [], "experiments/a/experiment.ipynb"
+    assert kernel.run_notebook(tmp_path, name, "here", [f"Here={sys.executable}"], lines.append) is False
+    one, two, three = json.loads(page.read_text())["cells"][1:]
+    assert one["outputs"][0]["text"] == ["new\n"] and one["execution_count"] == 1
+    assert one["metadata"]["vc_notebook"]["environment"] == "Here" and one["metadata"]["vc_notebook"]["seconds"] >= 0
+    assert two["outputs"][0]["ename"] == "ValueError"
+    assert three["outputs"][0]["text"] == ["old\n"] and "vc_notebook" not in three["metadata"]      # stopped at the failure
+    assert any("ValueError: 1" in text for text in lines)
+    with running(tmp_path) as get:
+        html = json.loads(get("/api/page?" + urlencode({"path": name}))[1])["html"]
+        assert "Here · " in html and "edited since" not in html
+        saved = json.loads(page.read_text()); saved["cells"][1]["source"] = "x = 2"; page.write_text(json.dumps(saved))
+        assert "edited since it ran" in json.loads(get("/api/page?" + urlencode({"path": name}))[1])["html"]
+    with pytest.raises(ValueError, match="No environment"):
+        kernel.run_notebook(tmp_path, name, "elsewhere", [])
+
+
 def test_image_id_enforcement_and_cross_comparison_consistency(tmp_path):
     import os
 

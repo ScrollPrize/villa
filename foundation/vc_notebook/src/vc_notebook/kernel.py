@@ -1,16 +1,19 @@
-"""Opt-in local notebook cell execution via Jupyter kernels (with pure-Python fallback)."""
+"""Opt-in notebook cell execution, via Jupyter kernels or a plain Python worker, here or on another machine over ssh."""
 
 from __future__ import annotations
 
+from datetime import datetime
+import hashlib
 import json
 import os
 from pathlib import Path
 import queue
-import signal
+import shlex
 import subprocess
 import sys
 from threading import Lock, Thread
 from time import monotonic
+from urllib.parse import urlsplit
 
 from .catalog import asset, read_notebook
 
@@ -57,7 +60,7 @@ def _label_for_python(exe: Path, explicit: str | None = None) -> str:
 def discover_envs(root: Path, extra_pythons: list[str] | tuple[str, ...] = ()) -> list[dict]:
     """Discover selectable local Python environments for opt-in notebook execution."""
     root = Path(root).resolve()
-    candidates: list[tuple[str | None, Path]] = []
+    candidates: list[tuple[str | None, Path | str]] = []
     seen: set[Path] = set()
 
     def add(path_like: str | Path, label: str | None = None) -> None:
@@ -74,9 +77,13 @@ def discover_envs(root: Path, extra_pythons: list[str] | tuple[str, ...] = ()) -
     for spec in extra_pythons:
         if "=" in spec:
             lbl, path_s = spec.split("=", 1)
-            add(path_s, lbl.strip())
         else:
-            add(spec)
+            lbl, path_s = None, spec
+        if path_s.startswith("ssh://"):
+            candidates.append((lbl and lbl.strip() or urlsplit(path_s).hostname, path_s))
+            _worker_command(path_s)      # refuses a malformed address now, not at the first cell
+        else:
+            add(path_s, lbl and lbl.strip())
 
     # Current interpreter first
     add(sys.executable)
@@ -114,67 +121,105 @@ def discover_envs(root: Path, extra_pythons: list[str] | tuple[str, ...] = ()) -
 
     envs = []
     for idx, (lbl, exe) in enumerate(candidates):
-        use_jupyter = has_jc and _has_ipykernel(str(exe))
+        remote = isinstance(exe, str)
+        use_jupyter = not remote and has_jc and _has_ipykernel(str(exe))
         envs.append({
             "id": f"env-{idx}",
-            "label": _label_for_python(exe, lbl) + (" · Jupyter" if use_jupyter else " · Python"),
+            "label": (lbl if remote else _label_for_python(exe, lbl)) + (" · Jupyter" if use_jupyter else " · Python"),
             "python": str(exe),
             "kind": "jupyter" if use_jupyter else "python",
         })
     return envs
 
 
-# Zero-dependency fallback stateful worker script (used when chosen env lacks ipykernel)
-_FALLBACK_WORKER = r"""
-import io, json, sys, traceback, ast, contextlib
+# The worker of environments without ipykernel and of other machines: needs only Python's standard library.
+# One JSON object a line. In: {"code"} or {"interrupt"}; the end of the input ends the worker, even within a cell.
+# Out: {"stream", "text"} as it is printed, then {"done", "outputs"}.
+_WORKER = r"""
+import ast, io, json, linecache, os, queue, signal, sys, threading, traceback
 
+wire = os.fdopen(os.dup(1), "w", encoding="utf-8")
+os.dup2(2, 1)      # what compiled code prints must not end up between the messages
+lock = threading.Lock()
+
+def send(**message):
+    with lock:
+        wire.write(json.dumps(message) + "\n")
+        wire.flush()
+
+class Stream(io.TextIOBase):
+    encoding = "utf-8"
+    def __init__(self, name):
+        self.stream = name
+    def writable(self):
+        return True
+    def write(self, text):
+        if text:
+            send(stream=self.stream, text=text)
+        return len(text)
+
+cells = queue.Queue()
+busy = threading.Event()
+
+def listen(source):
+    for raw in source:
+        message = json.loads(raw)
+        if "code" in message:
+            cells.put(message["code"])
+        elif busy.is_set():
+            signal.pthread_kill(threading.main_thread().ident, signal.SIGINT)
+    os._exit(0)
+
+threading.Thread(target=listen, args=(sys.stdin,), daemon=True).start()
+sys.stdin = open(os.devnull)
+sys.stdout, sys.stderr = Stream("stdout"), Stream("stderr")
 ns = {"__name__": "__main__"}
 count = 0
 
-for raw in sys.stdin:
-    req = json.loads(raw)
-    code = req["code"]
-    count += 1
-    out_buf = io.StringIO()
-    err_buf = io.StringIO()
-    outputs = []
+def run(code, name):
+    tree = ast.parse(code, name, "exec")
+    last = ast.Expression(tree.body.pop().value) if tree.body and isinstance(tree.body[-1], ast.Expr) and not code.rstrip().endswith(";") else None
+    exec(compile(tree, name, "exec"), ns)
+    return None if last is None else eval(compile(last, name, "eval"), ns)
+
+while True:
     try:
-        tree = ast.parse(code, "<cell>", "exec")
-        last_expr = None
-        if tree.body and isinstance(tree.body[-1], ast.Expr):
-            last_expr = ast.Expression(tree.body.pop().value)
-        with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
-            if tree.body:
-                exec(compile(tree, "<cell>", "exec"), ns)
-            if last_expr is not None:
-                val = eval(compile(last_expr, "<cell>", "eval"), ns)
-                if val is not None:
-                    outputs.append({
-                        "output_type": "execute_result",
-                        "execution_count": count,
-                        "data": {"text/plain": [repr(val)]},
-                        "metadata": {},
-                    })
+        code = cells.get()
+    except KeyboardInterrupt:
+        continue
+    count += 1
+    outputs = []
+    name = f"<cell {count}>"
+    linecache.cache[name] = (len(code), None, code.splitlines(keepends=True), name)
+    try:
+        busy.set()
+        value = run(code, name)
+        if value is not None:
+            outputs.append({"output_type": "execute_result", "execution_count": count, "data": {"text/plain": [repr(value)]}, "metadata": {}})
+    except SystemExit as exc:
+        outputs.append({"output_type": "stream", "name": "stderr", "text": [f"SystemExit: {exc}\n"]})
     except BaseException as exc:
-        if isinstance(exc, SystemExit):
-            outputs.append({"output_type": "stream", "name": "stderr", "text": [f"SystemExit: {exc}\n"]})
-        else:
-            tb = traceback.format_exc().splitlines()
-            outputs.append({
-                "output_type": "error",
-                "ename": type(exc).__name__,
-                "evalue": str(exc),
-                "traceback": tb,
-            })
-    s_out = out_buf.getvalue()
-    s_err = err_buf.getvalue()
-    if s_out:
-        outputs.insert(0, {"output_type": "stream", "name": "stdout", "text": s_out.splitlines(keepends=True)})
-    if s_err:
-        outputs.append({"output_type": "stream", "name": "stderr", "text": s_err.splitlines(keepends=True)})
-    sys.stdout.write(json.dumps({"execution_count": count, "outputs": outputs}) + "\n")
-    sys.stdout.flush()
+        tb = exc.__traceback__
+        while tb is not None and not tb.tb_frame.f_code.co_filename.startswith("<cell"):
+            tb = tb.tb_next      # leave out the worker's own frames
+        outputs.append({"output_type": "error", "ename": type(exc).__name__, "evalue": str(exc),
+                        "traceback": "".join(traceback.format_exception(type(exc), exc, tb)).splitlines()})
+    finally:
+        busy.clear()
+    send(done=count, outputs=outputs)
 """
+
+
+def _worker_command(python: str) -> list[str]:
+    """The worker's command line. python: a local path, or ssh://[user@]host[:port]/path of a Python on another machine."""
+    if not python.startswith("ssh://"):
+        return [python, "-u", "-c", _WORKER]
+    url = urlsplit(python)
+    if not url.hostname or url.hostname.startswith("-") or len(url.path) < 2:
+        raise ValueError(f"Expected ssh://[user@]host[:port]/path/to/python, not {python}")
+    host = f"{url.username}@{url.hostname}" if url.username else url.hostname
+    return ["ssh", "-T", "-o", "BatchMode=yes", "-o", "ServerAliveInterval=30", *(["-p", str(url.port)] if url.port else []),
+            "--", host, shlex.join([url.path, "-u", "-c", _WORKER])]
 
 
 def _split_lines(text: str) -> list[str]:
@@ -285,55 +330,85 @@ class _JupyterSession:
             pass
 
 
-class _FallbackSession:
-    """Zero-dependency stateful Python worker when chosen env lacks ipykernel."""
+class _WorkerSession:
+    """A stateful plain Python worker, here or on another machine."""
 
-    def __init__(self, python_exe: str, cwd: Path):
-        self.python_exe = python_exe
-        self.cwd = cwd
-        env = dict(os.environ)
-        env["PYTHONUNBUFFERED"] = "1"
+    def __init__(self, python: str, cwd: Path):
         self.proc = subprocess.Popen(
-            [python_exe, "-u", "-c", _FALLBACK_WORKER],
-            cwd=str(cwd),
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            bufsize=1,
-            env=env,
+            _worker_command(python), cwd=str(cwd), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, encoding="utf-8", errors="replace", bufsize=1, env=dict(os.environ, PYTHONUNBUFFERED="1"),
+            start_new_session=True,
         )
+        self._events: queue.Queue = queue.Queue()
+        self._send_lock = Lock()
+        for name in ("stdout", "stderr"):
+            Thread(target=self._read, args=(name,), daemon=True).start()
+
+    def _read(self, name: str) -> None:
+        for line in getattr(self.proc, name):
+            self._events.put((name, line))
+        self._events.put((name, None))
+
+    def _send(self, **message) -> None:
+        with self._send_lock:
+            self.proc.stdin.write(json.dumps(message) + "\n")
+            self.proc.stdin.flush()
 
     def execute(self, code: str, on_output=None) -> tuple[int | None, list[dict]]:
-        assert self.proc.stdin is not None and self.proc.stdout is not None
-        self.proc.stdin.write(json.dumps({"code": code}) + "\n")
-        self.proc.stdin.flush()
-        line = self.proc.stdout.readline()
-        if not line:
-            err = self.proc.stderr.read() if self.proc.stderr else "Worker exited unexpectedly"
-            return None, [{"output_type": "error", "ename": "RuntimeError", "evalue": err.strip(), "traceback": err.splitlines()}]
-        res = json.loads(line)
-        outputs = res.get("outputs", [])
-        ec = res.get("execution_count")
-        if on_output:
-            on_output(ec, outputs)
-        return ec, outputs
+        outputs: list[dict] = []
+        try:
+            self._send(code=code)
+        except OSError:
+            pass      # the worker is gone: its last words and the end of its output follow
+        while True:
+            source, line = self._events.get()
+            if source == "stderr":      # what compiled code and ssh print
+                if line is not None:
+                    _merge_stream(outputs, "stderr", line)
+            elif line is None:
+                self._events.put((source, None))      # later cells end here as well
+                outputs.append({"output_type": "error", "ename": "KernelDied", "evalue": "The Python worker ended. Restart the kernel.",
+                                "traceback": ["The Python worker ended. Restart the kernel."]})
+                return None, outputs
+            else:
+                message = json.loads(line)
+                if "done" in message:
+                    return message["done"], outputs + message["outputs"]
+                _merge_stream(outputs, message["stream"], message["text"])
+            if on_output:
+                on_output(None, outputs)
 
     def interrupt(self) -> None:
         try:
-            self.proc.send_signal(signal.SIGINT)
+            self._send(interrupt=True)
         except OSError:
             pass
 
     def shutdown(self) -> None:
         try:
-            self.proc.terminate()
+            self.proc.stdin.close()      # ends the worker, also on another machine
+        except OSError:
+            pass
+        try:
             self.proc.wait(timeout=3)
-        except Exception:
-            try:
-                self.proc.kill()
-            except OSError:
-                pass
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+
+
+def source_of(cell: dict) -> str:
+    source = cell.get("source", "")
+    return "".join(source) if isinstance(source, list) else source
+
+
+def source_digest(cell: dict) -> str:
+    return hashlib.sha256(source_of(cell).encode()).hexdigest()[:16]
+
+
+def _find(book: dict, key) -> dict | None:
+    """The code cell with this ID (or, without one, at this index): cells may move while others run."""
+    cells = book["cells"]
+    cell = cells[key] if isinstance(key, int) and key < len(cells) else next((c for c in cells if c.get("id") == key), None)
+    return cell if cell and cell.get("cell_type") == "code" else None
 
 
 class ExecutionManager:
@@ -344,7 +419,7 @@ class ExecutionManager:
         self.envs = discover_envs(self.root, extra_pythons)
         self._env_by_id = {e["id"]: e for e in self.envs}
         self._lock = Lock()
-        self._sessions: dict[str, tuple[str, _JupyterSession | _FallbackSession]] = {}
+        self._sessions: dict[str, tuple[str, _JupyterSession | _WorkerSession]] = {}
         self._state: dict[str, dict] = {}
 
     def env_list(self) -> list[dict]:
@@ -355,6 +430,8 @@ class ExecutionManager:
             st = dict(self._state.get(rel_path, {"running": False, "cell_index": None, "env_id": None, "error": None}))
             sess = self._sessions.get(rel_path)
             st["active_env"] = sess[0] if sess else None
+            if st["running"] and st.get("cell_started"):
+                st["elapsed"] = round(monotonic() - st["cell_started"], 1)
             return st
 
     def _get_or_start(self, rel_path: str, env_id: str, cwd: Path):
@@ -373,23 +450,27 @@ class ExecutionManager:
                 old_sess = None
         if old_sess is not None:
             old_sess.shutdown()
-        sess = _JupyterSession(env["python"], cwd) if env["kind"] == "jupyter" else _FallbackSession(env["python"], cwd)
+        sess = _JupyterSession(env["python"], cwd) if env["kind"] == "jupyter" else _WorkerSession(env["python"], cwd)
         with self._lock:
             self._sessions[rel_path] = (env["id"], sess)
         return env, sess
 
-    def _write_cell_result(self, nb_path: Path, cell_index: int, exec_count: int | None, outputs: list[dict]) -> None:
+    def _write_cell_result(self, nb_path: Path, key, exec_count: int | None, outputs: list[dict], ran: dict | None = None) -> None:
         book = read_notebook(nb_path)
-        cells = book["cells"]
-        if not (0 <= cell_index < len(cells)) or cells[cell_index].get("cell_type") != "code":
+        cell = _find(book, key)
+        if cell is None:
             return
-        cells[cell_index]["execution_count"] = exec_count
-        cells[cell_index]["outputs"] = outputs
+        cell["execution_count"] = exec_count
+        cell["outputs"] = outputs
+        if ran:
+            cell.setdefault("metadata", {})["vc_notebook"] = ran
+        else:
+            cell.get("metadata", {}).pop("vc_notebook", None)
         tmp = nb_path.with_suffix(nb_path.suffix + ".exec.tmp")
         tmp.write_text(json.dumps(book, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
         os.replace(tmp, nb_path)
 
-    def run_cells(self, rel_path: str, cell_indices: list[int], env_id: str, wait: bool = False) -> dict:
+    def run_cells(self, rel_path: str, cell_indices: list[int], env_id: str, wait: bool = False, on_cell=None) -> dict:
         nb_path = asset(self.root, rel_path)
         if nb_path.suffix.lower() != ".ipynb":
             raise ValueError("Only .ipynb notebooks can be executed")
@@ -400,6 +481,7 @@ class ExecutionManager:
         ]
         if not valid_indices:
             raise ValueError("No valid code cells selected")
+        keys = {i: book["cells"][i].get("id") or i for i in valid_indices}
         with self._lock:
             cur = self._state.get(rel_path)
             if cur and cur.get("running"):
@@ -424,10 +506,14 @@ class ExecutionManager:
                             break
                         st["cell_index"] = ci
                         st["env_id"] = env["id"]
-                    cur_book = read_notebook(nb_path)
-                    src = cur_book["cells"][ci].get("source", "")
-                    if isinstance(src, list):
-                        src = "".join(src)
+                        st["cell_started"] = monotonic()
+                    cell = _find(read_notebook(nb_path), keys[ci])
+                    if cell is None:
+                        raise RuntimeError(f"Cell {keys[ci]} is no longer in the notebook")
+                    ran = {"environment": env["label"].rsplit(" · ", 1)[0], "started": datetime.now().astimezone().isoformat(timespec="seconds"),
+                           "source": source_digest(cell)}
+                    self._write_cell_result(nb_path, keys[ci], None, [])      # the old output is not this run's
+                    began = monotonic()
                     last_flush = [0.0]
 
                     def on_partial(ec, outs):
@@ -435,12 +521,15 @@ class ExecutionManager:
                         if now - last_flush[0] >= 0.4:
                             last_flush[0] = now
                             try:
-                                self._write_cell_result(nb_path, ci, ec, outs)
+                                self._write_cell_result(nb_path, keys[ci], ec, outs)
                             except OSError:
                                 pass
 
-                    ec, outs = sess.execute(src, on_output=on_partial)
-                    self._write_cell_result(nb_path, ci, ec, outs)
+                    ec, outs = sess.execute(source_of(cell), on_output=on_partial)
+                    ran["seconds"] = round(monotonic() - began, 1)
+                    self._write_cell_result(nb_path, keys[ci], ec, outs, ran)
+                    if on_cell:
+                        on_cell(keys[ci], ec, outs, ran)
                     # Stop Run-All if a cell raised an error
                     if any(o.get("output_type") == "error" for o in outs):
                         break
@@ -486,3 +575,28 @@ class ExecutionManager:
             self._sessions.clear()
         for _, sess in items:
             sess.shutdown()
+
+
+def run_notebook(root: Path, page: str, env: str = "", pythons: list[str] | tuple[str, ...] = (), report=print) -> bool:
+    """Run every code cell of a page in a new kernel and save the outputs. env: the start of an environment's label."""
+    manager = ExecutionManager(root, pythons)
+    chosen = next((e for e in manager.envs if e["label"].lower().startswith(env.lower())), None)
+    if chosen is None:
+        raise ValueError(f"No environment starts with {env!r}; there are: " + ", ".join(e["label"] for e in manager.envs))
+    failed = []
+
+    def on_cell(key, count, outputs, ran):
+        report(f"[{count}] {key} ({ran['seconds']:.1f} s)")
+        for o in outputs:
+            failed.extend([key] if o["output_type"] == "error" else [])
+            text = o.get("text") or o.get("data", {}).get("text/plain") or [line + "\n" for line in o.get("traceback", [])]
+            report("".join(text).rstrip("\n"))
+
+    try:
+        cells = read_notebook(asset(manager.root, page))["cells"]
+        state = manager.run_cells(page, list(range(len(cells))), chosen["id"], wait=True, on_cell=on_cell)
+    finally:
+        manager.shutdown_all()
+    if state["error"]:
+        raise RuntimeError(state["error"])
+    return not failed

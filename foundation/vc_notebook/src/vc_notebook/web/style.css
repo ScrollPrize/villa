@@ -196,6 +196,9 @@ article .code,.markdown>pre,.cell.raw{margin:20px 0;background:#0d1116;border:1p
 .input pre{padding-top:36px}
 .prompt{position:absolute;top:10px;left:18px;color:#99a9bc;font:12px var(--mono)}
 .cellRun{position:absolute;top:7px;right:10px;font-size:11.5px;padding:2px 9px;background:#162229;border-color:#2c424c;color:#c2e9dc}
+.cellRunFrom{right:76px}
+.ran{display:block;padding:0 14px 8px;font-size:11.5px;color:var(--muted)}
+.ran.stale{color:#e8b960}
 .cellRun:hover:not(:disabled){background:#1f3836;border-color:#539382;color:#fff}
 .cellRun:disabled{opacity:.5;cursor:default}
 article .code.running{border-color:var(--accent);box-shadow:0 0 0 1px #8edbc244}

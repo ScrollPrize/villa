@@ -11,6 +11,7 @@ import posixpath
 import re
 from urllib.parse import unquote, urlsplit, quote
 
+from .kernel import source_digest
 from .catalog import asset, read_notebook, revision
 
 
@@ -165,6 +166,18 @@ class Document:
             return _pre(json.dumps(data["application/json"], ensure_ascii=False, indent=2))
         return _pre(data.get("text/plain", "Interactive output omitted"))
 
+    def ran(self, cell):
+        """Where and when the cell ran, as ExecutionManager recorded it, and whether its source is still the one that ran."""
+        ran = cell.get("metadata", {}).get("vc_notebook")
+        if not isinstance(ran, dict):
+            return ""
+        parts = [str(ran.get("environment", "")), str(ran.get("started", ""))[:16].replace("T", " ")]
+        if isinstance(ran.get("seconds"), (int, float)):
+            parts.append(f"{ran['seconds']:g} s")
+        stale = ran.get("source") != source_digest(cell)
+        return (f'<span class="ran{" stale" if stale else ""}">{escape(" · ".join(p for p in parts if p))}'
+                f'{" · edited since it ran" if stale else ""}</span>')
+
     def cell(self, cell, i):
         text = _text(cell.get("source", ""))
         kind = cell["cell_type"]
@@ -177,7 +190,7 @@ class Document:
             lang = cell.get("metadata", {}).get("vscode", {}).get("languageId", self.lang)
             code = self.source(text, lang)
             content = (f'<div class="input"><span class="prompt">{label}</span>'
-                       f'<pre><code>{code}</code></pre></div>')
+                       f'<pre><code>{code}</code></pre>{self.ran(cell)}</div>')
             for item in cell.get("outputs", []):
                 content += f'<div class="output">{self.output(item)}</div>'
         else:
