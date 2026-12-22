@@ -173,6 +173,30 @@ def _runs(entry, meta):
                  images=images, window=meta.get("window", {})) for key, images in groups.items()]
 
 
+TAG_COLORS = ("gray", "red", "amber", "green", "blue")
+
+
+def _tags(meta):
+    """An experiment's tags: each a label, or a dict of label and optionally color, note and hide."""
+    tags = meta.get("tags", [])
+    if not isinstance(tags, list):
+        raise ValueError("tags must be a list")
+    result = []
+    for tag in tags:
+        tag = {"label": tag} if isinstance(tag, str) else tag
+        if not isinstance(tag, dict) or set(tag) - {"label", "color", "note", "hide"}:
+            raise ValueError("a tag is a label or an object with label, color, note and hide")
+        label, color, note = tag.get("label"), tag.get("color", "gray"), tag.get("note", "")
+        if not isinstance(label, str) or not label.strip() or not isinstance(note, str):
+            raise ValueError("a tag needs a label, and its note must be text")
+        if color not in TAG_COLORS:
+            raise ValueError(f"unknown tag color {color!r}: use " + ", ".join(TAG_COLORS))
+        if not isinstance(tag.get("hide", False), bool):
+            raise ValueError("a tag's hide must be true or false")
+        result.append(dict(label=label.strip(), color=color, note=note.strip(), hide=tag.get("hide", False)))
+    return result
+
+
 def _summary_error(path):
     """Check the visible first Markdown cell, excluding later sections and code."""
     if path.suffix.lower() == ".ipynb":
@@ -318,7 +342,7 @@ class Library:
             comparisons.append(record)
         self.entries[name] = dict(id=name, family=entry.family, directory=entry.directory, page=entry.page, notes=entry.notes,
                                   title=meta.get("title") or _name(name), date=date, updated=updated, comparisons=comparisons,
-                                  question=meta.get("question", ""), summary=meta.get("summary", ""))
+                                  question=meta.get("question", ""), summary=meta.get("summary", ""), tags=_tags(meta))
         self.runs.update(runs)
 
     def _referenced(self, ref, loaded):

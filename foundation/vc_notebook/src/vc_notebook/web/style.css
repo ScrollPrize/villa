@@ -61,6 +61,17 @@ header:has(#comparisonField:not([hidden])){column-gap:16px}
 .study p{margin-top:4px;color:#b0bfcc;font-size:14px;line-height:1.6}
 .study>a,.study small{text-align:right;font-size:13px;white-space:nowrap}
 .study small{color:var(--muted)}
+#hiddenField{display:flex;align-items:center;justify-content:flex-end;gap:8px;margin-top:9px;color:var(--muted);font-size:13px;cursor:pointer}
+#hiddenField input{margin:0}
+.tag{display:inline-block;margin-left:9px;padding:1px 8px;border-radius:4px;background:#3a4550;color:#fff;font-size:12px;font-weight:650}
+.tag.red{background:#c62f2f}
+.tag.amber{background:#8f5a00}
+.tag.green{background:#22704f}
+.tag.blue{background:#2b62a8}
+.study .tagNote.red{color:#ff9d94}
+.study .tagNote.amber{color:#f0c38b}
+.study .tagNote.green{color:#8edbc2}
+.study .tagNote.blue{color:#91c5ff}
 #viewer{padding:0 clamp(14px,2vw,44px) 48px}
 .question,.zoom,#controls,#extra,#bar,#details,.legends{display:flex;align-items:center;gap:10px}
 .question,#details{justify-content:space-between}

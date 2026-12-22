@@ -213,10 +213,24 @@ function matching(search) {
     const words = search.toLowerCase().replaceAll(',', '').trim().split(/\s+/);
     if (!words[0]) return catalog.experiments;
     return catalog.experiments.filter(e => {
-        const text = [e.directory, e.id, e.title, e.question, e.summary, e.date, ...e.comparisons.map(r=>r.label)]
+        const text = [e.directory, e.id, e.title, e.question, e.summary, ...(e.tags || []).flatMap(t => [t.label, t.note]), e.date, ...e.comparisons.map(r=>r.label)]
             .join(' ').replaceAll(',','').toLowerCase();
         return words.every(w => text.includes(w));
     });
+}
+
+// Experiments with a hiding tag stay out of the lists until the checkbox of the experiments page asks for them.
+const hiding = e => (e.tags || []).filter(t => t.hide);
+let showHidden = false;
+try { showHidden = localStorage.getItem('vc_notebook_show_hidden') === 'yes'; } catch { /* Storage may be blocked. */ }
+const listed = e => showHidden || !hiding(e).length;
+
+function hiddenChoice(entries) {
+    const hidden = entries.filter(e => hiding(e).length);
+    const labels = [...new Set(hidden.flatMap(e => hiding(e).map(t => t.label)))];
+    $('hiddenField').hidden = !hidden.length;
+    $('hiddenLabel').textContent = `Show ${labels.join(', ')} (${hidden.length})`;
+    $('showHidden').checked = showHidden;
 }
 
 function studyRow(e, sortMode = 'date', showFamily = false) {
@@ -241,6 +255,8 @@ function studyRow(e, sortMode = 'date', showFamily = false) {
             body.append(tag);
         }
     }
+    for (const t of e.tags || []) body.append(Object.assign(element('span', t.label), {className: 'tag ' + t.color, title: t.note}));
+    for (const t of e.tags || []) if (t.note) body.append(Object.assign(element('p', t.note), {className: 'tagNote ' + t.color}));
     if (e.question) body.append(element('p', e.question));
     row.append(when, body);
     if (run) {
@@ -257,7 +273,8 @@ function browse() {
     const sortMode = $('sort')?.value || 'date';
     $('conclusionsTab').href = familyUrl(selected?.id, search, sortMode, 'conclusions');
     const byKey = e => Date.parse((sortMode === 'updated' || sortMode === 'updated-flat') ? (e.updated || e.date) : e.date) || 0;
-    const entries = [...matching(search)].sort((a, b) => byKey(b) - byKey(a));
+    const matches = [...matching(search)].sort((a, b) => byKey(b) - byKey(a));
+    const entries = matches.filter(listed);
     const inFamily = (e, fid) => e.family === fid || (fid && e.family.startsWith(fid + '/'));
     const directGroups = new Map(catalog.families.map(f => [f.id, []]));
     const subtreeGroups = new Map(catalog.families.map(f => [f.id, []]));
@@ -268,6 +285,8 @@ function browse() {
         }
     }
     const visible = selected ? (subtreeGroups.get(selected.id) || []) : entries;
+    const here = matches.filter(e => !selected || inFamily(e, selected.id));
+    hiddenChoice(here);
     const count = visible.reduce((sum,e) => sum + e.comparisons.length, 0);
     $('collection').textContent = selected?.title || 'All experiments';
     $('totals').textContent = plural(visible.length, 'experiment') + ' · ' + plural(count, 'comparison');
@@ -337,7 +356,7 @@ function browse() {
         }
     }
     if (!visible.length) {
-        root.append(element('p', 'No experiments match this search. '), link('Clear filters', familyUrl(undefined, '', sortMode)));
+        root.append(element('p', here.length ? 'Every experiment here is hidden by its tag. ' : 'No experiments match this search. '), link('Clear filters', familyUrl(undefined, '', sortMode)));
     }
 }
 
@@ -346,7 +365,7 @@ function directory() {
     root.replaceChildren();
     if (active && page === active.page) return;
     const existing = new Set([...$('document').querySelectorAll('a')].map(a => a.getAttribute('href')));
-    const missing = catalog.experiments.filter(e => !existing.has(expUrl(e)));
+    const missing = catalog.experiments.filter(e => !existing.has(expUrl(e)) && listed(e));
     if (!missing.length) return;
     const title = document.createElement('h2');
     title.textContent = page ? 'Additional experiments' : 'Experiments';
@@ -365,8 +384,8 @@ function filterIndex() {
     $('document').hidden = $('directory').hidden = !!words;
     if (!words) return;
     const count = document.createElement('small');
-    const entries = matching(words);
-    count.textContent = plural(entries.length, 'experiment');
+    const found = matching(words), entries = found.filter(listed);
+    count.textContent = plural(entries.length, 'experiment') + (found.length > entries.length ? ` · ${found.length - entries.length} hidden by tags` : '');
     $('matches').replaceChildren(count);
     for (const e of entries) {
         const a = link(format(e), e.page || !e.comparisons.length ? expUrl(e) : viewUrl(e,e.comparisons[0]));
@@ -622,6 +641,11 @@ async function start() {
         }
         $('filter').oninput = () => {
             history.replaceState(null, '', familyUrl(query.get('family'), $('filter').value, $('sort')?.value || 'date'));
+            browse();
+        };
+        $('showHidden').onchange = () => {
+            showHidden = $('showHidden').checked;
+            try { localStorage.setItem('vc_notebook_show_hidden', showHidden ? 'yes' : 'no'); } catch { /* This page only. */ }
             browse();
         };
         browse();

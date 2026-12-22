@@ -48,6 +48,26 @@ def test_required_study_summaries(tmp_path):
         notebook.validate(tmp_path)
 
 
+def test_experiment_tags(tmp_path):
+    book(tmp_path / "NOTEBOOK.ipynb", cells=[markdown("# Study")])
+    page = tmp_path / "experiments" / "sample" / "experiment.ipynb"
+    note = "Half of the input is also in the reference."
+
+    def tagged(**meta):
+        book(page, metadata={"id": "sample", **meta}, cells=[markdown("# Sample")])
+
+    tagged(tags=["baseline", {"label": "misleading", "color": "red", "note": note, "hide": True}])
+    assert notebook.catalog.Library(tmp_path).entries["sample"]["tags"] == [
+        {"label": "baseline", "color": "gray", "note": "", "hide": False},
+        {"label": "misleading", "color": "red", "note": note, "hide": True}]
+    tagged()
+    assert notebook.catalog.Library(tmp_path).entries["sample"]["tags"] == []
+    for bad, message in (("misleading", "must be a list"), ([""], "needs a label"), ([{"label": "a", "color": "pink"}], "unknown tag color"),
+                         ([{"label": "a", "hide": "yes"}], "true or false"),
+                         ([{"label": "a", "colour": "red"}], "label, color, note and hide"), ([3], "label, color, note and hide")):
+        tagged(tags=bad)
+        with pytest.raises(ValueError, match=message):
+            notebook.validate(tmp_path)
 
 
 def gray(path):

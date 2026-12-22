@@ -166,6 +166,18 @@ Writing, header checks and reads go through vc_reader (`images.write_tiff` with 
 `images.tiff_pages`, level selection on `images.open`'s source). It needs a vc_reader with those;
 rebuild an older one.
 
+### Tag an experiment
+
+`metadata.vc_tomography.tags` on an experiment notebook puts tags next to its title on the experiments page.
+A tag is a label, or an object with a `label`, a `color` (`gray` by default, `red`, `amber`, `green` or `blue`)
+and a `note` that is shown below the title. With `"hide": true` the experiment is left out of the lists until the
+**Show** checkbox of the experiments page is ticked. The browser remembers the choice. Links to the experiment keep working.
+
+```json
+"tags": ["baseline", {"label": "misleading", "color": "red", "note": "Half of the input is also in the reference.", "hide": true}]
+```
+
+The search field finds experiments by the text of their tags and notes.
 
 ## Specify the comparison
 
