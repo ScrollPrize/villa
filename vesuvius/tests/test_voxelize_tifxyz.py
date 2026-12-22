@@ -169,3 +169,19 @@ def test_pyramid_stores_only_occupied_chunks(tmp_path, monkeypatch, z, workers, 
         stale[:] = 7
     voxelizer.main()
     assert_pyramid(output, expected)
+
+
+def test_chunks_too_large_for_the_native_writer_still_downsample(tmp_path, monkeypatch):
+    row, col = np.mgrid[:5, :5].astype(np.float32)
+    xyz = np.stack((col + 2, row + 2, np.full_like(row, 3)), axis=-1)
+    tifxyz.write(tmp_path / 'surfaces' / 'a', tifxyz.Surface(xyz, scale=(1, 1)), tile=16)
+    output = tmp_path / 'labels'
+    monkeypatch.setattr(voxelizer, 'PYRAMID_MEMORY_BYTES', 0)
+    monkeypatch.setattr(voxelizer, 'write_pyramid_level', None)
+    monkeypatch.setattr(sys, 'argv', [
+        'voxelize_objs', str(tmp_path / 'surfaces'), '--spatial-shape', '41', '33', '21',
+        '--output_path', str(output), '--num_workers', '1'])
+    voxelizer.main()
+    expected = np.zeros((41, 33, 21), np.uint16)
+    expected[3, 2:7, 2:7] = 1
+    assert_pyramid(output, expected)

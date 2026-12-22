@@ -21,6 +21,7 @@ from vc_reader import tifxyz
 default_workers = max(1, multiprocessing.cpu_count() // 2)
 
 PYRAMID_LEVELS = 6
+PYRAMID_MEMORY_BYTES = 2**30
 
 # Shared immutable voxel data and output handles for slice worker threads.
 _SLICE_STATE = {}
@@ -1010,9 +1011,15 @@ def main():
             )
 
         # Stride-2 decimation like the channel volumes above; all-zero chunks are not stored.
-        for level in range(1, num_levels):
-            print(f"Downsampling labels level {level}", flush=True)
-            write_pyramid_level(out_path, level, reduction="nearest", threads=N_PROCESSES)
+        # The native writer is far faster but holds about ten output chunks per thread.
+        chunk_bytes = int(np.prod(label_datasets[0].chunks)) * label_datasets[0].dtype.itemsize
+        threads = min(N_PROCESSES, PYRAMID_MEMORY_BYTES // (10 * chunk_bytes))
+        if threads:
+            for level in range(1, num_levels):
+                print(f"Downsampling labels level {level}", flush=True)
+                write_pyramid_level(out_path, level, reduction="nearest", threads=threads)
+        else:  # chunks too large for that
+            populate_downsampled_levels(label_datasets, out_path, axes=(0, 1, 2), desc="Labels")
 
         print("Completed OME-Zarr export.")
     else:
