@@ -35,39 +35,7 @@ logger = logging.getLogger(__name__)
 
 def _set_slice_state(state):
     global _SLICE_STATE
-    global _SLICE_DATASETS
     _SLICE_STATE = state
-    _SLICE_DATASETS = {}
-
-
-def _get_worker_datasets():
-    state = _SLICE_STATE
-    if not state:
-        raise RuntimeError("Slice processing state is not initialized in the worker.")
-
-    if state.get("format", "zarr") != "zarr":
-        return None, None, None
-
-    labels_ds = _SLICE_DATASETS.get("labels")
-    if labels_ds is None:
-        labels_ds = ZarrWriter.open(state["label_dataset_name"], auth=None)
-        _SLICE_DATASETS["labels"] = labels_ds
-
-    normals_ds = None
-    if state.get("write_normals", False):
-        normals_ds = _SLICE_DATASETS.get("normals")
-        if normals_ds is None:
-            normals_ds = ZarrWriter.open(state["normals_dataset_name"], auth=None)
-            _SLICE_DATASETS["normals"] = normals_ds
-
-    frame_ds = None
-    if state.get("include_surface_frame", False):
-        frame_ds = _SLICE_DATASETS.get("surface_frame")
-        if frame_ds is None:
-            frame_ds = ZarrWriter.open(state["surface_frame_dataset_name"], auth=None)
-            _SLICE_DATASETS["surface_frame"] = frame_ds
-
-    return labels_ds, normals_ds, frame_ds
 
 
 def _write_tif_slice(output_dir, slice_index, slice_data, digits, compression):
@@ -79,40 +47,53 @@ def _write_tif_slice(output_dir, slice_index, slice_data, digits, compression):
 
 
 def _write_occupied_tiles(zslice, state):
-    """Write the chunks of one slice that surfaces touch, without building the whole slice."""
+    """Write the chunks that surfaces touch in one slice, and in the levels that keep it.
+
+    The levels are stride-2 decimations, so level ``n`` holds the voxels whose three
+    coordinates are multiples of ``2 ** n``: they are written here, without reading back.
+    """
     h, w = state["h"], state["w"]
-    datasets = _get_worker_datasets()
-    tile_h, tile_w = datasets[0].chunks[1:3]
-    start, stop = int(zslice) * h * w, (int(zslice) + 1) * h * w
+    z = int(zslice)
+    start, stop = z * h * w, (z + 1) * h * w
     spans = [(ids, *np.searchsorted(ids, (start, stop)), normals, frames)
              for ids, normals, frames in state["surfaces"]]
     pixels = np.concatenate([ids[lo:hi] - start for ids, lo, hi, _, _ in spans])
     if not len(pixels):
         return
-    labels = np.repeat(np.arange(1, len(spans) + 1, dtype=state["label_dtype"]),
-                       [hi - lo for _, lo, hi, _, _ in spans])
-    values = [labels]
-    if datasets[1] is not None or datasets[2] is not None:
-        # Same rule as process_slice: in overlaps the last surface wins.
-        values.append(np.concatenate([normals[lo:hi] for _, lo, hi, normals, _ in spans])
-                      if datasets[1] is not None else None)
-        values.append(np.concatenate([frames[lo:hi] for _, lo, hi, _, frames in spans])
-                      if datasets[2] is not None else None)
+    # In overlaps the last surface wins, as in process_slice.
+    values = [np.repeat(np.arange(1, len(spans) + 1, dtype=state["label_dtype"]),
+                        [hi - lo for _, lo, hi, _, _ in spans]), None, None]
+    if state["write_normals"]:
+        values[1] = np.concatenate([normals[lo:hi] for _, lo, hi, normals, _ in spans])
+    if state["include_surface_frame"]:
+        values[2] = np.concatenate([frames[lo:hi] for _, lo, hi, _, frames in spans])
     y, x = np.divmod(pixels, w)
-    tiles = y // tile_h * (w // tile_w + 1) + x // tile_w
-    order = np.argsort(tiles, kind="stable")
-    for group in np.split(order, np.flatnonzero(np.diff(tiles[order])) + 1):
-        y0 = int(y[group[0]]) // tile_h * tile_h
-        x0 = int(x[group[0]]) // tile_w * tile_w
-        shape = (min(tile_h, h - y0), min(tile_w, w - x0))
-        inside = (y[group] - y0) * shape[1] + x[group] - x0
-        for dataset, value in zip(datasets, values):
-            if value is None:
+    for level, datasets in enumerate(state["levels"]):
+        if level:
+            if z % 2 ** level:
+                return
+            keep = (y % 2 == 0) & (x % 2 == 0)
+            y, x = y[keep] // 2, x[keep] // 2
+            values = [None if value is None else value[keep] for value in values]
+        height, width = datasets[0].shape[1:3]
+        tile_h, tile_w = datasets[0].chunks[1:3]
+        tiles = y // tile_h * (width // tile_w + 1) + x // tile_w
+        order = np.argsort(tiles, kind="stable")
+        for group in np.split(order, np.flatnonzero(np.diff(tiles[order])) + 1):
+            if not len(group):
                 continue
-            tile = np.zeros((shape[0] * shape[1], *value.shape[1:]), dtype=dataset.dtype)
-            tile[inside] = value[group]
-            if tile.any():
-                dataset[int(zslice), y0:y0 + shape[0], x0:x0 + shape[1]] = tile.reshape(*shape, *value.shape[1:])
+            y0 = int(y[group[0]]) // tile_h * tile_h
+            x0 = int(x[group[0]]) // tile_w * tile_w
+            shape = (min(tile_h, height - y0), min(tile_w, width - x0))
+            inside = (y[group] - y0) * shape[1] + x[group] - x0
+            for dataset, value in zip(datasets, values):
+                if value is None:
+                    continue
+                tile = np.zeros((shape[0] * shape[1], *value.shape[1:]), dtype=dataset.dtype)
+                tile[inside] = value[group]
+                if tile.any():
+                    dataset[z >> level, y0:y0 + shape[0], x0:x0 + shape[1]] = (
+                        tile.reshape(*shape, *value.shape[1:]))
 
 
 def _process_zslice(zslice):
@@ -697,7 +678,6 @@ def main():
         return tuple(chunks)
 
     label_datasets = []
-    label_dataset_name = None
     if args.format == "zarr":
         label_root = create_group(out_path, overwrite=True, auth=None)
         label_base_shape = (z_dim, h, w)
@@ -746,7 +726,6 @@ def main():
             "colors": [],
         }
 
-        label_dataset_name = label_datasets[0].path
 
     normals_datasets = []
     if args.output_normals:
@@ -794,10 +773,8 @@ def main():
             }
         ]
 
-    normals_dataset_name = normals_datasets[0].path if normals_datasets else None
 
     surface_frame_datasets = []
-    surface_frame_dataset_name = None
 
     if args.output_surface_frame:
         surface_frame_root = create_group(surface_frame_out_path, overwrite=True, auth=None)
@@ -848,9 +825,12 @@ def main():
             }
         ]
 
-    if surface_frame_datasets:
-        surface_frame_dataset_name = surface_frame_datasets[0].path
 
+    levels = [
+        (labels, normals_datasets[level] if normals_datasets else None,
+         surface_frame_datasets[level] if surface_frame_datasets else None)
+        for level, labels in enumerate(label_datasets)
+    ]
     slice_state = {
         "surfaces": surfaces,
         "w": w,
@@ -858,14 +838,13 @@ def main():
         "include_normals": bool(args.output_normals or args.output_surface_frame),
         "write_normals": bool(args.output_normals),
         "include_surface_frame": bool(args.output_surface_frame),
-        "volume_depth": z_dim,
+        # With one-slice chunks every level is written slice by slice; z chunks are disjoint.
+        # Cubic chunks span slices, so there only level 0 is, before it is rechunked.
+        "levels": levels if args.chunk_size <= 0 else levels[:1],
         "label_store_path": out_path,
-        "label_dataset_name": label_dataset_name,
         "normals_store_path": normals_out_path,
-        "normals_dataset_name": normals_dataset_name,
         "normals_dtype": normals_dtype,
         "surface_frame_store_path": surface_frame_out_path,
-        "surface_frame_dataset_name": surface_frame_dataset_name,
         "surface_frame_dtype": surface_frame_dtype,
         "format": args.format,
         "label_dtype": label_dtype,
@@ -875,8 +854,6 @@ def main():
 
     _set_slice_state(slice_state)
     try:
-        # Open once before threads start; level-zero z chunks are disjoint.
-        _get_worker_datasets()
         if N_PROCESSES > 1:
             with ThreadPoolExecutor(max_workers=N_PROCESSES) as executor:
                 for _ in tqdm(executor.map(_process_zslice, z_slices),
@@ -1000,7 +977,7 @@ def main():
                 finally:
                     _set_downsample_state({})
 
-    if args.format == "zarr":
+    if args.format == "zarr" and args.chunk_size > 0:
         if args.output_normals:
             populate_downsampled_levels(normals_datasets, normals_out_path, axes=(0, 1, 2), desc="Normals")
 
@@ -1023,6 +1000,7 @@ def main():
         else:  # chunks too large for that
             populate_downsampled_levels(label_datasets, out_path, axes=(0, 1, 2), desc="Labels")
 
+    if args.format == "zarr":
         print("Completed OME-Zarr export.")
     else:
         print("Completed TIFF slice export.")
