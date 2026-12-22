@@ -74,6 +74,26 @@ async function tiff(url, tile) {
     return {width:meta.cols, height:meta.rows, pixels, meta};
 }
 
+// TIFF companions live alongside the main slice. Keep the selected source
+// and its correction together so zoom tiles always use the overview's mode.
+function companion(src, name) {
+    if (!/^[\w.-]+\.(?:tiff?|png)$/i.test(name)) throw Error('Invalid image companion');
+    return src.slice(0, src.lastIndexOf('/') + 1) + name;
+}
+
+async function plane(src, correction, tile) {
+    if (!correction) return tiff(src, tile);
+    const [image, change] = await Promise.all([tiff(src, tile), tiff(correction, tile)]);
+    sameShape(image, change);
+    if (!(image.pixels instanceof Uint16Array)) throw Error('TIFF corrections require a uint16 slice');
+    image.correction = change.pixels;
+    // The change is a physical difference. Only its own offset applies.
+    const scale = change.meta.scale ?? 1;
+    image.correctionScale = scale / (image.meta.scale ?? 1);
+    image.correctionZero = -(change.meta.offset ?? 0) / scale;
+    return image;
+}
+
 export function autoWindow({pixels, meta}) {
     const scale = meta?.scale ?? 1, offset = meta?.offset || 0;
     let min = Infinity, max = -Infinity;
@@ -138,9 +158,12 @@ function windowed(item, window) {
     for (let row=0; row<height; row+=rows) {
         const n = Math.min(rows,height-row)*width, base = row*width;
         if (correction && amount) {
+            const factor = (item.correctionScale ?? 1) * amount;
+            const zero = item.correctionZero ?? 0;
             for (let i=0; i<n; ++i) {
-                const j=base+i;
-                rgba[i] = lut[clamp(pixels[j]+Math.round(correction[j]*amount/100),0,65535)];
+                const j = base+i;
+                const delta = Math.round((correction[j]-zero)*factor/100);
+                rgba[i] = lut[clamp(pixels[j]+delta,0,65535)];
             }
         } else if (pixels instanceof Uint16Array || pixels instanceof Uint8Array) {
             for (let i=0; i<n; ++i) rgba[i] = lut[pixels[base+i]];
@@ -209,7 +232,18 @@ export class Rasters {
         const file = ct.variants?.[mode] || ct.file;
         if (file) return this.fetch(file, () => texture(file, ct), true);
         const key = image.cacheKey || image.src;
-        if (isTiff(image)) return this.fetch(key, () => tiff(image.src), true);
+        if (isTiff(image)) {
+            const variant = ct.tiffModes?.[mode] ?? ct;
+            const src = variant === ct || !variant.src ? image.src : companion(image.src, variant.src);
+            const correction = variant.correction && companion(src, variant.correction);
+            if (src === image.src && !correction) return this.fetch(key, () => tiff(src), true);
+            const id = [key, src, correction].join(':');
+            return this.fetch(id, async () => {
+                const result = await plane(src, correction);
+                result.plane = {id, src, correction};
+                return result;
+            }, true);
+        }
         return this.fetch(key, () => bitmap(image.src), true);
     }
 
@@ -221,9 +255,11 @@ export class Rasters {
         ctx.imageSmoothingEnabled = width*dpr < source.width;
         ctx.imageSmoothingQuality = 'medium';
         ctx.drawImage(windowed(source,tone),left,top,width,height);
-        if (ct.outline) {
-            const file = size < .55 ? ct.outline.wide : ct.outline.zoom;
-            const layer = this.fetch(file, () => bitmap(textureUrl(file)));
+        const outline = ct.overlays || ct.outline;
+        if (outline) {
+            const file = size < .55 ? outline.wide : outline.zoom;
+            const url = ct.overlays ? companion(image.src, file) : textureUrl(file);
+            const layer = this.fetch(url, () => bitmap(url));
             if (layer) ctx.drawImage(layer.image,left,top,width,height);
         }
         const overviewStep = source.meta?.step ?? (ct.tiles ? 4 : 1);
@@ -241,10 +277,11 @@ export class Rasters {
         for (let j=y0; j<y1; ++j) for (let i=x0; i<x1; ++i) {
             const x = i*side, y = j*side;
             const name = tag => 'wl-tile-' + tag + '-' + step + '-' + i + '-' + j + '.bin';
-            const tileKey = image.cacheKey || image.src;
+            const tileKey = source.plane?.id || image.cacheKey || image.src;
             const tile = ct.tiles ?
                 this.fetch(name(ct.tiles), () => texture(name(ct.tiles), ct, ct.deltaBase && name(ct.deltaBase))) :
-                this.fetch([tileKey,step,x,y].join(':'), () => tiff(image.src, {step,x,y}));
+                this.fetch([tileKey,step,x,y].join(':'), () =>
+                    plane(source.plane?.src || image.src, source.plane?.correction, {step,x,y}));
             if (!tile) continue;
             const l = round(left+x*scale), t = round(top+y*scale);
             const r = round(left+(x+step*tile.width)*scale), b = round(top+(y+step*tile.height)*scale);

@@ -31,6 +31,9 @@ export function measurements(data, summary) {
     text('p', data.note);
 }
 
+const modes = ct => ct?.tiffModes || ct?.variants;
+const adjustable = ct => ct?.adjust || ct?.correction || ct?.tiffModes?.aligned?.correction;
+
 const sharedCache = new Rasters(() => {});
 
 export async function viewer(data, allowed, experiment, run) {
@@ -109,9 +112,9 @@ export async function viewer(data, allowed, experiment, run) {
 
     function controls() {
         const image = images[index], quantitative = !!image.ct?.file || isTiff(image);
-        $('modeField').hidden = !image.ct?.variants;
-        $('sharpField').hidden = !image.ct?.adjust || tone?.sharpness === undefined;
-        $('sharp').disabled = mode === 'raw';
+        $('modeField').hidden = !modes(image.ct);
+        $('sharpField').hidden = !adjustable(image.ct) || tone?.sharpness === undefined;
+        $('sharp').disabled = mode === 'raw' && !!modes(image.ct);
         for (const id of ['levelField','widthField','reset']) $(id).hidden = !quantitative;
         $('regionField').hidden = !regions.length;
         if (tone) {
@@ -305,7 +308,7 @@ export async function viewer(data, allowed, experiment, run) {
     $('region').add(new Option('Whole slice',''));
     for (const r of regions) $('region').add(new Option(r.name,r.id));
     $('region').onchange = () => {selectRegion($('region').value); $('region').blur();};
-    for (const id of new Set(images.flatMap(i => Object.keys(i.ct?.variants || {}))))
+    for (const id of new Set(images.flatMap(i => Object.keys(modes(i.ct) || {}))))
         $('mode').add(new Option(id[0].toUpperCase()+id.slice(1), id));
     $('mode').onchange = () => {
         mode = $('mode').value;
@@ -348,7 +351,7 @@ export async function viewer(data, allowed, experiment, run) {
         else if (key === '-') zoomAt(1/1.5);
         else if (key === 'f') $('full').click();
         else if (key === 'r' && defaults) $('reset').click();
-        else if (key === 's' && images[index].ct?.adjust)
+        else if (key === 's' && adjustable(images[index].ct))
             setTone({...tone, sharpness:tone.sharpness === 100 ? defaults.sharpness : 100});
         else return;
         event.preventDefault();
