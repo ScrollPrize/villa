@@ -255,7 +255,7 @@ changed with `--set paganin.delta_beta=500`.
 | `angle_interp` | `views` | `views`: every projection backprojected at its own measured angle. `nearest`: projections binned to one turn. |
 | `z_interp` | `lanczos8` | interpolation between detector rows (`lanczos8`, `lanczos3`, `cubic`, `linear`) |
 | `x_interp` | `sinc` | resampling of a scan at a fractional column offset (`sinc` is exact) |
-| `exposure_arc` | `auto` | Deconvolve the recorded fraction of a rotation step per exposure, if known. Set a fraction explicitly or use `0` to disable. Uses measured spacings in `views` mode and periodic filtering on a one-turn grid. Legacy reference mode keeps this off. |
+| `exposure_arc` | `auto` | Deconvolve the recorded fraction of a rotation step per exposure, if known. Set a fraction explicitly or use `0` to disable. With `angle_subset=I/N` it can be up to `N` recorded steps, for the longer views of a [simulated faster scan](#simulating-a-faster-scan). Uses measured spacings in `views` mode and periodic filtering on a one-turn grid. Legacy reference mode keeps this off. |
 | `luminosity_repartition` | `100` | match the brightness of neighbouring scans at their seam. Set to `0` to disable brightness matching |
 | `quadratic_overlap` | `true` | correct column-dependent transmission differences in helical HA/TA and exposure-weighted mosaic overlaps |
 | `motion_3d` | `true` | estimate residual geometry from the current HA/TA acquisition for measured-view FBP |
@@ -280,6 +280,37 @@ The pairs train the denoiser in `networks/denoising/`.
   share the flats' noise, which shows as rings.
 
 Not available for reduced or binned frames or in `legacy_reference` mode.
+
+### Simulating a faster scan
+
+`_core.simulate_fast_scan` (`vc_tomography/fast_scan.hpp`) makes the frames a faster scan would have recorded from
+those of a slower one, to judge a scan plan or a reconstruction method. It writes raw detector counts below a new
+folder with the source's layout, so the scan is reconstructed as a recording is, with `angle_subset=0/SPEED`.
+
+```python
+from vc_tomography import _core
+scan = _core.open_scan(MASTER)
+views = _core.fast_scan_views(scan, first, count, speed=4)          # the views angle_subset=0/4 reads
+# the other scans of a mosaic: phase=_core.fast_scan_phase(anchor, anchor_first, anchor_count)
+_core.simulate_fast_scan(scan, SCANS, OUT, dark, views, speed=4, exposure=0.25, duty=0.889,
+                         gain=[4.6], floor=34, smooth=[(0.105, 2.43)], seed=1)
+```
+
+- `exposure` is the new exposure time over the recorded one, `duty` the recorded exposure time over the frame
+  period. The frame rate stays the same.
+- `speed * exposure` is the arc of a view in recorded exposures and must be a whole number. Above 1 the neighbouring
+  frames are summed. Pass `exposure_arc = speed * exposure * duty` to the reconstruction. Fine detail far from the
+  axis turns too far between two frames for a sum of them to blur it as a long exposure does (up to 0.3 cycles a frame the sum's response is
+  within 0.02 of the long exposure's, above that within 0.08).
+  `correction` takes the attenuation that a projector finds missing.
+- `gain`, `floor` and `smooth` are the detector's noise, as in [noise splitting](#noise-splitting). Measure them on
+  single raw flats. A wrong gain makes the scan too good or too bad.
+- With `band=True`, `SCANS` is a folder that `fetch_band` wrote and only its rows are used.
+- The flats are the source's: the noise that shorter flats would have is not added.
+
+A reference made from the source's other frames shares noise with a scan whose views are sums of frames.
+`_core.add_frame_noise` writes the reference's frames with the numbers that the simulation shares (same `seed`).
+Subtract the covariance with what they add to the reference, over the returned `shared`, from any score.
 
 ## Notes by scan type
 

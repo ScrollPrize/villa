@@ -30,10 +30,13 @@ ProjectionSubset plan_projection_subset(const std::string& master, double center
 class UncompressedFrameWriter {
   public:
     UncompressedFrameWriter(const std::string& path, const std::string& dataset, std::int64_t frames,
-                            int rows, int cols, const std::string& dtype);
+                            int rows, int cols, const std::string& dtype, bool sparse = false);
     ~UncompressedFrameWriter();
     void write(std::int64_t first, std::int64_t count, const std::uint16_t* data);
     void write(std::int64_t first, std::int64_t count, const float* data);
+    // Rows [row, row + count) of a uint16 frame, of a file made with sparse = true: the frames lie one after the
+    // other and what is never written stays a hole that reads as zeros. Threads may write different rows at once.
+    void write_rows(std::int64_t frame, int row, int count, const std::uint16_t* data);
     void close();
     int rows() const;
     int cols() const;

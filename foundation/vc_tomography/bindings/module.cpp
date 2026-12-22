@@ -1119,6 +1119,7 @@ void bind_intensity(nb::module_& m);  // bindings/intensity_bindings.cpp
 void bind_spectra(nb::module_& m);  // bindings/spectra_bindings.cpp
 void bind_calibration(nb::module_& m);  // bindings/calibration_bindings.cpp
 void bind_projection(nb::module_& m);  // bindings/projection_bindings.cpp
+void bind_fast_scan(nb::module_& m);  // bindings/fast_scan_bindings.cpp
 void bind_projection_cache(nb::module_& m);
 void bind_projector(nb::module_& m);
 void bind_fresnel(nb::module_& m);
@@ -1139,6 +1140,7 @@ NB_MODULE(_core, m) {
     bind_spectra(m);
     bind_calibration(m);
     bind_projection(m);
+    bind_fast_scan(m);
     bind_projection_cache(m);
     bind_geometry(m);
     bind_geometry_calibration(m);

@@ -38,6 +38,23 @@ HR_HD float split_normal(const AccumScanView& s, std::uint32_t frame, std::size_
     return normal_of(h);
 }
 
+// The cubic B-spline's four weights at the fraction t of a lattice cell, and what makes a field of them of unit variance
+HR_HD void split_spline(float t, float* w) {
+    const float u = 1.0f - t;
+    w[0] = u * u * u * (1.0f / 6.0f);
+    w[1] = (3.0f * t * t * t - 6.0f * t * t + 4.0f) * (1.0f / 6.0f);
+    w[2] = (3.0f * u * u * u - 6.0f * u * u + 4.0f) * (1.0f / 6.0f);
+    w[3] = t * t * t * (1.0f / 6.0f);
+}
+constexpr float kSplitSplineNorm = 315.0f / 151.0f;
+
+// the lattice number at node (iy, ix) of smooth field `which` of a frame
+HR_HD float split_node(const AccumScanView& s, std::uint32_t frame, std::uint32_t which, int iy, int ix) {
+    const std::uint32_t base = mix32(s.split_key ^ mix32(frame + 0x9e3779b9U)) ^ mix32(which + 0x27d4eb2fU);
+    const std::uint32_t node = static_cast<std::uint32_t>(iy + 8) * 65536U + static_cast<std::uint32_t>(ix + 8);
+    return normal_of(mix32(base ^ mix32(node + 0xc2b2ae35U)));
+}
+
 // A smooth field of noise splitting (AccumScanView::split_spacing) at detector row r, column c of a frame:
 // standard normal numbers on a lattice of `spacing` pixels, joined by cubic B-splines; of unit variance on average
 // (the mean over a cell of the sum of the squared weights is (151 / 315)^2).
@@ -47,23 +64,12 @@ HR_HD float split_smooth(const AccumScanView& s, std::uint32_t frame, int r, int
     const float ty = gy - fy, tx = gx - fx;
     const int iy = static_cast<int>(fy), ix = static_cast<int>(fx);
     float wy[4], wx[4];
-    for (int axis = 0; axis < 2; ++axis) {
-        const float t = axis ? tx : ty;
-        float* w = axis ? wx : wy;
-        const float u = 1.0f - t;
-        w[0] = u * u * u * (1.0f / 6.0f);
-        w[1] = (3.0f * t * t * t - 6.0f * t * t + 4.0f) * (1.0f / 6.0f);
-        w[2] = (3.0f * u * u * u - 6.0f * u * u + 4.0f) * (1.0f / 6.0f);
-        w[3] = t * t * t * (1.0f / 6.0f);
-    }
-    const std::uint32_t base = mix32(s.split_key ^ mix32(frame + 0x9e3779b9U)) ^ mix32(which + 0x27d4eb2fU);
+    split_spline(ty, wy), split_spline(tx, wx);
     float v = 0.f;
     for (int i = 0; i < 4; ++i)
-        for (int j = 0; j < 4; ++j) {
-            const std::uint32_t node = static_cast<std::uint32_t>(iy + i + 8) * 65536U + static_cast<std::uint32_t>(ix + j + 8);
-            v += wy[i] * wx[j] * normal_of(mix32(base ^ mix32(node + 0xc2b2ae35U)));
-        }
-    return v * (315.0f / 151.0f);
+        for (int j = 0; j < 4; ++j)
+            v += wy[i] * wx[j] * split_node(s, frame, which, iy + i, ix + j);
+    return v * kSplitSplineNorm;
 }
 
 // the number of noise splitting for a pixel of a frame: the white one and the smooth fields, of unit variance
