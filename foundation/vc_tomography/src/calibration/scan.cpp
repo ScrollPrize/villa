@@ -1106,4 +1106,25 @@ std::vector<int> pair_companions(const std::vector<Scan>& scans) {
     return g;
 }
 
+std::vector<int> given_companions(const std::vector<Scan>& scans) {
+    if (scans.empty()) throw Error("no scans given");
+    std::vector<int> g;
+    for (std::size_t k = 0; k < scans.size(); ++k) {
+        const Scan& b = scans[k];
+        if (k && !compatible(scans[0], b))
+            throw Error(scans[0].name + " and " + b.name + " are not compatible companions (detector frame, pixel size, energy, angular range or number of projections differ)");
+        for (std::size_t j = 0; j < k; ++j) {
+            // another place across the beam: another lateral position of the stage; of two scans that each stay at
+            // one height (circular scans, a grid), also another height
+            const Scan& a = scans[j];
+            const bool beside = !is_close(a.y_translation_m, b.y_translation_m, 1e-5, 1e-6);
+            const bool above = at_one_height(a) && at_one_height(b) && !is_close(a.z_translation_m.front(), b.z_translation_m.front(), 1e-5, 1e-6);
+            if (!beside && !above)
+                throw Error(a.name + " and " + b.name + " were recorded at the same place (the same lateral position of the stage): not companions");
+        }
+        g.push_back(static_cast<int>(k));
+    }
+    return g;
+}
+
 }  // namespace vc_tomography::calibration
