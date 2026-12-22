@@ -899,6 +899,16 @@ Acquisition read_acquisition(Session& session, Device device, const Log& log, bo
             const double away = mosaic && known ? std::hypot(sc.on_stage[0] - middle[0] / known, sc.on_stage[1] - middle[1] / known) : 0.0;
             if (acq.anchor < 0 || away < nearest) acq.anchor = k, nearest = away;  // of scans at one place: the first
         }
+        // Where the profiles find no axis (opposite views that share a strip of a few dozen columns: the axis by
+        // the detector's edge), the first scan whose axis the motors put inside the field is taken there.
+        for (int k = 0; k < S && acq.anchor < 0; ++k) {
+            ScanLayout& sc = acq.scans[static_cast<std::size_t>(k)];
+            const double motors = (cols - 1) / 2.0 + sc.across_beam;
+            if (!std::isfinite(motors) || window_width(motors, cols) <= 0) continue;
+            sc.axis = motors, acq.anchor = k;
+            say(log, fmt("  WARNING: scan %d (%s): no scan's axis column is found from its frames; taken where the record's motors put it, %.1f (%d columns from the detector's edge)",
+                         k, sc.name.c_str(), motors, static_cast<int>(std::min(motors, cols - 1 - motors))));
+        }
         if (acq.anchor < 0) throw Error("geometry calibration: no scan has its rotation axis inside the detector's field");
         for (int k = 0; k < S; ++k) acq.scans[static_cast<std::size_t>(k)].moved_on_stage = apart(acq.anchor, k) > 1.0;
     }
@@ -936,6 +946,12 @@ Acquisition read_acquisition(Session& session, Device device, const Log& log, bo
         CoarseMove found = pick_coarse_move(move_cp, cols);
         double bar = 0.2;
         if (found.score < bar && std::isfinite(motors)) bar = 0.1, found = pick_coarse_move(move_cp, cols, motors, near_motors);
+        if (found.score < bar && std::isfinite(motors)) {
+            sc.axis = other.axis + motors;
+            say(log, fmt("  WARNING: scan %d (%s): its content was not found in scan %d (profiles at equal frames correlate %.2f); placed by the motors, %+.1f px from scan %d: axis column about %.1f",
+                         k, sc.name.c_str(), ref, found.score, motors, ref, sc.axis));
+            continue;
+        }
         if (found.score < bar) {
             say(log, fmt("  scan %d (%s): its content was not found in scan %d (profiles at equal frames correlate %.2f): its axis column is not known", k, sc.name.c_str(), ref, found.score));
             continue;
@@ -1760,9 +1776,34 @@ std::string calibrate_geometry(const std::vector<std::string>& scans, const Opti
     // A helix may also have stationary turns at its ends. Use the recorded motion, not the scan label.
     const bool single_helix = acq.scans.size() == 1 && helix_of(acq.scans.front()) >= 0;
     const bool mosaic = acq.scans.size() > 1 && std::any_of(acq.scans.begin(), acq.scans.end(), [](const ScanLayout& sc) { return sc.moved_on_stage; });
+    // A scan beside the anchor whose axis lies outside its field is placed by the columns it shares with the others
+    // ("pair"). Where fewer than kLeastPairs of its patches register (a strip too narrow or without features), its
+    // place is the record's motors' and held, those few patches are dropped, and the map is not solved: it would
+    // trade its terms with the anchor's axis column (PHerc0846B: 376 px).
+    constexpr int kLeastPairs = 16;
+    std::vector<std::string> unplaced;  // scans placed by the motors
+    if (!mosaic && acq.scans.size() > 1) {
+        const ScanLayout& anchor = acq.scans[static_cast<std::size_t>(acq.anchor)];
+        for (int k = 0; k < static_cast<int>(acq.scans.size()); ++k) {
+            const ScanLayout& sc = acq.scans[static_cast<std::size_t>(k)];
+            if (k == acq.anchor || axis_in_field(sc, acq.cols)) continue;
+            const long long pairs = std::count_if(comparisons.begin(), comparisons.end(), [&](const Comparison& c) { return c.a.scan != c.b.scan && (c.a.scan == k || c.b.scan == k); });
+            if (pairs >= kLeastPairs) continue;
+            const double motors = start.scans[static_cast<std::size_t>(acq.anchor)].axis + sc.across_beam - anchor.across_beam;
+            if (!std::isfinite(motors)) throw Error(fmt("geometry calibration: scan %s shares too few registered patches with the others (%lld) and the record's motors do not say where it lies", sc.name.c_str(), pairs));
+            say(log, fmt("  WARNING: scan %d (%s): %lld patches registered against the other scans (fewer than %d): placed by the record's motors (axis column %.1f, from the layout %.1f) and held; "
+                         "the detector map is not solved",
+                         k, sc.name.c_str(), pairs, kLeastPairs, motors, sc.axis));
+            start.scans[static_cast<std::size_t>(k)].axis = motors;
+            how.held.push_back("scan" + std::to_string(k) + ".axis");
+            comparisons.erase(std::remove_if(comparisons.begin(), comparisons.end(), [&](const Comparison& c) { return c.a.scan != c.b.scan && (c.a.scan == k || c.b.scan == k); }),
+                              comparisons.end());
+            unplaced.push_back(sc.name);
+        }
+    }
     if (single_helix && !share && !options.radial_map && !options.order) {
         how.observable_map = true;
-    } else if (!mosaic && (options.radial_map || options.polynomial_order() > 0)) {
+    } else if (!mosaic && unplaced.empty() && (options.radial_map || options.polynomial_order() > 0)) {
         fit_polynomial_map(acq, options.radial_map ? 3 : options.polynomial_order(), start, how);
         how.radial_map = options.radial_map;
     }
@@ -1872,6 +1913,11 @@ std::string calibrate_geometry(const std::vector<std::string>& scans, const Opti
     cal.set("row_time", Json::dict().set("seconds_per_row", num(row_time)).set("frame_period_s", num(acq.period_s)).set("frames_per_row", num(acq.row_time)).set("from_middle", Json::of_bool(acq.rows_from_middle)).set("measured", timing));
     if (share) cal.set("shared_detector", shared);
     if (radial.is(Json::Object)) cal.set("map_radial", radial);  // (what the map below is the terms of)
+    if (!unplaced.empty()) {
+        Json names = Json::list();
+        for (const std::string& n : unplaced) names.add(Json::of(n));
+        cal.set("placed_by_motors", names);  // too few patches against the others: held at the motors', no map solved
+    }
     cal.set("map", map).set("parameters", parameters).set("solution", solve).set("report", Json::parse(report_json(acq, told)));
     cal.set("comparisons", Json::dict().set("blocks", count(static_cast<long long>(planned.size() + (tiles ? tiles->blocks : 0)))).set("patch", count(patch * reduced_by)).set("accepted", counts));
     if (tiles) {
