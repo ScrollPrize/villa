@@ -11,9 +11,11 @@
 // Prints a JSON report.
 #include "vc/fiber_graph/FiberCacheBuild.hpp"
 
+#ifdef __linux__
 #include <fcntl.h>
 #include <malloc.h>
 #include <unistd.h>
+#endif
 
 #include <nlohmann/json.hpp>
 
@@ -32,10 +34,14 @@ double seconds(Clock::time_point since) { return std::chrono::duration<double>(C
 
 void dropFromPageCache(const std::filesystem::path& path)
 {
+#ifdef __linux__
     const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
     if (fd < 0) throw std::runtime_error("cannot open " + path.string());
     ::posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
     ::close(fd);
+#else
+    throw std::runtime_error("cold loads need Linux (posix_fadvise): " + path.string());
+#endif
 }
 
 Json checksumJson(const vc::geometry::FiberCacheChecksum& c)
@@ -149,7 +155,9 @@ int main(int argc, char** argv)
 {
     // Many threads decode many small arrays: grow malloc's heaps in large steps, else their address-space lock
     // (taken per growth step) serialises the parallel reads.
+#ifdef __GLIBC__
     mallopt(M_TOP_PAD, 64 << 20);
+#endif
     try {
         if (argc != 2) {
             std::cerr << "usage: vc_fiber_cache <config.json>\n";

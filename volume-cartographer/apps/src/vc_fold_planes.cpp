@@ -391,7 +391,7 @@ struct DataCost {
         using std::sin;
         const T th0 = b[2][0], L = exp(b[2][1]), w = exp(b[2][2]);
         for (std::size_t i = 0; i < p.size(); ++i) {
-            const V3<T> x(T(p[i][0]), T(p[i][1]), T(p[i][2]));
+            const V3<T> x = V3<T>(T(p[i][0]), T(p[i][1]), T(p[i][2]));
             const T th = th0 * (turnT(T((x - X).dot(ev)), L, w) - .5);
             const V3<T> m = cos(th) * ec + sin(th) * ev;
             const V3<T> c = V3<T>(T(n[i][0]), T(n[i][1]), T(n[i][2])).cross(m);

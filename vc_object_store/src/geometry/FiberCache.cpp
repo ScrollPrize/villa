@@ -2,8 +2,9 @@
 #include "geometry/FiberCacheFile.hpp"
 #include "vc_object_store/ParallelFor.hpp"
 
+#include <vc_reader/native/platform_io.hpp>
+
 #include <fcntl.h>
-#include <unistd.h>
 
 #include <algorithm>
 #include <cstring>
@@ -15,7 +16,7 @@ namespace fiber_cache {
 
 std::size_t align(std::size_t value, std::size_t to) { return (value + to - 1) / to * to; }
 
-File::File(const std::filesystem::path& path) : path_(path.string()), fd_(::open(path.c_str(), O_RDONLY | O_CLOEXEC)) {}
+File::File(const std::filesystem::path& path) : path_(path.string()), fd_(vcr::platform::open_file(path, O_RDONLY)) {}
 File::~File()
 {
     if (fd_ >= 0) ::close(fd_);
@@ -24,7 +25,7 @@ void File::read(void* to, std::size_t bytes, uint64_t at) const
 {
     auto* out = static_cast<char*>(to);
     while (bytes) {
-        const auto got = ::pread(fd_, out, bytes, off_t(at));
+        const auto got = vcr::platform::pread(fd_, out, bytes, int64_t(at));
         if (got <= 0) throw std::runtime_error("fiber cache: cannot read " + path_);
         out += got; bytes -= std::size_t(got); at += uint64_t(got);
     }
