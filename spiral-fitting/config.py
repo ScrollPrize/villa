@@ -182,7 +182,7 @@ def describe_catalog(catalog, descriptions=None):
 CHECKPOINT_MODEL_SHAPE_KEYS = (
     "model_flow_integration_solver",
     "model_num_flow_stages", "model_flow_bounds_z_margin",
-    "model_flow_bounds_radius", "model_flow_voxel_resolution",
+    "model_flow_bounds_radius", "model_flow_voxel_resolution", "model_flow_coarse_scale_factor",
     "model_flow_field_type", "model_gap_expander_logit_resolution",
     "model_gap_expander_capacity_windings",
     "model_gap_expander_lr_scale",
@@ -212,6 +212,7 @@ MODEL_STAGE_KEYS = frozenset({
     "model_num_flow_stages",
     "model_flow_bounds_radius",
     "model_flow_voxel_resolution",
+    "model_flow_coarse_scale_factor",
     "model_flow_field_type",
     "model_flow_field_direct_lr",
     "model_gap_expander_logit_resolution",
@@ -229,6 +230,7 @@ _MODEL_STRUCTURE_KEYS = frozenset({
     "model_flow_bounds_z_margin",
     "model_flow_bounds_radius",
     "model_flow_voxel_resolution",
+    "model_flow_coarse_scale_factor",
     "model_flow_field_type",
     "model_flow_field_direct_lr",
     "model_gap_expander_logit_resolution",
@@ -466,6 +468,7 @@ class Config:
         self.model_flow_bounds_z_margin = 160
         self.model_flow_bounds_radius = 3200
         self.model_flow_voxel_resolution = 16
+        self.model_flow_coarse_scale_factor = 6
         self.model_flow_field_type = "cartesian"
         self.model_flow_field_high_res_lr_scale_initial = 0.2
         self.model_flow_field_high_res_lr_scale_final = 0.2

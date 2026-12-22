@@ -16,7 +16,7 @@
     "service_disconnect": "Disconnect from the service. A service VC3D launched (Local profile) is shut down; a remote service and its fit keep running. If inputs are uncommitted, you are asked to commit or discard them first.",
     "service_status": "Connection state: Disconnected, Starting, Connecting, Connected (with the API version), Reconnecting, or Failed with the reason.",
     "object_store": "The object store the service reads patches, point collections and fibers from (its UUID, history generation and location: a file on the service host, or a served store's endpoint), and whether VC3D has the same store attached. Fit inputs are displayed from the attached store only when the UUIDs match; a replica of the same store matches. A service bound to a hub fits hub positions: it matches only a replica of that hub, which Clone the Service's Hub creates.",
-    "scroll_summary": "The scroll's physical facts (name, voxel size in µm, outward spiral sense), from the project's fit volume. Read-only.",
+    "scroll_summary": "The scroll's physical facts (name, voxel size in \u00b5m, outward spiral sense), from the project's fit volume. Read-only.",
     "path_umbilicus": "umbilicus.json: the umbilicus axis the spiral is wound around. Always required.",
     "winding_inference_summary": "Whether the service can run winding-model supervision (dense_spacing_mode winding_model): it needs a usable winding-inference artifact bound on the service host at launch. Read-only.",
     "vertical_fiber_offset": "Vertical fibers sit on the back face of the sheet. When checked, the fit expects vertical fiber strips this many voxels radially outside the fitted winding instead of on it (pcl_vertical_fiber_radial_offset_*). Horizontal fibers are unaffected. Applies at the next Run without a rebuild.",
@@ -271,6 +271,7 @@
     "object_store_normal_ct_volume_uuid": "The volume the normal CT belongs to; must be the fit volume.",
     "fit_volume_uuid": "The reference volume whose voxels are the fit's units. Unset infers it from the frames the selected objects declare; it must agree with every declaration.",
     "fit_volume_level": "The pyramid level of the fit volume the fit works in: a fit voxel is 2^level of the volume's voxels, so the z range and every setting in voxels are in that level's voxels. Inputs are converted to it, and exported surfaces back to the volume's own voxels. The winding-inference artifact and a CT array (scroll_zarr) must already be at that level.",
-    "spiral_outward_sense": "The direction the spiral winds outwards (CW or ACW) where the fit volume's catalog orientation does not decide it; one that disagrees with the orientation is refused. Read it off the CT, or from an already-fitted spiral."
+    "spiral_outward_sense": "The direction the spiral winds outwards (CW or ACW) where the fit volume's catalog orientation does not decide it; one that disagrees with the orientation is refused. Read it off the CT, or from an already-fitted spiral.",
+    "model_flow_coarse_scale_factor": "Ratio between coarse (low-resolution) and fine (high-resolution) flow lattice voxel spacing (default 6). Decouples global coarse stiffness from fine lattice resolution."
   }
 }

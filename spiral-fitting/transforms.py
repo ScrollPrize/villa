@@ -423,6 +423,7 @@ class SpiralAndTransform(nn.Module):
         assert self.num_flow_stages >= 1
         self.flow_field = flow_field_cls(
             flow_resolution,
+            spatial_scale_factor=int(config.get('model_flow_coarse_scale_factor', 6)),
             num_stages=self.num_flow_stages,
             direct_lr=config.get('model_flow_field_direct_lr', False),
         )
