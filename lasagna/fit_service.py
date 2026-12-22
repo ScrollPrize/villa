@@ -1977,7 +1977,10 @@ def _run_optimization(job: _JobState, body: dict[str, Any]) -> None:
         )
 
         if model_init == "model" and not model_input:
-            raise ValueError("model-init=model requires request model_data or model_input")
+            raise ValueError(
+                "Re-optimize (model-init=model) needs a surface made by a Lasagna fit: "
+                "the request carries no model_data or model_input"
+            )
 
         args_section = dict(cfg.get("args", {}))
         if model_init != "flatten":
