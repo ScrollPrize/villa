@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import numpy as np
 
 from vc_reader.reader import create_group, open_node, open_zarr
-from vesuvius.neural_tracing.winding_models import infer_winding_volume as iwv
+from vesuvius.neural_tracing.winding_models.legacy.winding_model_9um import infer_winding_volume as iwv
 
 
 def test_spill_blocks_round_trip(tmp_path):
@@ -47,7 +47,7 @@ def _phase_cache(tmp_path, count=5):
 
 
 def test_native_phase_cache_round_trip(tmp_path):
-    from vesuvius.neural_tracing.winding_models.volume_slab_extractor import SlabFrame
+    from vesuvius.neural_tracing.winding_models.legacy.winding_model_9um.volume_slab_extractor import SlabFrame
 
     args, rays = _phase_cache(tmp_path)
     rng = np.random.default_rng(0)

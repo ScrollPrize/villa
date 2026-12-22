@@ -974,7 +974,6 @@ class RemoteTests(RemoteFixtureCase):
         self.assertEqual(list(self.cache.rglob('*.tmp.*')), [])
 
 
-
 class ChannelReadManyTests(unittest.TestCase):
     def test_whole_channel_batched_reads_match_single_reads(self):
         from vc_reader import Source, Storage, Selection

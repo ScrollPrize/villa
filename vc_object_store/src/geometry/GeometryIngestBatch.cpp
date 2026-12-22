@@ -1,4 +1,5 @@
 #include "geometry/GeometryIngestBatch.hpp"
+#include "geometry/SequenceMetadata.hpp"
 #include "imports/SourceRelationships.hpp"
 #include "internal/Database.hpp"
 #include "internal/RecordResolver.hpp"
@@ -17,6 +18,10 @@ void normalizeMetadata(GeometrySource& p, const std::string& coordinateContext)
     detail::validateSourceTopology(p.object.kind, p.source);
     auto source = p.source;
     auto metadata = Json::parse(p.object.meta);
+    // Ingestion replaces meta.source with the document, and a document is not
+    // where allocations come from: neither may name allocated point IDs.
+    if (detail::hasAllocatedIdsKey(source) || detail::hasAllocatedIdsKey(metadata.value("source", Json::object())))
+        throw std::invalid_argument("allocated point IDs cannot be given to an ingested source");
     const auto coordinates = mergeGeometryCoordinates(
         mergeGeometryCoordinates(sourceGeometryCoordinates(source), metadata.value("coordinates", Json::object())),
         Json::parse(coordinateContext));
@@ -76,6 +81,8 @@ int64_t detail::ingestGeometryBatch(ObjectStore& db, WriteTxn& write, std::vecto
         catch (const std::exception& error) { throw GeometrySourceRejected(error.what()); }
         auto record = existing.value_or(p.object);
         auto metadata = Json::parse(record.meta);
+        if (detail::hasAllocatedIdsKey(metadata.value("source", Json::object())))
+            throw GeometrySourceRejected("allocated point IDs cannot be given to an ingested source: " + p.object.uuid);
         const auto incoming = Json::parse(p.object.meta);
         metadata["source"] = incoming["source"];
         if (incoming.contains("coordinate_binding")) metadata["coordinate_binding"] = incoming.at("coordinate_binding");

@@ -352,7 +352,7 @@ struct Patch {
     grid::Raster raster;
     std::array<int, 4> core{0, 0, 0, 0};  // the vertices of the cells inside the tile (all zero: the tile is the cells)
 };
-std::optional<Patch> patchOf(Geometry& geom, const Pair& start, const Pair& size, const Pair& step, bool& context)
+std::optional<Patch> patchOf(Geometry& geom, const Pair& start, const Pair& size, bool& context, const Pair& step = {1, 1})
 {
     const auto& m = geom.fromUv.forward;
     const double u = double(start[1]), v = double(start[0]);
@@ -486,7 +486,7 @@ SampleResult SampleReader::renderSurface(const Surface& surface, const Pair& sta
     bool context = interpolation == grid::Interpolation::Bicubic;
     const auto renderVolumes = [&] {
         decltype(result.targets) targets;
-        const auto patch = patchOf(*geom, start, size, step, context);
+        const auto patch = patchOf(*geom, start, size, context, step);
         const auto sheet = patch ? gridSurface(*geom, *patch->tile, interpolation, patch->core) : nullptr;
         const grid::Raster raster = patch ? patch->raster : grid::Raster{};
         for (auto& [name, target] : s.targets) {

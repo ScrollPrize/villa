@@ -1,4 +1,5 @@
 #include "internal/RecordSql.hpp"
+#include "geometry/SequenceMetadata.hpp"
 #include "internal/ExtensionHistory.hpp"
 #include "internal/RecordFields.hpp"
 #include "internal/ImmutableImport.hpp"
@@ -378,6 +379,8 @@ void validateGeometrySourceMetadata(sqlite3* db, const std::string& uuid, const 
     for (const auto* key : {"point_attributes", "control_points_attributes", "line_points_attributes", "points_attributes"})
         if (source.contains(key) && geometryHead(db, uuid))
             throw std::invalid_argument("point annotations belong to geometry; use sequence editing");
+    if (hasAllocatedIdsKey(source) && geometryHead(db, uuid))
+            throw std::invalid_argument("allocated point IDs belong to geometry; they are given only when it is first written");
 }
 
 ObjectRecord prepareObjectRecord(const ObjectRecord& input)

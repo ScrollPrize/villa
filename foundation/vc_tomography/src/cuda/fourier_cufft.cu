@@ -1,0 +1,192 @@
+// CUDA FourierFilter on cuFFT: pad kernel -> batched R2C -> multiply -> C2R -> crop kernel.
+// Frames are processed in batches to bound the padded work buffer.
+#include <cufft.h>
+
+#include <algorithm>
+
+#include "common/fourier_core.hpp"
+#include "cuda_utils.cuh"
+#include "cufft_utils.cuh"
+#include "vc_tomography/fourier.hpp"
+
+namespace vc_tomography::cuda {
+
+namespace {
+
+// one thread per padded sample; `rows` = padded rows per item (ph, or 1 for 1D rows)
+__global__ void pad_kernel(const float* __restrict__ in, float* __restrict__ out, int n_items, int rows,
+                           int pw, int h, int w, int pad_top, int pad_left, PadMode mode, bool two_d) {
+    const size_t total = static_cast<size_t>(n_items) * rows * pw;
+    VC_TOMOGRAPHY_GRID_STRIDE(k, total) {
+        const int c = static_cast<int>(k % pw);
+        const int r = static_cast<int>((k / pw) % rows);
+        const size_t item = k / (static_cast<size_t>(pw) * rows);
+        const int sr = two_d ? pad_source_index(r - pad_top, h, mode) : 0;
+        const int sc = pad_source_index(c - pad_left, w, mode);
+        const float* src = in + item * static_cast<size_t>(two_d ? h * w : w);
+        out[k] = (sr < 0 || sc < 0) ? 0.f : src[static_cast<size_t>(sr) * w + sc];
+    }
+}
+
+__global__ void multiply_kernel(cufftComplex* __restrict__ data, const float* __restrict__ filter,
+                                const float* __restrict__ filter_imag, size_t per_item, size_t total, float norm) {
+    VC_TOMOGRAPHY_GRID_STRIDE(k, total) {
+        const float fr = filter[k % per_item] * norm, fi = filter_imag ? filter_imag[k % per_item] * norm : 0.f;
+        fourier_core::filter_bin(data[k].x, data[k].y, fr, fi, filter_imag != nullptr);
+    }
+}
+
+__global__ void multiply_copy_kernel(const cufftComplex* __restrict__ src, cufftComplex* __restrict__ dst,
+                                     const float* __restrict__ filter, const float* __restrict__ filter_imag,
+                                     size_t per_item, size_t total, float norm) {
+    VC_TOMOGRAPHY_GRID_STRIDE(k, total) {
+        const float fr = filter[k % per_item] * norm, fi = filter_imag ? filter_imag[k % per_item] * norm : 0.f;
+        float re = src[k].x, im = src[k].y;
+        fourier_core::filter_bin(re, im, fr, fi, filter_imag != nullptr);
+        dst[k] = make_cuFloatComplex(re, im);
+    }
+}
+
+__global__ void crop_kernel(const float* __restrict__ in, float* __restrict__ out, int n_items, int rows,
+                            int pw, int out_rows, int w, int pad_top, int pad_left) {
+    const size_t total = static_cast<size_t>(n_items) * out_rows * w;
+    VC_TOMOGRAPHY_GRID_STRIDE(k, total) {
+        const int c = static_cast<int>(k % w);
+        const int r = static_cast<int>((k / w) % out_rows);
+        const size_t item = k / (static_cast<size_t>(w) * out_rows);
+        out[k] = in[(item * rows + r + pad_top) * pw + c + pad_left];
+    }
+}
+
+
+class CufftFourierFilter final : public FourierFilter {
+  public:
+    explicit CufftFourierFilter(const FourierFilterSpec& s) : FourierFilter(s) {
+        validate(spec_);
+        rows_ = spec_.ndim == 2 ? spec_.ph : 1;
+        nc_ = static_cast<size_t>(spec_.pw / 2 + 1);
+        d_filter_.upload(spec_.filter.data(), spec_.filter.size());
+        if (!spec_.filter_imag.empty()) d_filter_imag_.upload(spec_.filter_imag.data(), spec_.filter_imag.size());
+        VC_TOMOGRAPHY_CUDA_CHECK(cudaDeviceSynchronize());
+        // batch: ~256 MB of padded real data per pass
+        const size_t item_bytes = static_cast<size_t>(rows_) * spec_.pw * sizeof(float);
+        batch_ = static_cast<int>(std::max<size_t>(1, (256u << 20) / item_bytes));
+        norm_ = 1.f / static_cast<float>(static_cast<size_t>(rows_) * spec_.pw);
+    }
+
+  protected:
+    void on_filter_changed() override {
+        d_filter_.upload(spec_.filter.data(), spec_.filter.size());
+        if (!spec_.filter_imag.empty()) d_filter_imag_.upload(spec_.filter_imag.data(), spec_.filter_imag.size());
+        VC_TOMOGRAPHY_CUDA_CHECK(cudaDeviceSynchronize());
+    }
+
+  public:
+
+    void apply(const float* in, float* out, int n_frames, void* stream) override {
+        const auto& p = spec_;
+        cudaStream_t s = as_stream(stream);
+        const int items_total = p.ndim == 2 ? n_frames : n_frames * p.h;
+        const size_t in_item = static_cast<size_t>(p.ndim == 2 ? p.h * p.w : p.w);
+        for (int i0 = 0; i0 < items_total; i0 += batch_) {
+            const int n = std::min(batch_, items_total - i0);
+            Plans& plans = plans_for(n);
+            const size_t n_real = static_cast<size_t>(n) * rows_ * p.pw;
+            const size_t n_cplx = static_cast<size_t>(n) * rows_ * nc_;
+            float* const real = grown(fft_scratch().real[0], n_real);
+            cufftComplex* const cplx = grown(fft_scratch().cplx[0], n_cplx);
+            pad_kernel<<<grid_for(n_real), 256, 0, s>>>(in + i0 * in_item, real, n, rows_, p.pw,
+                                                        p.h, p.w, p.pad_top, p.pad_left, p.mode, p.ndim == 2);
+            VC_TOMOGRAPHY_CUDA_CHECK(cudaGetLastError());
+            cufft_check(cufftExecR2C(plans.fwd.bind(s), real, cplx), "R2C");
+            multiply_kernel<<<grid_for(n_cplx), 256, 0, s>>>(cplx, d_filter_.data(),
+                                                             spec_.filter_imag.empty() ? nullptr : d_filter_imag_.data(),
+                                                             rows_ * nc_, n_cplx, norm_);
+            VC_TOMOGRAPHY_CUDA_CHECK(cudaGetLastError());
+            cufft_check(cufftExecC2R(plans.inv.bind(s), cplx, real), "C2R");
+            const int out_rows = p.ndim == 2 ? p.h : 1;
+            const size_t n_out = static_cast<size_t>(n) * out_rows * p.w;
+            crop_kernel<<<grid_for(n_out), 256, 0, s>>>(real, out + i0 * in_item, n, rows_, p.pw,
+                                                         out_rows, p.w, p.ndim == 2 ? p.pad_top : 0, p.pad_left);
+            VC_TOMOGRAPHY_CUDA_CHECK(cudaGetLastError());
+        }
+        VC_TOMOGRAPHY_CUDA_CHECK(cudaStreamSynchronize(s));
+    }
+
+    std::size_t spectrum_floats() const override {
+        if (spec_.ndim != 2) throw Error("two-stage filtering: 2D filters only");
+        return static_cast<std::size_t>(rows_) * nc_ * 2;
+    }
+    void forward(const float* in, float* spectrum, int n_frames, void* stream) override {
+        const auto& p = spec_;
+        cudaStream_t s = as_stream(stream);
+        const size_t in_item = static_cast<size_t>(p.h) * p.w, per = static_cast<size_t>(rows_) * nc_;
+        auto* spec = reinterpret_cast<cufftComplex*>(spectrum);
+        (void)spectrum_floats();
+        for (int i0 = 0; i0 < n_frames; i0 += batch_) {
+            const int n = std::min(batch_, n_frames - i0);
+            Plans& plans = plans_for(n);
+            const size_t n_real = static_cast<size_t>(n) * rows_ * p.pw;
+            float* const real = grown(fft_scratch().real[0], n_real);
+            pad_kernel<<<grid_for(n_real), 256, 0, s>>>(in + i0 * in_item, real, n, rows_, p.pw, p.h, p.w,
+                                                        p.pad_top, p.pad_left, p.mode, true);
+            VC_TOMOGRAPHY_CUDA_CHECK(cudaGetLastError());
+            cufft_check(cufftExecR2C(plans.fwd.bind(s), real, spec + i0 * per), "R2C");
+        }
+    }
+    void inverse(const float* spectrum, float* out, int n_frames, void* stream) override {
+        const auto& p = spec_;
+        cudaStream_t s = as_stream(stream);
+        const size_t out_item = static_cast<size_t>(p.h) * p.w, per = static_cast<size_t>(rows_) * nc_;
+        const auto* spec = reinterpret_cast<const cufftComplex*>(spectrum);
+        (void)spectrum_floats();
+        for (int i0 = 0; i0 < n_frames; i0 += batch_) {
+            const int n = std::min(batch_, n_frames - i0);
+            Plans& plans = plans_for(n);
+            const size_t n_real = static_cast<size_t>(n) * rows_ * p.pw, n_cplx = static_cast<size_t>(n) * per;
+            float* const real = grown(fft_scratch().real[0], n_real);
+            cufftComplex* const cplx = grown(fft_scratch().cplx[0], n_cplx);
+            multiply_copy_kernel<<<grid_for(n_cplx), 256, 0, s>>>(
+                spec + i0 * per, cplx, d_filter_.data(),
+                spec_.filter_imag.empty() ? nullptr : d_filter_imag_.data(), per, n_cplx, norm_);
+            VC_TOMOGRAPHY_CUDA_CHECK(cudaGetLastError());
+            cufft_check(cufftExecC2R(plans.inv.bind(s), cplx, real), "C2R");
+            const size_t n_out = static_cast<size_t>(n) * out_item;
+            crop_kernel<<<grid_for(n_out), 256, 0, s>>>(real, out + i0 * out_item, n, rows_, p.pw, p.h, p.w,
+                                                         p.pad_top, p.pad_left);
+            VC_TOMOGRAPHY_CUDA_CHECK(cudaGetLastError());
+        }
+    }
+
+  private:
+    // plans by batch size (full passes and the remainder pass of a frame count keep their plans); they work in the
+    // thread's shared work area, and the padded frames and their spectra are the thread's shared buffers (cufft_utils.cuh)
+    struct Plans { int n = 0; CufftPlan fwd, inv; };
+    Plans& plans_for(int n) {
+        for (auto& p : plans_)
+            if (p.n == n) return p;
+        if (plans_.size() >= 4) plans_.erase(plans_.begin());
+        Plans p;
+        p.n = n;
+        int dims[2] = {spec_.ph, spec_.pw};
+        const int rank = spec_.ndim == 2 ? 2 : 1;
+        p.fwd.make(rank, dims + (2 - rank), CUFFT_R2C, n, "plan R2C");
+        p.inv.make(rank, dims + (2 - rank), CUFFT_C2R, n, "plan C2R");
+        plans_.push_back(std::move(p));
+        return plans_.back();
+    }
+    std::vector<Plans> plans_;
+
+    DeviceBuffer<float> d_filter_, d_filter_imag_;
+    int batch_ = 1, rows_ = 1;
+    size_t nc_ = 0;
+    float norm_ = 1.f;
+};
+
+}  // namespace
+
+std::unique_ptr<FourierFilter> make_fourier_filter(const FourierFilterSpec& spec) {
+    return std::make_unique<CufftFourierFilter>(spec);
+}
+
+}  // namespace vc_tomography::cuda

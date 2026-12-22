@@ -1,7 +1,11 @@
 #include "CVolumeViewerView.hpp"
 
+#include <QContextMenuEvent>
+#include <QHelpEvent>
+#include <QToolTip>
 #include <QGraphicsView>
 #include <QGraphicsProxyWidget>
+#include <QGraphicsTextItem>
 #include <QMouseEvent>
 #include <QKeyEvent>
 #include <QPainter>
@@ -191,9 +195,33 @@ bool CVolumeViewerView::pointInTiltHandle(const QPointF& viewportPos) const
     return tiltHandleRect().adjusted(-5.0, -5.0, 5.0, 5.0).contains(viewportPos);
 }
 
+bool CVolumeViewerView::nearSceneWidget(const QPointF& viewportPos) const
+{
+    const QGraphicsScene* shown = scene();
+    if (!shown) return false;
+    // Bounds are in scene units: viewport pixels only while the view is unscaled.
+    if (transform().type() > QTransform::TxTranslate) return true;
+    const QPointF scenePoint = mapToScene(viewportPos.toPoint());
+    for (const QGraphicsItem* candidate : shown->items()) {
+        if (!candidate->isVisible()) continue;
+        if (candidate->type() != QGraphicsProxyWidget::Type &&
+            !qobject_cast<const QGraphicsProxyWidget*>(candidate->toGraphicsObject()))
+            continue;
+        const QRectF bounds = candidate->sceneBoundingRect() | candidate->mapRectToScene(candidate->childrenBoundingRect());
+        if (bounds.adjusted(-2.0, -2.0, 2.0, 2.0).contains(scenePoint)) return true;
+    }
+    return false;
+}
+
 bool CVolumeViewerView::pointInSceneWidget(const QPointF& viewportPos) const
 {
-    QGraphicsItem* item = itemAt(viewportPos.toPoint());
+    // itemAt() strokes the whole path of every path item under the point, which
+    // for a large surface's contour takes longer than a frame. Only an embedded
+    // widget can make the answer true, so ask just within one's bounds.
+    if (!nearSceneWidget(viewportPos)) return false;
+    const QPoint viewPoint = viewportPos.toPoint();
+
+    QGraphicsItem* item = itemAt(viewPoint);
     while (item) {
         if (qgraphicsitem_cast<QGraphicsProxyWidget*>(item)) {
             return true;
@@ -626,6 +654,16 @@ void CVolumeViewerView::mouseDoubleClickEvent(QMouseEvent *event)
         event->accept();
         return;
     }
+    // The scene tests every shape under the pointer; skip it when nothing in it
+    // could take or be changed by the click.
+    const QGraphicsScene* shown = scene();
+    const bool sceneIdle = !shown || (!shown->mouseGrabberItem() && !shown->focusItem() && !shown->activePanel() &&
+                                      shown->selectedItems().isEmpty());
+    const QPoint pointer = viewport()->mapFromGlobal(event->globalPosition().toPoint());
+    if (sceneIdle && !nearSceneWidget(QPointF(pointer)) && !clickableItemNear(pointer)) {
+        event->ignore();
+        return;
+    }
     QGraphicsView::mouseDoubleClickEvent(event);
 }
 
@@ -699,7 +737,63 @@ bool CVolumeViewerView::viewportEvent(QEvent* event)
     if (event && event->type() == QEvent::Leave) {
         emit sendMouseLeftView();
     }
+    // A tooltip request makes the scene test every shape under the pointer;
+    // away from widgets and items with a tooltip, answer "none" as it would.
+    if (event && event->type() == QEvent::ToolTip) {
+        // The scene looks up the global position; the stored one can be stale.
+        const QPoint pos = viewport()->mapFromGlobal(static_cast<QHelpEvent*>(event)->globalPos());
+        if (!nearSceneWidget(QPointF(pos)) && !tooltipItemNear(pos)) {
+            QToolTip::showText(QPoint(), QString());
+            event->ignore();
+            return true;
+        }
+    }
     return QGraphicsView::viewportEvent(event);
+}
+
+bool CVolumeViewerView::clickableItemNear(const QPoint& viewportPos) const
+{
+    // Items Qt gives a click to: text items, and movable, selectable, focusable
+    // or disabled ones. Contours are none of these.
+    const QGraphicsScene* shown = scene();
+    if (!shown) return false;
+    if (transform().type() > QTransform::TxTranslate) return true;
+    const QPointF scenePoint = mapToScene(viewportPos);
+    constexpr auto kActs = QGraphicsItem::ItemIsMovable | QGraphicsItem::ItemIsSelectable | QGraphicsItem::ItemIsFocusable;
+    for (QGraphicsItem* item : shown->items()) {
+        if (!item->isVisible()) continue;
+        if (item->isEnabled() && !(item->flags() & kActs) && !qgraphicsitem_cast<QGraphicsTextItem*>(item) &&
+            !qobject_cast<QGraphicsTextItem*>(item->toGraphicsObject()))
+            continue;
+        if (item->sceneBoundingRect().adjusted(-2.0, -2.0, 2.0, 2.0).contains(scenePoint)) return true;
+    }
+    return false;
+}
+
+bool CVolumeViewerView::tooltipItemNear(const QPoint& viewportPos) const
+{
+    const QGraphicsScene* shown = scene();
+    if (!shown) return false;
+    if (transform().type() > QTransform::TxTranslate) return true;
+    const QPointF scenePoint = mapToScene(viewportPos);
+    for (const QGraphicsItem* item : shown->items())
+        if (!item->toolTip().isEmpty() && item->isVisible() &&
+            item->sceneBoundingRect().adjusted(-2.0, -2.0, 2.0, 2.0).contains(scenePoint))
+            return true;
+    return false;
+}
+
+void CVolumeViewerView::contextMenuEvent(QContextMenuEvent* event)
+{
+    // A right click (a pan) is followed by a menu event, for which the scene
+    // tests every shape under the pointer; skip it when nothing could take it.
+    const QPoint pointer = viewport()->mapFromGlobal(event->globalPos());
+    if (event->reason() == QContextMenuEvent::Mouse && !nearSceneWidget(QPointF(pointer)) &&
+        !clickableItemNear(pointer)) {
+        event->ignore();
+        return;
+    }
+    QGraphicsView::contextMenuEvent(event);
 }
 
 

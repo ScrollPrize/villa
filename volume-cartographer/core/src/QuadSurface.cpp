@@ -513,9 +513,16 @@ void QuadSurface::pointAt(float column, float row, float* xyz, float* normal, fl
     surface->pointsAt(local, 1, xyz, normal, columnTangent, rowTangent);
 }
 
+std::uint64_t QuadSurface::nextPointsStamp()
+{
+    static std::atomic<std::uint64_t> last{0};
+    return last.fetch_add(1, std::memory_order_relaxed) + 1;
+}
+
 void QuadSurface::dropPointSurface() const
 {
     std::lock_guard<std::mutex> lock(_cacheMutex);
+    _pointsStamp.store(nextPointsStamp(), std::memory_order_release);
     _pointSurface.reset();
     _windowQueries.store(0, std::memory_order_relaxed);
 }
@@ -681,6 +688,7 @@ cv::Mat_<cv::Vec3f> QuadSurface::pointsForStorage()
 cv::Mat_<cv::Vec3f> QuadSurface::pointsForStorage(const cv::Rect& rectangle)
 {
     ensureLoaded();
+    dropPointSurface();  // the result can be a writable view
     const auto area = rectangle & cv::Rect(cv::Point{}, _points->size());
     auto points = (*_points)(area);
     if (maskedVertices.empty()) return points;

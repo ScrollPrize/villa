@@ -22,6 +22,9 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <mutex>
+#include <new>
+#include <cstddef>
 #include <numeric>
 #include <optional>
 #include <set>
@@ -761,11 +764,52 @@ void validateTraceConfig(const FiberTraceConfig& config)
         chosen + traceNormalizedOrZero(historyDirection) * count, chosen);
 }
 
+// Beam path nodes of one trace come from one pool: exhaustive lookahead
+// creates a node per scored candidate, and allocating each from the global heap
+// made heap locks the bottleneck with many tracing threads. Every node's
+// control block holds the pool, so the pool lives until its last node is gone.
+// Freed nodes are reused; blocks return to the heap with the pool.
+class PathNodePool {
+    static constexpr size_t kBlockNodes = 256;
+    std::mutex mutex_;
+    size_t size_ = 0;
+    std::vector<std::unique_ptr<std::byte[]>> blocks_;
+    std::vector<void*> free_;
+    size_t used_ = kBlockNodes;
+public:
+    void* allocate(size_t bytes) {
+        std::lock_guard lock(mutex_);
+        if (size_ == 0) size_ = (bytes + alignof(std::max_align_t) - 1) / alignof(std::max_align_t) * alignof(std::max_align_t);
+        if (bytes > size_) return ::operator new(bytes);
+        if (!free_.empty()) {void* p = free_.back(); free_.pop_back(); return p;}
+        if (used_ == kBlockNodes) {
+            blocks_.emplace_back(new (std::align_val_t(alignof(std::max_align_t))) std::byte[size_ * kBlockNodes]);
+            used_ = 0;
+        }
+        return blocks_.back().get() + size_ * used_++;
+    }
+    void deallocate(void* p, size_t bytes) {
+        std::lock_guard lock(mutex_);
+        if (bytes > size_) {::operator delete(p); return;}
+        free_.push_back(p);
+    }
+};
+template<class T> struct PathNodeAllocator {
+    using value_type = T;
+    std::shared_ptr<PathNodePool> pool;
+    explicit PathNodeAllocator(std::shared_ptr<PathNodePool> p) : pool(std::move(p)) {}
+    template<class U> PathNodeAllocator(const PathNodeAllocator<U>& other) : pool(other.pool) {}
+    T* allocate(size_t n) {return static_cast<T*>(pool->allocate(n * sizeof(T)));}
+    void deallocate(T* p, size_t n) {pool->deallocate(p, n * sizeof(T));}
+    template<class U> bool operator==(const PathNodeAllocator<U>& other) const {return pool == other.pool;}
+};
+
 struct BeamState {
     FiberEmbeddingHistory embeddingHistory;
     struct PathNode {
         TraceVec point{0.0f, 0.0f, 0.0f};
         std::shared_ptr<const PathNode> previous;
+        PathNodePool* pool = nullptr; // kept alive by this node's control block
         size_t length = 1;
         float cumulativeLoss = 0.0f;
         float modulatedPresence = 0.0f;
@@ -798,7 +842,14 @@ struct BeamState {
     float cutoffPresence = 0.0f, float sampledWidth = 0.0f,
     float stepCost = 0.0f, TraceVec normal = {}, bool normalValid = false)
 {
-    auto node = std::make_shared<BeamState::PathNode>();
+    auto pool = previous ? std::shared_ptr<PathNodePool>() : std::make_shared<PathNodePool>();
+    PathNodePool* raw = previous ? previous->pool : pool.get();
+    if (!pool) {
+        // Reacquire shared ownership through the parent's allocator-held pool.
+        pool = std::shared_ptr<PathNodePool>(std::shared_ptr<const BeamState::PathNode>(previous), raw);
+    }
+    auto node = std::allocate_shared<BeamState::PathNode>(PathNodeAllocator<BeamState::PathNode>(pool));
+    node->pool = raw;
     node->point = point;
     node->cumulativeLoss = cumulativeLoss;
     node->modulatedPresence = modulatedPresence;

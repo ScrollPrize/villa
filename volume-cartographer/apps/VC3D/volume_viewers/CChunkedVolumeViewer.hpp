@@ -317,6 +317,7 @@ private:
     void repositionStatsBarRight();
     void notifyNormalOffsetChanged();
     void setZOffset(float value);
+    void openOverlayLevels();
     void openLevels();
     // The shown volume's box in the world (the project's reference voxels),
     // and the size of a world voxel (0 when unknown).

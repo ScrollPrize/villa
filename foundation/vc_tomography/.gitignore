@@ -1,0 +1,11 @@
+.venv/
+build/
+__pycache__/
+*.egg-info/
+*.so
+/outputs
+development_notes/
+/tests/data
+.agents/
+.codex/
+.pytest_cache/

@@ -31,6 +31,8 @@ struct ServerOptions {
     std::size_t writeQueue = 64;           // checked transactions waiting for the one writer
     std::size_t readQueue = 256;
     std::size_t controlQueue = 256;        // status/receipt checks, kept off busy lanes
+    // Open connections of all clients together; a connection beyond it is
+    // closed unanswered (vc_object_server --max-connections).
     std::size_t maxConnections = 64;
     std::size_t maxCommandBytes = 16u << 20;  // one transaction/command body
     // Payload uploads stream to files under stagingDirectory in chunks of
@@ -47,9 +49,14 @@ struct ServerOptions {
     std::size_t maxResponseBytes = 64u << 20;
     // Array reads are refused (503) while unsent response bytes exceed this.
     std::size_t maxResponseBytesInFlight = 512u << 20;
-    // Per request read/write on a connection. A link_objects request answers
-    // only when its detection is done, so a service that takes them sets this
-    // above the longest expected link (vc_object_server --request-deadline).
+    // How long a connection may wait for a request header, its first or its
+    // next one; an idle kept-alive connection is closed then, freeing its place
+    // under maxConnections (vc_object_server --idle-timeout).
+    std::chrono::seconds idleTimeout{30};
+    // Reading a command body, each upload chunk, and writing a reply
+    // (vc_object_server --request-deadline). No deadline applies while the
+    // service works on a request (a link_objects detection included); only the
+    // client's own timeout bounds that wait.
     std::chrono::seconds requestDeadline{300};
     // Where link_objects keeps the fiber strip cache between requests
     // (vc_object_server --strip-cache); empty keeps strips in memory. Client

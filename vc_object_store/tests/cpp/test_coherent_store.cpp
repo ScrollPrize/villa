@@ -475,6 +475,88 @@ void retainedPointAllocation(HistoryMode overlayMode){
         updateGeometryArrays(store,w,id,vc::geometry::encode(shape),store.currentGeometry(w,id)->uuid);w.commit();}
     {auto r=store.read();require(store.nextGeometryPointId(r,id,"control_points")==4,"accepted allocation advances retained high-water mark");}
 }
+// A geometry written whole into another store keeps the IDs its source had
+// given out and deleted, when the writer passes them in meta.source.
+void carriedPointAllocation(){
+    TemporaryDirectory dir;
+    const auto id=util::newUuid();
+    const auto allocatedRoot=[&](ObjectStore& store){auto r=store.read();
+        Statement row(ObjectStoreImplAccess::conn(r),"SELECT json_extract(geometry_manifest,'$.sequences.control_points.allocated') "
+            "FROM objects WHERE uuid=?",parseUuid(id));
+        require(row.row(),"object has a manifest");return row.text(0);};
+    const auto fiberRecord=[&](const nlohmann::json& source){ObjectRecord r;r.uuid=id;r.kind="fiber";
+        r.meta=nlohmann::json{{"source",source}}.dump();return r;};
+    const std::vector<int64_t> all{0,1,2,10,127,128};
+    GeometryData live;std::string root;
+    auto source=ObjectStore::create(dir.path/"source.vcobj",options(HistoryMode::On));
+    {auto w=source.write();ObjectRecord r;r.uuid=id;r.kind="fiber";source.upsertObject(w,r);
+        source.putGeometry(w,id,vc::geometry::encode(vc::geometry::Fiber{{{0,0,0},{1,0,0},{2,0,0},{3,0,0},{4,0,0},{5,0,0}},{},all}));w.commit();}
+    for(const int64_t start:{5,2}){auto r=source.read();const auto version=*source.currentVersion(r,id);const auto geometry=source.currentGeometry(r,id)->uuid;
+        auto w=source.writeNumbered(VersionSelection{{id,version}});GeometrySequenceEdit edit;edit.array="control_points";edit.start=start;edit.eraseCount=1;
+        source.editGeometrySequence(w,id,edit,geometry);w.commit();}
+    {auto r=source.read();const auto revision=source.currentGeometry(r,id)->uuid;
+        require(source.geometryAllocatedPointIds(r,revision,"control_points")==all,"deleted IDs 2 and 128 stay in the descriptor, in numeric order");
+        mustFail([&]{source.geometryAllocatedPointIds(r,revision,"line_points");});
+        live=source.readGeometryData(r,revision);}
+    root=allocatedRoot(source);
+
+    // Without the carried IDs the copy forgets them; with them it is the same descriptor.
+    for(const bool carried:{false,true}){
+        auto copy=ObjectStore::create(dir.path/(carried?"carried.vcobj":"plain.vcobj"),options(HistoryMode::On));
+        {auto w=copy.write();copy.upsertObject(w,fiberRecord(carried?nlohmann::json{{"control_points_allocated_ids",{128.0,2,2,0}}}:nlohmann::json::object()));
+            copy.putGeometry(w,id,live);w.commit();}
+        std::string revision;int64_t version=0;
+        {auto r=copy.read();revision=copy.currentGeometry(r,id)->uuid;version=*copy.currentVersion(r,id);
+        require(copy.geometryAllocatedPointIds(r,revision,"control_points")==(carried?all:std::vector<int64_t>{0,1,10,127}),"allocated IDs of the copy");
+        require(copy.nextGeometryPointId(r,id,"control_points")==(carried?129:128),"next free ID of the copy");
+        require(!nlohmann::json::parse(copy.objectByUuid(r,id)->meta).value("source",nlohmann::json::object()).contains("control_points_allocated_ids"),
+            "the carried IDs are consumed from meta.source");}
+        require((allocatedRoot(copy)==root)==carried,"equal sets are stored as the same descriptor");
+        if(!carried)continue;
+        // A carried ID cannot be given to a new point, and cannot be named again once geometry exists.
+        {auto w=copy.writeNumbered(VersionSelection{{id,version}});GeometrySequenceEdit edit;edit.array="control_points";edit.start=4;
+            GeometrySequencePart part;part.count=1;part.ids={2};{const std::vector<double> xyz{9,0,0};part.bytes=detail::scalarBytes(std::span<const double>(xyz));}edit.parts={part};
+            mustFail([&]{copy.editGeometrySequence(w,id,edit,revision);});}
+        {auto w=copy.write();mustFail([&]{copy.setMeta(w,id,"source",nlohmann::json{{"control_points_allocated_ids",{500}}}.dump());});}
+    }
+
+    // Only whole nonnegative IDs of an array that has stable IDs are accepted.
+    int n=0;
+    const auto refused=[&](const std::string& kind,const nlohmann::json& sourceMeta,const GeometryData& data){
+        auto store=ObjectStore::create(dir.path/("refused"+std::to_string(n++)+".vcobj"),options(HistoryMode::On));
+        auto w=store.write();ObjectRecord r;r.uuid=id;r.kind=kind;r.meta=nlohmann::json{{"source",sourceMeta}}.dump();store.upsertObject(w,r);
+        mustFail([&]{store.putGeometry(w,id,data);});};
+    for(const auto& bad:{nlohmann::json{-1},nlohmann::json{1.5},nlohmann::json{9007199254740992.0},nlohmann::json{"2"},nlohmann::json{nullptr},nlohmann::json{true},nlohmann::json(7),
+                         nlohmann::json(nullptr),nlohmann::json{uint64_t(1)<<63}})
+        refused("fiber",{{"control_points_allocated_ids",bad}},live);
+    refused("fiber",{{"line_points_allocated_ids",{1}}},live);
+    refused("fiber",{{"points_allocated_ids",{1}}},live);
+    refused("track",{{"points_allocated_ids",{1}}},vc::geometry::encode(vc::geometry::Track{{{1,2,3}}}));
+    refused("surface",{{"points_allocated_ids",{1}}},vc::geometry::encode(vc::geometry::Surface{1,2,{1,1},{{1,2,3},{4,5,6}}}));
+    refused("surface",{{"valid_allocated_ids",{1}}},vc::geometry::encode(vc::geometry::Surface{1,2,{1,1},{{1,2,3},{4,5,6}}}));
+    refused("point_collection",{{"point_ids_allocated_ids",{1}}},vc::geometry::encode(vc::geometry::PointCollection{{10},{{1,2,3}}}));
+    {auto store=ObjectStore::create(dir.path/"collection.vcobj",options(HistoryMode::Off));auto w=store.write();ObjectRecord r;r.uuid=id;r.kind="point_collection";
+        r.meta=nlohmann::json{{"source",{{"points_allocated_ids",{40,3}}}}}.dump();store.upsertObject(w,r);
+        const auto revision=store.putGeometry(w,id,vc::geometry::encode(vc::geometry::PointCollection{{10},{{1,2,3}}}));
+        require(store.geometryAllocatedPointIds(w,revision,"points")==std::vector<int64_t>{3,10,40},"a point collection carries them too");
+        require(store.nextGeometryPointId(w,id,"points")==41,"and counts them without history");}
+    {auto store=ObjectStore::create(dir.path/"largest.vcobj",options(HistoryMode::On));auto w=store.write();
+        store.upsertObject(w,fiberRecord({{"control_points_allocated_ids",{INT64_MAX}}}));store.putGeometry(w,id,live);
+        mustFail([&]{store.nextGeometryPointId(w,id,"control_points");});}
+
+    // The descriptor is one revision's knowledge. An ID known only to a
+    // revision restored away is not in it, though the source still counts it.
+    const auto other=util::newUuid();ObjectVersion initial;
+    vc::geometry::Fiber shape{{{0,0,0},{1,0,0}},{},{0,1}};
+    {auto w=source.write();ObjectRecord r;r.uuid=other;r.kind="fiber";source.upsertObject(w,r);source.putGeometry(w,other,vc::geometry::encode(shape));w.commit();}
+    {auto r=source.read();initial=source.currentObjectRevision(r,other)->reference();}
+    {auto w=source.writeNumbered(VersionSelection{{other,initial.version}});auto extended=shape;extended.controlPointIds.push_back(2);extended.controlPoints.push_back({2,0,0});
+        updateGeometryArrays(source,w,other,vc::geometry::encode(extended),source.currentGeometry(w,other)->uuid);w.commit();}
+    {auto w=source.writeNumbered(VersionSelection{{other,initial.version+1}});source.restoreObject(w,other,initial);w.commit();}
+    {auto r=source.read();
+        require(source.geometryAllocatedPointIds(r,source.currentGeometry(r,other)->uuid,"control_points")==std::vector<int64_t>{0,1},"the restored revision's own descriptor");
+        require(source.nextGeometryPointId(r,other,"control_points")==3,"the object's retained allocations");}
+}
 void allocationWithoutCurrentGeometry(){
     TemporaryDirectory dir;auto store=ObjectStore::create(dir.path/"metadata.vcobj",options(HistoryMode::On));
     const auto id=util::newUuid();ObjectVersion first;
@@ -1298,6 +1380,7 @@ int main()try{
         inventoryCore(base,overlay);inventoryRestore(base,overlay);inventoryRevalidatedPeer(base,overlay);
     }
     allocationWithoutCurrentGeometry();
+    carriedPointAllocation();
     for(const auto mode:{HistoryMode::Off,HistoryMode::On}){siblingViewWrites(mode);completeReceipts(mode);retainedPointAllocation(mode);}
     for(const auto mode:{HistoryMode::Off,HistoryMode::On})edgeIdentity(mode);
     for(const auto base:{HistoryMode::Off,HistoryMode::On})for(const auto overlay:{HistoryMode::Off,HistoryMode::On}){

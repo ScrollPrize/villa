@@ -4,6 +4,7 @@ namespace vc::objects { class TransformedGeometryView; class StoreReader; }
 
 #include <array>
 #include <atomic>
+#include <cstdint>
 #include <filesystem>
 #include <functional>
 #include <iterator>
@@ -388,19 +389,24 @@ public:
     }
 
     // The non-const accessors hand out the points to be edited, so they drop the
-    // vcr::grid::Surface that coord() and normal() use; it is rebuilt on the next call.
-    // Fetch the pointer again for each edit rather than keeping it across calls to them.
+    // vcr::grid::Surface that coord() and normal() use (it is rebuilt on the next call)
+    // and move pointsStamp(), when the points are handed out. A write made later
+    // through a kept pointer or view, or through another handle on the buffer, must
+    // be followed by invalidateCache().
     virtual cv::Mat_<cv::Vec3f> rawPoints() { ensureLoaded(); dropPointSurface(); return *_points; }
     virtual cv::Mat_<cv::Vec3f> *rawPointsPtr() { ensureLoaded(); dropPointSurface(); return _points.get(); }
     virtual const cv::Mat_<cv::Vec3f> *rawPointsPtr() const { const_cast<QuadSurface*>(this)->ensureLoaded(); return _points.get(); }
+    // Changes whenever the points may have been edited (see above); never shared
+    // by two surfaces. What is derived from the points holds while it stands.
+    std::uint64_t pointsStamp() const { return _pointsStamp.load(std::memory_order_acquire); }
 
     // Grid iteration helpers
-    ValidPointRange<cv::Vec3f> validPoints() { ensureLoaded(); return ValidPointRange<cv::Vec3f>(_points.get()); }
+    ValidPointRange<cv::Vec3f> validPoints() { ensureLoaded(); dropPointSurface(); return ValidPointRange<cv::Vec3f>(_points.get()); }
     ValidPointRange<const cv::Vec3f> validPoints() const {
         const_cast<QuadSurface*>(this)->ensureLoaded();
         return ValidPointRange<const cv::Vec3f>(_points.get());
     }
-    ValidQuadRange<cv::Vec3f> validQuads() { ensureLoaded(); return ValidQuadRange<cv::Vec3f>(_points.get()); }
+    ValidQuadRange<cv::Vec3f> validQuads() { ensureLoaded(); dropPointSurface(); return ValidQuadRange<cv::Vec3f>(_points.get()); }
     ValidQuadRange<const cv::Vec3f> validQuads() const {
         const_cast<QuadSurface*>(this)->ensureLoaded();
         return ValidQuadRange<const cv::Vec3f>(_points.get());
@@ -451,6 +457,8 @@ public:
     void pointAt(float column, float row, float* xyz, float* normal, float* columnTangent = nullptr,
                  float* rowTangent = nullptr, const std::array<float, 3>& spacing = {1, 1, 1}) const;
     void dropPointSurface() const;
+    mutable std::atomic<std::uint64_t> _pointsStamp{nextPointsStamp()};
+    static std::uint64_t nextPointsStamp();
     // Guards the validity mask's lazy construction and invalidation.
     mutable std::mutex _cacheMutex;
     cv::Vec2f _scale;

@@ -59,7 +59,7 @@ cv::Mat inpaintSupportFlags(QuadSurface& surface)
     if (std::find(names.begin(), names.end(), kInpaintSupportChannel) == names.end()) {
         return {};
     }
-    const cv::Mat_<cv::Vec3f>* points = surface.rawPointsPtr();
+    const cv::Mat_<cv::Vec3f>* points = std::as_const(surface).rawPointsPtr();
     cv::Mat support;
     try {
         support = surface.channel(kInpaintSupportChannel, SURF_CHANNEL_NORESIZE);
@@ -330,7 +330,7 @@ void InkDetectionOverlayController::collectPrimitives(
         return viewer->surfaceCoordsToScene(surfX, surfY);
     };
 
-    const cv::Mat_<cv::Vec3f>* points = surface->rawPointsPtr();
+    const cv::Mat_<cv::Vec3f>* points = std::as_const(*surface).rawPointsPtr();
     if (!points || points->empty() || _selectedImage.image.width() <= 0 ||
         _selectedImage.image.height() <= 0) {
         return;
@@ -631,7 +631,7 @@ QImage InkDetectionOverlayController::renderSingleChannelImage(
 
 bool InkDetectionOverlayController::imageMatchesSurface(const QuadSurface& surface) const
 {
-    const cv::Mat_<cv::Vec3f>* points = surface.rawPointsPtr();
+    const cv::Mat_<cv::Vec3f>* points = std::as_const(surface).rawPointsPtr();
     if (!points || points->empty() || _selectedImage.image.isNull()) {
         return false;
     }

@@ -10,6 +10,7 @@ add_library(vc_core
         src/SheetSeed.cpp
         src/SheetWalk.cpp
         src/SheetFront.cpp
+        src/FoldBridgeWalk.cpp
         src/SheetNormalField.cpp
         src/PolylineObj.cpp
         src/OutputDirectory.cpp
@@ -23,6 +24,7 @@ add_library(vc_core
         src/ProjectDocument.cpp
         src/ProjectCreation.cpp
         src/SurfaceQuerySet.cpp
+        src/SurfaceLocator.cpp
         src/Logging.cpp
         src/CrashHandler.cpp
         src/AnonymousPages.cpp

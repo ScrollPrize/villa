@@ -47,6 +47,7 @@
 #include <limits>
 #include <map>
 #include <optional>
+#include <utility>
 #include <source_location>
 #include <unordered_map>
 
@@ -158,7 +159,7 @@ SafeFocusProjection validateSafeFocusProjection(
         return result;
     }
 
-    const cv::Mat_<cv::Vec3f>* points = surface.rawPointsPtr();
+    const cv::Mat_<cv::Vec3f>* points = std::as_const(surface).rawPointsPtr();
     if (!points || points->cols < 2 || points->rows < 2) {
         result.reason = "missing_surface_points";
         return result;
@@ -607,6 +608,22 @@ void CChunkedVolumeViewer::onReferenceFrameChanged()
     submitRender("reference frame changed");
 }
 
+void CChunkedVolumeViewer::openOverlayLevels()
+{
+    _overlayLevels.reset();
+    if (!_overlayVolume || !_state || !_state->openedVolumes())
+        return;
+    try {
+        // Placed over the base by both volumes' OME transforms (a 4x coarser prediction
+        // over a full-resolution CT); the base's grid when they declare the same frame.
+        _overlayLevels = std::make_shared<const vc3d::ViewerLevels>(
+            _volume ? vc3d::openOverlayLevels(*_state->openedVolumes(), *_overlayVolume, *_volume)
+                    : vc3d::openViewerLevels(*_state->openedVolumes(), *_overlayVolume));
+    } catch (const std::exception& e) {
+        Logger()->warn("overlay volume unavailable: {}", e.what());
+    }
+}
+
 void CChunkedVolumeViewer::openLevels()
 {
     _levels.reset();
@@ -697,6 +714,8 @@ void CChunkedVolumeViewer::OnVolumeChanged(std::shared_ptr<Volume> vol)
     _pendingLoad.reset();
     _loadError.clear();
     openLevels();
+    if (_overlayVolume)
+        openOverlayLevels();  // the overlay's placement depends on the base
     if (!_volume) {
         // No volume means submitRender() below will skip; drop the previous
         // volume's framebuffer so the view goes blank instead of showing it.
@@ -911,7 +930,7 @@ void CChunkedVolumeViewer::onSurfaceChangedImpl(const std::string& name, const s
         auto* quad = dynamic_cast<QuadSurface*>(surf.get());
         try {
             quad->ensureLoaded();
-            if (const cv::Mat_<cv::Vec3f>* points = quad->rawPointsPtr();
+            if (const cv::Mat_<cv::Vec3f>* points = std::as_const(*quad).rawPointsPtr();
                 points && !points->empty()) {
                 // Surface-UV (nominal) bounds of the grid: gridToSurface maps
                 // grid -> grid/scale - center.
@@ -1842,7 +1861,7 @@ std::optional<CChunkedVolumeViewer::PendingRenderJob> CChunkedVolumeViewer::capt
         if (!_gridSurface || _gridSurfaceFor != quad || (needed & _gridWindow) != needed) {
             // Room to pan in, unless the next edit will replace it anyway.
             const cv::Size room = _geometryDirty ? cv::Size(0, 0) : cv::Size(needed.width / 4, needed.height / 4);
-            const auto* points = quad->rawPointsPtr();
+            const auto* points = std::as_const(*quad).rawPointsPtr();
             const cv::Rect grid(0, 0, points->cols, points->rows);
             _gridWindow = (needed.empty() ? cv::Rect(0, 0, 2, 2)
                                           : cv::Rect(needed.x - room.width, needed.y - room.height,
@@ -2360,12 +2379,7 @@ void CChunkedVolumeViewer::setOverlayVolume(std::shared_ptr<Volume> volume)
     _overlayVolume = std::move(volume);
     _overlayLevels.reset();
     if (_overlayVolume && _state && _state->openedVolumes()) {
-        try {
-            _overlayLevels = std::make_shared<const vc3d::ViewerLevels>(
-                vc3d::openViewerLevels(*_state->openedVolumes(), *_overlayVolume));
-        } catch (const std::exception& e) {
-            Logger()->warn("overlay volume unavailable: {}", e.what());
-        }
+        openOverlayLevels();
     }
     submitRender("overlay volume changed");
 }
@@ -2624,7 +2638,7 @@ void CChunkedVolumeViewer::resetViewForCurrentContent()
     } else if (auto* quad = dynamic_cast<QuadSurface*>(surf.get())) {
         try {
             quad->ensureLoaded();
-            if (const cv::Mat_<cv::Vec3f>* points = quad->rawPointsPtr();
+            if (const cv::Mat_<cv::Vec3f>* points = std::as_const(*quad).rawPointsPtr();
                 points && !points->empty()) {
                 // Surface-UV (nominal) bounds of the grid: gridToSurface maps
                 // grid -> grid/scale - center.

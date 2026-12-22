@@ -4,6 +4,31 @@ Code and helpers to fit a canonical Archimedean spiral to deformed scrolls.
 `spiral_service.py` hosts one persistent interactive fit session over HTTP for
 the VC3D Spiral workspace; `fit_spiral.py` is the underlying fitter.
 
+## Citing
+
+If you use spiral fitting in academic work, please cite both of the following:
+
+```bibtex
+@misc{angelotti2026complete,
+  title         = {Complete virtual unwrapping and reading of a rolled Herculaneum papyrus},
+  author        = {Angelotti, Giorgio and Parsons, Stephen and Nicolardi, Federica and Nader, Youssef and Johnson, Sean and Josey, David and Henderson, Paul and Schilling, Hendrik and Rudolph, Johannes and McDonald, Forrest and Rafael Dal Pr{\'a}, Elian and Tafforeau, Paul and Mirone, Alessandro and Parker, C. Seth and Posma, Jan Paul and Kyles, Benjamin and Vergara, Claudio and Lavorante, Alessia and Villa, Rossella and Robustelli, Maria Chiara and D'Angelo, Marzia and Del Mastro, Gianluca and McOsker, Michael and Fleischer, Kilian and Chapman, Christy and Friedman, Nat and Seales, W. Brent},
+  year          = {2026},
+  eprint        = {2606.29085},
+  archivePrefix = {arXiv},
+  url           = {https://arxiv.org/abs/2606.29085}
+}
+```
+
+```bibtex
+@inproceedings{henderson2026spiral,
+  title     = {Virtually Unrolling the Herculaneum Papyri by Diffeomorphic Spiral Fitting},
+  author    = {Henderson, Paul},
+  booktitle = {Proceedings of the IEEE/CVF Winter Conference on Applications of Computer Vision (WACV)},
+  year      = {2026},
+  url       = {https://arxiv.org/abs/2512.04927}
+}
+```
+
 ## Running the object-store workflow
 
 Use VC3D and the Spiral service from the same checkout: the store-location
@@ -1092,6 +1117,46 @@ This also builds Spiral's native helpers as `vc_spiral.spiral_sampling`,
 `vc_spiral.track_crossings` and `vc_spiral.track_store`. OpenMP is used when the toolchain provides it; the
 same modules build with serial kernels when it does not, and always on Windows
 (MSVC) and macOS, where torch's wheels load their own OpenMP runtime.
+
+On Windows (tested on Windows 10, RTX 4070, Python 3.14, torch 2.11 cu128),
+build with clang-cl, not cl.exe. `vc_delta3d` uses `__attribute__`,
+`__int128` and vector extensions that only GCC and Clang accept. From a
+Visual Studio x64 developer prompt, with LLVM's `bin` on `PATH` and native
+dependencies from vcpkg (`sqlite3[core,json1,rtree,math] openssl
+nlohmann-json pkgconf zstd curl zlib boost-beast boost-asio opencv4
+concurrentqueue blosc blosc2 lz4 tiff libpng libjpeg-turbo`, triplet
+`x64-windows`, with `VCPKG_ROOT` set to the vcpkg root):
+
+```bat
+set CC=clang-cl
+set CXX=clang-cl
+set CMAKE_GENERATOR=Ninja
+set CMAKE_ARGS=-DCMAKE_C_COMPILER=clang-cl -DCMAKE_CXX_COMPILER=clang-cl -DCMAKE_LINKER=lld-link ^
+  "-DCMAKE_TOOLCHAIN_FILE=%VCPKG_ROOT:\=/%/scripts/buildsystems/vcpkg.cmake" -DVCPKG_TARGET_TRIPLET=x64-windows ^
+  -DVC_OBJECT_STORE_BUILD_SERVER=OFF -DVC_READER_ENABLE_CUDA=OFF ^
+  "-DPKG_CONFIG_EXECUTABLE=%VCPKG_ROOT:\=/%/installed/x64-windows/tools/pkgconf/pkgconf.exe"
+uv sync
+```
+
+`CMAKE_ARGS` is split like a POSIX shell line, so the paths use forward
+slashes and quotes. SQLite needs the `rtree` feature, or ingest fails with
+`no such module: rtree`. Delete stale `vc_reader/build` and `vc_object_store/build`
+directories when you switch compilers. Python does not search `PATH` for the
+DLLs of extension modules, so register the vcpkg `bin` directory and the
+venv's `Lib/site-packages/bin` (which holds `vc_reader_sftp.dll`), for
+example with a `.pth` file in `site-packages`:
+
+```
+import os; os.add_dll_directory(r"C:\vcpkg\installed\x64-windows\bin"); os.add_dll_directory(r"C:\path\to\spiral-fitting\.venv\Lib\site-packages\bin")
+```
+
+Track stores on a hard disk ingest at about 17 tracks/s; on an NVMe SSD,
+about 170/s. Put the object store and a packed band of tracks on an SSD.
+
+This builds only the Python packages, and there is no Windows recipe for the
+standalone tools. Ingest the dataset with `vc_object_ingest` from a Linux or
+macOS build (see **One-time dataset ingest**) and fit from the prepared
+`.vcobj`.
 
 or with conda/pip, install `torch` for your CUDA version and then
 `pip install -e . --group cuda` from `spiral-fitting/` (pip 25.1 or newer).

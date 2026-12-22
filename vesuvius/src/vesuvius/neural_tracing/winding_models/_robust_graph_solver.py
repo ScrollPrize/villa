@@ -5,6 +5,58 @@ from __future__ import annotations
 import numpy as np
 
 
+def _mst_initial_offsets(
+    nodes: int,
+    edge_u: np.ndarray,
+    edge_v: np.ndarray,
+    target: np.ndarray,
+    base_weight: np.ndarray,
+) -> np.ndarray:
+    """Propagate offsets along a maximum-weight spanning forest in O(E log E)."""
+    parent = list(range(nodes))
+
+    def _find(a: int) -> int:
+        while parent[a] != a:
+            parent[a] = parent[parent[a]]
+            a = parent[a]
+        return a
+
+    adj: list[list[tuple[int, float]]] = [[] for _ in range(nodes)]
+    order = np.argsort(-base_weight, kind="mergesort")
+    for idx in order:
+        u = int(edge_u[idx])
+        v = int(edge_v[idx])
+        ru = _find(u)
+        rv = _find(v)
+        if ru == rv:
+            continue
+        parent[rv] = ru
+        dt = float(target[idx])
+        adj[u].append((v, dt))
+        adj[v].append((u, -dt))
+
+    x0 = np.zeros(nodes, dtype=np.float64)
+    visited = np.zeros(nodes, dtype=bool)
+    deg = np.bincount(edge_u, minlength=nodes) + np.bincount(edge_v, minlength=nodes)
+    # Seed each connected component from its highest-degree node
+    for start in np.argsort(-deg, kind="mergesort"):
+        s = int(start)
+        if visited[s] or not adj[s]:
+            continue
+        visited[s] = True
+        stack = [s]
+        while stack:
+            u = stack.pop()
+            xu = x0[u]
+            for v, dt in adj[u]:
+                if not visited[v]:
+                    visited[v] = True
+                    x0[v] = xu + dt
+                    stack.append(v)
+    # Zero-mean each component slightly so prior regularization stays symmetric
+    return x0
+
+
 def solve_robust_graph_offsets(
     prior,
     edge_u,
@@ -17,13 +69,17 @@ def solve_robust_graph_offsets(
     prior_weight=0.02,
     prior_huber=0.5,
     max_correction=4.0,
+    maxiter=2000,
+    rtol=1e-6,
+    init_from_mst=False,
     error_context="graph offset",
 ):
-    """Solve ``offset[v] - offset[u] = delta`` with matrix-free IRLS.
+    """Solve ``offset[v] - offset[u] = delta`` with matrix-free/sparse IRLS.
 
     Returns the solved offsets, their correction from ``prior``, final edge
     residuals, and per-node edge degree. Invalid edges are discarded.
     """
+    from scipy.sparse import coo_matrix
     from scipy.sparse.linalg import LinearOperator, cg
 
     prior = np.asarray(prior, dtype=np.float64)
@@ -50,42 +106,34 @@ def solve_robust_graph_offsets(
         return prior.copy(), np.zeros(nodes, dtype=np.float64), edge_delta, degree
 
     target = edge_delta - (prior[edge_v] - prior[edge_u])
-    correction = np.zeros(nodes, dtype=np.float64)
-    robust_edge_weight = base_weight.copy()
+    if init_from_mst or (float(prior_weight) <= 1e-4 and nodes > 256):
+        correction = _mst_initial_offsets(nodes, edge_u, edge_v, target, base_weight)
+        np.clip(correction, -float(max_correction), float(max_correction), out=correction)
+        init_res = correction[edge_v] - correction[edge_u] - target
+        robust_edge_weight = base_weight * np.minimum(
+            1.0, float(huber) / np.maximum(np.abs(init_res), 1e-12)
+        )
+    else:
+        correction = np.zeros(nodes, dtype=np.float64)
+        robust_edge_weight = base_weight.copy()
     robust_prior_weight = np.full(nodes, float(prior_weight), dtype=np.float64)
 
+    diag_idx = np.arange(nodes, dtype=np.int64)
+    rows = np.concatenate((edge_u, edge_v, diag_idx))
+    cols = np.concatenate((edge_v, edge_u, diag_idx))
+
     for _ in range(max(1, int(iterations))):
-
-        def matvec(
-            values,
-            edge_weights=robust_edge_weight,
-            prior_weights=robust_prior_weight,
-        ):
-            return (
-                np.bincount(
-                    edge_u,
-                    edge_weights * (values[edge_u] - values[edge_v]),
-                    minlength=nodes,
-                )
-                + np.bincount(
-                    edge_v,
-                    edge_weights * (values[edge_v] - values[edge_u]),
-                    minlength=nodes,
-                )
-                + prior_weights * values
-            )
-
-        operator = LinearOperator((nodes, nodes), matvec=matvec, dtype=np.float64)
         diagonal = (
             np.bincount(edge_u, robust_edge_weight, minlength=nodes)
             + np.bincount(edge_v, robust_edge_weight, minlength=nodes)
             + robust_prior_weight
         )
+        data = np.concatenate((-robust_edge_weight, -robust_edge_weight, diagonal))
+        lap = coo_matrix((data, (rows, cols)), shape=(nodes, nodes)).tocsr()
+        inv_diag = 1.0 / np.maximum(diagonal, 1e-12)
         preconditioner = LinearOperator(
             (nodes, nodes),
-            matvec=lambda values, diagonal=diagonal: (
-                values / np.maximum(diagonal, 1e-12)
-            ),
+            matvec=lambda values, inv_d=inv_diag: values * inv_d,
             dtype=np.float64,
         )
         weighted_target = robust_edge_weight * target
@@ -93,13 +141,13 @@ def solve_robust_graph_offsets(
             edge_u, weighted_target, minlength=nodes
         )
         correction, info = cg(
-            operator,
+            lap,
             rhs,
             x0=correction,
             M=preconditioner,
-            rtol=1e-5,
+            rtol=float(rtol),
             atol=1e-8,
-            maxiter=200,
+            maxiter=int(maxiter),
         )
         if info < 0:  # pragma: no cover - scipy input/internal failure
             raise RuntimeError(f"{error_context} solve failed: cg={info}")

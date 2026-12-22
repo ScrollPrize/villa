@@ -278,6 +278,8 @@ PreparedInitialGeometry detail::prepareInitialGeometry(sqlite3* db,const ObjectR
         result.manifest["sequences"]=initialSequences(db,data,source);
         meta["source"]=std::move(source);
     } else {
+        if(hasAllocatedIdsKey(meta.value("source",nlohmann::json::object())))
+            throw std::invalid_argument("allocated point IDs given for an array without stable point IDs");
         // Ordinary publication maintains these derived detail fields even when
         // spatial indexing is disabled. Compute from input, before initial INSERT.
         const auto& pointArray=*std::find_if(data.arrays.begin(),data.arrays.end(),[](const auto& a){return a.name=="points";});
@@ -351,6 +353,8 @@ std::string ObjectStore::putGeometry(WriteTxn& txn, const std::string& objectUui
     if (data.kind != "surface") {
         manifest["sequences"] = initialSequences(db, data, source);
         setMeta(txn, objectUuid, "source", source.dump());
+    } else if (hasAllocatedIdsKey(source)) {
+        throw std::invalid_argument("allocated point IDs given for an array without stable point IDs");
     }
     const auto manifestText = manifest.dump();
     if (geometryWork) geometryWork->manifestBytesWritten += manifestText.size();

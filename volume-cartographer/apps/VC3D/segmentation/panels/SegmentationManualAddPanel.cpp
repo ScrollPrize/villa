@@ -130,8 +130,10 @@ SegmentationManualAddPanel::SegmentationManualAddPanel(const QString& settingsGr
     _comboWalkMode = new QComboBox(group);
     _comboWalkMode->addItem(tr("Projection"));
     _comboWalkMode->addItem(tr("Streamline"));
-    _comboWalkMode->setToolTip(tr("Streamline transports the tangent along the normal field. "
-                                  "Changes apply to the next extension."));
+    _comboWalkMode->addItem(tr("FoldBridge (Dipole Viterbi)"));
+    _comboWalkMode->setToolTip(tr("Projection/Streamline follow 3D structure-tensor normals. "
+                                  "FoldBridge uses 2D signed-dipole + coupled axial Viterbi DP to cross "
+                                  "tight folds and cracks without jumping wraps. Changes apply to the next extension."));
     walkForm->addRow(tr("Sheet walk"), _comboWalkMode);
     _comboIntegrator = new QComboBox(group);
     _comboIntegrator->addItem(tr("Midpoint (RK2)"));
@@ -139,8 +141,19 @@ SegmentationManualAddPanel::SegmentationManualAddPanel(const QString& settingsGr
     _comboIntegrator->addItem(tr("RK4"));
     _comboIntegrator->setEnabled(false);
     walkForm->addRow(tr("Streamline method"), _comboIntegrator);
+    _comboFoldBridgePreset = new QComboBox(group);
+    _comboFoldBridgePreset->addItem(tr("Auto (CT / Surface)"));
+    _comboFoldBridgePreset->addItem(tr("Raw CT"));
+    _comboFoldBridgePreset->addItem(tr("Surface Prediction (m7)"));
+    _comboFoldBridgePreset->setToolTip(tr("Scoring preset for FoldBridge walk mode. Auto detects sparse "
+                                          "surface-prediction volumes vs dense raw CT automatically."));
+    _comboFoldBridgePreset->setEnabled(false);
+    walkForm->addRow(tr("FoldBridge preset"), _comboFoldBridgePreset);
     connect(_comboWalkMode, &QComboBox::currentIndexChanged, this, [this](int mode) {
-        _comboIntegrator->setEnabled(mode == 1);
+        const bool isFoldBridge = mode == static_cast<int>(ManualAddTool::SheetWalkMode::FoldBridge);
+        _spinNormalStep->setEnabled(!isFoldBridge);
+        _comboIntegrator->setEnabled(mode == static_cast<int>(ManualAddTool::SheetWalkMode::Streamline));
+        _comboFoldBridgePreset->setEnabled(isFoldBridge);
     });
     growLayout->addLayout(walkForm);
 
@@ -203,6 +216,7 @@ SegmentationManualAddPanel::SegmentationManualAddPanel(const QString& settingsGr
     connect(_spinNormalStep, &QDoubleSpinBox::valueChanged, this, persist);
     connect(_comboWalkMode, &QComboBox::currentIndexChanged, this, persist);
     connect(_comboIntegrator, &QComboBox::currentIndexChanged, this, persist);
+    connect(_comboFoldBridgePreset, &QComboBox::currentIndexChanged, this, persist);
     connect(_btnClearPending, &QPushButton::clicked, this, &SegmentationManualAddPanel::clearPendingRequested);
     connect(_btnRecompute, &QPushButton::clicked, this, &SegmentationManualAddPanel::recomputeRequested);
     connect(_btnApplyExit, &QPushButton::clicked, this, &SegmentationManualAddPanel::applyExitRequested);
@@ -266,6 +280,8 @@ ManualAddTool::Config SegmentationManualAddPanel::config() const
     cfg.sheetWalk.maxStep = _spinNormalStep->value();
     cfg.sheetWalk.mode = static_cast<ManualAddTool::SheetWalkMode>(_comboWalkMode->currentIndex());
     cfg.sheetWalk.integrator = static_cast<ManualAddTool::SheetIntegrator>(_comboIntegrator->currentIndex());
+    cfg.sheetWalk.foldBridgePreset =
+        static_cast<ManualAddTool::FoldBridgePreset>(_comboFoldBridgePreset->currentIndex());
     return cfg;
 }
 
@@ -352,10 +368,17 @@ void SegmentationManualAddPanel::restoreSettings(QSettings& settings)
     }
     setSpin(_spinNormalStep, settings.value(QStringLiteral("manual_add_normal_step"), 0.0).toDouble());
     {
-        const QSignalBlocker modeBlocker(_comboWalkMode), methodBlocker(_comboIntegrator);
-        _comboWalkMode->setCurrentIndex(std::clamp(settings.value(QStringLiteral("manual_add_walk_mode"), 0).toInt(), 0, 1));
+        const QSignalBlocker modeBlocker(_comboWalkMode), methodBlocker(_comboIntegrator),
+            presetBlocker(_comboFoldBridgePreset);
+        const int walkMode = std::clamp(settings.value(QStringLiteral("manual_add_walk_mode"), 0).toInt(), 0, 2);
+        _comboWalkMode->setCurrentIndex(walkMode);
         _comboIntegrator->setCurrentIndex(std::clamp(settings.value(QStringLiteral("manual_add_integrator"), 0).toInt(), 0, 2));
-        _comboIntegrator->setEnabled(_comboWalkMode->currentIndex() == 1);
+        _comboFoldBridgePreset->setCurrentIndex(
+            std::clamp(settings.value(QStringLiteral("manual_add_foldbridge_preset"), 0).toInt(), 0, 2));
+        const bool isFoldBridge = walkMode == static_cast<int>(ManualAddTool::SheetWalkMode::FoldBridge);
+        _spinNormalStep->setEnabled(!isFoldBridge);
+        _comboIntegrator->setEnabled(walkMode == static_cast<int>(ManualAddTool::SheetWalkMode::Streamline));
+        _comboFoldBridgePreset->setEnabled(isFoldBridge);
     }
     _restoringSettings = false;
 }
@@ -414,4 +437,5 @@ void SegmentationManualAddPanel::persistFromUi()
     writeSetting(QStringLiteral("manual_add_normal_step"), _spinNormalStep->value());
     writeSetting(QStringLiteral("manual_add_walk_mode"), _comboWalkMode->currentIndex());
     writeSetting(QStringLiteral("manual_add_integrator"), _comboIntegrator->currentIndex());
+    writeSetting(QStringLiteral("manual_add_foldbridge_preset"), _comboFoldBridgePreset->currentIndex());
 }

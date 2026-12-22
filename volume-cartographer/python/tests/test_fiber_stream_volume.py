@@ -132,6 +132,24 @@ def test_native_coverage_matches_shared_policy():
         if step==20:
             keep=~np.isin(ids,[1,2]);a=a[keep];ids=ids[keep]
 
+def test_bulk_owned_coverage_matches_incremental():
+    rng=np.random.default_rng(314)
+    paths=[np.cumsum(rng.normal(size=(int(rng.integers(1,60)),3))*3,axis=0)+rng.uniform(0,200,3) for _ in range(300)]
+    widths=[float(w) for w in rng.uniform(40,100,len(paths))];ids=list(range(len(paths)))
+    incremental=ft.VolumeCoverage(32,500)
+    for p,i,w in zip(paths,ids,widths):incremental.add_owned(p,i,w)
+    incremental.flush_owned()
+    bulk=ft.VolumeCoverage(32,500)
+    half=len(paths)//2  # two batches: the second appends to existing bins
+    bulk.add_owned_bulk(paths[:half],ids[:half],widths[:half],threads=3)
+    bulk.add_owned_bulk(paths[half:],ids[half:],widths[half:],threads=5)
+    queries=np.concatenate(paths)+rng.normal(scale=2,size=(sum(map(len,paths)),3))
+    dirs=rng.normal(size=queries.shape)
+    for gate in (0.,.2):
+        for p,d,w in zip(queries,dirs,rng.uniform(40,100,len(queries))):
+            assert bulk.owner(p,d,6,float(w),gate)==incremental.owner(p,d,6,float(w),gate)
+
+
 def test_stream_width_callbacks_and_concurrency(inputs):
     field,normals=handles(inputs)
     cfg=trace_config();cfg.width_relative_tolerance=.3;cfg.width_hard_relative_tolerance=.2
@@ -150,6 +168,19 @@ def test_stream_width_callbacks_and_concurrency(inputs):
     with ThreadPoolExecutor(8) as pool:
         outputs=list(pool.map(one,range(16)))
     for result in outputs[1:]:np.testing.assert_array_equal(result,outputs[0])
+
+def test_moving_sampling_window_matches_direct_sampling(inputs):
+    # A 16-voxel window is reloaded in place several times along this trace.
+    field,normals=handles(inputs)
+    results=[]
+    for window in (0,16,64):
+        cfg=trace_config();cfg.width_relative_tolerance=.3;cfg.width_hard_relative_tolerance=.2
+        cfg.sampling_window_voxels=window
+        result=ft.trace_stream(field,normals,[20,16,16],[1,0,0],400,cfg,2,lambda p,d,w,s:True,20)
+        results.append((np.asarray(result['points']),np.asarray(result['widths'])))
+    assert len(results[0][0])>8
+    for points,widths in results[1:]:
+        np.testing.assert_array_equal(points,results[0][0]);np.testing.assert_array_equal(widths,results[0][1])
 
 def test_native_queue_and_cancellation(inputs):
     field,normals=handles(inputs)
