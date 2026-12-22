@@ -195,12 +195,13 @@ article .code,.markdown>pre,.cell.raw{margin:20px 0;background:#0d1116;border:1p
 .input{position:relative}
 .input pre{padding-top:36px}
 .prompt{position:absolute;top:10px;left:18px;color:#99a9bc;font:12px var(--mono)}
-.cellRun{position:absolute;top:7px;right:10px;font-size:11.5px;padding:2px 9px;background:#162229;border-color:#2c424c;color:#c2e9dc}
-.cellRunFrom{right:76px}
+.cellActions{position:absolute;top:7px;right:10px;display:flex;gap:8px}
+.cellRun{font-size:11.5px;padding:2px 9px;background:#162229;border-color:#2c424c;color:#c2e9dc}
 .ran{display:block;padding:0 14px 8px;font-size:11.5px;color:var(--muted)}
 .ran.stale{color:#e8b960}
 .cellRun:hover:not(:disabled){background:#1f3836;border-color:#539382;color:#fff}
 .cellRun:disabled{opacity:.5;cursor:default}
+.code.running .cellRun:not(.cellRunFrom){opacity:1;color:var(--accent);border-color:#539382}
 /* A wheel at the running cell, at the closed sections around it and in the environment bar */
 .code.running .prompt::after,.notebookSection.busy>summary::after,#execStatus.running::before{content:"";display:inline-block;box-sizing:border-box;width:13px;height:13px;margin-left:10px;border:2px solid #8edbc240;border-top-color:var(--accent);border-radius:50%;vertical-align:-2px;animation:spin .9s linear infinite;animation-delay:var(--spin,0s)}
 #execStatus.running::before{margin:0 8px 0 0}

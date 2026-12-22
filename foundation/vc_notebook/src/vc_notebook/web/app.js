@@ -78,9 +78,10 @@ function updateExecUI() {
         // A page redrawn with new output continues the wheel where the old one was.
         if (isThis && !sec.classList.contains('running')) $('reader').style.setProperty('--spin', `-${Date.now() % 900}ms`);
         sec.classList.toggle('running', isThis);
-        const btn = sec.querySelector('.cellRun');
+        const btn = sec.querySelector('.cellRun:not(.cellRunFrom)');
         if (btn) {
             btn.disabled = running || !execEnvs.length;
+            btn.textContent = isThis ? 'Running' : '▶ Run';
             sec.querySelector('.cellRunFrom').disabled = btn.disabled;
         }
     }
@@ -106,7 +107,10 @@ function wireCellRunButtons() {
         from.textContent = '▶ From here';
         from.title = 'Run this code cell and all below it';
         from.onclick = () => runCells(codeCells().filter(n => n >= idx));
-        input.append(btn, from);
+        const actions = document.createElement('div');
+        actions.className = 'cellActions';
+        actions.append(from, btn);
+        input.append(actions);
     }
     updateExecUI();
 }
