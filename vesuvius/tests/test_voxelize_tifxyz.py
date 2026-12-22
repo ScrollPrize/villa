@@ -4,7 +4,7 @@ import sys
 import numpy as np
 import pytest
 from vc_reader import tifxyz
-from vc_reader.reader import open_zarr
+from vc_reader.reader import ZarrWriter, open_zarr
 
 from vesuvius.label_processing import voxelize_objs as voxelizer
 
@@ -131,3 +131,39 @@ def test_label_overflow_is_rejected_before_sampling(tmp_path, monkeypatch):
     monkeypatch.setattr(sys, 'argv', ['voxelize_objs', str(tmp_path), '--spatial-shape', '2', '2', '2', '--label-dtype', 'uint8'])
     with pytest.raises(SystemExit, match='2'):
         voxelizer.main()
+
+
+def assert_pyramid(root, expected):
+    """Every level is the stride-2 decimation of level 0, and no stored chunk is all zero."""
+    for level in range(voxelizer.PYRAMID_LEVELS):
+        step = 2**level
+        store = ZarrWriter.open(str(root / str(level)), auth=None)
+        np.testing.assert_array_equal(open_zarr(root / str(level))[:], expected[::step, ::step, ::step])
+        for index in store.stored_chunks():
+            region = tuple(slice(i * c, (i + 1) * c) for i, c in zip(index, store.chunks))
+            assert np.any(expected[::step, ::step, ::step][region[:3]]), (level, index)
+
+
+@pytest.mark.parametrize('chunk_size', [0, 4])
+@pytest.mark.parametrize('workers', [1, 4])
+@pytest.mark.parametrize('z', [0, 40])  # first and last slice of an odd-sized volume
+def test_pyramid_stores_only_occupied_chunks(tmp_path, monkeypatch, z, workers, chunk_size):
+    row, col = np.mgrid[:5, :5].astype(np.float32)
+    for name, depth in (('a', z), ('b', abs(z - 6))):  # two meshes, two z bands
+        xyz = np.stack((col + 2, row + 2, np.full_like(row, depth)), axis=-1)
+        tifxyz.write(tmp_path / 'surfaces' / name, tifxyz.Surface(xyz, scale=(1, 1)), tile=16)
+    output = tmp_path / 'labels'
+    monkeypatch.setattr(sys, 'argv', [
+        'voxelize_objs', str(tmp_path / 'surfaces'), '--spatial-shape', '41', '33', '21',
+        '--output_path', str(output), '--num_workers', str(workers), '--chunk_size', str(chunk_size)])
+    voxelizer.main()
+    expected = np.zeros((41, 33, 21), np.uint16)
+    expected[z, 2:7, 2:7] = 1
+    expected[abs(z - 6), 2:7, 2:7] = 2
+    assert_pyramid(output, expected)
+    # A rerun into the existing store must not keep anything from it.
+    for level in (0, 3):
+        stale = ZarrWriter.open(str(output / str(level)), auth=None)
+        stale[:] = 7
+    voxelizer.main()
+    assert_pyramid(output, expected)

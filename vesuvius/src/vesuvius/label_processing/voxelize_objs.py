@@ -6,7 +6,7 @@ import shutil
 from pathlib import Path
 import logging
 from itertools import repeat, product
-from vc_reader.reader import ZarrWriter, create_group, open_zarr
+from vc_reader.reader import ZarrWriter, create_group, open_zarr, write_pyramid_level
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 import multiprocessing
 import sys
@@ -189,7 +189,7 @@ def _get_downsample_datasets():
     if datasets is None:
         # The process pool already reads chunks in parallel.
         parent_ds = open_zarr(state["parent_dataset_path"], threads=1)
-        target_ds = ZarrWriter.open(state["target_dataset_path"], auth=None)
+        target_ds = ZarrWriter.open(state["target_dataset_path"], skip_empty=True, auth=None)
         datasets = (parent_ds, target_ds)
         _DOWNSAMPLE_DATASETS["datasets"] = datasets
     return datasets
@@ -299,7 +299,9 @@ def _rechunk(zarr_array, chunk_size, desc, num_workers):
 
     path = zarr_array.path
     tmp_path = f"{path}__rechunk_tmp"
-    tmp_array = ZarrWriter.create_like(tmp_path, zarr_array, chunks=target_chunks, overwrite=True, auth=None)
+    tmp_array = ZarrWriter.create_like(
+        tmp_path, zarr_array, chunks=target_chunks, overwrite=True, skip_empty=True, auth=None
+    )
     tmp_array.attrs.put(dict(zarr_array.attrs))
 
     def copy_chunk(start):
@@ -868,35 +870,6 @@ def main():
         "tif_compression": "deflate",
     }
 
-    def _write_slice_output(zslice, label_img, normals_img, frame_img):
-        slice_index = int(zslice)
-        if slice_index < 0 or slice_index >= z_dim:
-            raise ValueError(
-                f"Requested slice index {slice_index} is outside the allocated z range "
-                f"[0, {z_dim - 1}]."
-            )
-
-        if args.format == "zarr":
-            label_data = np.ascontiguousarray(label_img, dtype=label_datasets[0].dtype)
-            _write_sparse_slice(label_datasets[0], slice_index, label_data)
-
-            if args.output_normals and normals_img is not None and normals_img.size:
-                normals_data = np.ascontiguousarray(normals_img.astype(normals_dtype, copy=False))
-                _write_sparse_slice(normals_datasets[0], slice_index, normals_data)
-
-            if args.output_surface_frame and frame_img is not None and frame_img.size:
-                frame_data = np.ascontiguousarray(frame_img.astype(surface_frame_dtype, copy=False))
-                _write_sparse_slice(surface_frame_datasets[0], slice_index, frame_data)
-        else:
-            label_data = np.ascontiguousarray(label_img, dtype=label_dtype)
-            _write_tif_slice(
-                out_path,
-                slice_index,
-                label_data,
-                slice_state["tif_slice_digits"],
-                slice_state["tif_compression"],
-            )
-
     _set_slice_state(slice_state)
     try:
         # Open once before threads start; level-zero z chunks are disjoint.
@@ -912,16 +885,20 @@ def main():
     finally:
         _set_slice_state({})
 
-    processed_slice_indices = set(int(z) for z in z_slices.tolist())
-    if len(processed_slice_indices) < z_dim:
-        missing_slices = sorted(set(range(z_dim)) - processed_slice_indices)
+    # A TIFF stack needs a file per slice; absent Zarr chunks already read as zero.
+    if args.format == "tifs":
+        missing_slices = sorted(set(range(z_dim)) - set(z_slices.tolist()))
         if missing_slices:
             print(f"Writing {len(missing_slices)} empty slices outside the surface bounds.")
             zero_label = np.zeros((h, w), dtype=label_dtype)
-            zero_normals = np.zeros((0, 0, 0), dtype=np.float32)
-            zero_frame = np.zeros((0, 0, 0, 0), dtype=np.float32)
             for z in tqdm(missing_slices, desc="Empty slices", leave=False):
-                _write_slice_output(z, zero_label, zero_normals, zero_frame)
+                _write_tif_slice(
+                    out_path,
+                    z,
+                    zero_label,
+                    slice_state["tif_slice_digits"],
+                    slice_state["tif_compression"],
+                )
 
     if args.format == "zarr" and args.chunk_size > 0:
         label_datasets[0] = _rechunk(
@@ -1021,8 +998,6 @@ def main():
                     _set_downsample_state({})
 
     if args.format == "zarr":
-        populate_downsampled_levels(label_datasets, out_path, axes=(0, 1, 2), desc="Labels")
-
         if args.output_normals:
             populate_downsampled_levels(normals_datasets, normals_out_path, axes=(0, 1, 2), desc="Normals")
 
@@ -1033,6 +1008,11 @@ def main():
                 axes=(0, 1, 2),
                 desc="Surface frame",
             )
+
+        # Stride-2 decimation like the channel volumes above; all-zero chunks are not stored.
+        for level in range(1, num_levels):
+            print(f"Downsampling labels level {level}", flush=True)
+            write_pyramid_level(out_path, level, reduction="nearest", threads=N_PROCESSES)
 
         print("Completed OME-Zarr export.")
     else:
