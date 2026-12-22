@@ -670,6 +670,215 @@ The map's Update is cancellable the same way: the rebuild carries the same
 monitor, reports the conversion and the pair sweep, and a cancelled build
 publishes nothing and leaves the previous layout and its cache in place.
 
+## Approving a measured constraint
+
+An approval is never exact: a link's review state does not change its
+weight, and a crossing stated a direct neighbour is a heavy constraint.
+
+Every crossing has an identity of its own (`ext_fiber_pair_crossings.crossing_uuid`,
+`ScaffoldEvent::crossing`), given when its pair is extracted and kept while the
+cache serves the pair. What a reviewer states about a crossing is a row of
+`ext_fiber_constraint_approval` that names it by that identity and holds a
+distance only - direct neighbour or distant - never which fiber lies outside.
+`scaffoldCrossingApprovals` reads what the live rows state per crossing of the
+run. `scaffoldMeasuredConstraints` applies it:
+
+- direct: the separation is the perpendicular offset, whatever was measured
+  (with no known side nothing can be stated, `crossings_stated_without_sign`);
+- distant, measurement not direct either: the measurement is kept;
+- distant, measurement direct or missing: the separation is dropped;
+- distant, always: the sign bound moves one winding out.
+
+A direct neighbour is an exact separation and takes `weights.reviewed` (10),
+whatever the crossing's confidence. A distant one keeps the measured
+separation as measured, split and weighted as before: an approximate
+separation is not made heavier. A run reusing the cached pair reads the same
+crossings and their approvals; an edit of either fiber extracts the pair again
+as new crossings, which no approval names yet. The run stores its
+perpendicular crossings (residual row kind 18: the crossing, the measured
+separation and whether the side is known), which is what the approval window
+lists, and every measured constraint names its crossing (`crossing_uuid`).
+
+## In the fiber map
+
+Three docks (`FiberMapScaffoldSolve.hpp`, with the Qt-free ranking in
+`FiberMapScaffoldRanking.hpp`):
+
+- **Graph solver.** Which links a run uses (by review state, and whether
+  automatic links count), the link weight, the LEMON backend and *fix approved
+  subgraphs* (on by default). *Measure the fibers' crossings* adds the measured
+  stages: where the normals come from (the full volume's neighbour normals,
+  the fibers' geometry, or that fused with the package's fiber-inference
+  prediction), the per-type weights (perpendicular, parallel, enclosure and
+  order), the
+  sign backend, and whether the winding separations are measured at all. The
+  *scope* is the whole scaffold or the map's selected network (the selection
+  grown to the networks it touches); a scope that resolves to nothing refuses
+  the run rather than solving everything, and **Cancel** takes a running solve
+  back. The winding density they are measured on is
+  the package's own selected Lasagna dataset, the one the annotation optimizes
+  against; a run that would measure separations without a bound dataset, or on
+  a dataset that states no `grad_mag` density, is refused before it starts
+  rather than quietly measuring none. The solve runs in the frame the map was
+  built in and on its own worker; the store's umbilicus states the winding
+  handedness, and only when it does not does the dock offer the catalog's sense
+  as a fallback. The map itself follows the same order on every Update - the
+  umbilicus' `winding_handedness` first, the catalog's orientation second - and
+  refuses to build when neither states the sense: it is never decided from the
+  geometry. The run is saved in the store, and its one-line report lands in
+  the map's status line.
+  *Full-volume neighbours* is the first choice of the normals combo. It
+  reads the volume's sign store `<fiber store>.neighbour_signs.vcobj` (or a
+  link to it) from the fiber store's directory - a fixed name for now - once,
+  and keeps it for later runs until the store changes. Without it the run is
+  refused and names the path it looked for.
+- **Solves.** Every run saved in the store, newest first, with its method,
+  fibers, components, arcs, weighted L1, violated constraints, largest
+  residual, *sign!* (`sign_fixed_disagreements`: anchored fibers whose sign the
+  crossings would have flipped, empty for a run that solved no signs) and
+  whether it is still *current*. A run is **stale** when a fiber,
+  a link or the umbilicus changed after it read the store - taken from the
+  records' own commit sequences (`scaffoldAnnotationCommit`), not from the
+  change feed, because a store may retain no feed and because a run's own rows
+  are extension rows, which change no record: saving a run does not make it
+  stale. Selecting one loads its ranking. Selecting a *second* run compares
+  the two: `diff` counts the fibers one run places differently from the other,
+  and the line below spells the comparison out. Windings are gauged per
+  component and per run, so the comparison is relative - the fibers counted
+  are those that moved against the neighbours they share a component with in
+  both runs; a pure gauge shift or a renumbered component counts as no
+  difference.
+- **Fiber and piece approval.** The first dropdown, *List*, chooses what
+  the dock groups and ranks. Both lists are derived in the dock from the
+  selected run; neither is part of a solve.
+  *Cycles by cost* lists the loops of relations that cannot all hold,
+  whatever a solve does (`scaffoldContradictoryCycles`, read from the run's
+  stored constraints). The relations read are the sign constraints, the
+  direct neighbours (measured separations below one turn: the same winding
+  or the next, by which fiber lies outside) and the map links; separations
+  of fibers farther apart are left out. The search optimizes for where a
+  look settles the most: the cost the solve pays along the whole cycle
+  (every relation of it the solve broke, and every continuation link it
+  broke on the cycle's stretches) per voxel of those stretches, each
+  relation counting as 100 voxels. From every relation the solve broke it
+  walks every cycle of at most 6 relations that passes no fiber and no
+  crossing twice and keeps the contradictory one with the highest such
+  density; cycles through the same crossings are one. A row is a cycle -
+  how many windings it is off by, that cost, the cost per 1000 voxels, its
+  stretches' length - and its children are the stretches of fiber it runs
+  along (double-click opens one for approval) and its relations with what
+  the solve made of each. A run
+  saved before solves kept their constraints lists none: solve again.
+  *Flat cycles by cost* are two narrower lists of the same search
+  (`ScaffoldCycleGoal`). *By raw constraints*: loops whose relations all say their
+  two fibers are on one winding - equations with a step of zero at their
+  anchors and bounds that admit zero. Such a loop cannot contradict itself,
+  so every one the solve pays on is listed. *By solved windings*: contradictory loops
+  the solve laid flat, its windings at the two anchors of every relation
+  being the same.
+  *Violated stretches* is the list described next.
+  The stretches to approve, and nothing else.
+  A stretch is not part of a solve: the list is derived here
+  (`scaffoldStretches`) from what the selected run left violated (its
+  residual rows and its stored crossings) and from the approval layers as
+  they are now. An approval therefore changes the list at once; a new solve
+  only changes the costs.
+
+  An annotation states a normal without a facing and a crossing's distance
+  without a side, so a stretch always ties constraints together: from a
+  violated constraint's anchor to the nearest other constraint of that fiber
+  (however far), over the next ones until it is 500 voxels long, and over
+  further ones within 300 voxels while it stays within 2,000 voxels. It
+  reaches 100 voxels past its outer constraints. One row per fiber of the
+  violated constraint; overlapping rows of a fiber are one. *cost* is the
+  summed cost of every violated constraint anchored on the stretch.
+
+  A stretch that is already approved (geometry or normals) is fixed: it is
+  listed exactly as approved, with the violated constraints on it, and is
+  never cut up or shifted. New stretches lie between approved ones and reach
+  at most 100 voxels into one.
+
+  Columns: *geo* and *nrm* (a check when the stretch is approved for that
+  aspect), *approved w.* (crossings with an approved winding distance - direct or distant - of all on the stretch),
+  *winding* (violated winding constraints - separations and links - of all
+  on it, as X/Y), *sign* (violated sign constraints, of the crossings whose
+  side is known, as X/Y), *cont* (continuation links on the stretch the
+  solve broke, of all on it, as X/Y), *where*, *cost*,
+  *cost/kvx*, *length* and *fiber*. The Order combo offers *highest cost*
+  (the default) and *cost per voxel*; a header click sorts by that column.
+  The component filter restricts the table to one component of the run.
+
+  What a run accuses outside a fiber's present control points stays a row
+  without a control range, and selecting it is an error that says the run is
+  older than the annotation.
+
+  A row only ever shows a stretch: selection, hover and opening have no
+  whole-fiber form, and a stretch that cannot be resolved reports why in the
+  status line (a stretch spanning a whole fiber is still drawn as one).
+
+  Each constraint row carries the two pieces its anchors lie on as child
+  rows, with their approval state: those are what has to be approved before
+  the constraint can be, and a double-click on one opens its fiber in the
+  approval window on that stretch
+  ([fiber_approval_workflow.md](fiber_approval_workflow.md)). The same goes for a
+  stretch row. Selecting any row selects its fibers on the map and draws the
+  spans it names - for a constraint, both covering pieces, which is how a
+  crossing is found on the map at all - and brings them into view, zooming out
+  only when the current scale cannot hold them. The selection is a halo, the
+  same kind the fiber list's selection draws.
+
+  **Fade unapproved** states what the map dims: *nothing*, *geometry* (every
+  span without a current geometry approval) or *normals* (every span whose
+  normals are not approved, which includes the spans whose geometry is not,
+  since a normals approval requires one). An approved span is drawn exactly as
+  the map draws everything else; a faded one has the background painted over
+  it at half opacity. There is no second colour for approval: what is bright is
+  approved.
+
+  The list starts with the run's **normal flip** suspects (see *Normal
+  flips*): the accused fiber against the link's other fiber, the stretch to
+  look at, and how many of that fiber's links disagree with its normal.
+  Activating one opens the stretch, as for any other stretch.
+
+  The *state* column reads `reviewed` (the crossing's neighbour state was set
+  in the approval window), `sign` or `link`. A link is never approved here: a
+  link's approval is its review state in the annotation.
+
+A run records what its approvals stated:
+`constraint_approval_rows` (live rows), `constraint_approvals_applied`,
+`constraint_approvals_unmatched` (live rows naming a crossing the run does not
+have: one of fiber versions since edited) and
+the `crossings_stated_*` counts above.
+
+Halos are reserved for the selection - the fiber list's and the approval
+dock's - so what the map says about a fiber's own geometry stays what it always
+said. One path per layer covers the whole map, which is what keeps panning with
+the fade on as cheap as panning without it.
+
+A stretch opened from the dock is the approval window's selected stretch: the
+views dim the line outside it.
+
+### Laying the map out from a solve
+
+*Lay the map out from this solve* (in the solves dock) makes the map walk
+exactly the relations the selected run walked: a link that run did not use
+(its review state, or an automatic link it excluded) carries no constraint in
+the layout and is not marked suspect for it, and a link it used and could not
+satisfy carries none either and is drawn suspect, which is what the run said
+about it. The map's own crossing evidence still places the fibers the run says
+nothing about, so the map stays a map. Which solve is followed is part of the
+layout's input digest, so selecting another run rebuilds rather than reusing a
+memoized layout.
+
+A run counts each fiber's winding from the start of its annotated line, in
+turns of its own seam (`seam_angle` in the run's settings, -90 degrees by
+default), while the map draws a fiber on its own unwrapped angle. The layout
+converts the one to the other per fiber, so fibers the run put in one winding
+are drawn in one winding wherever they start around the scroll. The seam's
+angle itself is one constant for the whole map and is left out: the map's
+whole windings begin at angle 0, the run's at its seam. A run saved without
+`seam_angle` is not laid out from; the map says so.
+
 ## Measured parity
 
 On the PHerc0332 scaffold store (`objects-v22.vcobj`, 293 fiber records, 292

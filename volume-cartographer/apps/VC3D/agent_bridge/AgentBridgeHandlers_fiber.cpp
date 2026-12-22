@@ -436,6 +436,74 @@ QJsonObject AgentBridgeServer::handleFiberDelete(const QJsonValue& params)
 }
 
 
+// fiber.open_approval: the fiber in the approval window
+// (docs/fiber_approval_workflow.md).
+QJsonObject AgentBridgeServer::handleFiberOpenApproval(const QJsonValue& params)
+{
+    namespace la = vc3d::line_annotation;
+    LineAnnotationController* ctrl = fiberController();
+    const QJsonObject p = params.toObject();
+    const uint64_t fiberId = jsonToFiberId(p.value("fiberId"), "fiberId");
+    requireKnownFiber(ctrl, fiberId);
+    // Opens the fiber in the approval window on the solve whose normals the
+    // fiber map handed over; a stretch is given as stored line indices.
+    const QString err = captureFiberError(ctrl, [&] {
+        ctrl->openFiberApproval(fiberId, p.value("run").toString().toStdString(), p.value("lineFrom").toDouble(-1),
+                                p.value("lineTo").toDouble(-1), -1, -1, {});
+    });
+    if (!err.isEmpty()) {
+        QJsonObject data;
+        data["detail"] = err;
+        throw AgentBridgeError{-32005, "fiber.open_approval failed", data};
+    }
+    QJsonObject result;
+    result["opened"] = true;
+    result["fiberId"] = QString::number(fiberId);
+    addFiberIdentity(result, *_window->_state, *ctrl, fiberId);
+    return result;
+}
+
+// fiber.approval_edit: an edit in the fiber's approval window.
+QJsonObject AgentBridgeServer::handleFiberApprovalEdit(const QJsonValue& params)
+{
+    namespace la = vc3d::line_annotation;
+    LineAnnotationController* ctrl = fiberController();
+    const QJsonObject p = params.toObject();
+    const uint64_t fiberId = jsonToFiberId(p.value("fiberId"), "fiberId");
+    requireKnownFiber(ctrl, fiberId);
+    // Approval window edits: a stretch state ("from"/"to" stored line
+    // positions, "aspect" geometry|normals, "state" undefined|approved|broken)
+    // or a normal point ("normalPoint": line position, optional "normal"
+    // [x,y,z], "remove": true).
+    std::optional<QString> failure;
+    bool stored = false;
+    const QString err = captureFiberError(ctrl, [&] {
+        if (p.contains("normalPoint")) {
+            std::optional<cv::Vec3d> normal;
+            const auto values = p.value("normal").toArray();
+            if (values.size() == 3) normal = cv::Vec3d(values[0].toDouble(), values[1].toDouble(), values[2].toDouble());
+            stored = ctrl->setFiberApprovalNormalPoint(fiberId, p.value("normalPoint").toDouble(), normal,
+                                                       p.value("remove").toBool(false));
+        } else {
+            const QString state = p.value("state").toString("approved");
+            stored = ctrl->setFiberApprovalState(
+                fiberId, p.value("from").toDouble(), p.value("to").toDouble(),
+                p.value("aspect").toString("geometry") == QStringLiteral("normals") ? 1 : 0,
+                state == QStringLiteral("broken") ? 2 : state == QStringLiteral("undefined") ? 0 : 1);
+        }
+    });
+    if (err.isEmpty() && !stored) failure = QStringLiteral("the approval layer was not stored");
+    if (!err.isEmpty() || failure) {
+        QJsonObject data;
+        data["detail"] = failure ? *failure : err;
+        throw AgentBridgeError{-32005, "fiber.approval_edit failed", data};
+    }
+    QJsonObject result;
+    result["fiberId"] = QString::number(fiberId);
+    result["stored"] = true;
+    return result;
+}
+
 QJsonObject AgentBridgeServer::handleFiberSetTag(const QJsonValue& params)
 {
     LineAnnotationController* ctrl = fiberController();

@@ -483,6 +483,181 @@ private slots:
     // H fiber, lands one winding in, and the link is not suspect. The same
     // geometry with the V fiber's crossing read alone would only say "H is
     // outward of V" (W_H >= W_V + 1), which the link pins to equality.
+    // Following a saved solve: a link that solve did not use carries no
+    // constraint here and is not suspect for it; one it used and could not
+    // satisfy carries none either and is suspect, which is what the solve
+    // said about it.
+    void aFollowedSolveDecidesWhichLinksTheMapWalks()
+    {
+        const std::vector<cv::Vec3f> umbilicus = straightUmbilicus(40000);
+        std::vector<InputFiber> fibers = adjacentPair(4000.0, 150.0, 0.3 * kTwoPi, 'V');
+        addAdjacentLink(fibers[0], 1, fibers[1], 1);
+        for (auto& fiber : fibers)
+            for (auto& link : fiber.links) link.edgeUuid = "11111111-1111-4111-8111-111111111111";
+
+        GlobalLayoutParams unused = defaultParams();
+        unused.followed.unusedLinkUuids.insert("11111111-1111-4111-8111-111111111111");
+        const GlobalResult left =
+            vc3d::fiber_map::buildGlobalLayout(fibers, umbilicus, unused);
+        QCOMPARE(left.links.size(), std::size_t(1));
+        QVERIFY(left.links.front().notFollowed);
+        QVERIFY(!left.links.front().suspect);
+        QCOMPARE(left.suspectLinkCount, 0);
+        // Both fibers are still placed: the crossing evidence alone decides
+        // them, which only says the H fiber is outward of the V fiber.
+        QVERIFY(findFiber(left, 900) && findFiber(left, 901));
+
+        GlobalLayoutParams violated = defaultParams();
+        violated.followed.violatedLinkUuids.insert("11111111-1111-4111-8111-111111111111");
+        const GlobalResult broken =
+            vc3d::fiber_map::buildGlobalLayout(fibers, umbilicus, violated);
+        QCOMPARE(broken.links.size(), std::size_t(1));
+        QVERIFY(!broken.links.front().notFollowed);
+        QVERIFY(broken.links.front().suspect);
+        QCOMPARE(broken.suspectLinkCount, 1);
+
+        // Selecting another solve is a different input: the digests differ, so
+        // no memoized layout is reused across the two.
+        QVERIFY(!(vc3d::fiber_map::digestGlobalInputs(fibers, umbilicus, unused) ==
+                  vc3d::fiber_map::digestGlobalInputs(fibers, umbilicus, violated)));
+        QVERIFY(!(vc3d::fiber_map::digestGlobalInputs(fibers, umbilicus, unused) ==
+                  vc3d::fiber_map::digestGlobalInputs(fibers, umbilicus, defaultParams())));
+    }
+
+    void aFollowedSolvePlacesTheFibersItCoversAndOnlyThose()
+    {
+        const std::vector<cv::Vec3f> umbilicus = straightUmbilicus(40000);
+        std::vector<InputFiber> fibers = adjacentPair(4000.0, 150.0, 0.3 * kTwoPi, 'V');
+
+        // The run's answer: the H fiber two turns out, the V fiber three.
+        GlobalLayoutParams followed = defaultParams();
+        followed.followed.windings.emplace(fibers[0].id,
+                                           vc3d::fiber_map::FollowedSolve::Winding{2, 0});
+        followed.followed.windings.emplace(fibers[1].id,
+                                           vc3d::fiber_map::FollowedSolve::Winding{3, 0});
+        const GlobalResult placed =
+            vc3d::fiber_map::buildGlobalLayout(fibers, umbilicus, followed);
+        const auto* h = findFiber(placed, fibers[0].id);
+        const auto* v = findFiber(placed, fibers[1].id);
+        QVERIFY(h && v);
+        // Each fiber's winding range is its own angle plus the turn the run
+        // assigned it, and the run's assignment is what anchored it.
+        QCOMPARE(h->meta.anchor, GlobalAnchor::Primary);
+        QCOMPARE(v->meta.anchor, GlobalAnchor::Primary);
+
+        // Another winding for the same fiber moves it by exactly that many
+        // turns and nothing else: the placement is the run's answer.
+        GlobalLayoutParams shifted = followed;
+        shifted.followed.windings[fibers[0].id].turns = 5;
+        const GlobalResult moved = vc3d::fiber_map::buildGlobalLayout(fibers, umbilicus, shifted);
+        const auto* movedH = findFiber(moved, fibers[0].id);
+        QVERIFY(movedH);
+        QVERIFY(std::abs((movedH->meta.windingLo - h->meta.windingLo) - 3.0) < 1e-6);
+        // No crossing detection ran, so the map reports none of its own.
+        QVERIFY(placed.crossingEvents.empty());
+
+        // A fiber the run did not cover is not drawn: the map is of the
+        // solve, and it is reported rather than silently missing.
+        GlobalLayoutParams partial = defaultParams();
+        partial.followed.windings.emplace(fibers[0].id,
+                                          vc3d::fiber_map::FollowedSolve::Winding{2, 0});
+        const GlobalResult half =
+            vc3d::fiber_map::buildGlobalLayout(fibers, umbilicus, partial);
+        QVERIFY(findFiber(half, fibers[0].id));
+        QVERIFY(!findFiber(half, fibers[1].id));
+        QCOMPARE(half.unplaced.size(), std::size_t(1));
+        QCOMPARE(half.unplaced.front().id, fibers[1].id);
+        QCOMPARE(half.unplaced.front().reason, vc3d::fiber_map::UnplacedReason::NotInSolve);
+
+        // The windings are an input: another run is another layout.
+        QVERIFY(!(vc3d::fiber_map::digestGlobalInputs(fibers, umbilicus, followed) ==
+                  vc3d::fiber_map::digestGlobalInputs(fibers, umbilicus, partial)));
+    }
+
+    // The run counts windings from its own seam, the map from its own
+    // angle: fibers the run put a few degrees apart are drawn a few degrees
+    // apart wherever they lie around the scroll, also across the map's own
+    // branch cut (180 degrees) and across the run's seam.
+    void aFollowedSolveIsDrawnInTheSeamItWasSolvedIn()
+    {
+        const std::vector<cv::Vec3f> umbilicus = straightUmbilicus(40000);
+        const double degree = kTwoPi / 360.0;
+        const double seam = -90.0 * degree;
+        // {angle of the fiber, the run's winding for it}; each pair is 20
+        // degrees apart in the run: within one turn of the seam for the
+        // first pair, one turn on for the second, which straddles the seam.
+        const std::vector<std::pair<double, std::int64_t>> placedAt{
+            {170.0, 4}, {-170.0, 4}, {-100.0, 4}, {-80.0, 5}};
+        std::vector<InputFiber> fibers;
+        GlobalLayoutParams followed = defaultParams();
+        followed.followed.chirality = 1;
+        followed.followed.seamAngle = seam;
+        for (std::size_t i = 0; i < placedAt.size(); ++i) {
+            fibers.push_back(makeFiber(700 + i, QStringLiteral("s-%1").arg(i), 'V',
+                                       verticalPoints(placedAt[i].first * degree, 4000.0, 29000.0, 31000.0, 25.0),
+                                       {0, 40, 80}));
+            followed.followed.windings.emplace(fibers.back().id,
+                                               vc3d::fiber_map::FollowedSolve::Winding{placedAt[i].second, 0});
+        }
+        const GlobalResult placed = vc3d::fiber_map::buildGlobalLayout(fibers, umbilicus, followed);
+        std::vector<double> winding;
+        for (const auto& fiber : fibers) {
+            const auto* found = findFiber(placed, fiber.id);
+            QVERIFY(found);
+            winding.push_back(found->meta.windingLo);
+        }
+        QVERIFY(std::abs((winding[1] - winding[0]) - 20.0 / 360.0) < 1e-6);
+        QVERIFY(std::abs((winding[3] - winding[2]) - 20.0 / 360.0) < 1e-6);
+        // 170 degrees to -100 degrees is 90 degrees on, in the same turn.
+        QVERIFY(std::abs((winding[2] - winding[0]) - 90.0 / 360.0) < 1e-6);
+    }
+
+    // A run with a UV layout: the map draws the fibers the layout holds
+    // where it put them, and the windings at the widths it gave them.
+    void aFollowedSolveWithAUvLayoutIsDrawnOnIt()
+    {
+        const std::vector<cv::Vec3f> umbilicus = straightUmbilicus(40000);
+        std::vector<InputFiber> fibers;
+        GlobalLayoutParams followed = defaultParams();
+        followed.followed.chirality = 1;
+        for (std::size_t i = 0; i < 2; ++i) {
+            fibers.push_back(makeFiber(720 + i, QStringLiteral("uv-%1").arg(i), 'V',
+                                       verticalPoints(0.5 + 0.1 * double(i), 4000.0, 29000.0, 31000.0, 25.0),
+                                       {0, 40, 80}));
+            followed.followed.windings.emplace(fibers.back().id, vc3d::fiber_map::FollowedSolve::Winding{3, 0});
+        }
+        // The first fiber only: 2000 voxels long, laid out leaning a little.
+        followed.followed.uvLines.emplace(fibers[0].id,
+                                          vc3d::fiber_map::UvLine{{0.0, 2000.0}, {5000.0, 5100.0}, {100.0, 2100.0}});
+        followed.followed.uvWidths = {{-1, 4000.0}, {0, 4500.0}, {1, 5000.0}};
+        const GlobalResult placed = vc3d::fiber_map::buildGlobalLayout(fibers, umbilicus, followed);
+        const auto* drawn = findFiber(placed, fibers[0].id);
+        QVERIFY(drawn);
+        QVERIFY(!findFiber(placed, fibers[1].id));
+        QCOMPARE(placed.unplaced.size(), std::size_t(1));
+        QCOMPARE(placed.unplaced.front().reason, vc3d::fiber_map::UnplacedReason::NotOnUvLayout);
+        QCOMPARE(drawn->fiber.controlPoints.size(), std::size_t(3));
+        const auto near = [](const QPointF& point, double x, double y) {
+            return std::abs(point.x() - x) < 1.0 && std::abs(point.y() - y) < 1.0;
+        };
+        QVERIFY(near(drawn->fiber.controlPoints[0], 5000.0, 100.0));
+        QVERIFY(near(drawn->fiber.controlPoints[1], 5050.0, 1100.0));
+        QVERIFY(near(drawn->fiber.controlPoints[2], 5100.0, 2100.0));
+        // A mark at every winding's lower border, numbered as the run does.
+        QCOMPARE(placed.windings.size(), std::size_t(3));
+        QCOMPARE(placed.windings[1].number, 0);
+        QVERIFY(std::abs(placed.windings[1].xVx - 4000.0) < 1e-9);
+        QVERIFY(std::abs(placed.windings[2].xVx - 8500.0) < 1e-9);
+        // x is the distance along the sheet already: no radius re-scales it.
+        QCOMPARE(placed.sheetPitchVx, 0.0);
+        QCOMPARE(vc3d::fiber_map::sheetDistanceMonotoneVx(vc3d::fiber_map::sheetModelOf(placed), 5000.0), 5000.0);
+        // A drawn point maps back to its source line point by the same layout.
+        const std::vector<double> raw = vc3d::fiber_map::unrolledLineArclengths(
+            fibers[0].linePoints, umbilicus, drawn->fiber, placed.rRefVx);
+        QCOMPARE(raw.size(), fibers[0].linePoints.size());
+        QVERIFY(std::abs(raw.back() - std::hypot(100.0, 2000.0)) < 1.0);
+    }
+
     void adjacentLinkPlacesTheVerticalOneWindingInside()
     {
         const std::vector<cv::Vec3f> umbilicus = straightUmbilicus(40000);
@@ -1527,6 +1702,7 @@ private slots:
             {empty, whole}, {}, defaultParams());
         QVERIFY(result.fibers.empty());
         QCOMPARE(result.unplaced.size(), std::size_t{2});
+        QCOMPARE(result.unplaced.front().reason, vc3d::fiber_map::UnplacedReason::NoUmbilicus);
     }
 
     // Geometry too degenerate to draw is unplaceable too: a one-point trace

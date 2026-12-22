@@ -1,5 +1,7 @@
 #include "FiberNetworkLayout.hpp"
 
+#include "FiberLineGeometry.hpp"
+
 #include <QDebug>
 
 #include <chrono>
@@ -7,6 +9,9 @@
 #include <initializer_list>
 
 #include <algorithm>
+#include <exception>
+#include <thread>
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <functional>
@@ -260,6 +265,29 @@ std::vector<double> unwrappedThetaLine(const std::vector<cv::Vec3d>& linePoints,
     return unwrapAngles(raw);
 }
 
+// A fiber on a run's UV layout: every line point at its arc along the fiber,
+// counted from line point `start` as the layout counts it.
+std::vector<QPointF> uvLinePoints(const std::vector<cv::Vec3d>& linePoints, const std::size_t start,
+                                  const UvLine& line)
+{
+    std::vector<QPointF> placed(linePoints.size());
+    if (linePoints.empty() || line.arc.size() < 2) return placed;
+    std::vector<double> arc(linePoints.size(), 0.0);
+    const std::size_t from = std::min(start, linePoints.size() - 1);
+    for (std::size_t i = from + 1; i < linePoints.size(); ++i) arc[i] = arc[i - 1] + cv::norm(linePoints[i] - linePoints[i - 1]);
+    for (std::size_t i = from; i > 0; --i) arc[i - 1] = arc[i] - cv::norm(linePoints[i] - linePoints[i - 1]);
+    const std::size_t last = line.arc.size() - 1;
+    for (std::size_t i = 0; i < linePoints.size(); ++i) {
+        // The segment the arc lies on; the end segments carry on past the ends.
+        std::size_t k = std::size_t(std::upper_bound(line.arc.begin(), line.arc.end(), arc[i]) - line.arc.begin());
+        k = std::clamp<std::size_t>(k, 1, last) - 1;
+        const double span = line.arc[k + 1] - line.arc[k];
+        const double t = span > 0.0 ? (arc[i] - line.arc[k]) / span : 0.0;
+        placed[i] = QPointF(line.u[k] + t * (line.u[k + 1] - line.u[k]), line.v[k] + t * (line.v[k + 1] - line.v[k]));
+    }
+    return placed;
+}
+
 // The drawn plane: x = (thetaScale * theta + offsetRad) * rRef, y = z.
 std::vector<QPointF> unrollLinePoints(const std::vector<double>& thetaLine,
                                       const std::vector<cv::Vec3d>& linePoints,
@@ -311,7 +339,41 @@ PreparedFiber prepareFiber(const InputFiber& fiber, const UmbilicusInterp& umbil
         }
         entry.controlLineIndex[i] = bestIndex;
     }
+    // The unwrap's branch is anchored on the first control, not on the first
+    // line point: a manual fiber's extrapolated tail before it is not fiber
+    // and must not choose its turn. (A whole-turn shift only; the unwrap is
+    // continuous, so this is exact.)
+    if (!entry.controlLineIndex.empty() && !entry.thetaLine.empty()) {
+        const std::size_t first = *std::min_element(entry.controlLineIndex.begin(), entry.controlLineIndex.end());
+        const cv::Vec3d& point = fiber.linePoints[first];
+        const double raw = std::atan2(point[1] - interpolate(point[2], umbilicus.z, umbilicus.y),
+                                      point[0] - interpolate(point[2], umbilicus.z, umbilicus.x));
+        const double shift = entry.thetaLine[first] - raw;
+        for (double& theta : entry.thetaLine) theta -= shift;
+    }
     return entry;
+}
+
+// The whole turns between the scaffold solve's count for a fiber and the
+// map's. The solve counts a fiber's winding from the start of its annotated
+// line (its tails are not fiber), in turns of a seam at `seamAngle`
+// (geometry::WindingSeam): that point is at the fiber's winding plus its
+// phase past the seam. The map draws a fiber at turns + chirality * theta /
+// 2pi with theta unwrapped on its own branch. The two differ by a whole turn
+// per fiber, which depends on where the fiber starts, plus the seam's angle
+// itself: one constant for the whole map, left out so the map's turns stay
+// whole.
+std::int64_t seamTurnsToMapTurns(const PreparedFiber& prepared, const InputFiber& fiber,
+                                 const UmbilicusInterp& umbilicus, int chirality, double seamAngle)
+{
+    if (prepared.thetaLine.empty()) return 0;
+    const std::size_t start = vc3d::fiber_line::annotatedLineRange(fiber.linePoints, fiber.controlPoints).begin;
+    const cv::Vec3d& first = fiber.linePoints.at(start);
+    const double raw = std::atan2(first[1] - interpolate(first[2], umbilicus.z, umbilicus.y),
+                                  first[0] - interpolate(first[2], umbilicus.z, umbilicus.x));
+    double phase = std::fmod(raw - seamAngle, kTwoPi);
+    if (phase < 0) phase += kTwoPi;
+    return std::llround(double(chirality) * (phase - (prepared.thetaLine.at(start) - seamAngle)) / kTwoPi);
 }
 
 struct LinkRecord {
@@ -328,6 +390,7 @@ struct LinkRecord {
     bool anyExplicitOrdinary = false;
     // Any ref said automatic; kept under `pending && !adjacent`.
     bool autoLink = false;
+    std::string edgeUuid;
     bool disagrees() const { return anyAdjacent && anyExplicitOrdinary; }
 };
 
@@ -379,6 +442,8 @@ struct FiberGeometry {
     std::vector<QPointF> controlPoints;
     double thetaScale = 1.0;
     double offsetRad = 0.0;
+    UvLine uvLine;
+    std::size_t uvLineStart = 0;
     std::vector<cv::Vec3d> worldSamples;
 };
 
@@ -478,11 +543,14 @@ std::vector<LinkRecord> collectValidLinks(
                 seen.anyExplicitOrdinary |= explicitOrdinary;
                 seen.autoLink = seen.pending && !humanPending && (seen.autoLink || thisAuto) &&
                                 !seen.adjacent;
+                // Reciprocal refs describe one edge; keep whichever states it.
+                if (seen.edgeUuid.empty()) seen.edgeUuid = link.edgeUuid;
                 continue;
             }
             links.push_back(LinkRecord{member, ia, other, ib, 0.0, link.pending, link.adjacent,
                                        link.adjacent, explicitOrdinary,
-                                       link.autoLink && link.pending && !link.adjacent});
+                                       link.autoLink && link.pending && !link.adjacent,
+                                       link.edgeUuid});
         }
     }
     std::sort(links.begin(), links.end(),
@@ -601,18 +669,47 @@ QPointF nearestPointOnPolyline(const std::vector<QPointF>& polyline, const QPoin
 // curve.
 FiberGeometry buildFiberGeometry(const PreparedFiber& entry, double thetaScale,
                                  double offsetRad, double rRefVx, double sigmaVx,
-                                 double resampleStepVx)
+                                 double resampleStepVx, const UvLine* uvLine = nullptr)
 {
     const InputFiber& fiber = *entry.input;
+    // On a run's UV layout the fiber lies where the layout put it; otherwise
+    // it is unrolled by its angle about the umbilicus.
+    const std::size_t uvLineStart =
+        uvLine ? vc3d::fiber_line::annotatedLineRange(fiber.linePoints, fiber.controlPoints).begin : 0;
     const std::vector<QPointF> unrolled =
-        unrollLinePoints(entry.thetaLine, fiber.linePoints, thetaScale, offsetRad, rRefVx);
+        uvLine ? uvLinePoints(fiber.linePoints, uvLineStart, *uvLine)
+               : unrollLinePoints(entry.thetaLine, fiber.linePoints, thetaScale, offsetRad, rRefVx);
 
     FiberGeometry geo;
+    if (uvLine) {
+        geo.uvLine = *uvLine;
+        geo.uvLineStart = uvLineStart;
+    }
     geo.thetaScale = thetaScale;
     geo.offsetRad = offsetRad;
     const std::vector<double> rawArclength = arclengths(unrolled);
-    smoothPolyline(unrolled, rawArclength, sigmaVx, resampleStepVx, geo.sampleArclength,
-                   geo.samples);
+    // Smoothed over the annotated line only (first to last control, the
+    // controls' nearest line points): a manual fiber's extrapolated tails are
+    // not fiber and must not pull the curve near its end controls. The
+    // parameter stays the raw arclength from the first line point.
+    {
+        std::size_t first = 0, last = unrolled.size() ? unrolled.size() - 1 : 0;
+        if (entry.controlLineIndex.size() >= 2) {
+            const auto [lo, hi] = std::minmax_element(entry.controlLineIndex.begin(), entry.controlLineIndex.end());
+            first = *lo;
+            last = *hi;
+        }
+        const std::size_t end = std::min(unrolled.size(), last + 1);
+        first = std::min(first, end);
+        const std::vector<QPointF> annotated(unrolled.begin() + std::ptrdiff_t(first),
+                                             unrolled.begin() + std::ptrdiff_t(end));
+        std::vector<double> annotatedArclength(annotated.size());
+        for (std::size_t i = 0; i < annotated.size(); ++i)
+            annotatedArclength[i] = rawArclength[first + i] - rawArclength[first];
+        smoothPolyline(annotated, annotatedArclength, sigmaVx, resampleStepVx, geo.sampleArclength, geo.samples);
+        if (!annotated.empty())
+            for (double& arc : geo.sampleArclength) arc += rawArclength[first];
+    }
     std::vector<double> sampleX(geo.samples.size());
     std::vector<double> sampleY(geo.samples.size());
     for (std::size_t i = 0; i < geo.samples.size(); ++i) {
@@ -675,6 +772,8 @@ PlacedFiber makePlacedFiber(const InputFiber& fiber, const FiberGeometry& geo)
     placedFiber.controlArclength = geo.controlArclength;
     placedFiber.thetaScale = geo.thetaScale;
     placedFiber.offsetRad = geo.offsetRad;
+    placedFiber.uvLine = geo.uvLine;
+    placedFiber.uvLineStart = geo.uvLineStart;
     placedFiber.controlWorldPoints = fiber.controlPoints;
     // Per-point flags are copied only when they line up with the controls; a
     // mismatched vector is ignored rather than read misaligned.
@@ -815,8 +914,46 @@ ContentDigest seededDigest(uint64_t seed)
 
 // The geometry-relevant fiber content: what prep and detection consume.
 // Links are deliberately excluded - no cached artifact reads them.
+// Runs `work(i)` for every fiber on the machine's cores. Each index is taken
+// by exactly one worker; an exception from any of them is rethrown here.
+// Plain threads: this file is built into targets that link nothing but Qt.
+template <class Work>
+void parallelOverFibers(std::size_t count, const Work& work)
+{
+    if (count == 0) return;
+    const std::size_t workers =
+        std::min<std::size_t>(count, std::max(1u, std::thread::hardware_concurrency()));
+    std::vector<std::exception_ptr> failures(count);
+    std::atomic<std::size_t> next{0};
+    const auto run = [&]() {
+        for (std::size_t i = next.fetch_add(1); i < count; i = next.fetch_add(1)) {
+            try {
+                work(i);
+            } catch (...) {
+                failures[i] = std::current_exception();
+            }
+        }
+    };
+    std::vector<std::thread> pool;
+    pool.reserve(workers - 1);
+    for (std::size_t w = 1; w < workers; ++w) pool.emplace_back(run);
+    run();
+    for (auto& thread : pool) thread.join();
+    for (const auto& failure : failures)
+        if (failure) std::rethrow_exception(failure);
+}
+
 ContentDigest fiberContentDigest(const InputFiber& fiber)
 {
+    // A stored fiber is identified by what the store calls it: object,
+    // version and the frame it was read in. No point is hashed.
+    if (!fiber.uuid.empty() && fiber.version > 0) {
+        ContentDigest identity = seededDigest(0x1DE27);
+        hashString(identity, fiber.uuid);
+        hashU64(identity, static_cast<uint64_t>(fiber.version));
+        hashString(identity, fiber.frame);
+        return identity;
+    }
     ContentDigest digest = seededDigest(0xF1BE1);
     hashString(digest, fiber.fileName);
     hashU64(digest, static_cast<uint64_t>(fiber.hvTag));
@@ -835,8 +972,17 @@ ContentDigest fiberContentDigest(const InputFiber& fiber)
     return digest;
 }
 
-ContentDigest umbilicusDigest(const UmbilicusInterp& umbilicus)
+ContentDigest umbilicusDigest(const UmbilicusInterp& umbilicus, const GlobalLayoutParams& params)
 {
+    // A stored umbilicus is identified by what the store calls it: object,
+    // version and the frame it was read in. No point is hashed.
+    if (!params.umbilicusUuid.empty() && params.umbilicusVersion > 0) {
+        ContentDigest identity = seededDigest(0x0B1D);
+        hashString(identity, params.umbilicusUuid);
+        hashU64(identity, static_cast<uint64_t>(params.umbilicusVersion));
+        hashString(identity, params.umbilicusFrame);
+        return identity;
+    }
     ContentDigest digest = seededDigest(0x0B111);
     hashU64(digest, umbilicus.z.size());
     for (std::size_t i = 0; i < umbilicus.z.size(); ++i) {
@@ -1102,6 +1248,7 @@ Result buildLayout(const std::vector<InputFiber>& fibers,
 
         for (const LinkRecord& link : links) {
             PlacedLink placedLink;
+            placedLink.edgeUuid = link.edgeUuid;
             placedLink.fiberA = ordered[link.a]->id;
             placedLink.cpA = link.ia;
             placedLink.fiberB = ordered[link.b]->id;
@@ -1209,6 +1356,12 @@ GlobalResult buildGlobalLayout(const std::vector<InputFiber>& fibers,
                                const GlobalLayoutParams& params,
                                GlobalLayoutCache* cache)
 {
+    if (params.solver.chiralityOverride == 0 && params.followed.places() && params.followed.chirality != 0) {
+        // Placed from a run: its sense is the sense of its windings.
+        GlobalLayoutParams stated = params;
+        stated.solver.chiralityOverride = params.followed.chirality;
+        return buildGlobalLayout(fibers, umbilicusCenters, stated, cache);
+    }
     if (params.solver.chiralityOverride == 0) {
         // No stated sense: decide it on the geometry alone, then build. Both
         // senses are solved with the links left out and compared on their
@@ -1319,6 +1472,7 @@ GlobalResult buildGlobalLayout(const std::vector<InputFiber>& fibers,
     if (cache != nullptr) {
         cache->_stats.used = true;
     }
+    const auto bodyBegin = std::chrono::steady_clock::now();
     const auto sortUnplaced = [&result]() {
         std::sort(result.unplaced.begin(), result.unplaced.end(),
                   [](const UnplacedFiber& a, const UnplacedFiber& b) {
@@ -1333,7 +1487,7 @@ GlobalResult buildGlobalLayout(const std::vector<InputFiber>& fibers,
         // whole input is unplaceable, not silently absent.
         for (const InputFiber& fiber : fibers) {
             result.unplaced.push_back(
-                UnplacedFiber{fiber.id, fiber.fileName, fiber.label, fiber.hvTag});
+                UnplacedFiber{fiber.id, fiber.fileName, fiber.label, fiber.hvTag, UnplacedReason::NoUmbilicus});
         }
         sortUnplaced();
         return result;
@@ -1341,7 +1495,7 @@ GlobalResult buildGlobalLayout(const std::vector<InputFiber>& fibers,
     for (const InputFiber& fiber : fibers) {
         if (fiber.controlPoints.empty() || fiber.linePoints.empty()) {
             result.unplaced.push_back(
-                UnplacedFiber{fiber.id, fiber.fileName, fiber.label, fiber.hvTag});
+                UnplacedFiber{fiber.id, fiber.fileName, fiber.label, fiber.hvTag, UnplacedReason::NoGeometry});
         }
     }
     const UmbilicusInterp umbilicus = interpolateUmbilicus(umbilicusCenters);
@@ -1358,44 +1512,71 @@ GlobalResult buildGlobalLayout(const std::vector<InputFiber>& fibers,
         indexById.emplace(ordered[i]->id, i);
     }
 
-    const ContentDigest umbDigest = umbilicusDigest(umbilicus);
+    const ContentDigest umbDigest = umbilicusDigest(umbilicus, params);
     std::vector<ContentDigest> prepKeys(fiberCount);
 
     const auto prepBegin = std::chrono::steady_clock::now();
+    result.setupMs = std::chrono::duration<double, std::milli>(prepBegin - bodyBegin).count();
     std::vector<PreparedFiber> prepared;
-    prepared.reserve(fiberCount);
-    for (std::size_t i = 0; i < fiberCount; ++i) {
-        if (cache == nullptr) {
-            prepared.push_back(prepareFiber(*ordered[i], umbilicus));
-            continue;
+    // Per fiber and independent of every other: the cache slots are resolved
+    // first (the map is not to be touched from workers), then every fiber is
+    // keyed and prepared - or copied from its slot - in parallel.
+    prepared.resize(fiberCount);
+    double prepHashMs = 0.0;
+    std::vector<GlobalLayoutCache::PrepSlot*> prepSlots(fiberCount, nullptr);
+    bool uniqueSlots = true;
+    if (cache != nullptr) {
+        std::set<GlobalLayoutCache::PrepSlot*> seen;
+        for (std::size_t i = 0; i < fiberCount; ++i) {
+            prepSlots[i] = &cache->_prep[ordered[i]->fileName];
+            uniqueSlots = seen.insert(prepSlots[i]).second && uniqueSlots;
         }
-        prepKeys[i] = combineDigests(
-            0x50E5, {fiberContentDigest(*ordered[i]), umbDigest});
-        GlobalLayoutCache::PrepSlot& slot = cache->_prep[ordered[i]->fileName];
+    }
+    std::atomic<int> fibersReused{0}, fibersRecomputed{0};
+    const auto prepareOne = [&](std::size_t i) {
+        if (cache == nullptr) {
+            prepared[i] = prepareFiber(*ordered[i], umbilicus);
+            return;
+        }
+        prepKeys[i] = combineDigests(0x50E5, {fiberContentDigest(*ordered[i]), umbDigest});
+        GlobalLayoutCache::PrepSlot& slot = *prepSlots[i];
         if (slot.key == prepKeys[i]) {
             PreparedFiber entry;
             entry.input = ordered[i];
             entry.thetaLine = slot.thetaLine;
             entry.radius = slot.radius;
             entry.controlLineIndex = slot.controlLineIndex;
-            prepared.push_back(std::move(entry));
-            ++cache->_stats.fibersReused;
+            prepared[i] = std::move(entry);
+            fibersReused.fetch_add(1, std::memory_order_relaxed);
         } else {
-            prepared.push_back(prepareFiber(*ordered[i], umbilicus));
+            prepared[i] = prepareFiber(*ordered[i], umbilicus);
             // Value complete before the key is published: a throw during the
             // copies must never leave a matching key over stale data.
             GlobalLayoutCache::PrepSlot fresh;
-            fresh.thetaLine = prepared.back().thetaLine;
-            fresh.radius = prepared.back().radius;
-            fresh.controlLineIndex = prepared.back().controlLineIndex;
+            fresh.thetaLine = prepared[i].thetaLine;
+            fresh.radius = prepared[i].radius;
+            fresh.controlLineIndex = prepared[i].controlLineIndex;
             fresh.key = prepKeys[i];
             slot = std::move(fresh);
-            ++cache->_stats.fibersRecomputed;
+            fibersRecomputed.fetch_add(1, std::memory_order_relaxed);
         }
+    };
+    // Two fibers sharing a slot (a duplicated file name) would race on it;
+    // that input is walked in order, as it always was.
+    if (uniqueSlots) {
+        parallelOverFibers(fiberCount, prepareOne);
+    } else {
+        for (std::size_t i = 0; i < fiberCount; ++i) prepareOne(i);
+    }
+    if (cache != nullptr) {
+        cache->_stats.fibersReused += fibersReused.load();
+        cache->_stats.fibersRecomputed += fibersRecomputed.load();
     }
     result.prepMs = std::chrono::duration<double, std::milli>(
                         std::chrono::steady_clock::now() - prepBegin)
                         .count();
+    result.prepHashMs = prepHashMs;
+    const auto tracesBegin = std::chrono::steady_clock::now();
 
     // The solver sees only the control-point-bounded domain of every fiber:
     // the undrawn line-point tails must not constrain the solve any more than
@@ -1490,6 +1671,15 @@ GlobalResult buildGlobalLayout(const std::vector<InputFiber>& fibers,
         }
     }
 
+    // Following a saved solve means walking exactly the relations it walked:
+    // a link it did not use, and one it could not satisfy, constrain nothing
+    // here.
+    const auto notFollowed = [&](const LinkRecord& link) {
+        return !link.edgeUuid.empty() && params.followed.unusedLinkUuids.count(link.edgeUuid) != 0;
+    };
+    const auto violatedByFollowed = [&](const LinkRecord& link) {
+        return !link.edgeUuid.empty() && params.followed.violatedLinkUuids.count(link.edgeUuid) != 0;
+    };
     std::vector<winding::LinkInput> linkInputs;
     linkInputs.reserve(allLinks.size());
     for (const LinkRecord& link : allLinks) {
@@ -1505,7 +1695,8 @@ GlobalResult buildGlobalLayout(const std::vector<InputFiber>& fibers,
             adjacentWindingOffset(link.adjacent, tagA, tagB),
             // An unpaired or self-contradicting adjacent link is an error,
             // not evidence.
-            adjacentUnpaired(link.adjacent, tagA, tagB) || link.disagrees()});
+            adjacentUnpaired(link.adjacent, tagA, tagB) || link.disagrees() ||
+                notFollowed(link) || violatedByFollowed(link)});
     }
 
     winding::SolverParams solverParams = params.solver;
@@ -1639,8 +1830,61 @@ GlobalResult buildGlobalLayout(const std::vector<InputFiber>& fibers,
         }
     }
 
+    result.tracesMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tracesBegin)
+                          .count();
+    // The run's own placement, when the map is laid out from a solve, and
+    // the fibers that solve did not cover.
+    std::optional<winding::SolveResult> solveFromRun;
+    std::vector<char> coveredByRun(fiberCount, 0);
+    std::vector<UnplacedReason> outsideRun(fiberCount, UnplacedReason::NotInSolve);
+    // Laid out FROM a solve: the run already decided every winding, so the
+    // map places its fibers at them and runs no detection and no solve of its
+    // own. The fibers the run did not cover are not drawn - the map is of the
+    // solve, not of everything the store holds.
+    if (params.followed.places()) {
+        winding::SolveResult fromSolve;
+        fromSolve.chirality = chirality;
+        fromSolve.placements.assign(fiberCount, winding::Placement{});
+        for (std::size_t i = 0; i < fiberCount; ++i) {
+            const auto found = params.followed.windings.find(ordered[i]->id);
+            if (found == params.followed.windings.end()) continue;
+            // A map on the run's UV layout shows the fibers the layout holds.
+            if (params.followed.placesByUv() && params.followed.uvLines.count(ordered[i]->id) == 0) {
+                outsideRun[i] = UnplacedReason::NotOnUvLayout;
+                continue;
+            }
+            coveredByRun[i] = 1;
+            auto& placement = fromSolve.placements[i];
+            placement.turns = double(found->second.turns) +
+                              double(seamTurnsToMapTurns(prepared[i], *ordered[i], umbilicus, chirality,
+                                                         params.followed.seamAngle));
+            // The run gauged each component on its own, so its windings are
+            // as anchored as the solve made them: Primary says exactly that.
+            placement.anchor = winding::ComponentAnchor::Primary;
+            placement.linked = true;
+            // The winding over the fiber's own samples, as the geometry pass
+            // below draws it: the turn offset plus the unwrapped angle.
+            double lo = std::numeric_limits<double>::infinity();
+            double hi = -std::numeric_limits<double>::infinity();
+            for (const double theta : prepared[i].thetaLine) {
+                const double w = placement.turns + double(chirality) * theta / kTwoPi;
+                lo = std::min(lo, w);
+                hi = std::max(hi, w);
+            }
+            if (std::isfinite(lo) && std::isfinite(hi)) {
+                placement.windingLo = lo;
+                placement.windingHi = hi;
+            }
+        }
+        // No link took part in a placement the run made, so every residual
+        // is "never constrained here" - the documented infinity. The links'
+        // suspicion comes from the run's own residual rows instead.
+        fromSolve.linkTurnErrors.assign(allLinks.size(), std::numeric_limits<double>::infinity());
+        fromSolve.droppedLinks.clear();
+        solveFromRun = std::move(fromSolve);
+    }
     std::vector<winding::CanonicalTrace> canonical(fiberCount);
-    for (std::size_t i = 0; i < fiberCount; ++i) {
+    for (std::size_t i = 0; i < fiberCount && !solveFromRun; ++i) {
         canonical[i] = winding::canonicalizeTrace(traces[i], chirality);
     }
     const ContentDigest detectParams = detectionParamsDigest(solverParams);
@@ -1659,14 +1903,31 @@ GlobalResult buildGlobalLayout(const std::vector<InputFiber>& fibers,
     // Per classified pair: its geometry and fibers, for the second pass.
     std::vector<const winding::PairDetections*> geometryOf;
     std::map<std::pair<std::size_t, std::size_t>, std::size_t> pairIndexOf;
-    for (std::size_t h = 0; h < fiberCount; ++h) {
+    // The pair sweep is the build's long stretch: it reports its progress and
+    // is where a cancelled Update stops.
+    std::int64_t pairsWalked = 0;
+    // Only the H/V pairs are walked, and that is what the count is of.
+    std::int64_t pairsTotal = 0;
+    if (!solveFromRun) {
+        std::int64_t horizontals = 0, verticals = 0;
+        for (std::size_t i = 0; i < fiberCount; ++i) {
+            if (canonical[i].psi.empty()) continue;
+            if (canonical[i].hvTag == 'H') ++horizontals;
+            else if (canonical[i].hvTag == 'V') ++verticals;
+        }
+        pairsTotal = horizontals * verticals;
+    }
+    for (std::size_t h = 0; h < fiberCount && !solveFromRun; ++h) {
         if (canonical[h].hvTag != 'H' || canonical[h].psi.empty()) {
             continue;
         }
+        if (params.cancelled && params.cancelled()) throw GlobalLayoutCancelled();
+        if (params.progress) params.progress("crossing pairs", pairsWalked, pairsTotal);
         for (std::size_t v = 0; v < fiberCount; ++v) {
             if (canonical[v].hvTag != 'V' || canonical[v].psi.empty()) {
                 continue;
             }
+            ++pairsWalked;
             const winding::PairDetections* geometry = nullptr;
             if (cache == nullptr) {
                 freshShards.push_back(winding::detectPairCrossings(
@@ -1700,8 +1961,9 @@ GlobalResult buildGlobalLayout(const std::vector<InputFiber>& fibers,
                                     std::chrono::steady_clock::now() - detectBegin)
                                     .count();
     winding::SolveResult solve =
-        winding::solveWindings(traces, linkInputs, solverParams, chirality,
-                               detections);
+        solveFromRun ? std::move(*solveFromRun)
+                     : winding::solveWindings(traces, linkInputs, solverParams, chirality, detections);
+    const bool placedFromRun = params.followed.places();
     // Seam encounters the solve finds (see winding::Crossing::kollesisInferred):
     // on a V the annotator certified as on a kollesis, an Outside crossing
     // that lost to the rest of its H fiber's evidence by exactly one turn,
@@ -1718,7 +1980,9 @@ GlobalResult buildGlobalLayout(const std::vector<InputFiber>& fibers,
     double reclassifyMs = 0.0;
     double assemblyMs = solve.detectMs;
     double solveMs = solve.solveMs;
-    {
+    // The kollesis pass reads the solve's own crossings; a run-placed map has
+    // none, and the run already settled what it settled.
+    if (!placedFromRun) {
         // Per kollesis V: the side (+1 / -1 in canonical angle) its inner
         // sheet's ends lie on, or 0 when unsettled.
         std::map<std::size_t, int> innerEndSide;
@@ -1824,6 +2088,23 @@ GlobalResult buildGlobalLayout(const std::vector<InputFiber>& fibers,
     const double thetaScale = static_cast<double>(solve.chirality);
 
     const auto geometryBegin = std::chrono::steady_clock::now();
+    if (params.progress) params.progress("drawing the fibers", 0, std::int64_t(fiberCount));
+    // Each fiber's drawn geometry (unroll, smooth, resample) depends on that
+    // fiber alone, so they are built in parallel; the loop below assembles
+    // the result in fiber order, exactly as before.
+    std::vector<FiberGeometry> builtGeometry(fiberCount);
+    std::vector<decltype(GlobalPlacedFiber{}.fiber)> builtFibers(fiberCount);
+    parallelOverFibers(fiberCount, [&](std::size_t i) {
+        if (placedFromRun && !coveredByRun[i]) return;
+        const UvLine* uvLine = nullptr;
+        if (params.followed.placesByUv()) {
+            const auto found = params.followed.uvLines.find(ordered[i]->id);
+            if (found != params.followed.uvLines.end() && found->second.arc.size() >= 2) uvLine = &found->second;
+        }
+        builtGeometry[i] = buildFiberGeometry(prepared[i], thetaScale, kTwoPi * solve.placements[i].turns,
+                                              rRefVx, sigmaVx, resampleStepVx, uvLine);
+        builtFibers[i] = makePlacedFiber(*ordered[i], builtGeometry[i]);
+    });
     double loX = std::numeric_limits<double>::infinity();
     double hiX = -std::numeric_limits<double>::infinity();
     double loY = std::numeric_limits<double>::infinity();
@@ -1833,12 +2114,19 @@ GlobalResult buildGlobalLayout(const std::vector<InputFiber>& fibers,
     geometry.reserve(fiberCount);
     result.fibers.reserve(fiberCount);
     for (std::size_t i = 0; i < fiberCount; ++i) {
+        if (placedFromRun && !coveredByRun[i]) {
+            // Outside this solve: the map is of the run, so the fiber is
+            // reported unplaced rather than drawn at a winding nobody
+            // assigned it.
+            result.unplaced.push_back(
+                UnplacedFiber{ordered[i]->id, ordered[i]->fileName, ordered[i]->label, ordered[i]->hvTag, outsideRun[i]});
+            geometry.push_back(FiberGeometry{});
+            continue;
+        }
         const winding::Placement& placement = solve.placements[i];
-        const double offsetRad = kTwoPi * placement.turns;
-        FiberGeometry geo = buildFiberGeometry(prepared[i], thetaScale, offsetRad,
-                                               rRefVx, sigmaVx, resampleStepVx);
+        FiberGeometry geo = std::move(builtGeometry[i]);
         GlobalPlacedFiber placed;
-        placed.fiber = makePlacedFiber(*ordered[i], geo);
+        placed.fiber = std::move(builtFibers[i]);
         // Geometry too degenerate to draw a single run (a one-point trace,
         // say) or containing non-finite coordinates is unplaceable, honestly,
         // rather than a placed fiber the map never shows. Note the fiber's
@@ -1893,6 +2181,8 @@ GlobalResult buildGlobalLayout(const std::vector<InputFiber>& fibers,
         }
         result.fibers.push_back(std::move(placed));
         geometry.push_back(std::move(geo));
+        if (params.progress) params.progress("drawing the fibers", std::int64_t(i + 1), std::int64_t(fiberCount));
+        if (params.cancelled && params.cancelled()) throw GlobalLayoutCancelled();
     }
     if (!(loX <= hiX) || !(loY <= hiY)) {
         // Nothing drew at all; the accounting still owes the caller every
@@ -1911,6 +2201,11 @@ GlobalResult buildGlobalLayout(const std::vector<InputFiber>& fibers,
     result.geometryMs = std::chrono::duration<double, std::milli>(
                             std::chrono::steady_clock::now() - geometryBegin)
                             .count();
+    const auto assembleBegin = std::chrono::steady_clock::now();
+    const auto assembleDone = [&result, assembleBegin]() {
+        result.assembleMs =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - assembleBegin).count();
+    };
     std::set<std::size_t> droppedLinks(solve.droppedLinks.begin(),
                                        solve.droppedLinks.end());
     result.links.reserve(allLinks.size());
@@ -1920,6 +2215,7 @@ GlobalResult buildGlobalLayout(const std::vector<InputFiber>& fibers,
             continue;
         }
         PlacedLink placedLink;
+        placedLink.edgeUuid = link.edgeUuid;
         placedLink.fiberA = ordered[link.a]->id;
         placedLink.cpA = link.ia;
         placedLink.fiberB = ordered[link.b]->id;
@@ -1935,14 +2231,22 @@ GlobalResult buildGlobalLayout(const std::vector<InputFiber>& fibers,
         placedLink.adjacentUnpaired =
             adjacentUnpaired(link.adjacent, ordered[link.a]->hvTag, ordered[link.b]->hvTag);
         placedLink.adjacentDisagrees = link.disagrees();
+        placedLink.notFollowed = notFollowed(link);
         // A link the repair had to drop is winding-suspect whatever its
         // residual now reads: the map placed its endpoints against it. The
         // boundary is inclusive because a residual AT the threshold already
         // solves with zero confidence. An unpaired adjacent link never
         // constrained (its turn error is unset) and is suspect as an error.
-        placedLink.suspect = placedLink.turnErr >= params.suspectTurns ||
-                             droppedLinks.count(l) != 0 || placedLink.adjacentUnpaired ||
-                             placedLink.adjacentDisagrees;
+        // A link the followed solve never used is not suspect for carrying no
+        // constraint here; one it could not satisfy is, exactly as it said.
+        // On a map placed from a run no link constrained anything here, so
+        // its residual is the "never took part" placeholder and says nothing:
+        // there a link is suspect only when the run itself could not satisfy
+        // it. Reading the placeholder as a residual would ring every link.
+        placedLink.suspect = placedLink.adjacentUnpaired || placedLink.adjacentDisagrees ||
+                             violatedByFollowed(link) ||
+                             (!placedFromRun && !placedLink.notFollowed &&
+                              (placedLink.turnErr >= params.suspectTurns || droppedLinks.count(l) != 0));
         if (placedLink.suspect) {
             ++result.suspectLinkCount;
         }
@@ -2084,13 +2388,24 @@ GlobalResult buildGlobalLayout(const std::vector<InputFiber>& fibers,
     // One gridline per integer winding across the padded extent; the mark
     // number IS the winding coordinate (innermost anchored winding = 0).
     const double circumference = kTwoPi * rRefVx;
-    const long long first =
-        static_cast<long long>(std::ceil(result.x0Vx / circumference));
-    const long long last =
-        static_cast<long long>(std::floor(result.x1Vx / circumference));
-    for (long long mark = first; mark <= last; ++mark) {
-        result.windings.push_back(WindingMark{
-            static_cast<double>(mark) * circumference, static_cast<int>(mark)});
+    if (params.followed.placesByUv()) {
+        // On a UV layout the windings have the widths the layout gave them:
+        // a mark at every winding's lower border, numbered as the run does.
+        double border = 0.0;
+        for (const auto& [number, width] : params.followed.uvWidths) {
+            if (border >= result.x0Vx && border <= result.x1Vx)
+                result.windings.push_back(WindingMark{border, static_cast<int>(number)});
+            border += width;
+        }
+    } else {
+        const long long first =
+            static_cast<long long>(std::ceil(result.x0Vx / circumference));
+        const long long last =
+            static_cast<long long>(std::floor(result.x1Vx / circumference));
+        for (long long mark = first; mark <= last; ++mark) {
+            result.windings.push_back(WindingMark{
+                static_cast<double>(mark) * circumference, static_cast<int>(mark)});
+        }
     }
 
     // The sheet model: least squares of umbilicus radius against the winding
@@ -2134,7 +2449,9 @@ GlobalResult buildGlobalLayout(const std::vector<InputFiber>& fibers,
         constexpr double kMinWindingSpanForPitch = 0.5;
         result.sheetRadius0Vx = rRefVx;
         result.sheetPitchVx = 0.0;
-        if (count >= 2.0 && maxW - minW >= kMinWindingSpanForPitch) {
+        // On a UV layout x already is the distance along the sheet: the
+        // model stays the identity, so nothing re-scales the map by a radius.
+        if (!params.followed.placesByUv() && count >= 2.0 && maxW - minW >= kMinWindingSpanForPitch) {
             const double denominator = count * sumWW - sumW * sumW;
             if (denominator > 0.0) {
                 const double pitch = (count * sumWR - sumW * sumR) / denominator;
@@ -2148,6 +2465,9 @@ GlobalResult buildGlobalLayout(const std::vector<InputFiber>& fibers,
         }
     }
     sortUnplaced();
+    assembleDone();
+    result.bodyMs =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - bodyBegin).count();
     return result;
 }
 
@@ -2236,7 +2556,7 @@ ContentDigest digestGlobalInputs(const std::vector<InputFiber>& fibers,
 {
     ContentDigest digest = seededDigest(0x1B9);
     const UmbilicusInterp umbilicus = interpolateUmbilicus(umbilicusCenters);
-    const ContentDigest umb = umbilicusDigest(umbilicus);
+    const ContentDigest umb = umbilicusDigest(umbilicus, params);
     hashU64(digest, umb.a);
     hashU64(digest, umb.b);
     // Snapshot order is content-derived, so hashing fibers in input order is
@@ -2309,6 +2629,36 @@ ContentDigest digestGlobalInputs(const std::vector<InputFiber>& fibers,
     hashDouble(digest, solver.apexProminenceVx);
     hashU64(digest, static_cast<uint64_t>(
                         static_cast<int64_t>(solver.chiralityOverride)));
+    // The followed solve is an input like any other: selecting another run
+    // reads as changed inputs, so no memoized result is reused across it.
+    for (const auto* set : {&params.followed.unusedLinkUuids, &params.followed.violatedLinkUuids}) {
+        hashU64(digest, set->size());
+        for (const auto& uuid : *set) {
+            hashU64(digest, uuid.size());
+            hashBytes(digest, uuid.data(), uuid.size());
+        }
+    }
+    // The windings a followed solve places the fibers at are inputs too.
+    hashU64(digest, static_cast<uint64_t>(static_cast<int64_t>(params.followed.chirality)));
+    hashDouble(digest, params.followed.seamAngle);
+    hashU64(digest, params.followed.windings.size());
+    for (const auto& [id, winding] : params.followed.windings) {
+        hashU64(digest, id);
+        hashU64(digest, static_cast<uint64_t>(winding.turns));
+        hashU64(digest, static_cast<uint64_t>(winding.component));
+    }
+    hashU64(digest, params.followed.uvLines.size());
+    for (const auto& [id, line] : params.followed.uvLines) {
+        hashU64(digest, id);
+        hashU64(digest, line.arc.size());
+        for (const auto* values : {&line.arc, &line.u, &line.v})
+            for (const double value : *values) hashDouble(digest, value);
+    }
+    hashU64(digest, params.followed.uvWidths.size());
+    for (const auto& [number, width] : params.followed.uvWidths) {
+        hashU64(digest, static_cast<uint64_t>(number));
+        hashDouble(digest, width);
+    }
     return digest;
 }
 
@@ -2499,6 +2849,7 @@ ContentDigest digestGlobalResult(const GlobalResult& result)
     hashU64(digest, result.unplaced.size());
     for (const UnplacedFiber& fiber : result.unplaced) {
         hashU64(digest, fiber.id);
+        hashU64(digest, static_cast<uint64_t>(fiber.reason));
         hashString(digest, fiber.fileName);
         hashU64(digest, static_cast<uint64_t>(fiber.label.size()));
         hashBytes(digest, fiber.label.constData(),
@@ -2567,6 +2918,15 @@ std::vector<double> unrolledLineArclengths(const std::vector<cv::Vec3d>& linePoi
     const UmbilicusInterp umbilicus = interpolateUmbilicus(umbilicusCenters);
     const std::vector<double> thetaLine = unwrappedThetaLine(linePoints, umbilicus, nullptr);
     return arclengths(unrollLinePoints(thetaLine, linePoints, thetaScale, offsetRad, rRefVx));
+}
+
+std::vector<double> unrolledLineArclengths(const std::vector<cv::Vec3d>& linePoints,
+                                           const std::vector<cv::Vec3f>& umbilicusCenters,
+                                           const PlacedFiber& placed,
+                                           double rRefVx)
+{
+    if (!placed.uvLine.empty()) return arclengths(uvLinePoints(linePoints, placed.uvLineStart, placed.uvLine));
+    return unrolledLineArclengths(linePoints, umbilicusCenters, placed.thetaScale, placed.offsetRad, rRefVx);
 }
 
 } // namespace vc3d::fiber_map

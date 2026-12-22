@@ -1,5 +1,7 @@
 #pragma once
 
+#include "LineAnnotationFiberSegments.hpp"
+#include "LineAnnotationStoredFiber.hpp"
 #include <QFutureWatcher>
 #include <QGraphicsView>
 #include <QHash>
@@ -14,6 +16,7 @@
 #include <QStringList>
 
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
@@ -27,11 +30,15 @@
 #include "FiberMapRuler.hpp"
 #include "FiberMapStaleness.hpp"
 #include "FiberNetworkLayout.hpp"
+
+#include "vc/fiber_graph/ScaffoldRunMonitor.hpp"
 #include "vc/core/util/Rect3D.hpp"
 #include "OpenDataVolumeOrientation.hpp"
 
+#include "FiberMapScaffoldRanking.hpp"
+#include "LineAnnotationController.hpp"
+
 class CState;
-class LineAnnotationController;
 struct FiberMapSnapshotDecodeState;
 class QCheckBox;
 class QDockWidget;
@@ -50,6 +57,15 @@ class QPushButton;
 class QShowEvent;
 class QTimer;
 class QTreeWidget;
+
+namespace vc3d::fiber_map
+{
+class ScaffoldSolveController;
+class ScaffoldSolverPanel;
+class ScaffoldRunsPanel;
+class ScaffoldApprovalPanel;
+struct ScaffoldHighlight;
+}
 class QWheelEvent;
 
 // Pan/zoom view of the fiber map, with the same gestures as the volume viewers:
@@ -123,13 +139,37 @@ public:
     // own data, so the wait is for clean pool teardown, not for safety of
     // any shared state.
     ~FiberMapWorkspace() override;
+    // The published map, as drawn (headless checks read it).
+    const vc3d::fiber_map::GlobalResult& publishedMap() const { return _layout; }
     // Bounds expressed in the annotation frame, not flattened map coordinates.
     void setFocusBounds(std::optional<Rect3D> bounds);
 
 signals:
     void openFiberAtControlPointRequested(uint64_t fiberId, int controlPointIndex);
+    // Open a fiber in the approval window on the selected solve `runUuid`.
+    // The stretch to start on is a range of stored line points, or of
+    // control points when the line range is -1; all -1 is the whole fiber.
+    void openFiberApprovalRequested(uint64_t fiberId, QString runUuid, double lineFrom, double lineTo, int controlFrom,
+                                    int controlTo);
+    // A dock of this workspace was moved, floated or closed, so the window
+    // state is worth saving again (CWindow owns the settings).
+    void dockLayoutChanged();
 
 public:
+    // One fiber of the store as the catalog lists it: what the dock can show
+    // before a layout exists. The map needs no geometry for this - the list
+    // is the store's answer, the map's own rows replace it once it is built.
+    struct StoreFiberRow {
+        uint64_t id = 0;
+        QString label;
+        char hvTag = '?';
+        double lengthVx = 0;
+        int links = 0;
+    };
+    // The store's fibers, for the list while no layout is built. Called
+    // whenever the catalog changes; an empty list clears it.
+    void setStoreFibers(std::vector<StoreFiberRow> fibers);
+
     // Everything the rebuild worker consumes and produces, owned BY the job
     // so the two threads share no mutable state (public so the worker's free
     // function can see it; construction and use stay private to this class).
@@ -146,6 +186,113 @@ protected:
 
 private:
     void updateFocusBounds();
+    // Tells the solver dock which frame the map was built in and what the
+    // catalog says about the winding sense, and refreshes the list of solves.
+    void updateSolveFrame();
+    // Redraws the approval overlays: the approved spans while their highlight
+    // is on, and the stretch or constraint the approval dock has selected.
+    void rebuildApprovalOverlay();
+    // Only the selected spans, so a row click does not restroke the halos.
+    void rebuildHighlightOverlay();
+    // The links the selected solve did not use and could not satisfy, from
+    // that run's rows and settings; a rebuild follows when they change.
+    void updateFollowedSolve();
+    // Selects the row's fibers and remembers its control range for the
+    // overlay.
+    void showScaffoldHighlight(const vc3d::fiber_map::ScaffoldHighlight& highlight);
+    // Move the view to what a selection names, and only when it has to: not
+    // at all when every part is in view already, or when the parts cannot
+    // all fit and one of them is in view. The zoom stays the user's.
+    void panIntoView(const std::vector<QRectF>& parts);
+    // The approval row under the mouse: drawn in a style of its own, without
+    // selecting anything or moving the view.
+    void showScaffoldHover(const vc3d::fiber_map::ScaffoldHighlight& highlight);
+    // Opens a fiber in the approval window on the selected solve's normals,
+    // starting on a ranked stretch. `arcFrom`/`arcTo`: the stretch's own ends
+    // (in the solve's frame); NaN falls back to the bracketing control points.
+    void openScaffoldPiece(const std::string& fiberUuid, std::int64_t controlFrom, std::int64_t controlTo,
+                           double arcFrom = std::numeric_limits<double>::quiet_NaN(),
+                           double arcTo = std::numeric_limits<double>::quiet_NaN());
+    // Opens a whole cycle for approval: its stretches side by side in one
+    // tab, each a little past the cycle's relations at its ends, with those
+    // relations marked.
+    void openScaffoldCycle(const vc3d::fiber_map::ScaffoldCycleOpen& cycle);
+    // The relations that end on a fiber, seen from it and placed on its
+    // stored line, as an approval window marks them.
+    [[nodiscard]] std::vector<LineAnnotationController::ApprovalCrossing> scaffoldMarkedRelations(
+        uint64_t fiberId, const std::string& fiberUuid,
+        const std::vector<vc3d::fiber_map::ScaffoldCycleOpen::Relation>& relations) const;
+    // Iterative annotation (docs/fiber_approval_workflow.md): the stretch
+    // with the highest cost per voxel opens for approval, the next one is
+    // prepared on a worker meanwhile, from the newest solve, and opens when
+    // the window closes.
+    struct IterativeAnnotation;
+    std::shared_ptr<IterativeAnnotation> _iterative;
+    void startIterativeAnnotation();
+    void stopIterativeAnnotation(const QString& why);
+    // Starts preparing the next stretch unless a preparation is running (it
+    // starts again when it finishes behind the current inputs).
+    void prepareIterativeStretch();
+    // What the pick reads changed: the selected solve or the approvals.
+    void iterativeInputsChanged();
+    // Opens the prepared stretch, if one is ready that can be used now.
+    void openPreparedIterativeStretch();
+    // Whether a stretch prepared from the solve `run`, skipping `skip`, can be
+    // opened now.
+    [[nodiscard]] bool iterativePreparedUsable(const std::string& run,
+                                               const std::optional<vc3d::fiber_map::ScaffoldStretchRange>& skip) const;
+    // What opening a stretch needs: the fiber, the stretch as a range of its
+    // stored line points (-1 when no arcs name one) and its length. Hands
+    // the selected solve's normals over; says why in a dialog when it
+    // cannot, and returns nothing.
+    struct ScaffoldPieceOpen {
+        uint64_t fiberId = 0;
+        double lineFrom = -1, lineTo = -1, lengthVx = 0;
+    };
+    [[nodiscard]] std::optional<ScaffoldPieceOpen> resolveScaffoldPiece(const std::string& fiberUuid, double arcFrom,
+                                                                        double arcTo);
+    void refuseScaffoldOpen(const QString& reason, const QString& remedy);
+    // The fiber's annotated length in the selected solve's frame (its last
+    // control's arc); 0 when unknown.
+    [[nodiscard]] double scaffoldRunLength(const std::string& fiberUuid) const;
+    // A relation's place in the approval window of `fiberUuid`: its position
+    // on the fiber's stored line points, and where the other fiber is there
+    // (NaN when that cannot be read). Nothing when the arc is off the fiber.
+    struct ScaffoldCrossingPlace {
+        double linePosition = 0;
+        cv::Vec3f otherPoint{std::numeric_limits<float>::quiet_NaN(), 0.f, 0.f};
+    };
+    [[nodiscard]] std::optional<ScaffoldCrossingPlace> placeScaffoldCrossing(
+        uint64_t fiberId, const std::string& fiberUuid, double arc, const std::string& otherUuid,
+        double otherArc) const;
+    // What opening stretches reads of the store's fibers, kept for as long
+    // as those fibers and the solve's frame stay as they are.
+    struct ScaffoldOpenCache;
+    mutable std::shared_ptr<ScaffoldOpenCache> _scaffoldOpenCache;
+    [[nodiscard]] ScaffoldOpenCache& scaffoldOpenCache() const;
+    // The fiber's name, or the start of its uuid when it has none.
+    [[nodiscard]] QString scaffoldFiberLabel(const std::string& fiberUuid) const;
+    // The approval dock's current row, as a fiber and control range of the
+    // published layout (ids are runtime, so this is cleared with the layout).
+    // The control ranges the approval dock asked to draw: one for a stretch,
+    // two for a constraint (the pieces its anchors lie on).
+    struct HighlightSpan {
+        uint64_t fiber = 0;
+        std::int64_t controlFrom = -1, controlTo = -1;
+        // Exact ends as control positions when the stretch does not end on
+        // control points; -1 draws the bracketing range.
+        double positionFrom = -1, positionTo = -1;
+    };
+    std::vector<HighlightSpan> _highlightSpans;
+    // The spans of an approval-list highlight the map can draw; `errors`
+    // gets the reason for every one it cannot. Never a whole fiber.
+    [[nodiscard]] std::vector<HighlightSpan> resolveScaffoldHighlight(const vc3d::fiber_map::ScaffoldHighlight& highlight,
+                                                                      QStringList& errors) const;
+    void reportScaffoldHighlightErrors(const QStringList& errors);
+    // Set while the selection came from the approval dock: the fibers are
+    // selected for their spans, so the network keeps its plain look and only
+    // the span's own control points are marked.
+    bool _spanSelection = false;
     std::optional<Rect3D> _focusBounds;
     bool _focusBoundsDirty = false;
     // Scene-space copy of the placed fiber (y negated once, so scroll z reads
@@ -183,6 +330,11 @@ private:
     void requestRebuild(bool fullRebuild = false, bool automatic = false);
     void rebuildScene(const QString& emptyMessage);
     void rebuildTree();
+    // The dock's list when no layout is built: the store's own fibers, with
+    // what the catalog knows about them. No networks, no windings - those are
+    // the layout's answers.
+    void rebuildStoreTree();
+    std::vector<StoreFiberRow> _storeFibers;
     // The dock tree's columns, in order; the len column's header names the
     // unit its cells are in (cm with a voxel size, else vx).
     enum TreeColumn {
@@ -322,8 +474,14 @@ private:
     // selects one (or none); Shift+click keeps the last two clicked. Both
     // paint as selected with their control dots; the network glow and the
     // dock row follow the most recent (_highlightedFiber).
-    void setSelectedFibers(std::vector<uint64_t> fibers);
-    void drawControlPointDots(uint64_t fiberId);
+    // `spanSelection`: the fibers were selected for a stretch of them (an
+    // approval row), so the network keeps its plain look, the fibers are not
+    // emphasized whole, and only the stretch's controls are marked.
+    void setSelectedFibers(std::vector<uint64_t> fibers, bool spanSelection = false);
+    // `controlRange`: draw only the dots of that inclusive control range -
+    // the span an approval row selected - instead of the whole fiber's.
+    void drawControlPointDots(uint64_t fiberId,
+                              std::optional<std::pair<std::int64_t, std::int64_t>> controlRange = std::nullopt);
     void updateSelectionStatus();
     // "Link <A> and <B>": the deferred three-phase trigger (see the plan in
     // the header comment of startAutoLink).
@@ -405,7 +563,11 @@ private:
     void handleControlPointMenu(const QPointF& scenePos, const QPoint& globalPos);
     // Right-click on a fiber row of the dock: selects the row, then offers
     // the same Delete.
-    void handleTreeContextMenu(const QPoint& pos);
+    void handleTreeContextMenu(QTreeWidget* tree, const QPoint& pos);
+    // The fibers the map could not place, each with the reason, in their own
+    // dock.
+    void rebuildUnplacedTree();
+    [[nodiscard]] QString fiberLengthText(uint64_t fiberId) const;
     // The confirmed delete both menus end in. Runs outside the menus' nested
     // event loops; the fiber must still be loaded under the same id and file
     // name after the confirmation dialog, and nothing happens if the map's
@@ -436,7 +598,41 @@ private:
     QGraphicsScene* _scene = nullptr;
     QTreeWidget* _tree = nullptr;
     QDockWidget* _fiberDock = nullptr;
+    QTreeWidget* _unplacedTree = nullptr;
+    QDockWidget* _unplacedDock = nullptr;
+    // The scaffold solve: the solver dock, the list of solves saved in the
+    // store, and the controller that runs and reads them. The solve is the
+    // native library's, run on its own worker; nothing about it is in the
+    // layout's own crossing-evidence solve.
+    vc3d::fiber_map::ScaffoldSolveController* _solveController = nullptr;
+    vc3d::fiber_map::ScaffoldSolverPanel* _solverPanel = nullptr;
+    vc3d::fiber_map::ScaffoldRunsPanel* _runsPanel = nullptr;
+    vc3d::fiber_map::ScaffoldApprovalPanel* _approvalPanel = nullptr;
+    QDockWidget* _solverDock = nullptr;
+    QDockWidget* _solvesDock = nullptr;
+    QDockWidget* _approvalDock = nullptr;
+    // Scene-owned overlays of the approval dock: the approved spans (and the
+    // fibers approved throughout), and the stretch of the selected row.
+    std::vector<QGraphicsItem*> _approvalItems;
+    std::vector<QGraphicsItem*> _highlightSpanItems;
+    std::vector<QGraphicsItem*> _hoverItems;
+    // The solve the map currently follows (empty: the map's own evidence).
+    bool _solveAgainWhenIdle = false;
+    // A changed approval layer was reported and its solve is not started yet.
+    bool _approvalChangePending = false;
+    vc3d::fiber_map::FollowedSolve _followedSolve;
+    // The datasets one Solve click captured, shared by its two openers for
+    // one turn of the event loop.
+    std::shared_ptr<void> _measurementDatasets;
+    // Runtime fiber id by store UUID, from the published layout's snapshot:
+    // how a stored solve's rows (which name fibers by UUID) reach the map.
+    std::map<std::string, uint64_t> _fiberIdByUuid;
     QPushButton* _updateButton = nullptr;
+    // Shown while a rebuild runs: takes it back at its next checkpoint.
+    QPushButton* _cancelUpdateButton = nullptr;
+    // The progress and cancellation of the rebuild in flight, shared with
+    // the worker (the job type itself is private to the .cpp).
+    std::shared_ptr<vc::fiber_graph::ScaffoldRunMonitor> _rebuildMonitor;
     // The dock's search box: a case-insensitive substring filter over each
     // fiber row's label and annotation name, re-applied after every tree
     // rebuild.
@@ -617,6 +813,12 @@ private:
     QString _layoutAnnotationVolume;
     vc3d::fiber_map::UmbilicusDependency _layoutUmbilicusDependency;
     QString _layoutCatalogOrientation;
+    // The winding sense the catalog states for the published layout's volume,
+    // which the scaffold solve falls back to when the store's umbilicus does
+    // not state one. Unset when the catalog does not orient it.
+    std::optional<int> _layoutCatalogHandedness;
+    // The fiber store the solves list was read from, so a changed store reloads it.
+    std::optional<vc::objects::AttachmentIdentity> _solvesStore;
     // Controller counters as of the build. Compared rather than observed, so that
     // this workspace existing costs annotation work nothing.
     uint64_t _layoutPackageGeneration = 0;

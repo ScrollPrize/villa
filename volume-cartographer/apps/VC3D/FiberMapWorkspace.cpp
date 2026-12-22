@@ -1,10 +1,20 @@
 #include "FiberMapWorkspace.hpp"
 
+#include <vc_object_store/ParallelFor.hpp>
+
+#include "FiberMapScaffoldSolve.hpp"
+
+#include <nlohmann/json.hpp>
+
 #include "FiberLengthDisplay.hpp"
 #include "FiberMapRuler.hpp"
 #include "FiberMapRulerMath.hpp"
 #include "FiberLineGeometry.hpp"
 #include "LineAnnotationController.hpp"
+
+#include "vc/lasagna/ChannelSampler.hpp"
+#include "vc/lasagna/Dataset.hpp"
+#include "vc/lasagna/LasagnaNormalSampler.hpp"
 #include "FiberNameDisplay.hpp"
 #include "CState.hpp"
 #include "FiberMapAutoLink.hpp"
@@ -35,6 +45,7 @@
 #include <QGraphicsSimpleTextItem>
 #include <QGuiApplication>
 #include <QHeaderView>
+#include <thread>
 #include <QLabel>
 #include <QLineEdit>
 #include <QMenu>
@@ -161,6 +172,8 @@ const FiberMapPalette& activePalette()
 // either theme: they read against both grounds and, in the link case, mirror
 // colours fixed by the line annotation.
 const QColor kSuspect(QStringLiteral("#ff6b6b"));
+// The approval row under the mouse.
+const QColor kHover(QStringLiteral("#4dd0e1"));
 
 // Link markers use the line annotation's branch-link palette verbatim, so a
 // crossing reads the same here as it does in the slice and generated views:
@@ -253,6 +266,24 @@ constexpr qreal kInterpolatedHighlightWidth = 2.4;
 // subordinate to the selection itself.
 constexpr qreal kNetworkGlowWidthPx = 20.0;
 constexpr int kNetworkGlowAlpha = 70;
+// The selected fibers and the spans the approval dock selected carry the same
+// kind of halo as a network, a little tighter and stronger.
+constexpr qreal kSelectedGlowWidthPx = 14.0;
+constexpr int kSelectedGlowAlpha = 130;
+// The stretch an approval row selected: solid, wider than the traced line.
+constexpr qreal kSpanSelectionWidthPx = 5.5;
+constexpr qreal kHoverWidthPx = 3.0;
+// The fade: the background painted over the unapproved spans at half opacity,
+// wide enough to cover the traced line it dims.
+constexpr qreal kFadeWidthPx = 4.5;
+constexpr int kFadeAlpha = 150;
+// The approval overlays: a wide halo behind the fibers rather than a change
+// of their own colour, so what the map says about a fiber's geometry stays
+// what it always said. Green for an approved span, a brighter green for one
+// whose normals are approved too, and the same green at double width for a
+// fiber approved from end to end. The selected row's stretch is drawn in the
+// suspect red above the fibers.
+// #AARRGGBB.
 constexpr qreal kPanelZ = -3.0;
 // The gap heat map: over the ground, under the winding grid and every fiber.
 constexpr qreal kGapZ = -2.5;
@@ -281,6 +312,7 @@ constexpr int kGapFadeWindingsMax = 7;
 // scene extent - the ring, or both rings of a suspect link, to bring into
 // view (a QRectF, possibly of zero size; unset on every other item).
 constexpr int kErrorExtentRole = Qt::UserRole + 1;
+// Behind the fibers, over the network glow.
 constexpr qreal kNetworkGlowZ = 1.5;
 constexpr qreal kFiberZ = 2.0;
 constexpr qreal kHighlightZ = 7.0;
@@ -546,6 +578,63 @@ QPainterPath pathForRuns(const vc3d::fiber_map::PlacedFiber& fiber, RunKind kind
         }
     }
     return path;
+}
+
+// The drawn curve between two of the fiber's control points, used by the
+// approval overlays. Runs carry their samples' arclength in the layout's own
+// parameterisation, which is also what controlArclength is in, so the range
+// is selected by arclength rather than by sample index.
+// `from` and `to` are control positions: 3.0 is control point 3, 3.42 lies
+// 42 % of the way from it to control point 4.
+QPainterPath pathBetweenControlPositions(const vc3d::fiber_map::PlacedFiber& fiber, double from, double to)
+{
+    QPainterPath path;
+    if (from < 0 || !(to > from) || fiber.controlArclength.size() < 2) return path;
+    const auto arclengthAt = [&](double position) {
+        const double last = double(fiber.controlArclength.size() - 1);
+        const double clamped = std::clamp(position, 0., last);
+        const auto index = std::min(std::size_t(clamped), fiber.controlArclength.size() - 2);
+        const double fraction = clamped - double(index);
+        return fiber.controlArclength[index] +
+               fraction * (fiber.controlArclength[index + 1] - fiber.controlArclength[index]);
+    };
+    if (to > double(fiber.controlArclength.size() - 1) + 1e-9) return path;
+    const double low = arclengthAt(from);
+    const double high = arclengthAt(to);
+    for (std::size_t runIndex = 0; runIndex < fiber.runs.size(); ++runIndex) {
+        const auto& run = fiber.runs[runIndex];
+        const std::vector<QPointF> points = vc3d::fiber_map::displayRunPoints(fiber, runIndex);
+        if (points.size() < 2 || run.arclengths.size() != points.size()) continue;
+        bool open = false;
+        for (std::size_t i = 0; i < points.size(); ++i) {
+            if (run.arclengths[i] < low || run.arclengths[i] > high) {
+                open = false;
+                continue;
+            }
+            if (!open) {
+                path.moveTo(points[i]);
+                open = true;
+            } else {
+                path.lineTo(points[i]);
+            }
+        }
+    }
+    return path;
+}
+
+QPainterPath pathBetweenControls(const vc3d::fiber_map::PlacedFiber& fiber, std::int64_t from, std::int64_t to)
+{
+    if (from < 0 || to <= from) return {};
+    return pathBetweenControlPositions(fiber, double(from), double(to));
+}
+
+// A highlight span's path: its exact control positions when it states them.
+template <class Span>
+QPainterPath pathOfSpan(const vc3d::fiber_map::PlacedFiber& fiber, const Span& span)
+{
+    if (span.positionFrom >= 0 && span.positionTo > span.positionFrom)
+        return pathBetweenControlPositions(fiber, span.positionFrom, span.positionTo);
+    return pathBetweenControls(fiber, span.controlFrom, span.controlTo);
 }
 
 double distanceToSegment(const QPointF& point, const QPointF& a, const QPointF& b)
@@ -948,6 +1037,71 @@ void FiberMapView::mouseReleaseEvent(QMouseEvent* event)
     }
 }
 
+// What opening stretches reads of the store's fibers: the stored lines
+// relations are placed on, and the solve's normals handed to the approval
+// window (by fiber uuid, of the solve `run`). Each is read once for as long
+// as the store's fibers stay as they are.
+struct FiberMapWorkspace::ScaffoldOpenCache {
+    uint64_t generation = 0;
+    std::map<uint64_t, std::optional<LineAnnotationController::StoredLineArcs>> lines;
+    std::string run;
+    std::map<std::string, std::shared_ptr<const LineAnnotationController::SolverLineNormals>> normals;
+    const LineAnnotationController::StoredLineArcs* line(const LineAnnotationController& controller, uint64_t fiberId)
+    {
+        auto found = lines.find(fiberId);
+        if (found == lines.end()) found = lines.emplace(fiberId, controller.storedLineArcs(fiberId)).first;
+        return found->second ? &*found->second : nullptr;
+    }
+};
+
+struct FiberMapWorkspace::IterativeAnnotation {
+    // The open window, and its stretch: the one the next pick skips.
+    std::string surface;
+    std::optional<vc3d::fiber_map::ScaffoldStretchRange> skip;
+    // Counts the changes of what the pick reads (the selected solve, the
+    // approvals, the skipped stretch); a preparation is current when it was
+    // made at the present count.
+    std::uint64_t generation = 0;
+    bool preparing = false;
+    // The window closed: the next stretch opens once it is prepared.
+    bool openWhenReady = true;
+    struct Prepared {
+        std::uint64_t generation = 0;
+        // What it was picked from: the solve, and the stretch it skipped.
+        std::string runUuid;
+        std::optional<vc3d::fiber_map::ScaffoldStretchRange> skip;
+        std::optional<vc3d::fiber_map::ScaffoldIterativePick> pick;
+        // The solve's raw constraints, and the picked stretch's, violated of all.
+        vc3d::fiber_map::ScaffoldViolationCounts solve, stretch;
+        std::optional<vc3d::fiber_map::ScaffoldSolveController::RunFiberNormals> normals;
+        QString error;
+        // Seconds the worker spent: listing and picking, reading the normals.
+        double pickSeconds = 0, normalsSeconds = 0;
+    };
+    std::optional<Prepared> prepared;
+    // One worker: preparations never run side by side.
+    QThreadPool pool;
+    IterativeAnnotation() { pool.setMaxThreadCount(1); }
+};
+
+FiberMapWorkspace::ScaffoldOpenCache& FiberMapWorkspace::scaffoldOpenCache() const
+{
+    if (!_scaffoldOpenCache) _scaffoldOpenCache = std::make_shared<ScaffoldOpenCache>();
+    auto& cache = *_scaffoldOpenCache;
+    const std::string run = _solveController && _solveController->selected()
+        ? _solveController->selected()->run.runUuid : std::string();
+    if (cache.generation != _controller->fiberDataGeneration()) {
+        cache.lines.clear();
+        cache.normals.clear();
+        cache.generation = _controller->fiberDataGeneration();
+    }
+    if (cache.run != run) {
+        cache.normals.clear();
+        cache.run = run;
+    }
+    return cache;
+}
+
 FiberMapWorkspace::FiberMapWorkspace(CState* state, LineAnnotationController* controller,
                                      QWidget* parent)
     : QMainWindow(parent)
@@ -974,6 +1128,19 @@ FiberMapWorkspace::FiberMapWorkspace(CState* state, LineAnnotationController* co
            "changed since the last Update, verify the cached result against it.\n"
            "Use that if the map ever looks wrong."));
     toolBar->addWidget(_updateButton);
+    _cancelUpdateButton = new QPushButton(tr("Cancel"), toolBar);
+    _cancelUpdateButton->setObjectName(QStringLiteral("fiberMapCancelUpdate"));
+    _cancelUpdateButton->setVisible(false);
+    _cancelUpdateButton->setToolTip(tr("Take the running Update back. It stops within about a second -\n"
+                                       "between fibers of the conversion or rows of the pair sweep - and\n"
+                                       "leaves the map as it was."));
+    connect(_cancelUpdateButton, &QPushButton::clicked, this, [this]() {
+        if (_rebuildMonitor) {
+            _rebuildMonitor->cancel();
+            setOperationStatus(tr("cancelling the update…"));
+        }
+    });
+    toolBar->addWidget(_cancelUpdateButton);
     toolBar->addSeparator();
 
     // The gap heat map controls. The scale's top is entered in centimetres
@@ -1100,6 +1267,352 @@ FiberMapWorkspace::FiberMapWorkspace(CState* state, LineAnnotationController* co
     addDockWidget(Qt::LeftDockWidgetArea, _fiberDock);
     resizeDocks({_fiberDock}, {360}, Qt::Horizontal);
 
+    _unplacedTree = new QTreeWidget(this);
+    _unplacedTree->setObjectName(QStringLiteral("fiberMapUnplacedTree"));
+    _unplacedTree->setHeaderLabels({tr("fiber"), tr("H/V"), tr("len"), tr("why"), tr("annotation")});
+    _unplacedTree->setRootIsDecorated(false);
+    _unplacedTree->setUniformRowHeights(true);
+    _unplacedTree->setSelectionMode(QAbstractItemView::SingleSelection);
+    _unplacedTree->setToolTip(tr("Fibers the map does not show. Double-click opens the fiber in the volume."));
+    _unplacedDock = new QDockWidget(tr("Unplaced fibers"), this);
+    _unplacedDock->setObjectName(QStringLiteral("fiberMapUnplacedDock"));
+    _unplacedDock->setFeatures(QDockWidget::DockWidgetMovable | QDockWidget::DockWidgetFloatable |
+                               QDockWidget::DockWidgetClosable);
+    _unplacedDock->setWidget(_unplacedTree);
+    addDockWidget(Qt::LeftDockWidgetArea, _unplacedDock);
+    resizeDocks({_fiberDock, _unplacedDock}, {600, 200}, Qt::Vertical);
+    _unplacedTree->setContextMenuPolicy(Qt::CustomContextMenu);
+    connect(_unplacedTree, &QTreeWidget::customContextMenuRequested, this,
+            [this](const QPoint& pos) { handleTreeContextMenu(_unplacedTree, pos); });
+    connect(_unplacedTree, &QTreeWidget::itemDoubleClicked, this, [this](QTreeWidgetItem* item, int) {
+        if (!item || !_controller) return;
+        const uint64_t fiberId = item->data(0, Qt::UserRole).toULongLong();
+        const std::string fileName = item->data(0, Qt::UserRole + 1).toString().toStdString();
+        // Deferred: the gate can clear this very list.
+        QMetaObject::invokeMethod(
+            this,
+            [this, fiberId, fileName]() {
+                if (refreshStaleState() || !_controller) return;
+                if (!_controller->storedFiberHasFileName(fiberId, fileName)) {
+                    markStale(tr("Fibers changed — press Update"));
+                    return;
+                }
+                emit openFiberAtControlPointRequested(fiberId, 0);
+            },
+            Qt::QueuedConnection);
+    });
+
+    // The scaffold solve. The dock only collects settings and shows the run
+    // report; the solve runs in the native library on its own worker and is
+    // saved in the store it solved.
+    _solveController = new vc3d::fiber_map::ScaffoldSolveController(_state, this);
+    // The saved solves live in the fiber store, which may be attached or
+    // rerouted after this window was built: follow those changes rather than
+    // waiting for the next layout to list the runs.
+    if (_state) {
+        connect(_state, &CState::storeRoutesChanged, this, [this]() { updateSolveFrame(); });
+        // The frame a run would solve in follows the open volume until a
+        // layout fixes it.
+        connect(_state, &CState::volumeChanged, this,
+                [this](const std::shared_ptr<Volume>&, const std::string&) { updateSolveFrame(); });
+        connect(_state, &CState::objectStoreChanged, this,
+                [this](const vc::objects::StoreSessionEvent&) { updateSolveFrame(); });
+    }
+    _solverPanel = new vc3d::fiber_map::ScaffoldSolverPanel(_solveController, this);
+    _solverDock = new QDockWidget(tr("Graph solver"), this);
+    _solverDock->setObjectName(QStringLiteral("fiberMapSolverDock"));
+    _solverDock->setFeatures(QDockWidget::DockWidgetMovable | QDockWidget::DockWidgetFloatable |
+                             QDockWidget::DockWidgetClosable);
+    _solverDock->setWidget(_solverPanel);
+    addDockWidget(Qt::RightDockWidgetArea, _solverDock);
+    _runsPanel = new vc3d::fiber_map::ScaffoldRunsPanel(_solveController, this);
+    _solvesDock = new QDockWidget(tr("Solves"), this);
+    _solvesDock->setObjectName(QStringLiteral("fiberMapSolvesDock"));
+    _solvesDock->setFeatures(QDockWidget::DockWidgetMovable | QDockWidget::DockWidgetFloatable |
+                             QDockWidget::DockWidgetClosable);
+    _solvesDock->setWidget(_runsPanel);
+    addDockWidget(Qt::RightDockWidgetArea, _solvesDock);
+    resizeDocks({_solverDock, _solvesDock}, {320, 320}, Qt::Horizontal);
+    // The winding density a measured run reads: the package's own selected
+    // Lasagna dataset, the one the annotation optimizes against. Resolved on
+    // demand and on this thread, so a missing or unusable dataset is one
+    // message in the dock rather than a half-measured run.
+    // Captured here, opened on the solve's worker: the two openers of one
+    // click share one open of the package's datasets.
+    struct MeasurementDatasets {
+        LineAnnotationController::FiberOptimizationInputSources sources;
+        std::mutex mutex;
+        bool opened = false;
+        std::optional<LineAnnotationController::ResolvedFiberOptimizationInputs> inputs;
+        QString error;
+        const std::optional<LineAnnotationController::ResolvedFiberOptimizationInputs>& open(QString* why)
+        {
+            std::lock_guard lock(mutex);
+            if (!opened) {
+                inputs = LineAnnotationController::resolveFiberOptimizationInputs(sources, {}, {}, &error);
+                opened = true;
+            }
+            if (!inputs && why) *why = error;
+            return inputs;
+        }
+    };
+    // One capture per click: both resolvers run back to back in startSolve,
+    // within one turn of the event loop, and the next turn forgets it.
+    const auto captured = [this]() {
+        if (!_measurementDatasets) {
+            auto fresh = std::make_shared<MeasurementDatasets>();
+            if (_controller) fresh->sources = _controller->fiberOptimizationInputSources();
+            // A run measures winding separations on the Lasagna dataset's
+            // density (grad_mag), which predicted fiber normals do not have:
+            // the annotation's choice of normals does not apply to it.
+            fresh->sources.normalSource = "lasagna";
+            _measurementDatasets = fresh;
+            QTimer::singleShot(0, this, [this]() { _measurementDatasets.reset(); });
+        }
+        return std::static_pointer_cast<MeasurementDatasets>(_measurementDatasets);
+    };
+    _solveController->setWindingSampler([captured]() -> vc3d::fiber_map::ScaffoldSolveController::WindingSamplerOpener {
+        return [datasets = captured()](QString* error) -> std::shared_ptr<vc::lasagna::LasagnaNormalSampler> {
+            const auto& inputs = datasets->open(error);
+            if (!inputs) return {};
+            if (!inputs->baseNormalSampler && error) *error = tr("The package has no usable normal dataset.");
+            return inputs->baseNormalSampler;
+        };
+    });
+    // The sheet axis a fused run reads: the package's fiber-inference
+    // prediction, sampled at the fibers' own vertices and weighted by its
+    // presence there.
+    _solveController->setAxisSampler([captured]() -> vc3d::fiber_map::ScaffoldSolveController::AxisSamplerOpener {
+        return [datasets = captured()](QString* error,
+                                       std::string* identity) -> vc::fiber_graph::ScaffoldAxisSampler {
+        const auto& inputs = datasets->open(error);
+        if (!inputs) return {};
+        if (!inputs->fiberDataset) {
+            if (error) *error = tr("The package has no usable fiber-inference dataset.");
+            return {};
+        }
+        try {
+            // The run hands over points in the annotation volume's voxels;
+            // the package's fiber dataset is bound for tracing, whose working
+            // points are trace voxels. Read through a binding of the same
+            // prediction whose working points are the run's - otherwise every
+            // sample lands in the wrong place and the prediction reads as
+            // absent there.
+            if (!(inputs->traceToBaseScale > 0))
+                throw std::runtime_error("the fiber prediction states no usable trace scale");
+            // Derived datasets read through the package dataset's caches, the
+            // application's: a run reuses what the last run and the tracer
+            // decoded, the difference between seconds and minutes on a remote
+            // prediction.
+            const auto prediction = std::make_shared<vc::lasagna::LasagnaDataset>(
+                inputs->fiberDataset->atWorkingScale(
+                    inputs->fiberDataset->manifest().workingToBaseScale / inputs->traceToBaseScale));
+            auto sheet = std::make_shared<vc::lasagna::LasagnaDataset>(
+                vc::lasagna::fiberSheetNormalDataset(*prediction));
+            auto sampler = std::make_shared<vc::lasagna::LasagnaNormalSampler>(*sheet);
+            auto arrays = std::make_shared<vc::lasagna::LasagnaGroupArrays>(*prediction, true);
+            const auto presence = vc::lasagna::bindLasagnaChannel(*arrays, "presence");
+            if (identity) {
+                const auto& manifest = inputs->fiberDataset->manifest();
+                *identity = manifest.manifestLocation.empty() ? manifest.manifestPath.string()
+                                                              : manifest.manifestLocation;
+            }
+            return [prediction, sheet, sampler, arrays, presence](std::span<const vc::geometry::Point> points,
+                                                      std::size_t workers) {
+                std::vector<cv::Vec3d> xyz;
+                std::vector<cv::Vec3f> xyzf;
+                xyz.reserve(points.size());
+                xyzf.reserve(points.size());
+                for (const auto& point : points) {
+                    xyz.emplace_back(point[0], point[1], point[2]);
+                    xyzf.emplace_back(float(point[0]), float(point[1]), float(point[2]));
+                }
+                std::vector<vc::lasagna::NormalSampleWithDerivative> axes;
+                (void)sampler->sampleNormalBatch(xyz, false, int(workers), axes);
+                std::vector<std::vector<float>> presenceValues;
+                vc::lasagna::sampleLasagnaVectorBatch({presence}, xyzf, presenceValues, false);
+                std::vector<vc::fiber_graph::ScaffoldPredictedAxis> out(points.size());
+                for (std::size_t i = 0; i < points.size(); ++i) {
+                    if (i >= axes.size() || !axes[i].sample.valid) continue;
+                    if (i >= presenceValues.size() || presenceValues[i].empty()) continue;
+                    const auto& normal = axes[i].sample.normal;
+                    out[i] = {{normal[0], normal[1], normal[2]}, double(presenceValues[i][0]), true};
+                }
+                return out;
+            };
+        } catch (const std::exception& problem) {
+            if (error) *error = tr("The fiber-inference prediction could not be bound: %1")
+                                    .arg(QString::fromUtf8(problem.what()));
+            return {};
+        }
+        };
+    });
+    connect(_solverPanel, &vc3d::fiber_map::ScaffoldSolverPanel::solveRequested, this, [this]() {
+        if (!_solveController || !_solverPanel) return;
+        _solveController->startSolve(_solverPanel->request());
+    });
+    connect(_solveController, &vc3d::fiber_map::ScaffoldSolveController::statusMessage, this,
+            [this](const QString& message) { setOperationStatus(message); });
+    connect(_solverPanel, &vc3d::fiber_map::ScaffoldSolverPanel::iterativeToggled, this, [this](bool on) {
+        if (on) startIterativeAnnotation();
+        else stopIterativeAnnotation(tr("Iterative annotation stopped"));
+    });
+    // The next stretch is picked from the newest solve and the approvals as
+    // they are now.
+    connect(_solveController, &vc3d::fiber_map::ScaffoldSolveController::selectionChanged, this,
+            [this]() { iterativeInputsChanged(); });
+    connect(_solveController, &vc3d::fiber_map::ScaffoldSolveController::approvalsChanged, this,
+            [this]() { iterativeInputsChanged(); });
+    // A crossing given a neighbour state costs nothing any more.
+    connect(_solveController, &vc3d::fiber_map::ScaffoldSolveController::constraintApprovalsChanged, this,
+            [this]() { iterativeInputsChanged(); });
+    _approvalPanel = new vc3d::fiber_map::ScaffoldApprovalPanel(_solveController, this);
+    _approvalPanel->setLabelLookup([this](const std::string& uuid) -> QString {
+        const auto found = _fiberIdByUuid.find(uuid);
+        if (found == _fiberIdByUuid.end() || !_controller) return {};
+        return _controller->fiberDisplayName(found->second);
+    });
+    _approvalDock = new QDockWidget(tr("Fiber and piece approval"), this);
+    _approvalDock->setObjectName(QStringLiteral("fiberMapApprovalDock"));
+    _approvalDock->setFeatures(QDockWidget::DockWidgetMovable | QDockWidget::DockWidgetFloatable |
+                               QDockWidget::DockWidgetClosable);
+    _approvalDock->setWidget(_approvalPanel);
+    addDockWidget(Qt::RightDockWidgetArea, _approvalDock);
+    connect(_approvalPanel, &vc3d::fiber_map::ScaffoldApprovalPanel::highlightRequested, this,
+            [this](const vc3d::fiber_map::ScaffoldHighlight& highlight) { showScaffoldHighlight(highlight); });
+    connect(_approvalPanel, &vc3d::fiber_map::ScaffoldApprovalPanel::hoverRequested, this,
+            [this](const vc3d::fiber_map::ScaffoldHighlight& highlight) { showScaffoldHover(highlight); });
+    connect(_approvalPanel, &vc3d::fiber_map::ScaffoldApprovalPanel::pieceActivated, this,
+            [this](const std::string& fiber, std::int64_t from, std::int64_t to, double arcFrom, double arcTo) {
+                openScaffoldPiece(fiber, from, to, arcFrom, arcTo);
+            });
+    connect(_approvalPanel, &vc3d::fiber_map::ScaffoldApprovalPanel::cycleActivated, this,
+            [this](const vc3d::fiber_map::ScaffoldCycleOpen& cycle) { openScaffoldCycle(cycle); });
+    connect(_approvalPanel, &vc3d::fiber_map::ScaffoldApprovalPanel::highlightModeChanged, this,
+            [this]() { rebuildApprovalOverlay(); });
+    // A changed approval layer (the approval window closed with changes)
+    // solves again; while a solve runs, once more when it has finished.
+    if (_controller) {
+        // The approval window "Open this stretch" chooses from this list.
+        _controller->setApprovalStretchProvider([this](uint64_t fiberId) {
+            std::vector<std::pair<double, double>> out;
+            if (!_approvalPanel || !_solveController) return out;
+            std::string uuid;
+            for (const auto& [candidate, id] : _fiberIdByUuid)
+                if (id == fiberId) { uuid = candidate; break; }
+            if (uuid.empty()) return out;
+            const double runLength = scaffoldRunLength(uuid);
+            const auto line = _controller->storedLineArcs(fiberId);
+            for (auto [arcFrom, arcTo] : _approvalPanel->stretchArcs(uuid)) {
+                // A stretch ends on the fiber's own ends at most.
+                arcFrom = std::max(arcFrom, 0.0);
+                if (runLength > 0.0) arcTo = std::min(arcTo, runLength);
+                const auto first = line ? line->position(arcFrom, runLength) : std::nullopt;
+                const auto last = line ? line->position(arcTo, runLength) : std::nullopt;
+                if (first && last && *last > *first) out.emplace_back(*first, *last);
+            }
+            return out;
+        });
+        // The approval window's neighbour dropdowns: the fiber's crossings
+        // in the selected solve, and the store write of one's state.
+        const auto uuidOfFiber = [this](uint64_t fiberId) {
+            for (const auto& [candidate, id] : _fiberIdByUuid)
+                if (id == fiberId) return candidate;
+            return std::string();
+        };
+        _controller->setApprovalCrossingAccess(
+            [this, uuidOfFiber](uint64_t fiberId) {
+                std::vector<LineAnnotationController::ApprovalCrossing> out;
+                if (!_solveController) return out;
+                const auto uuid = uuidOfFiber(fiberId);
+                if (uuid.empty()) return out;
+                std::map<std::string, double> costs;
+                try {
+                    costs = _solveController->crossingWindingCosts();
+                } catch (const std::exception& problem) {
+                    setOperationStatus(tr("The crossings' costs cannot be read: %1").arg(QString::fromUtf8(problem.what())));
+                }
+                for (const auto& crossing : _solveController->crossingsOf(uuid)) {
+                    LineAnnotationController::ApprovalCrossing entry;
+                    entry.crossing = crossing.crossing;
+                    if (const auto cost = costs.find(crossing.crossing); cost != costs.end())
+                        entry.windingCost = cost->second;
+                    entry.arc = crossing.arc;
+                    entry.otherArc = crossing.otherArc;
+                    entry.otherUuid = crossing.otherUuid;
+                    entry.estimateHalves = int(crossing.estimateHalves);
+                    entry.signKnown = crossing.signKnown;
+                    entry.state = crossing.state;
+                    entry.otherLabel = QString::fromStdString(crossing.otherUuid).left(8);
+                    const auto place =
+                        placeScaffoldCrossing(fiberId, uuid, crossing.arc, crossing.otherUuid, crossing.otherArc);
+                    if (!place) continue;
+                    entry.linePosition = place->linePosition;
+                    entry.otherPoint = place->otherPoint;
+                    out.push_back(std::move(entry));
+                }
+                return out;
+            },
+            [this](uint64_t, const LineAnnotationController::ApprovalCrossing& crossing, int state) {
+                if (!_solveController) return tr("no solve is selected");
+                return _solveController->setCrossingApproval(crossing.crossing, state);
+            });
+        connect(_controller, &LineAnnotationController::iterativeAnnotationStopRequested, this,
+                [this](const QString& surface) {
+                    if (_iterative && _iterative->surface == surface.toStdString())
+                        stopIterativeAnnotation(tr("Iterative annotation stopped"));
+                });
+        connect(_controller, &LineAnnotationController::approvalWindowClosed, this,
+                [this](const QString& surface) {
+                    if (!_iterative || _iterative->surface != surface.toStdString()) return;
+                    Logger()->info("iterative annotation: window closed, {} prepared",
+                                   _iterative->prepared ? "a stretch is" : "nothing is");
+                    _iterative->surface.clear();
+                    _iterative->openWhenReady = true;
+                    // The stretch prepared meanwhile opens at once, one solve
+                    // behind: what the closed window changed is read back and
+                    // solved in the background, and feeds the stretch after it.
+                    if (_iterative->prepared) openPreparedIterativeStretch();
+                    else setOperationStatus(tr("Iterative annotation: the next stretch is still being prepared"));
+                });
+        connect(_controller, &LineAnnotationController::fiberApprovalChanged, this, [this](const QString&) {
+            // The windows of a cycle close together: one solve for all of them.
+            if (_approvalChangePending) return;
+            _approvalChangePending = true;
+            QTimer::singleShot(0, this, [this]() {
+                _approvalChangePending = false;
+                if (!_solveController || !_solverPanel) return;
+                // The list takes the new approvals in as soon as they are read
+                // (on a worker), before the solve.
+                _solveController->reloadApprovalsInBackground();
+                if (_solveController->busy()) {
+                    _solveAgainWhenIdle = true;
+                    setOperationStatus(tr("Approval changed - solving again when the running solve has finished"));
+                    return;
+                }
+                setOperationStatus(tr("Approval changed - solving again"));
+                _solveController->startSolve(_solverPanel->request());
+            });
+        });
+        connect(_solveController, &vc3d::fiber_map::ScaffoldSolveController::busyChanged, this, [this](bool busy) {
+            if (busy || !_solveAgainWhenIdle || !_solverPanel) return;
+            _solveAgainWhenIdle = false;
+            QTimer::singleShot(0, this, [this]() {
+                if (_solveController && !_solveController->busy()) _solveController->startSolve(_solverPanel->request());
+            });
+        });
+    }
+    connect(_solveController, &vc3d::fiber_map::ScaffoldSolveController::selectionChanged, this,
+            [this]() { updateFollowedSolve(); });
+
+    // The dock layout is saved by CWindow, which needs to hear about a move:
+    // these docks are this window's, not the main window's.
+    for (auto* dock : findChildren<QDockWidget*>()) {
+        connect(dock, &QDockWidget::topLevelChanged, this, [this]() { emit dockLayoutChanged(); });
+        connect(dock, &QDockWidget::dockLocationChanged, this, [this]() { emit dockLayoutChanged(); });
+        connect(dock, &QDockWidget::visibilityChanged, this, [this]() { emit dockLayoutChanged(); });
+    }
+
     // Match the workaround used by Main's other movable docks. On Wayland,
     // Qt can retain a failed mouse grab after a dock drag and stop delivering
     // mouse events until that grab is explicitly released.
@@ -1143,8 +1656,8 @@ FiberMapWorkspace::FiberMapWorkspace(CState* state, LineAnnotationController* co
     connect(_searchEdit, &QLineEdit::textChanged, this,
             [this](const QString&) { applyTreeFilter(); });
     _tree->setContextMenuPolicy(Qt::CustomContextMenu);
-    connect(_tree, &QTreeWidget::customContextMenuRequested,
-            this, &FiberMapWorkspace::handleTreeContextMenu);
+    connect(_tree, &QTreeWidget::customContextMenuRequested, this,
+            [this](const QPoint& pos) { handleTreeContextMenu(_tree, pos); });
     connect(_tree, &QTreeWidget::currentItemChanged, this,
             [this](QTreeWidgetItem* current, QTreeWidgetItem*) {
                 if (_syncingSelection || !current) {
@@ -1193,18 +1706,13 @@ FiberMapWorkspace::FiberMapWorkspace(CState* state, LineAnnotationController* co
                                          Qt::KeepAspectRatio);
                         updateLabelChipVisibility();
                     } else {
-                        _view->centerOn(extent.center());
+                        panIntoView({extent});
                     }
                     return;
                 }
                 setHighlightedFiber(fiberId);
                 const auto entry = _entries.constFind(fiberId);
-                if (entry != _entries.constEnd()) {
-                    const QRectF bounds = fiberBounds(entry->fiber);
-                    if (!bounds.isNull()) {
-                        _view->centerOn(bounds.center());
-                    }
-                }
+                if (entry != _entries.constEnd()) panIntoView({fiberBounds(entry->fiber)});
             });
 
     // Nothing is connected to the controller or to CState on purpose. A workspace
@@ -1221,6 +1729,9 @@ FiberMapWorkspace::FiberMapWorkspace(CState* state, LineAnnotationController* co
     _stalePollTimer = new QTimer(this);
     _stalePollTimer->setInterval(1000);
     connect(_stalePollTimer, &QTimer::timeout, this, [this]() {
+        // Cheap: it only reloads when the fiber store the runs live in
+        // changed, and it needs no layout.
+        updateSolveFrame();
         if (_rebuildQueue.state() !=
                 vc3d::fiber_map::FiberMapRebuildQueue::State::Idle ||
             !_layoutBuilt) {
@@ -1256,6 +1767,16 @@ FiberMapWorkspace::FiberMapWorkspace(CState* state, LineAnnotationController* co
             });
     _snapshotWatcher = new QFutureWatcher<void>(this);
     connect(_snapshotWatcher, &QFutureWatcher<void>::finished, this, [this]() {
+        if (_rebuildMonitor && _rebuildMonitor->cancelled()) {
+            // Taken back while the fibers were being read: nothing was built,
+            // so the map stands as it was and says it is behind.
+            _pendingRebuild.reset();
+            _snapshotDecode.reset();
+            markStale(tr("update cancelled — press Update"));
+            _rebuildQueue.beginApply();
+            finishRebuild();
+            return;
+        }
         try {
             continueRebuild();
         } catch (...) {
@@ -1322,7 +1843,17 @@ void FiberMapWorkspace::updateTotalLengthLabel()
         return;
     }
     if (!_layoutBuilt) {
-        _totalLengthLabel->setText(tr("Total fiber length: -"));
+        // No layout: the store's own catalog lengths, which is what the list
+        // beneath this label is showing.
+        double storeVx = 0.0;
+        for (const auto& row : _storeFibers)
+            if (std::isfinite(row.lengthVx)) storeVx += row.lengthVx;
+        _totalLengthLabel->setText(
+            _storeFibers.empty()
+                ? tr("Total fiber length: -")
+                : tr("Total fiber length: %1  (%2 fibers in the store, not laid out)")
+                      .arg(vc3d::fiber_length::formatLength(storeVx, _voxelSizeUm))
+                      .arg(_storeFibers.size()));
         return;
     }
     double totalVx = 0.0;
@@ -1682,7 +2213,10 @@ void FiberMapWorkspace::clearLayout(const QString& reason)
     cancelAutoLinkResume();
     if (_tree) {
         _tree->clear();
+        // The store's fibers are still there even when the map is not.
+        rebuildStoreTree();
     }
+    rebuildUnplacedTree();
     updateTotalLengthLabel();
     rebuildScene(reason);
     _restingReason = reason;
@@ -1794,6 +2328,9 @@ bool FiberMapWorkspace::refreshStaleState()
 namespace
 {
 constexpr const char* kRebuildProgressOverlayName = "fiberMapRebuildProgress";
+// The bar's track, under the fill: at 0 % the button still reads as a
+// progress bar rather than an unchanged button.
+constexpr const char* kRebuildProgressTrackName = "fiberMapRebuildTrack";
 } // namespace
 
 void FiberMapWorkspace::startRebuildProgress(QPushButton* button)
@@ -1823,6 +2360,42 @@ void FiberMapWorkspace::tickRebuildProgress()
         overlay->setStyleSheet(QStringLiteral(
             "background-color: rgba(80, 150, 255, 110); border-radius: 2px;"));
     }
+    auto* track =
+        button->findChild<QWidget*>(QLatin1String(kRebuildProgressTrackName), Qt::FindDirectChildrenOnly);
+    if (track == nullptr) {
+        track = new QWidget(button);
+        track->setObjectName(QLatin1String(kRebuildProgressTrackName));
+        track->setAttribute(Qt::WA_TransparentForMouseEvents, true);
+        track->setStyleSheet(QStringLiteral(
+            "background-color: rgba(80, 150, 255, 40); border-radius: 2px;"));
+    }
+    track->setGeometry(0, 0, button->width(), button->height());
+    track->show();
+    track->lower();
+    // A stage that counts its work fills the button from the left; the
+    // marquee below is for the stages that cannot say.
+    if (_rebuildMonitor) {
+        const auto progress = _rebuildMonitor->progress();
+        if (progress.total > 0) {
+            const double fraction =
+                std::clamp(double(progress.done) / double(progress.total), 0.0, 1.0);
+            overlay->setGeometry(0, 0, int(std::lround(fraction * button->width())), button->height());
+            overlay->show();
+            overlay->raise();
+            button->setToolTip(progress.stageCount > 1
+                                   ? tr("%1/%2 %3: %4 of %5")
+                                         .arg(progress.stageIndex)
+                                         .arg(progress.stageCount)
+                                         .arg(QString::fromStdString(progress.stage))
+                                         .arg(progress.done)
+                                         .arg(progress.total)
+                                   : tr("%1: %2 of %3")
+                                         .arg(QString::fromStdString(progress.stage))
+                                         .arg(progress.done)
+                                         .arg(progress.total));
+            return;
+        }
+    }
     // A marquee: a bar one third of the button wide, sweeping left to right
     // and wrapping. The event loop is live while the worker runs, so this is
     // a real animation - no forced synchronous paints needed any more.
@@ -1845,6 +2418,10 @@ void FiberMapWorkspace::clearRebuildProgress()
     }
     _progressButton = nullptr;
     for (QPushButton* button : {_updateButton}) {
+        if (button != nullptr)
+            if (auto* track = button->findChild<QWidget*>(QLatin1String(kRebuildProgressTrackName),
+                                                          Qt::FindDirectChildrenOnly))
+                track->hide();
         if (button == nullptr) {
             continue;
         }
@@ -1943,6 +2520,14 @@ struct FiberMapWorkspace::RebuildJobResult {
     vc3d::fiber_map::ContentDigest outputDigest;
     vc3d::fiber_map::GlobalLayoutCache::Stats stats;
     QString error;
+    // Set when the build was taken back: nothing is published and the
+    // previous layout stands.
+    bool cancelled = false;
+    // Progress and cancellation, written by the worker and read by the GUI
+    // on its timer - the same object the scaffold solve uses, shared so the
+    // workspace can watch it without knowing this type.
+    std::shared_ptr<vc::fiber_graph::ScaffoldRunMonitor> monitor =
+        std::make_shared<vc::fiber_graph::ScaffoldRunMonitor>();
     qint64 snapshotMs = 0;
     qint64 convertMs = 0;
     qint64 layoutMs = 0;
@@ -1957,16 +2542,41 @@ namespace
 void runRebuildJob(const std::shared_ptr<FiberMapWorkspace::RebuildJobResult>& job)
 {
     try {
+        // Three stages the build reports: the conversion, the layout's pair
+        // sweep and the gap field. Cancellation is asked in the same places.
+        job->monitor->enter("converting the fibers", std::int64_t(job->snapshot.fibers.size()));
+        job->params.cancelled = [job]() { return job->monitor->cancelled(); };
+        job->params.progress = [job](std::string_view stage, std::int64_t done, std::int64_t total) {
+            const std::string name(stage);
+            if (job->monitor->progress().stage != name) job->monitor->enter(name, total);
+            job->monitor->report(done, total);
+        };
         const auto convertBegin = std::chrono::steady_clock::now();
+        // Every fiber's annotated length, in parallel: each is a nearest-
+        // line-point search per control point over the fiber's own line,
+        // independent of every other fiber (measured serial on PHerc0332:
+        // 235 ms of a 267 ms conversion).
+        const auto lengthBegin = std::chrono::steady_clock::now();
+        std::vector<double> lengths(job->snapshot.fibers.size(), 0.0);
+        vc::objects::parallelFor(lengths.size(), std::max(1u, std::thread::hardware_concurrency()),
+                                 [&](std::size_t index) {
+                                     const auto& fiber = job->snapshot.fibers[index];
+                                     lengths[index] = vc3d::fiber_line::annotatedLineLengthVx(
+                                         fiber.linePoints, fiber.controlPoints);
+                                 });
+        const double lengthMs =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - lengthBegin).count();
         std::vector<vc3d::fiber_map::InputFiber> inputs;
         inputs.reserve(job->snapshot.fibers.size());
         job->fiberLengthVx.reserve(job->snapshot.fibers.size());
         for (auto& fiber : job->snapshot.fibers) {
-            job->fiberLengthVx[fiber.id] = vc3d::fiber_line::annotatedLineLengthVx(
-                fiber.linePoints, fiber.controlPoints);
+            job->fiberLengthVx[fiber.id] = lengths[inputs.size()];
             vc3d::fiber_map::InputFiber input;
             input.id = fiber.id;
             input.fileName = fiber.fileName;
+            input.uuid = fiber.uuid;
+            input.version = fiber.version;
+            input.frame = job->snapshot.annotationVolume;
             input.label = fiber.label;
             input.hvTag = fiber.hvTag;
             input.controlPoints = std::move(fiber.controlPoints);
@@ -1984,38 +2594,45 @@ void runRebuildJob(const std::shared_ptr<FiberMapWorkspace::RebuildJobResult>& j
                                                link.branchControlPointIndex,
                                                link.pending,
                                                link.adjacent,
-                                               link.autoLink});
+                                               link.autoLink,
+                                               link.edgeUuid});
             }
             inputs.push_back(std::move(input));
+            job->monitor->report(std::int64_t(inputs.size()));
+            job->monitor->checkpoint();
         }
+        const auto reviewsBegin = std::chrono::steady_clock::now();
         job->endpointReviews = vc3d::fiber_map::aggregateEndpointReviews(inputs);
+        const double reviewsMs =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - reviewsBegin).count();
         // The winding sense is the scroll's, and the catalog states it for
         // the volumes it orients; only without that does the layout fall
         // back to solving both senses. Settled before the input digest,
         // which covers the override, so a catalog answer that changes
         // reads as changed inputs.
-        if (const auto& catalog = job->snapshot.catalogVolume) {
-            const auto& orientation = catalog->orientation;
-            const auto sense = vc3d::opendata::windingChiralityOf(orientation);
-            if (sense) {
-                job->params.solver.chiralityOverride = *sense;
-                job->senseFromCatalog = true;
-                Logger()->info(
-                    "Fiber map: winding sense {:+d} from the catalog for {} "
-                    "(z top-to-bottom {}, left-handed {})",
-                    *sense,
-                    catalog->volume,
-                    *orientation.zTopToBottom,
-                    *orientation.leftHandedCoordinates);
-            } else {
-                Logger()->info(
-                    "Fiber map: the catalog does not orient {} (orientation "
-                    "properties unset); solving both winding senses",
-                    catalog->volume);
-            }
+        // The winding sense is the scroll's and it is never guessed: the
+        // store's umbilicus states it first (winding_handedness), the catalog
+        // for the volumes it orients second. With neither the build is
+        // refused - solving both senses and picking one costs three builds
+        // and can draw a mirrored map.
+        job->params.umbilicusUuid = job->snapshot.umbilicusUuid;
+        job->params.umbilicusVersion = job->snapshot.umbilicusVersion;
+        job->params.umbilicusFrame = job->snapshot.annotationVolume;
+        if (job->hadFibers && job->hadUmbilicus) {
+            const auto sense = vc3d::opendata::statedWindingSense(job->snapshot.umbilicusHandedness,
+                                                                  job->snapshot.catalogVolume);
+            job->params.solver.chiralityOverride = sense.sense;
+            job->senseFromCatalog = sense.fromCatalog;
+            Logger()->info("Fiber map: winding sense {:+d} from {}", sense.sense,
+                           sense.fromCatalog ? "the catalog" : "the store's umbilicus");
         }
+        const auto digestBegin = std::chrono::steady_clock::now();
         job->inputsDigest = vc3d::fiber_map::digestGlobalInputs(
             inputs, job->snapshot.umbilicusCenters, job->params);
+        Logger()->info("fiber map convert: lengths {:.0f} ms · endpoint reviews {:.0f} ms · input digest {:.0f} ms",
+                       lengthMs, reviewsMs,
+                       std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - digestBegin)
+                           .count());
         const auto layoutBegin = std::chrono::steady_clock::now();
         job->convertMs = std::chrono::duration_cast<std::chrono::milliseconds>(
                              layoutBegin - convertBegin)
@@ -2029,6 +2646,8 @@ void runRebuildJob(const std::shared_ptr<FiberMapWorkspace::RebuildJobResult>& j
         job->stats = job->cache.lastStats();
         if (job->wantGapField) {
             // Its own guard: the layout above is good whatever happens here.
+            job->monitor->enter("gap field");
+            job->monitor->checkpoint();
             const auto gapBegin = std::chrono::steady_clock::now();
             try {
                 // Built on the layout's winding-linear grid, then re-gridded
@@ -2048,6 +2667,10 @@ void runRebuildJob(const std::shared_ptr<FiberMapWorkspace::RebuildJobResult>& j
                              std::chrono::steady_clock::now() - gapBegin)
                              .count();
         }
+    } catch (const vc3d::fiber_map::GlobalLayoutCancelled&) {
+        job->cancelled = true;
+    } catch (const vc::fiber_graph::ScaffoldCancelled&) {
+        job->cancelled = true;
     } catch (const std::exception& ex) {
         job->error = QString::fromUtf8(ex.what());
     } catch (...) {
@@ -2075,6 +2698,9 @@ void FiberMapWorkspace::showEvent(QShowEvent* event)
 {
     QMainWindow::showEvent(event);
     if (_focusBoundsDirty) updateFocusBounds();
+    // The store's saved solves are listed the first time the map is opened,
+    // whether or not a layout has been built yet.
+    updateSolveFrame();
     if (_stalePollTimer) {
         _stalePollTimer->start();
     }
@@ -2135,6 +2761,20 @@ void FiberMapWorkspace::requestRebuild(bool fullRebuild, bool automatic)
 
 void FiberMapWorkspace::startRebuild(bool fullRebuild, bool automatic)
 {
+    // The press is answered before any work: the button shows an empty bar
+    // and Cancel appears, painted synchronously, so a slow preparation (the
+    // stale verdict, a cache clear, the snapshot's seeding) never looks like
+    // a dead click. Everything below reports into this same monitor.
+    _rebuildMonitor = std::make_shared<vc::fiber_graph::ScaffoldRunMonitor>();
+    // preparing, reading, converting, crossing pairs, drawing, [gap field]
+    _rebuildMonitor->expectStages(_gapsCheck && _gapsCheck->isChecked() ? 6 : 5);
+    _rebuildMonitor->enter("preparing", 1);
+    if (_updateButton) _updateButton->setEnabled(false);
+    if (_cancelUpdateButton) _cancelUpdateButton->setVisible(true);
+    startRebuildProgress(_updateButton);
+    if (_updateButton) _updateButton->repaint();
+    if (_cancelUpdateButton) _cancelUpdateButton->repaint();
+
     // The queue granted a Start: every exit either launches the worker or
     // runs the epilogue so the queue returns to Idle.
     // A package switch makes every cached artifact and the displayed scene
@@ -2170,11 +2810,13 @@ void FiberMapWorkspace::startRebuild(bool fullRebuild, bool automatic)
         _pendingRebuild = PendingRebuild{fullRebuild, automatic, _rebuildQueue.epoch(),
                                          _controller->umbilicusDependency()};
         auto decode = _controller->beginFiberMapSnapshot();
-        _updateButton->setEnabled(false);
-        startRebuildProgress(_updateButton);
+        LineAnnotationController::watchFiberMapSnapshot(*decode, _rebuildMonitor);
         _snapshotDecode = decode;
         _snapshotWatcher->setFuture(QtConcurrent::run(&_rebuildPool, [decode]() {
+            QElapsedTimer decodeTimer;
+            decodeTimer.start();
             LineAnnotationController::decodeFiberMapSnapshot(*decode);
+            Logger()->info("fiber map decode: {} ms on the worker", decodeTimer.elapsed());
         }));
     } catch (const std::exception& ex) {
         Logger()->error("Fiber map: rebuild start failed: {}", ex.what());
@@ -2229,6 +2871,9 @@ void FiberMapWorkspace::continueRebuild()
         // de-bumping. The resampling stays; it only interpolates the raw
         // polyline.
         job->params.smoothVx = 0.0;
+        // Following a saved solve is an input of the build, hashed into the
+        // input digest like every other.
+        job->params.followed = _followedSolve;
         // The layout and solver are unit-free, so the physical intents behind
         // their tuning lengths are converted here — once the voxel size is
         // known, exactly as documented on GlobalLayoutParams and SolverParams.
@@ -2257,6 +2902,8 @@ void FiberMapWorkspace::continueRebuild()
         cacheMoved = true;
 
 
+        if (_rebuildMonitor) job->monitor = _rebuildMonitor; else _rebuildMonitor = job->monitor;
+        if (_cancelUpdateButton) _cancelUpdateButton->setVisible(true);
         future = QtConcurrent::run(&_rebuildPool, [job]() {
             runRebuildJob(job);
             return job;
@@ -2320,10 +2967,21 @@ void FiberMapWorkspace::applyRebuild(const std::shared_ptr<RebuildJobResult>& jo
         // right state.
         return;
     }
+    if (job->cancelled) {
+        // Taken back: the previous layout stands, and the map says it is
+        // behind again so the next Update is one click away. The job's cache
+        // comes home - its shards are valid, the build simply stopped.
+        _layoutCache = std::move(job->cache);
+        markStale(tr("update cancelled — press Update"));
+        return;
+    }
     if (!job->error.isEmpty()) {
         Logger()->error("Fiber map: rebuild failed: {}",
                         job->error.toStdString());
         markStale(tr("rebuild failed — press Update"));
+        // Why, where the user is looking: a refusal (an unknown winding
+        // sense, say) is an instruction, not a log entry.
+        setOperationStatus(tr("Update failed: %1").arg(job->error));
         return;
     }
     // A package switch no gate happened to observe mid-flight: the epoch
@@ -2412,6 +3070,9 @@ void FiberMapWorkspace::publishRebuild(RebuildJobResult& job)
     _gapFieldParams = job.gapParams;
     _layoutUmbilicusDependency = job.preReadUmbilicusDependency;
     _layoutCatalogOrientation = catalogOrientationKey(job.snapshot.catalogVolume);
+    _layoutCatalogHandedness = job.snapshot.catalogVolume
+        ? vc3d::opendata::windingChiralityOf(job.snapshot.catalogVolume->orientation)
+        : std::nullopt;
     _layoutGeneration = job.snapshot.generation;
     _layoutAnnotationVolume = QString::fromStdString(job.snapshot.annotationVolume);
     _layoutPackageGeneration = job.builtPackageGeneration;
@@ -2422,6 +3083,12 @@ void FiberMapWorkspace::publishRebuild(RebuildJobResult& job)
     _restingReason.clear();
     _voxelSizeUm = job.snapshot.voxelSizeUm;
     _fiberLengthVx = std::move(job.fiberLengthVx);
+    // How a stored solve's rows reach this map's fibers. The worker moved the
+    // snapshot's geometry out, but not its identities.
+    _fiberIdByUuid.clear();
+    for (const auto& fiber : job.snapshot.fibers)
+        if (!fiber.uuid.empty()) _fiberIdByUuid.emplace(fiber.uuid, fiber.id);
+    updateSolveFrame();
     // The scale's tooltip notes an assumed voxel size, which this may have
     // just replaced with the package's own.
     updateGapLegend();
@@ -2467,8 +3134,14 @@ void FiberMapWorkspace::publishRebuild(RebuildJobResult& job)
         : 0.0;
 
     QString emptyMessage;
-    if (!job.hadFibers) {
-        emptyMessage = tr("no fibers");
+    if (!job.snapshot.hasAnnotationVolume) {
+        // Nothing about the annotation: the map has no frame to draw in.
+        emptyMessage = tr("no annotation volume — open the volume the fibers were annotated in");
+    } else if (!job.snapshot.hasFiberStore) {
+        emptyMessage = tr("no fiber store — attach one with \"Fibers from another store…\"");
+    } else if (!job.hadFibers) {
+        emptyMessage = tr("no fibers in the attached store for volume %1").arg(
+            QString::fromStdString(job.snapshot.annotationVolume));
     } else if (!job.hadUmbilicus) {
         // The store's reason when it has one: none bound to this volume, or several.
         emptyMessage = job.snapshot.umbilicusMessage.isEmpty()
@@ -2484,17 +3157,29 @@ void FiberMapWorkspace::publishRebuild(RebuildJobResult& job)
     // id, stable within the package) are re-selected when they still exist,
     // so an automatic Update after an edit keeps the user's pair.
     const std::vector<uint64_t> selectedBefore = _selectedFibers;
+    // The publication's own stages, measured: it is GUI-thread work and the
+    // last thing the user waits for, so its split has to be visible.
+    QElapsedTimer stageTimer;
+    stageTimer.start();
+    const qint64 beforeSceneMs = publishTimer.elapsed();
     rebuildScene(emptyMessage);
+    const qint64 sceneMs = stageTimer.restart();
     rebuildTree();
+    const qint64 treeMs = stageTimer.restart();
     if (!selectedBefore.empty()) {
         setSelectedFibers(selectedBefore);
         if (_highlightedFiber != 0) {
             selectFiberRow(_highlightedFiber);
         }
     }
+    const qint64 selectionMs = stageTimer.restart();
     // A Link that waited for this rebuild (see _autoLinkResume).
     resumeAutoLinkAfterPublish();
+    const qint64 resumeMs = stageTimer.elapsed();
     const qint64 publishMs = publishTimer.elapsed();
+    Logger()->info("fiber map publish: before scene {} ms · scene {} ms · tree {} ms · "
+                   "selection {} ms · link resume {} ms",
+                   beforeSceneMs, sceneMs, treeMs, selectionMs, resumeMs);
     Logger()->info(
         "fiber map rebuild: GUI stalls snapshot {} ms + publish {} ms · "
         "worker convert {} ms · layout {} ms (prep {:.0f}, detect {:.0f}, "
@@ -2502,6 +3187,11 @@ void FiberMapWorkspace::publishRebuild(RebuildJobResult& job)
         job.snapshotMs, publishMs, job.convertMs, job.layoutMs,
         _layout.prepMs, _layout.detectMs, _layout.solveMs, _layout.geometryMs,
         job.gapMs);
+    Logger()->info("fiber map layout parts: prep {:.0f} ms (identity keys {:.0f}) · traces and links {:.0f} ms · "
+                   "assemble {:.0f} ms",
+                   _layout.prepMs, _layout.prepHashMs, _layout.tracesMs, _layout.assembleMs);
+    Logger()->info("fiber map layout body: setup {:.0f} ms · body {:.0f} ms of {} ms measured by the caller",
+                   _layout.setupMs, _layout.bodyMs, job.layoutMs);
 
     // Default the dock to a width that shows every column of the first real
     // tree; afterwards the width is the user's to manage.
@@ -2643,6 +3333,8 @@ void FiberMapWorkspace::publishRebuild(RebuildJobResult& job)
 
 void FiberMapWorkspace::finishRebuild()
 {
+    _rebuildMonitor.reset();
+    if (_cancelUpdateButton) _cancelUpdateButton->setVisible(false);
     clearRebuildProgress();
     if (_updateButton) {
         _updateButton->setEnabled(true);
@@ -2694,6 +3386,9 @@ void FiberMapWorkspace::finishRebuild()
 
 void FiberMapWorkspace::rebuildScene(const QString& emptyMessage)
 {
+    QElapsedTimer sceneTimer;
+    sceneTimer.start();
+    qint64 sceneSetupMs = 0, sceneOverlayMs = 0, sceneFibersMs = 0, sceneFocusMs = 0;
     _entries.clear();
     clearControlPointDots();
     _highlightedFiber = 0;
@@ -2704,6 +3399,11 @@ void FiberMapWorkspace::rebuildScene(const QString& emptyMessage)
     // Scene-owned: clear() deletes them.
     _gapTiles.clear();
     _kollesisItems.clear();
+    _approvalItems.clear();
+    _highlightSpanItems.clear();
+    _hoverItems.clear();
+    _highlightSpans.clear();
+    _spanSelection = false;
     _scene->clear();
 
     // Kept so a theme change can rebuild the scene as it stands, without asking
@@ -2827,6 +3527,7 @@ void FiberMapWorkspace::rebuildScene(const QString& emptyMessage)
     // The kollesis seams, over the ground and the heat map, under the grid
     // and the fibers.
     rebuildKollesisOverlay();
+    rebuildApprovalOverlay();
 
     // The winding grid, one line per integer winding. The numbers are the
     // top ruler's, which labels whatever is in view; the scene carries only
@@ -3144,6 +3845,9 @@ void FiberMapWorkspace::rebuildScene(const QString& emptyMessage)
         _chipHideScale = kMinChipPixelsPerWinding / narrowestWindingVx;
     }
     updateLabelChipVisibility();
+    Logger()->info("fiber map scene: setup {} ms · overlays {} ms · fibers {} ms · focus bounds {} ms · "
+                   "the rest {} ms",
+                   sceneSetupMs, sceneOverlayMs, sceneFibersMs, sceneFocusMs, sceneTimer.elapsed());
 }
 
 void FiberMapWorkspace::updateLabelChipVisibility()
@@ -3158,11 +3862,66 @@ void FiberMapWorkspace::updateLabelChipVisibility()
     }
 }
 
-void FiberMapWorkspace::rebuildTree()
+void FiberMapWorkspace::setStoreFibers(std::vector<StoreFiberRow> fibers)
 {
+    _storeFibers = std::move(fibers);
+    // Only while the map has nothing of its own to list.
+    if (!_layoutBuilt || _layout.fibers.empty()) rebuildStoreTree();
+}
+
+void FiberMapWorkspace::rebuildStoreTree()
+{
+    if (!_tree) return;
     const bool guard = _syncingSelection;
     _syncingSelection = true;
     _tree->clear();
+    _tree->setHeaderLabels(treeHeaderLabels());
+    const FiberMapPalette& theme = activePalette();
+    auto rows = _storeFibers;
+    std::sort(rows.begin(), rows.end(), [](const StoreFiberRow& a, const StoreFiberRow& b) {
+        const int order = QString::compare(a.label, b.label, Qt::CaseInsensitive);
+        return order != 0 ? order < 0 : a.id < b.id;
+    });
+    for (const auto& row : rows) {
+        auto* item = new QTreeWidgetItem(_tree);
+        item->setText(kTreeFiberColumn, row.label);
+        item->setData(kTreeFiberColumn, Qt::UserRole, QVariant::fromValue<qulonglong>(row.id));
+        item->setText(kTreeHvColumn, QString(QChar(row.hvTag)));
+        item->setForeground(kTreeFiberColumn,
+                            row.hvTag == 'H' ? theme.horizontal : (row.hvTag == 'V' ? theme.vertical : theme.inkSoft));
+        // The length the store ordered the catalog by; the map's own column
+        // shows what the layout measured once it is built.
+        if (row.lengthVx > 0) item->setText(kTreeLengthColumn, QString::number(row.lengthVx, 'f', 0));
+        item->setToolTip(kTreeFiberColumn,
+                         tr("From the store; press Update to lay the map out and see windings and networks."));
+    }
+    updateTotalLengthLabel();
+    applyTreeFilter();
+    _syncingSelection = guard;
+}
+
+void FiberMapWorkspace::rebuildTree()
+{
+    QElapsedTimer treeTimer;
+    treeTimer.start();
+    qint64 clearMs = 0, errorsMs = 0, networksMs = 0, flatMs = 0, totalLengthMs = 0;
+    // Built with updates off and the columns fixed, then sized once: on a
+    // live tree with content-sized columns every span or expand call
+    // re-measures all rows (measured: about 20 ms per call on turbosheep, so
+    // 160 error entries cost 6.5 s).
+    _tree->setUpdatesEnabled(false);
+    for (int column = 0; column < kTreeAnnotationColumn; ++column)
+        _tree->header()->setSectionResizeMode(column, QHeaderView::Fixed);
+    const auto finishTree = qScopeGuard([this]() {
+        for (int column = 0; column < kTreeAnnotationColumn; ++column)
+            _tree->header()->setSectionResizeMode(column, QHeaderView::ResizeToContents);
+        _tree->setUpdatesEnabled(true);
+    });
+    qint64 networkHeaderNs = 0, networkSpanNs = 0, networkRowsNs = 0, networkExpandNs = 0, networkCount = 0;
+    const bool guard = _syncingSelection;
+    _syncingSelection = true;
+    _tree->clear();
+    clearMs = treeTimer.restart();
     // The rows carry the map's own colours, so they follow the theme with it;
     // everything else about the tree is the widget palette's business.
     const FiberMapPalette& theme = activePalette();
@@ -3236,13 +3995,7 @@ void FiberMapWorkspace::rebuildTree()
     };
     // The fiber's line length as the len column shows it (its header names
     // the unit); a fiber the snapshot did not measure reads as a dash.
-    const auto lengthText = [this](uint64_t fiberId) {
-        const auto it = _fiberLengthVx.find(fiberId);
-        return vc3d::fiber_length::formatValue(
-            it != _fiberLengthVx.end() ? it->second
-                                       : std::numeric_limits<double>::quiet_NaN(),
-            _voxelSizeUm);
-    };
+    const auto lengthText = [this](uint64_t fiberId) { return fiberLengthText(fiberId); };
     const auto lengthOf = [this](uint64_t fiberId) {
         const auto it = _fiberLengthVx.find(fiberId);
         return it != _fiberLengthVx.end() && std::isfinite(it->second) ? it->second : 0.0;
@@ -3302,7 +4055,9 @@ void FiberMapWorkspace::rebuildTree()
                 ? tr("adjacent kind disagrees between the two fibers")
                 : link.adjacentUnpaired
                     ? tr("adjacent link, fibers are not one H and one V")
-                    : tr("link, +%1 turn").arg(link.turnErr, 0, 'f', 1)});
+                    : std::isfinite(link.turnErr)
+                        ? tr("link, +%1 turn").arg(link.turnErr, 0, 'f', 1)
+                        : tr("link the followed solve could not satisfy")});
     }
     std::sort(errors.begin(), errors.end(), [](const ErrorEntry& a, const ErrorEntry& b) {
         const QPointF ca = a.extent.center();
@@ -3333,53 +4088,91 @@ void FiberMapWorkspace::rebuildTree()
         errorItem->setExpanded(true);
     }
 
+    errorsMs = treeTimer.restart();  // the preamble and every error entry
     for (const auto& [id, members] : networks) {
         double networkLengthVx = 0.0;
         for (const vc3d::fiber_map::GlobalPlacedFiber* row : members) {
             networkLengthVx += lengthOf(row->fiber.id);
         }
+        QElapsedTimer part;
+        part.start();
         auto* networkItem = new QTreeWidgetItem(
             _tree, {tr("Network %1 — %2 fibers · %3")
                         .arg(id + 1)
                         .arg(members.size())
                         .arg(vc3d::fiber_length::formatLength(networkLengthVx, _voxelSizeUm))});
         networkItem->setForeground(0, theme.inkSoft);
+        networkHeaderNs += part.nsecsElapsed();
+        part.restart();
         // A header across the whole row, so the columns stay narrow.
         networkItem->setFirstColumnSpanned(true);
+        networkSpanNs += part.nsecsElapsed();
+        part.restart();
         for (const vc3d::fiber_map::GlobalPlacedFiber* row : members) {
             addFiberRow(networkItem, row);
         }
+        networkRowsNs += part.nsecsElapsed();
+        part.restart();
         networkItem->setExpanded(true);
+        networkExpandNs += part.nsecsElapsed();
+        ++networkCount;
     }
+    Logger()->info("fiber map tree networks: {} networks · header {} ms · span {} ms · rows {} ms · expand {} ms",
+                   networkCount, networkHeaderNs / 1000000, networkSpanNs / 1000000, networkRowsNs / 1000000,
+                   networkExpandNs / 1000000);
+    networksMs = treeTimer.restart();
     for (const vc3d::fiber_map::GlobalPlacedFiber* row : individual) {
         addFiberRow(nullptr, row);
     }
-    std::vector<const vc3d::fiber_map::UnplacedFiber*> unplaceable;
-    unplaceable.reserve(_layout.unplaced.size());
-    for (const vc3d::fiber_map::UnplacedFiber& unplaced : _layout.unplaced) {
-        unplaceable.push_back(&unplaced);
-    }
-    std::sort(unplaceable.begin(), unplaceable.end(),
-              [&labelLess](const vc3d::fiber_map::UnplacedFiber* a,
-                           const vc3d::fiber_map::UnplacedFiber* b) {
-                  return labelLess(a->label, b->label, a->id, b->id);
-              });
-    for (const vc3d::fiber_map::UnplacedFiber* unplaced : unplaceable) {
-        const QString annotationName = _controller ? displayNameOf(unplaced->fileName) : QString();
-        auto* item = new QTreeWidgetItem(
-            _tree, {unplaced->label, QString(QLatin1Char(unplaced->hvTag)),
-                    QStringLiteral("—"), lengthText(unplaced->id), tr("unplaceable"),
-                    annotationName});
-        item->setData(0, Qt::UserRole, QVariant::fromValue<qulonglong>(unplaced->id));
-        item->setTextAlignment(kTreeLengthColumn, Qt::AlignRight | Qt::AlignVCenter);
-        for (int column = 0; column < _tree->columnCount(); ++column) {
-            item->setForeground(column, theme.inkSoft);
-        }
-    }
+    rebuildUnplacedTree();
     _tree->setHeaderLabels(treeHeaderLabels());
+    flatMs = treeTimer.restart();
     updateTotalLengthLabel();
+    totalLengthMs = treeTimer.restart();
     applyTreeFilter();
+    Logger()->info("fiber map tree: clear {} ms · {} errors {} ms · {} networks {} ms · flat rows {} ms · "
+                   "total length {} ms · filter {} ms",
+                   clearMs, errors.size(), errorsMs, networkCount, networksMs, flatMs, totalLengthMs,
+                   treeTimer.elapsed());
     _syncingSelection = guard;
+}
+
+QString FiberMapWorkspace::fiberLengthText(uint64_t fiberId) const
+{
+    const auto it = _fiberLengthVx.find(fiberId);
+    return vc3d::fiber_length::formatValue(
+        it != _fiberLengthVx.end() ? it->second : std::numeric_limits<double>::quiet_NaN(), _voxelSizeUm);
+}
+
+void FiberMapWorkspace::rebuildUnplacedTree()
+{
+    if (!_unplacedTree) return;
+    _unplacedTree->clear();
+    const auto why = [](vc3d::fiber_map::UnplacedReason reason) {
+        switch (reason) {
+        case vc3d::fiber_map::UnplacedReason::NoGeometry: return tr("no line");
+        case vc3d::fiber_map::UnplacedReason::NoUmbilicus: return tr("no umbilicus");
+        case vc3d::fiber_map::UnplacedReason::NotInSolve: return tr("no winding in the solve");
+        case vc3d::fiber_map::UnplacedReason::NotOnUvLayout: return tr("not on the UV layout");
+        case vc3d::fiber_map::UnplacedReason::NotDrawable: return tr("nothing to draw");
+        }
+        return QString();
+    };
+    // The layout keeps them sorted by label.
+    for (const vc3d::fiber_map::UnplacedFiber& unplaced : _layout.unplaced) {
+        const QString stem = vc3d::displayStemForFiberFile(QString::fromStdString(unplaced.fileName));
+        const QString annotationName = stem.isEmpty() ? LineAnnotationController::tr("unnamed") : stem;
+        auto* item = new QTreeWidgetItem(_unplacedTree, {unplaced.label, QString(QLatin1Char(unplaced.hvTag)),
+                                                         fiberLengthText(unplaced.id), why(unplaced.reason),
+                                                         annotationName});
+        item->setData(0, Qt::UserRole, QVariant::fromValue<qulonglong>(unplaced.id));
+        item->setData(0, Qt::UserRole + 1, QString::fromStdString(unplaced.fileName));
+        item->setTextAlignment(2, Qt::AlignRight | Qt::AlignVCenter);
+    }
+    for (int column = 0; column < _unplacedTree->columnCount(); ++column) _unplacedTree->resizeColumnToContents(column);
+    if (_unplacedDock)
+        _unplacedDock->setWindowTitle(_layout.unplaced.empty() ? tr("Unplaced fibers")
+                                                               : tr("Unplaced fibers (%1)").arg(_layout.unplaced.size()));
 }
 
 QStringList FiberMapWorkspace::treeHeaderLabels() const
@@ -3674,6 +4467,759 @@ void FiberMapWorkspace::updateFocusBounds()
     _focusBoundsDirty = false;
 }
 
+// The solve runs in the frame the map was built in: a solve in another frame
+// would place fibers the map cannot draw. The catalog's winding sense is
+// offered as a fallback only; the store's own statement wins.
+void FiberMapWorkspace::updateSolveFrame()
+{
+    if (!_solverPanel || !_solveController) return;
+    // The frame a run is solved in. The layout's once there is one - a run
+    // has to answer in the frame the map draws - and the project's annotation
+    // volume before that: the solve reads the store, not the map, so it does
+    // not wait for an Update.
+    auto volume = _layoutAnnotationVolume.toStdString();
+    auto handedness = _layoutCatalogHandedness;
+    if (volume.empty()) {
+        if (const auto annotation = _state ? _state->annotationVolume() : std::nullopt) {
+            volume = annotation->volume;
+            if (_controller)
+                if (const auto catalog = _controller->fiberMapCatalogVolume())
+                    handedness = vc3d::opendata::windingChiralityOf(catalog->orientation);
+        }
+    }
+    _solverPanel->setFrame(volume, handedness);
+    _solveController->setFrame(volume);
+    // The solve's normals are read in its frame.
+    _scaffoldOpenCache.reset();
+    // Without a layout there is no selection to restrict a run to.
+    // The runs live in the fiber store, so the list follows it: attaching a
+    // store after the map was first shown must not leave an empty list.
+    const auto store = _state ? _state->storeFor("fiber") : std::nullopt;
+    if (!_solveController->runsLoaded() || store != _solvesStore) {
+        _solvesStore = store;
+        _solveController->reloadRuns();
+        // Which measured constraints are already approved; the approval dock
+        // offers revoking those and approving the rest.
+        _solveController->reloadConstraintApprovals();
+    }
+}
+
+// The approved spans of every fiber, and the stretch the approval dock has
+// selected. Cheap (no solve, no store read), so every switch and every row
+// click calls it.
+void FiberMapWorkspace::rebuildApprovalOverlay()
+{
+    for (QGraphicsItem* item : _approvalItems) {
+        _scene->removeItem(item);
+        delete item;
+    }
+    _approvalItems.clear();
+    rebuildHighlightOverlay();
+    if (!_layoutBuilt || _layout.fibers.empty() || !_approvalPanel || !_solveController) return;
+    using FadeMode = vc3d::fiber_map::ScaffoldApprovalPanel::FadeMode;
+    const auto mode = _approvalPanel->fadeMode();
+    if (mode == FadeMode::None) return;
+    // Approved spans stay exactly as the map draws everything else; the rest
+    // is faded by painting the background over them at half opacity. One path
+    // for the whole map, so panning strokes one item rather than one per
+    // fiber - and the approved geometry is told apart by what was *not*
+    // touched, not by a second colour.
+    const auto aspect = mode == FadeMode::Normals ? 1 : 0;
+    QPainterPath faded;
+    for (const auto& [uuid, spans] : _solveController->approvals()) {
+        const auto found = _fiberIdByUuid.find(uuid);
+        if (found == _fiberIdByUuid.end()) continue;
+        const auto entry = _entries.find(found->second);
+        if (entry == _entries.end()) continue;
+        const auto& flags = spans.approved[std::size_t(aspect)];
+        const auto spanCount = entry->fiber.controlArclength.empty()
+            ? std::size_t(0)
+            : entry->fiber.controlArclength.size() - 1;
+        for (std::size_t span = 0; span < spanCount; ++span) {
+            if (span < flags.size() && flags[span] != 0) continue;
+            faded.addPath(pathBetweenControls(entry->fiber, std::int64_t(span), std::int64_t(span) + 1));
+        }
+    }
+    if (faded.isEmpty()) return;
+    QColor fade = activePalette().surface;
+    fade.setAlpha(kFadeAlpha);
+    auto* item = _scene->addPath(faded, cosmeticPen(fade, kFadeWidthPx), Qt::NoBrush);
+    item->setZValue(kFiberZ + 0.1);
+    _approvalItems.push_back(item);
+}
+
+// The spans the approval dock selected, as a halo of the same kind the
+// selected fibers carry. Kept apart from the fade: a row click redraws one
+// item and leaves the fade, which covers the whole scaffold, alone.
+void FiberMapWorkspace::rebuildHighlightOverlay()
+{
+    for (QGraphicsItem* item : _highlightSpanItems) {
+        _scene->removeItem(item);
+        delete item;
+    }
+    _highlightSpanItems.clear();
+    if (!_layoutBuilt || _layout.fibers.empty()) return;
+    QPainterPath selected;
+    for (const auto& span : _highlightSpans) {
+        if (span.fiber == 0 || span.controlFrom < 0) continue;
+        const auto entry = _entries.find(span.fiber);
+        if (entry == _entries.end()) continue;
+        selected.addPath(pathOfSpan(entry->fiber, span));
+    }
+    if (selected.isEmpty()) return;
+    // Solid and on top: the stretch has to read against the fiber it is part
+    // of, which a translucent halo of the fiber's own width does not.
+    auto* item = _scene->addPath(selected, cosmeticPen(kSuspect, kSpanSelectionWidthPx), Qt::NoBrush);
+    item->setZValue(kHighlightZ + 0.1);
+    _highlightSpanItems.push_back(item);
+}
+
+// Which of the map's links the selected solve used, and which of those it
+// could not satisfy. The run states the review states and the automatic
+// inclusion it ran with; each link's own state decides the rest. A link
+// without a store edge was not in any solve, so a followed solve does not
+// walk it either.
+void FiberMapWorkspace::updateFollowedSolve()
+{
+    vc3d::fiber_map::FollowedSolve followed;
+    const auto* view = _solveController ? _solveController->selected() : nullptr;
+    if (view) {
+        bool approved = true, pending = false, automatic = false;
+        const auto settings = nlohmann::json::parse(view->run.settingsJson, nullptr, false);
+        if (settings.is_object()) {
+            approved = settings.value("link_state_approved", true);
+            pending = settings.value("link_state_pending", false);
+            automatic = settings.value("link_include_auto", false);
+            // The sense the run was solved in, which is the sense its
+            // windings are drawn in.
+            const auto handedness = settings.value("handedness", 0);
+            followed.chirality = handedness > 0 ? 1 : (handedness < 0 ? -1 : 0);
+        }
+        // The seam the run counted its windings from. A run that does not
+        // state it cannot be drawn at its windings: its links are still
+        // marked, and the map says why it is not laid out from the run.
+        const bool statesSeam = settings.is_object() && settings.contains("seam_angle") &&
+                                settings["seam_angle"].is_number();
+        if (statesSeam) followed.seamAngle = settings["seam_angle"].get<double>();
+        else
+            setOperationStatus(tr("This solve was saved without its seam angle: the map cannot be laid out from "
+                                  "it. Solve again."));
+        for (const auto& link : _layout.links) {
+            if (link.edgeUuid.empty()) continue;
+            const bool used = (link.pending ? pending : approved) && (!link.autoLink || automatic);
+            if (!used) followed.unusedLinkUuids.insert(link.edgeUuid);
+        }
+        for (const auto& residual : view->residuals)
+            if (!residual.edgeUuid.empty()) followed.violatedLinkUuids.insert(residual.edgeUuid);
+        // The run's own windings: with them the map is laid out from the
+        // solve - each covered fiber at the winding it assigned - instead of
+        // solving the windings again from its own crossings.
+        for (const auto& [uuid, winding] : view->windings) {
+            if (!statesSeam) break;
+            // The controller's runtime id for the store object, not the map's
+            // own table: that one is filled at publication, so using it would
+            // leave the first Update after selecting a run solving the
+            // windings itself and then rebuilding a second time.
+            const auto id = _controller ? _controller->fiberIdForUuid(uuid) : 0;
+            if (id == 0) continue;
+            followed.windings.emplace(id,
+                                      vc3d::fiber_map::FollowedSolve::Winding{winding.winding, winding.component});
+        }
+        // The run's UV layout, when it solved one: the map is then drawn on it.
+        for (const auto& [uuid, line] : view->uv.lines) {
+            if (!statesSeam) break;
+            const auto id = _controller ? _controller->fiberIdForUuid(uuid) : 0;
+            if (id == 0) continue;
+            followed.uvLines.emplace(id, vc3d::fiber_map::UvLine{line.arc, line.u, line.v});
+        }
+        if (!followed.uvLines.empty()) followed.uvWidths = view->uv.widths;
+    }
+    if (followed.unusedLinkUuids == _followedSolve.unusedLinkUuids &&
+        followed.violatedLinkUuids == _followedSolve.violatedLinkUuids &&
+        followed.windings == _followedSolve.windings && followed.chirality == _followedSolve.chirality &&
+        followed.seamAngle == _followedSolve.seamAngle && followed.uvLines == _followedSolve.uvLines &&
+        followed.uvWidths == _followedSolve.uvWidths)
+        return;
+    _followedSolve = std::move(followed);
+    // A selected solve is shown at once: the map is updated from it, also
+    // when it has no layout yet.
+    if (_layoutBuilt || !_followedSolve.empty()) {
+        setOperationStatus(_followedSolve.empty()
+                               ? tr("Following the map's own evidence again — rebuilding")
+                               : (_followedSolve.placesByUv()
+                                      ? tr("Laying the map out on the selected solve's UV layout: %1 fibers, "
+                                           "%2 links left out, %3 violated — rebuilding")
+                                      : tr("Laying the map out from the selected solve: %1 fibers placed at its "
+                                           "windings, %2 links left out, %3 violated — rebuilding"))
+                                     .arg(_followedSolve.placesByUv() ? _followedSolve.uvLines.size()
+                                                                      : _followedSolve.windings.size())
+                                     .arg(_followedSolve.unusedLinkUuids.size())
+                                     .arg(_followedSolve.violatedLinkUuids.size()));
+        requestRebuild(false, false);
+    }
+}
+
+// The spans of a highlight that the map can draw, and why each of the others
+// cannot be drawn. A row of the approval list names stretches only: nothing
+// here ever stands a whole fiber in for one.
+std::vector<FiberMapWorkspace::HighlightSpan> FiberMapWorkspace::resolveScaffoldHighlight(
+    const vc3d::fiber_map::ScaffoldHighlight& highlight, QStringList& errors) const
+{
+    std::vector<HighlightSpan> spans;
+    for (const auto& error : highlight.errors) errors << QString::fromStdString(error);
+    if (!_layoutBuilt || _layout.fibers.empty()) {
+        errors << tr("the map has no layout yet; press Update");
+        return spans;
+    }
+    for (const auto& span : highlight.spans) {
+        const auto name = QString::fromStdString(span.fiberUuid).left(8);
+        const auto found = _fiberIdByUuid.find(span.fiberUuid);
+        if (found == _fiberIdByUuid.end()) {
+            errors << tr("fiber %1 is not known to the map; press Update").arg(name);
+            continue;
+        }
+        const auto entry = _entries.find(found->second);
+        if (entry == _entries.end()) {
+            errors << tr("fiber %1 is not drawn on the map (the layout left it out)").arg(name);
+            continue;
+        }
+        if (span.controlFrom < 0 || span.controlTo <= span.controlFrom) {
+            errors << tr("fiber %1: invalid control range %2 to %3").arg(name).arg(span.controlFrom).arg(span.controlTo);
+            continue;
+        }
+        const HighlightSpan resolved{found->second, span.controlFrom, span.controlTo, span.positionFrom, span.positionTo};
+        if (pathOfSpan(entry->fiber, resolved).isEmpty()) {
+            errors << tr("fiber %1: controls %2 to %3 (positions %4 to %5) draw nothing; the map places %6 control "
+                         "points on this fiber")
+                          .arg(name).arg(span.controlFrom).arg(span.controlTo).arg(span.positionFrom).arg(span.positionTo)
+                          .arg(entry->fiber.controlArclength.size());
+            continue;
+        }
+        spans.push_back(resolved);
+    }
+    if (spans.empty() && errors.isEmpty()) errors << tr("the row names no stretch");
+    return spans;
+}
+
+void FiberMapWorkspace::reportScaffoldHighlightErrors(const QStringList& errors)
+{
+    if (errors.isEmpty()) return;
+    const auto message = tr("ERROR: stretch not shown - %1").arg(errors.join(QStringLiteral("; ")));
+    Logger()->error("fiber map approval highlight: {}", message.toStdString());
+    setOperationStatus(message);
+}
+
+void FiberMapWorkspace::showScaffoldHighlight(const vc3d::fiber_map::ScaffoldHighlight& highlight)
+{
+    _highlightSpans.clear();
+    if (highlight.empty()) {
+        setSelectedFibers({}, true);
+        rebuildHighlightOverlay();
+        return;
+    }
+    QStringList errors;
+    _highlightSpans = resolveScaffoldHighlight(highlight, errors);
+    // The fibers of the spans that are drawn, for the status line and the
+    // strip views. Always a span selection: no halo, no network glow.
+    std::vector<uint64_t> fibers;
+    for (const auto& span : _highlightSpans)
+        if (std::find(fibers.begin(), fibers.end(), span.fiber) == fibers.end()) fibers.push_back(span.fiber);
+    setSelectedFibers(fibers, true);
+    rebuildHighlightOverlay();
+    reportScaffoldHighlightErrors(errors);
+    // Bring what the row itself is about into view: its part of the drawn
+    // spans when it is shown within something larger, else all of them.
+    auto focused = _highlightSpans;
+    if (!highlight.focus.empty()) {
+        vc3d::fiber_map::ScaffoldHighlight own;
+        own.spans = highlight.focus;
+        QStringList ignored;
+        focused = resolveScaffoldHighlight(own, ignored);
+    }
+    std::vector<QRectF> parts;
+    for (const auto& span : focused) {
+        const auto entry = _entries.find(span.fiber);
+        if (entry != _entries.end()) parts.push_back(pathOfSpan(entry->fiber, span).boundingRect());
+    }
+    panIntoView(parts);
+}
+
+void FiberMapWorkspace::panIntoView(const std::vector<QRectF>& parts)
+{
+    if (!_view) return;
+    QRectF extent;
+    for (const auto& part : parts)
+        if (!part.isNull()) extent = extent.isNull() ? part : extent.united(part);
+    if (extent.isNull()) return;
+    const QRectF visible = _view->mapToScene(_view->viewport()->rect()).boundingRect();
+    if (visible.contains(extent)) return;
+    // Too large to show whole at this zoom: looking at one of its parts is
+    // looking at it.
+    if (extent.width() > visible.width() || extent.height() > visible.height())
+        for (const auto& part : parts)
+            if (!part.isNull() && visible.intersects(part)) return;
+    _view->centerOn(extent.center());
+}
+
+void FiberMapWorkspace::showScaffoldHover(const vc3d::fiber_map::ScaffoldHighlight& highlight)
+{
+    for (QGraphicsItem* item : _hoverItems) {
+        _scene->removeItem(item);
+        delete item;
+    }
+    _hoverItems.clear();
+    if (highlight.empty()) return;
+    QStringList errors;
+    const auto spans = resolveScaffoldHighlight(highlight, errors);
+    reportScaffoldHighlightErrors(errors);
+    QPainterPath hovered;
+    for (const auto& span : spans) {
+        const auto entry = _entries.find(span.fiber);
+        if (entry != _entries.end()) hovered.addPath(pathOfSpan(entry->fiber, span));
+    }
+    if (hovered.isEmpty()) return;
+    // Apart from the selection's solid red: a dashed cyan line over a dark
+    // casing, so it reads on any fiber colour and next to a selected stretch.
+    auto* casing = _scene->addPath(hovered, cosmeticPen(QColor(0, 0, 0, 170), kHoverWidthPx + 2.5), Qt::NoBrush);
+    casing->setZValue(kHighlightZ + 0.2);
+    QPen dashed = cosmeticPen(kHover, kHoverWidthPx);
+    dashed.setStyle(Qt::DashLine);
+    auto* line = _scene->addPath(hovered, dashed, Qt::NoBrush);
+    line->setZValue(kHighlightZ + 0.3);
+    for (auto* item : {casing, line}) {
+        item->setAcceptedMouseButtons(Qt::NoButton);
+        _hoverItems.push_back(item);
+    }
+}
+
+double FiberMapWorkspace::scaffoldRunLength(const std::string& fiberUuid) const
+{
+    if (!_solveController) return 0.0;
+    const auto spans = _solveController->approvals().find(fiberUuid);
+    return spans != _solveController->approvals().end() && !spans->second.controlArcs.empty()
+        ? spans->second.controlArcs.back() : 0.0;
+}
+
+std::optional<FiberMapWorkspace::ScaffoldCrossingPlace> FiberMapWorkspace::placeScaffoldCrossing(
+    uint64_t fiberId, const std::string& fiberUuid, double arc, const std::string& otherUuid, double otherArc) const
+{
+    if (!_controller) return std::nullopt;
+    auto& cache = scaffoldOpenCache();
+    const auto* own = cache.line(*_controller, fiberId);
+    const auto index = own ? own->position(arc, scaffoldRunLength(fiberUuid)) : std::nullopt;
+    if (!index) return std::nullopt;
+    ScaffoldCrossingPlace place;
+    place.linePosition = *index;
+    // Where the other fiber crosses, for the line to it.
+    const auto other = _fiberIdByUuid.find(otherUuid);
+    if (other != _fiberIdByUuid.end())
+        if (const auto* line = cache.line(*_controller, other->second))
+            if (const auto point = line->point(otherArc, scaffoldRunLength(otherUuid))) place.otherPoint = *point;
+    return place;
+}
+
+QString FiberMapWorkspace::scaffoldFiberLabel(const std::string& fiberUuid) const
+{
+    const auto found = _fiberIdByUuid.find(fiberUuid);
+    const QString name = found != _fiberIdByUuid.end() && _controller ? _controller->fiberDisplayName(found->second)
+                                                                      : QString();
+    return name.isEmpty() ? QString::fromStdString(fiberUuid).left(8) : name;
+}
+
+void FiberMapWorkspace::refuseScaffoldOpen(const QString& reason, const QString& remedy)
+{
+    // What is not opened says so in a dialog: the request is never just dropped.
+    const auto message = tr("NOT opened for approval: %1.").arg(reason);
+    Logger()->error("fiber map: {}", message.toStdString());
+    setOperationStatus(message);
+    auto* box = new QMessageBox(QMessageBox::Warning, tr("Fiber approval"), message, QMessageBox::Ok, this);
+    box->setInformativeText(remedy);
+    box->setAttribute(Qt::WA_DeleteOnClose);
+    box->open();
+}
+
+std::optional<FiberMapWorkspace::ScaffoldPieceOpen> FiberMapWorkspace::resolveScaffoldPiece(
+    const std::string& fiberUuid, double arcFrom, double arcTo)
+{
+    if (!_controller) return std::nullopt;
+    const auto found = _fiberIdByUuid.find(fiberUuid);
+    if (found == _fiberIdByUuid.end()) {
+        refuseScaffoldOpen(tr("fiber %1 is not on the map").arg(QString::fromStdString(fiberUuid)),
+                           tr("Press Update on the fiber map, then open it again."));
+        return std::nullopt;
+    }
+    ScaffoldPieceOpen piece;
+    piece.fiberId = found->second;
+    // The stretch as a range of the fiber's stored line points; without the
+    // stretch's own ends, the control points that bracket it.
+    if (std::isfinite(arcFrom) && std::isfinite(arcTo) && arcTo > arcFrom) {
+        // The solve's arcs are in its own frame: the fiber's annotated length
+        // there (its last control's arc) brings them into the open volume's.
+        if (_solveController && !_solveController->approvalsLoaded()) _solveController->loadApprovals();
+        const double runLength = scaffoldRunLength(fiberUuid);
+        // A stretch ends on the fiber's own ends at most.
+        arcFrom = std::max(arcFrom, 0.0);
+        if (runLength > 0.0) arcTo = std::min(arcTo, runLength);
+        const auto line = _controller->storedLineArcs(piece.fiberId);
+        const auto first = line ? line->position(arcFrom, runLength) : std::nullopt;
+        const auto last = line ? line->position(arcTo, runLength) : std::nullopt;
+        if (!first || !last) {
+            refuseScaffoldOpen(tr("the stretch (arc %1 to %2 of the solve) of fiber %3 reaches past the fiber's "
+                                  "control points; the fiber was edited since the solve")
+                                   .arg(arcFrom).arg(arcTo).arg(QString::fromStdString(fiberUuid).left(8)),
+                               tr("Press Solve in the scaffold solver dock, then open the stretch from the new solve."));
+            return std::nullopt;
+        }
+        if (*last > *first) {
+            piece.lineFrom = *first;
+            piece.lineTo = *last;
+            piece.lengthVx = arcTo - arcFrom;
+        }
+    }
+    // A stretch a solve accuses is reviewed against that solve: the annotation
+    // shows the normals the run used, and interpolates on top of those.
+    if (_solveController) {
+        // Read once per solve and state of the store's fibers: opening the
+        // same fiber again hands the same normals over.
+        auto& solveNormals = scaffoldOpenCache().normals;
+        QString why;
+        auto known = solveNormals.find(fiberUuid);
+        if (known == solveNormals.end()) {
+            if (auto normals = _solveController->runFiberNormals(fiberUuid, &why)) {
+                auto shared = std::make_shared<LineAnnotationController::SolverLineNormals>();
+                shared->points = std::move(normals->points);
+                shared->normals = std::move(normals->normals);
+                known = solveNormals.emplace(fiberUuid, std::move(shared)).first;
+            }
+        }
+        if (known != solveNormals.end()) {
+            _controller->setSolverLineNormals(piece.fiberId, known->second);
+        } else {
+            // A stretch is reviewed against the normals of its solve. Without
+            // them it is not opened: no other normals stand in.
+            _controller->setSolverLineNormals(piece.fiberId, nullptr);
+            refuseScaffoldOpen(
+                tr("the selected solve's normals for fiber %1 cannot be read: %2")
+                    .arg(QString::fromStdString(fiberUuid).left(8), why),
+                tr("The approval window shows a fiber on the normals of the selected solve, one per line point. "
+                   "This fiber was edited after that solve ran, so its normals belong to a line that no longer "
+                   "exists.\n\nPress Solve in the scaffold solver dock, then open the fiber from the new solve."));
+            return std::nullopt;
+        }
+    }
+    return piece;
+}
+
+void FiberMapWorkspace::openScaffoldPiece(const std::string& fiberUuid, std::int64_t controlFrom,
+                                          std::int64_t controlTo, double arcFrom, double arcTo)
+{
+    const auto piece = resolveScaffoldPiece(fiberUuid, arcFrom, arcTo);
+    if (!piece) return;
+    const QString run = _solveController && _solveController->selected()
+        ? QString::fromStdString(_solveController->selected()->run.runUuid) : QString();
+    emit openFiberApprovalRequested(piece->fiberId, run, piece->lineFrom, piece->lineTo, int(controlFrom),
+                                    int(controlTo));
+}
+
+std::vector<LineAnnotationController::ApprovalCrossing> FiberMapWorkspace::scaffoldMarkedRelations(
+    uint64_t fiberId, const std::string& fiberUuid,
+    const std::vector<vc3d::fiber_map::ScaffoldCycleOpen::Relation>& relations) const
+{
+    std::vector<LineAnnotationController::ApprovalCrossing> out;
+    for (const auto& relation : relations) {
+        for (const bool first : {true, false}) {
+            if ((first ? relation.fiberA : relation.fiberB) != fiberUuid) continue;
+            LineAnnotationController::ApprovalCrossing entry;
+            entry.crossing = relation.crossing;
+            entry.arc = first ? relation.arcA : relation.arcB;
+            entry.otherArc = first ? relation.arcB : relation.arcA;
+            entry.otherUuid = first ? relation.fiberB : relation.fiberA;
+            entry.marker = relation.link;
+            if (relation.link) entry.kind = tr("link");
+            const auto place = placeScaffoldCrossing(fiberId, fiberUuid, entry.arc, entry.otherUuid, entry.otherArc);
+            if (!place) continue;
+            entry.linePosition = place->linePosition;
+            entry.otherPoint = place->otherPoint;
+            entry.otherLabel = scaffoldFiberLabel(entry.otherUuid);
+            out.push_back(std::move(entry));
+        }
+    }
+    return out;
+}
+
+void FiberMapWorkspace::openScaffoldCycle(const vc3d::fiber_map::ScaffoldCycleOpen& cycle)
+{
+    if (!_controller || !_solveController || !_solveController->selected()) return;
+    // A stretch is shown a little past the relations at its ends, as the
+    // listed stretches are.
+    constexpr double kMarginVx = 100.0;
+    std::vector<LineAnnotationController::ApprovalCycleStretch> stretches;
+    for (const auto& stretch : cycle.stretches) {
+        const auto piece = resolveScaffoldPiece(stretch.fiberUuid, stretch.arcFrom - kMarginVx,
+                                                stretch.arcTo + kMarginVx);
+        if (!piece) return;
+        if (!(piece->lineTo > piece->lineFrom)) {
+            refuseScaffoldOpen(tr("the cycle's stretch on fiber %1 has no length on the fiber's line")
+                                   .arg(QString::fromStdString(stretch.fiberUuid).left(8)),
+                               tr("Press Solve in the scaffold solver dock, then open the cycle from the new solve."));
+            return;
+        }
+        LineAnnotationController::ApprovalCycleStretch open;
+        open.fiberId = piece->fiberId;
+        open.lineFrom = piece->lineFrom;
+        open.lineTo = piece->lineTo;
+        open.lengthVx = piece->lengthVx;
+        open.label = scaffoldFiberLabel(stretch.fiberUuid);
+        // The cycle's relations that end on this fiber, seen from it.
+        open.relations = scaffoldMarkedRelations(piece->fiberId, stretch.fiberUuid, cycle.relations);
+        stretches.push_back(std::move(open));
+    }
+    _controller->openCycleApproval(_solveController->selected()->run.runUuid, stretches);
+}
+
+void FiberMapWorkspace::startIterativeAnnotation()
+{
+    if (!_solveController || !_solveController->selected()) {
+        stopIterativeAnnotation(tr("Iterative annotation needs a selected solve: select one in the solves dock or "
+                                   "press Solve."));
+        return;
+    }
+    _iterative = std::make_shared<IterativeAnnotation>();
+    if (_solverPanel) _solverPanel->setIterative(true);
+    iterativeInputsChanged();
+}
+
+void FiberMapWorkspace::stopIterativeAnnotation(const QString& why)
+{
+    _iterative.reset();
+    if (_solverPanel) _solverPanel->setIterative(false);
+    if (!why.isEmpty()) setOperationStatus(why);
+}
+
+bool FiberMapWorkspace::iterativePreparedUsable(const std::string& run,
+                                                const std::optional<vc3d::fiber_map::ScaffoldStretchRange>& skip) const
+{
+    // Of the selected solve - its normals are that solve's - and picked
+    // around the stretch open now. Approvals read since do not matter: the
+    // stretch after it is picked against them.
+    return _iterative && _solveController && _solveController->selected() &&
+           run == _solveController->selected()->run.runUuid && skip == _iterative->skip;
+}
+
+void FiberMapWorkspace::iterativeInputsChanged()
+{
+    if (!_iterative) return;
+    ++_iterative->generation;
+    // A prepared stretch stays ready to open until a newer one replaces it.
+    if (_iterative->prepared && !iterativePreparedUsable(_iterative->prepared->runUuid, _iterative->prepared->skip))
+        _iterative->prepared.reset();
+    prepareIterativeStretch();
+}
+
+void FiberMapWorkspace::prepareIterativeStretch()
+{
+    using namespace vc3d::fiber_map;
+    auto iterative = _iterative;
+    if (!iterative || iterative->preparing || !_solveController) return;
+    const auto* view = _solveController->selected();
+    if (!view) {
+        setOperationStatus(tr("Iterative annotation: waiting for a solve to be selected"));
+        return;
+    }
+    // A solve of an annotation that has changed since names stretches that
+    // may no longer exist; the next solve is waited for.
+    if (_solveController->runStale(view->run)) {
+        setOperationStatus(tr("Iterative annotation: the selected solve is outdated - waiting for a new one"));
+        return;
+    }
+    if (view->constraints.empty()) {
+        stopIterativeAnnotation(tr("Iterative annotation stopped: the selected solve was saved without its "
+                                   "constraints. Press Solve in the scaffold solver dock."));
+        return;
+    }
+    if (!_solveController->approvalsLoaded()) {
+        // Announced by approvalsChanged, which prepares again.
+        _solveController->loadApprovals();
+        if (!_solveController->approvalsLoaded())
+            stopIterativeAnnotation(tr("Iterative annotation stopped: the fiber approvals could not be read (%1)")
+                                        .arg(_solveController->lastError()));
+        return;
+    }
+    QString why;
+    auto source = _solveController->runNormalsSource(&why);
+    if (!source) {
+        stopIterativeAnnotation(tr("Iterative annotation stopped: %1").arg(why));
+        return;
+    }
+    iterative->preparing = true;
+    setOperationStatus(tr("Iterative annotation: preparing the next stretch"));
+    auto* watcher = new QFutureWatcher<IterativeAnnotation::Prepared>(this);
+    connect(watcher, &QFutureWatcher<IterativeAnnotation::Prepared>::finished, this, [this, watcher, iterative]() {
+        watcher->deleteLater();
+        iterative->preparing = false;
+        // Stopped, or stopped and started again, meanwhile.
+        if (_iterative != iterative) return;
+        auto result = watcher->result();
+        Logger()->info("iterative annotation: prepared in {:.2f} s pick + {:.2f} s normals (generation {}, now {})",
+                       result.pickSeconds, result.normalsSeconds, result.generation, iterative->generation);
+        const bool current = result.generation == iterative->generation;
+        // An older preparation still serves until the current one is ready.
+        if (iterativePreparedUsable(result.runUuid, result.skip) &&
+            (!iterative->prepared || iterative->prepared->generation < result.generation))
+            iterative->prepared = std::move(result);
+        if (!current) prepareIterativeStretch();
+        if (iterative->openWhenReady && iterative->prepared) openPreparedIterativeStretch();
+        else if (iterative->prepared) setOperationStatus(tr("Iterative annotation: the next stretch is ready"));
+    });
+    watcher->setFuture(QtConcurrent::run(
+        &iterative->pool,
+        [generation = iterative->generation, skip = iterative->skip, source = std::move(*source),
+         constraints = view->constraints, crossings = view->crossings, windings = view->windings,
+         approvals = _solveController->approvals(), reviewed = _solveController->approvedConstraints()]() {
+            IterativeAnnotation::Prepared out;
+            const auto started = std::chrono::steady_clock::now();
+            out.generation = generation;
+            out.runUuid = source.runUuid;
+            out.skip = skip;
+            std::vector<ScaffoldSourceConstraint> all, violated;
+            try {
+                all = scaffoldSources(constraints);
+            } catch (const std::exception& problem) {
+                out.error = QString::fromUtf8(problem.what());
+                return out;
+            }
+            // A crossing a reviewer decided costs nothing any more.
+            for (const auto& source : all)
+                if (source.cost > 0) violated.push_back(source);
+            violated = scaffoldUnreviewedSources(std::move(violated), reviewed);
+            out.solve = scaffoldViolationCounts(all, reviewed);
+            // A stretch is reviewed on its solve's normals: one on a fiber the
+            // solve solved no normal for cannot open, so it is not picked.
+            auto stretches = scaffoldListedStretches(violated, crossings, windings, approvals);
+            std::erase_if(stretches, [&](const ScaffoldListedStretch& stretch) {
+                const auto found = windings.find(stretch.fiberUuid);
+                return found == windings.end() || !found->second.normalSign;
+            });
+            out.pick = scaffoldIterativePick(stretches, violated, skip);
+            out.pickSeconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+            if (!out.pick) return out;
+            out.stretch = scaffoldViolationCounts(
+                all, reviewed, ScaffoldStretchRange{out.pick->stretch.fiberUuid, out.pick->stretch.arcFrom,
+                                                    out.pick->stretch.arcTo});
+            const auto& fiber = out.pick->stretch.fiberUuid;
+            const auto normalsStarted = std::chrono::steady_clock::now();
+            out.normals = ScaffoldSolveController::readRunFiberNormals(
+                source, fiber, *windings.at(fiber).normalSign, &out.error);
+            out.normalsSeconds =
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - normalsStarted).count();
+            return out;
+        }));
+}
+
+void FiberMapWorkspace::openPreparedIterativeStretch()
+{
+    using namespace vc3d::fiber_map;
+    auto iterative = _iterative;
+    if (!iterative || !iterative->openWhenReady || !iterative->prepared ||
+        !iterativePreparedUsable(iterative->prepared->runUuid, iterative->prepared->skip) || !_solveController ||
+        !_controller)
+        return;
+    const auto prepared = std::move(*iterative->prepared);
+    iterative->prepared.reset();
+    if (!prepared.pick && !prepared.error.isEmpty()) {
+        stopIterativeAnnotation(tr("Iterative annotation stopped: %1").arg(prepared.error));
+        return;
+    }
+    if (!prepared.pick) {
+        stopIterativeAnnotation(tr("Iterative annotation finished: the selected solve leaves no stretch to approve"));
+        return;
+    }
+    const auto& pick = *prepared.pick;
+    if (!prepared.normals) {
+        stopIterativeAnnotation(tr("Iterative annotation stopped: the solve's normals for fiber %1 cannot be read: %2")
+                                    .arg(scaffoldFiberLabel(pick.stretch.fiberUuid), prepared.error));
+        return;
+    }
+    // The normals read on the worker are the ones the open hands over.
+    auto normals = std::make_shared<LineAnnotationController::SolverLineNormals>();
+    normals->points = prepared.normals->points;
+    normals->normals = prepared.normals->normals;
+    scaffoldOpenCache().normals[pick.stretch.fiberUuid] = std::move(normals);
+    // The stretch window, as a double-click on the listed stretch opens it,
+    // with the stretch's expensive violations marked.
+    const auto piece = resolveScaffoldPiece(pick.stretch.fiberUuid, pick.stretch.arcFrom, pick.stretch.arcTo);
+    if (!piece) {
+        stopIterativeAnnotation(tr("Iterative annotation stopped: the stretch of fiber %1 could not be placed")
+                                    .arg(scaffoldFiberLabel(pick.stretch.fiberUuid)));
+        return;
+    }
+    std::vector<ScaffoldCycleOpen::Relation> relations;
+    for (const auto& source : pick.marked)
+        relations.push_back({source.fiberA, source.fiberB, source.arcA, source.arcB,
+                             source.kind == ScaffoldSourceKind::Link, source.crossing});
+    LineAnnotationController::ApprovalMarks marks;
+    marks.relations = scaffoldMarkedRelations(piece->fiberId, pick.stretch.fiberUuid, relations);
+    // The geometry is to be approved on every stretch; the normals where a
+    // sign bound on it is violated.
+    marks.geometry = true;
+    marks.normals = prepared.stretch.sign > 0;
+    marks.iterative = true;
+    const auto countsText = [](const ScaffoldViolationCounts& counts) {
+        return tr("violated, of all:\n  sign %1/%2\n  winding %3/%4\n  continuation %5/%6")
+            .arg(counts.sign).arg(counts.signTotal)
+            .arg(counts.winding).arg(counts.windingTotal)
+            .arg(counts.continuation).arg(counts.continuationTotal);
+    };
+    marks.costs = tr("Solve: cost %1\n%2\n\nStretch: cost %3\n%4 per 1000 vx\n%5")
+                      .arg(prepared.solve.cost, 0, 'f', 1)
+                      .arg(countsText(prepared.solve))
+                      .arg(pick.stretch.cost, 0, 'f', 2)
+                      .arg(1000. * pick.stretch.density, 0, 'f', 2)
+                      .arg(countsText(prepared.stretch));
+    const auto& marked = marks.relations;
+    // Where each mark lies: on this fiber and on the other one, so a mark the
+    // window draws in the wrong place can be told from a crossing that is.
+    {
+        const auto* own = scaffoldOpenCache().line(*_controller, piece->fiberId);
+        const double length = scaffoldRunLength(pick.stretch.fiberUuid);
+        for (std::size_t i = 0; i < marked.size(); ++i) {
+            const auto& entry = marked[i];
+            const auto here = own ? own->point(entry.arc, length) : std::nullopt;
+            const auto& there = entry.otherPoint;
+            const double apart = here && std::isfinite(there[0]) ? double(cv::norm(*here - there))
+                                                                 : std::numeric_limits<double>::quiet_NaN();
+            Logger()->info("iterative annotation: mark {} of {}: fiber {} arc {:.1f} (line position {:.2f}) at "
+                           "({:.1f}, {:.1f}, {:.1f}); other fiber {} arc {:.1f} at ({:.1f}, {:.1f}, {:.1f}); "
+                           "{:.1f} vx apart",
+                           i + 1, marked.size(), scaffoldFiberLabel(pick.stretch.fiberUuid).toStdString(), entry.arc,
+                           entry.linePosition, here ? (*here)[0] : NAN, here ? (*here)[1] : NAN,
+                           here ? (*here)[2] : NAN, entry.otherLabel.toStdString(), entry.otherArc, there[0],
+                           there[1], there[2], apart);
+        }
+    }
+    const auto surface = _controller->openFiberApproval(
+        piece->fiberId, _solveController->selected()->run.runUuid, piece->lineFrom, piece->lineTo, -1, -1,
+        std::move(marks));
+    if (surface.empty()) {
+        stopIterativeAnnotation(tr("Iterative annotation stopped: the stretch of fiber %1 could not be opened")
+                                    .arg(scaffoldFiberLabel(pick.stretch.fiberUuid)));
+        return;
+    }
+    Logger()->info("iterative annotation: opened fiber {} arcs {:.0f}-{:.0f}, cost {:.3f}, {:.3f} per 1000 vx",
+                   scaffoldFiberLabel(pick.stretch.fiberUuid).toStdString(), pick.stretch.arcFrom,
+                   pick.stretch.arcTo, pick.stretch.cost, 1000. * pick.stretch.density);
+    setOperationStatus(tr("Iterative annotation: fiber %1, %2-%3 vx, cost %4 per 1000 vx, %5 constraints marked")
+                           .arg(scaffoldFiberLabel(pick.stretch.fiberUuid))
+                           .arg(pick.stretch.arcFrom, 0, 'f', 0)
+                           .arg(pick.stretch.arcTo, 0, 'f', 0)
+                           .arg(1000. * pick.stretch.density, 0, 'f', 3)
+                           .arg(pick.marked.size()));
+    iterative->surface = surface;
+    iterative->skip = ScaffoldStretchRange{pick.stretch.fiberUuid, pick.stretch.arcFrom, pick.stretch.arcTo};
+    iterative->openWhenReady = false;
+    iterativeInputsChanged();
+}
+
 void FiberMapWorkspace::paintFiberEmphasis(FiberEntry& entry,
                                            FiberEmphasis emphasis)
 {
@@ -3704,7 +5250,7 @@ void FiberMapWorkspace::paintFiberEmphasis(FiberEntry& entry,
     // The network role adds a halo behind the unchanged lines; every other
     // role removes it. The halo strokes the fiber's whole geometry (traced
     // and interpolated runs alike) in one soft ribbon.
-    if (emphasis == FiberEmphasis::Network) {
+    if (emphasis == FiberEmphasis::Network || selected) {
         if (entry.glowItem == nullptr) {
             QPainterPath path;
             for (const vc3d::fiber_map::Run& run : entry.fiber.runs) {
@@ -3717,9 +5263,10 @@ void FiberMapWorkspace::paintFiberEmphasis(FiberEntry& entry,
                 }
             }
             QColor glow = color;
-            glow.setAlpha(kNetworkGlowAlpha);
+            glow.setAlpha(selected ? kSelectedGlowAlpha : kNetworkGlowAlpha);
             entry.glowItem = new FocusPathItem(path);
-            entry.glowItem->setPen(cosmeticPen(glow, kNetworkGlowWidthPx));
+            entry.glowItem->setPen(
+                cosmeticPen(glow, selected ? kSelectedGlowWidthPx : kNetworkGlowWidthPx));
             _scene->addItem(entry.glowItem);
             entry.glowItem->setZValue(kNetworkGlowZ);
             if (_focusBounds) updateFocusBounds();
@@ -4005,8 +5552,10 @@ void FiberMapWorkspace::setHighlightedFiber(uint64_t fiberId)
     setSelectedFibers(fiberId != 0 ? std::vector<uint64_t>{fiberId} : std::vector<uint64_t>{});
 }
 
-void FiberMapWorkspace::setSelectedFibers(std::vector<uint64_t> fibers)
+void FiberMapWorkspace::setSelectedFibers(std::vector<uint64_t> fibers, bool spanSelection)
 {
+    const bool wasSpanSelection = _spanSelection;
+    _spanSelection = spanSelection;
     // Only fibers on the map can be selected; order kept, at most two.
     fibers.erase(std::remove_if(fibers.begin(), fibers.end(),
                                 [this](uint64_t id) { return !_entries.contains(id); }),
@@ -4014,7 +5563,7 @@ void FiberMapWorkspace::setSelectedFibers(std::vector<uint64_t> fibers)
     while (fibers.size() > 2) {
         fibers.erase(fibers.begin());
     }
-    if (fibers == _selectedFibers) {
+    if (fibers == _selectedFibers && !_spanSelection && !wasSpanSelection) {
         return;
     }
     // Restore the previous selection and its network's glow.
@@ -4037,9 +5586,11 @@ void FiberMapWorkspace::setSelectedFibers(std::vector<uint64_t> fibers)
         return;
     }
     // The most recent fiber's whole linked network glows; every selected
-    // fiber itself gets the full treatment and its control dots.
+    // fiber itself gets the full treatment and its control dots. A span
+    // selection leaves the network alone: what is being looked at is one
+    // stretch, not a network.
     if (const auto entry = _entries.find(_highlightedFiber);
-        entry != _entries.end() && entry->networkId >= 0) {
+        !_spanSelection && entry != _entries.end() && entry->networkId >= 0) {
         for (auto other = _entries.begin(); other != _entries.end(); ++other) {
             if (other->networkId == entry->networkId &&
                 std::find(_selectedFibers.begin(), _selectedFibers.end(), other.key()) ==
@@ -4051,8 +5602,14 @@ void FiberMapWorkspace::setSelectedFibers(std::vector<uint64_t> fibers)
     }
     for (const uint64_t fiberId : _selectedFibers) {
         if (const auto entry = _entries.find(fiberId); entry != _entries.end()) {
-            paintFiberEmphasis(*entry, FiberEmphasis::Selected);
-            drawControlPointDots(fiberId);
+            paintFiberEmphasis(*entry, _spanSelection ? FiberEmphasis::Plain : FiberEmphasis::Selected);
+            std::optional<std::pair<std::int64_t, std::int64_t>> range;
+            for (const auto& span : _highlightSpans)
+                if (span.fiber == fiberId) {
+                    range = {span.controlFrom, span.controlTo};
+                    break;
+                }
+            drawControlPointDots(fiberId, range);
         }
     }
 }
@@ -4075,7 +5632,8 @@ void FiberMapWorkspace::updateSelectionStatus()
     }
 }
 
-void FiberMapWorkspace::drawControlPointDots(uint64_t fiberId)
+void FiberMapWorkspace::drawControlPointDots(uint64_t fiberId,
+                                             std::optional<std::pair<std::int64_t, std::int64_t>> controlRange)
 {
     const auto entry = _entries.constFind(fiberId);
     if (entry == _entries.constEnd()) {
@@ -4088,6 +5646,10 @@ void FiberMapWorkspace::drawControlPointDots(uint64_t fiberId)
     // tagged point keeps its look here: a hollow yellow ring when unlinked,
     // the link fill inside the yellow ring when linked.
     for (std::size_t i = 0; i < entry->fiber.controlPoints.size(); ++i) {
+        // A span's selection marks that span's own controls, not the fiber's.
+        if (controlRange &&
+            (std::int64_t(i) < controlRange->first || std::int64_t(i) > controlRange->second))
+            continue;
         QBrush fill(color);
         QPen rim = cosmeticPen(theme.chipInk, 1.0);
         const bool kollesis =
@@ -4274,6 +5836,20 @@ void FiberMapWorkspace::handleControlPointMenu(const QPointF& scenePos, const QP
                 }
                 emit openFiberAtControlPointRequested(fiberId, bestIndex);
             });
+        // Approval: the whole fiber in the approval window, on the selected solve.
+        {
+            QAction* approvalAction = menu.addAction(tr("Open in fiber approval"));
+            std::string uuid;
+            for (const auto& [known, id] : _fiberIdByUuid)
+                if (id == fiberId) { uuid = known; break; }
+            approvalAction->setEnabled(!uuid.empty() && _solveController && _solveController->selected());
+            if (!approvalAction->isEnabled())
+                approvalAction->setToolTip(tr("Select a scaffold solve first: a fiber is approved on a solve's normals."));
+            connect(approvalAction, &QAction::triggered, this, [this, uuid]() {
+                openScaffoldPiece(uuid, -1, -1, std::numeric_limits<double>::quiet_NaN(),
+                                  std::numeric_limits<double>::quiet_NaN());
+            });
+        }
         menu.addSeparator();
     }
     if (_selectedFibers.size() == 2) {
@@ -4564,8 +6140,7 @@ void FiberMapWorkspace::startAutoLink(uint64_t subjectId, uint64_t otherId, QPoi
             return std::nullopt;
         }
         const std::vector<double> raw = vc3d::fiber_map::unrolledLineArclengths(
-            *linePoints, _layoutUmbilicusCenters, placed.thetaScale, placed.offsetRad,
-            _layout.rRefVx);
+            *linePoints, _layoutUmbilicusCenters, placed, _layout.rRefVx);
         return vc3d::fiber_map::autolink::sourcePositionAtArclength(raw, arclength);
     };
     const auto positionA = sourcePosition(subjectId, subjectEntry->fiber,
@@ -4621,12 +6196,12 @@ void FiberMapWorkspace::startAutoLink(uint64_t subjectId, uint64_t otherId, QPoi
     refreshStaleState();
 }
 
-void FiberMapWorkspace::handleTreeContextMenu(const QPoint& pos)
+void FiberMapWorkspace::handleTreeContextMenu(QTreeWidget* tree, const QPoint& pos)
 {
-    if (!_tree || !_controller) {
+    if (!tree || !_controller) {
         return;
     }
-    QTreeWidgetItem* item = _tree->itemAt(pos);
+    QTreeWidgetItem* item = tree->itemAt(pos);
     if (!item) {
         return;
     }
@@ -4640,8 +6215,8 @@ void FiberMapWorkspace::handleTreeContextMenu(const QPoint& pos)
     }
     // The row is selected first, so the fiber the menu names is the fiber
     // highlighted on the map - the same rule as the map's own menu.
-    if (_tree->currentItem() != item) {
-        _tree->setCurrentItem(item);
+    if (tree->currentItem() != item) {
+        tree->setCurrentItem(item);
     }
     std::string fileName;
     if (const auto entry = _entries.constFind(fiberId); entry != _entries.constEnd()) {
@@ -4672,7 +6247,7 @@ void FiberMapWorkspace::handleTreeContextMenu(const QPoint& pos)
                     },
                     Qt::QueuedConnection);
             });
-    menu.exec(_tree->viewport()->mapToGlobal(pos));
+    menu.exec(tree->viewport()->mapToGlobal(pos));
 }
 
 void FiberMapWorkspace::confirmAndDeleteFiber(

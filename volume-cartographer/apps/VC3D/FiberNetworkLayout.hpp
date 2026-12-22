@@ -8,9 +8,13 @@
 #include <cstdint>
 #include <algorithm>
 #include <map>
+#include <set>
 #include <tuple>
 #include <string>
 #include <utility>
+#include <functional>
+#include <stdexcept>
+#include <string_view>
 #include <vector>
 
 #include "FiberWindingSolver.hpp"
@@ -54,6 +58,10 @@ struct InputLink {
     // An unreviewed automatic link (FiberBranchRef::autoLink). ORed on dedup
     // under `pending && !adjacent`.
     bool autoLink = false;
+    // The store edge this link is, when it has one: how a saved solve names
+    // the relation it did or did not satisfy (FollowedSolve). Last so the
+    // positional initialisers of the existing callers keep their meaning.
+    std::string edgeUuid;
 };
 
 struct InputFiber {
@@ -61,6 +69,13 @@ struct InputFiber {
     // Stable identity, carried through so callers can act on a placed fiber
     // after the runtime ids have been reassigned.
     std::string fileName;
+    // The store's identity of this geometry: the object, its version, and
+    // the frame it was read in. When stated, this IS the fiber's cache
+    // identity - the store versions its objects, so nothing is hashed. Only
+    // a fiber that was never stored (version 0) is identified by its content.
+    std::string uuid;
+    std::int64_t version = 0;
+    std::string frame;
     QString label;
     char hvTag = '?';
     std::vector<cv::Vec3d> controlPoints;
@@ -142,6 +157,16 @@ struct Run {
     std::vector<cv::Vec3d> worldPoints;
 };
 
+// One fiber of a run's UV layout: ascending arcs along the fiber, in voxels
+// from the start of its annotated line, and the position on the unrolled
+// sheet at each (U along the sheet, V the height, both voxels). The fiber is
+// straight between two of them and carries on straight past the ends.
+struct UvLine {
+    std::vector<double> arc, u, v;
+    [[nodiscard]] bool empty() const { return arc.empty(); }
+    bool operator==(const UvLine&) const = default;
+};
+
 struct PlacedFiber {
     uint64_t id = 0;
     std::string fileName;
@@ -164,6 +189,11 @@ struct PlacedFiber {
     // raw arclength of its source line points exactly.
     double thetaScale = 1.0;
     double offsetRad = 0.0;
+    // Drawn from a run's UV layout instead (FollowedSolve::uvLines): the
+    // layout's line of this fiber, and the source line point its arcs count
+    // from. Empty for a fiber drawn by the unroll above.
+    UvLine uvLine;
+    std::size_t uvLineStart = 0;
     std::vector<cv::Vec3d> controlWorldPoints;
 };
 
@@ -203,6 +233,11 @@ struct PlacedLink {
     // An unreviewed automatic link (InputLink::autoLink, ORed on dedup):
     // drawn with dashed endpoint markers in the pending colours.
     bool autoLink = false;
+    // The followed solve did not use this link (FollowedSolve): it carries no
+    // constraint in this layout and is not suspect for it.
+    bool notFollowed = false;
+    // The store edge, when the link has one (InputLink::edgeUuid).
+    std::string edgeUuid;
 };
 
 struct WindingMark {
@@ -251,6 +286,50 @@ struct Result {
 // solver inferred for it, x = (s*theta + 2*pi*k) * rRef, y = z. Voxels
 // throughout, like buildLayout.
 
+// Follow a saved solve rather than this build's own link evidence. The links
+// that solve did not use are drawn but not followed; the ones it used and
+// could not satisfy are followed by nobody and marked suspect, which is what
+// the solve said about them. Both sets are store edge UUIDs; empty sets mean
+// the map uses every link it has, as it always did.
+struct FollowedSolve {
+    std::set<std::string> unusedLinkUuids;
+    std::set<std::string> violatedLinkUuids;
+    // The run's own answer, by fiber id: the winding it assigned and the
+    // component it gauged it in. With these the map is laid out FROM the
+    // solve - every covered fiber is drawn at that winding, the fibers the
+    // run did not cover are not drawn at all, and no crossing detection and
+    // no winding solve run. Empty: the map solves the windings itself.
+    struct Winding {
+        std::int64_t turns = 0;
+        std::int64_t component = -1;
+        bool operator==(const Winding&) const = default;
+    };
+    std::map<std::uint64_t, Winding> windings;
+    // The winding sense the run was solved in (+1 / -1), 0 when it stated
+    // none. A map placed from the run is drawn in that sense: deciding it
+    // again from the geometry would cost two trial builds and could
+    // disagree with the windings being drawn.
+    int chirality = 0;
+    // The angle of the seam the run counted its windings from
+    // (geometry::WindingSeam), which the map converts to its own angle.
+    double seamAngle = 0.0;
+    // The run's UV layout, when it solved one: every fiber it laid out by
+    // id, and the width in voxels of every winding by the run's winding
+    // number (U = 0 is the lower border of the first). With these the map
+    // draws the run on the layout - x = U, y = V - instead of unrolling each
+    // fiber by its angle; the fibers the layout does not cover are not drawn.
+    std::map<std::uint64_t, UvLine> uvLines;
+    std::map<std::int64_t, double> uvWidths;
+    [[nodiscard]] bool empty() const
+    {
+        return unusedLinkUuids.empty() && violatedLinkUuids.empty() && windings.empty();
+    }
+    // Whether the solve places the fibers (rather than only marking links).
+    [[nodiscard]] bool places() const { return !windings.empty(); }
+    // Whether it places them by its UV layout.
+    [[nodiscard]] bool placesByUv() const { return places() && !uvLines.empty(); }
+};
+
 struct GlobalLayoutParams {
     // One link-suspicion threshold: this value also overrides
     // solver.linkSuspectTurns inside buildGlobalLayout, so the confidence a
@@ -263,6 +342,26 @@ struct GlobalLayoutParams {
     double minPadXVx = 9167.0;
     double minPadYVx = 6667.0;
     winding::SolverParams solver;
+    FollowedSolve followed;
+    // The umbilicus' store identity (object, version, frame it was read in).
+    // When stated it IS the umbilicus' cache identity; an umbilicus that was
+    // never stored (version 0) is identified by its points.
+    std::string umbilicusUuid;
+    std::int64_t umbilicusVersion = 0;
+    std::string umbilicusFrame;
+    // Progress and cancellation of one build. `progress` is called as the
+    // build walks its pairs and fibers; `cancelled` is asked in the same
+    // places and stops the build with GlobalLayoutCancelled. Neither is part
+    // of the content digest: they do not change what is built.
+    std::function<void(std::string_view stage, std::int64_t done, std::int64_t total)> progress;
+    std::function<bool()> cancelled;
+};
+
+// Thrown by buildGlobalLayout when `params.cancelled` returned true: the
+// caller asked for the build back, and nothing was produced.
+class GlobalLayoutCancelled : public std::runtime_error {
+public:
+    GlobalLayoutCancelled() : std::runtime_error("fiber map layout: cancelled") {}
 };
 
 // How a fiber's component got its absolute winding; mirrors the solver's
@@ -373,11 +472,20 @@ struct CrossingMark {
 // A fiber that could not be placed: no geometry, no umbilicus to unroll
 // about, or geometry too degenerate to draw. Listed so "every fiber" stays
 // honest.
+enum class UnplacedReason {
+    NoGeometry,    // no control points or no line
+    NoUmbilicus,   // nothing to unroll about
+    NotInSolve,    // the followed solve assigned it no winding
+    NotOnUvLayout, // the followed solve's UV layout does not hold it
+    NotDrawable,   // its geometry gives no finite run to draw
+};
+
 struct UnplacedFiber {
     uint64_t id = 0;
     std::string fileName;
     QString label;
     char hvTag = '?';
+    UnplacedReason reason = UnplacedReason::NotDrawable;
 };
 
 // How a layout's winding sense was settled. The sense is a property of the
@@ -487,9 +595,19 @@ struct GlobalResult {
     double sheetPitchVx = 0.0;
     // Phase timings (milliseconds), for the rebuild's one-line profile.
     double prepMs = 0.0;
+    // Of prepMs: the content hashing that keys the per-fiber cache.
+    double prepHashMs = 0.0;
     double detectMs = 0.0;
     double solveMs = 0.0;
     double geometryMs = 0.0;
+    // Between prep and the solve: the traces, links, networks and seam
+    // evidence; and after the geometry: links, events, marks and padding.
+    double tracesMs = 0.0;
+    double assembleMs = 0.0;
+    // Before prep (ordering, umbilicus interpolation), and the whole body up
+    // to the return - what a caller measures beyond it is teardown.
+    double setupMs = 0.0;
+    double bodyMs = 0.0;
 };
 
 // Distance along the sheet as a function of map position. The map's x is
@@ -683,6 +801,13 @@ struct EndpointKey {
     const std::vector<cv::Vec3f>& umbilicusCenters,
     double thetaScale,
     double offsetRad,
+    double rRefVx);
+// The same for a placed fiber, however it was drawn: by the unroll above, or
+// on a run's UV layout (PlacedFiber::uvLine).
+[[nodiscard]] std::vector<double> unrolledLineArclengths(
+    const std::vector<cv::Vec3d>& linePoints,
+    const std::vector<cv::Vec3f>& umbilicusCenters,
+    const PlacedFiber& placed,
     double rRefVx);
 
 } // namespace vc3d::fiber_map

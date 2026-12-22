@@ -168,6 +168,13 @@ struct LineControlPoint : vc::lasagna::LineControlPoint {
     explicit LineControlPoint(const vc::lasagna::LineControlPoint& value) : vc::lasagna::LineControlPoint(value) {}
 };
 
+inline bool isNormalPoint(const LineControlPoint& control)
+{
+    for (const auto& tag : control.tags)
+        if (tag == "normal_point") return true;
+    return false;
+}
+
 inline void clearControlPointCorrections(LineControlPoint& control)
 {
     control.direction.reset();
@@ -269,6 +276,10 @@ inline constexpr const char* kReviewedTag = "reviewed";
 // kollesis (sheet join). Set from the control point context menu; rendered
 // pale yellow in the line annotation views and the Fiber Map.
 inline constexpr const char* kKollesisTerminationTag = "kollesis_termination";
+// A normal point of the approval window: a control point of the session only,
+// never of the fiber. It carries a normal and changes no geometry
+// (docs/fiber_approval_workflow.md).
+inline constexpr const char* kNormalPointTag = "normal_point";
 
 // Per-control-point tag: the point sits at the edge of a break in the papyrus.
 // Any control point may carry it. A span whose two endpoints (neighbours in

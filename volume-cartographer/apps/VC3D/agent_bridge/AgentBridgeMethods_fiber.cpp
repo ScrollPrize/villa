@@ -81,6 +81,48 @@ void AgentBridgeServer::registerFiberHandlers()
         },
         [this](const QJsonValue& p) { return handleFiberOpen(p); });
 
+    // The approval window (docs/fiber_approval_workflow.md): opened on
+    // the solve whose normals the fiber map handed over for the fiber.
+    registerMethod(
+        {
+            .name = QStringLiteral("fiber.open_approval"),
+            .params = {
+                fiberId(QStringLiteral("fiberId")),
+                Params::optionalString(QStringLiteral("run")),
+                nonNegativeIndex(QStringLiteral("lineFrom")),
+                nonNegativeIndex(QStringLiteral("lineTo")),
+            },
+            .errors = {-32602, -32000, -32010, -32007, -32005},
+            .mcp = Mcp::snakeCase(QStringLiteral("vc3d_fiber_open_approval")),
+        },
+        [this](const QJsonValue& p) { return handleFiberOpenApproval(p); });
+
+    // One edit in the fiber's approval window: a stretch state (from, to,
+    // aspect, state) or a normal point (normalPoint, optional normal, remove).
+    registerMethod(
+        {
+            .name = QStringLiteral("fiber.approval_edit"),
+            .params = {
+                fiberId(QStringLiteral("fiberId")),
+                Params::optionalNumber(QStringLiteral("from")),
+                Params::optionalNumber(QStringLiteral("to")),
+                Params::optionalStringEnum(
+                    QStringLiteral("aspect"),
+                    {QStringLiteral("geometry"), QStringLiteral("normals")},
+                    QStringLiteral("geometry")),
+                Params::optionalStringEnum(
+                    QStringLiteral("state"),
+                    {QStringLiteral("undefined"), QStringLiteral("approved"), QStringLiteral("broken")},
+                    QStringLiteral("approved")),
+                Params::optionalNumber(QStringLiteral("normalPoint")),
+                Params::optionalArray(QStringLiteral("normal"), Params::optionalNumber(QString())),
+                Params::optionalBoolean(QStringLiteral("remove"), false),
+            },
+            .errors = {-32602, -32000, -32010, -32007, -32005},
+            .mcp = Mcp::snakeCase(QStringLiteral("vc3d_fiber_approval_edit")),
+        },
+        [this](const QJsonValue& p) { return handleFiberApprovalEdit(p); });
+
     registerMethod(
         {
             .name = QStringLiteral("fiber.set_follow"),
