@@ -109,27 +109,39 @@ def test_stitch_only_mirrors_whole_sets(monkeypatch):
     assert out["offsets"] - out["c_global"] == pytest.approx(flips * (solved["offsets"] - out["c_global"]))
 
 
-@pytest.mark.parametrize(
-    "shared, shift, turned", [("none", 0, False), ("thin", 0, True), ("thin", 3, False), ("full", 3, True)]
-)
-def test_stitch_links_tiles_that_stay_continuous(monkeypatch, shared, shift, turned):
-    # Tile 0 overlaps tile 1 without a band, so no sign edge ties it to the others, which turn to the way most of them
-    # were written. It turns with them when the offset solve joins them, or when the overlap holds a few voxels of
-    # foreground where the solved phases already meet. Otherwise it stays as written.
+def _reblend(tiles, out):
+    """The tiles blended again with the returned signs, offsets and global shift."""
+    num, den = np.zeros(out["phi_96_raw"].shape), np.zeros(out["phi_96_raw"].shape)
+    for t, s, o in zip(tiles, out["signs"], out["offsets"]):
+        lo = np.array(t["origin_96_zyx"]) - out["origin_96_zyx"]
+        box = tuple(slice(a, a + n) for a, n in zip(lo, t["phi_96"].shape))
+        w = tiled_stitch._raised_cosine_taper_3d(t["phi_96"].shape, margin=4) + 1e-4
+        num[box] += w * (s * t["phi_96"] + o)
+        den[box] += w
+    return num / den - out["c_global"]
+
+
+@pytest.mark.parametrize("shift", [0, 3])
+@pytest.mark.parametrize("move, turned", [(0, True), (-14, True), (-16, False)])
+def test_stitch_turns_overlapping_tiles_together(monkeypatch, shift, move, turned):
+    # Tile 0 shares neither band nor foreground with tile 1, so nothing in the solve ties it to the others, which turn to
+    # the way most of them were written. The blend still mixes the voxels of their overlap, 16 wide or moved to 2, so
+    # tile 0 turns with them whether their phases agree there or not. Without an overlap it stays as written.
     raw = [1, 1, -1, -1, -1]
-    tiles, phi = _ramp_tiles(raw, cut=(1,))
-    for i, (t, s) in enumerate(zip(tiles, raw)):
-        t["phi_96"] = (s * phi[:, :, 20 * i : 20 * i + 36] + shift * (i == 0)).astype(np.float32)
+    tiles, _ = _ramp_tiles(raw, cut=(1,))
+    tiles[0]["phi_96"] = tiles[0]["phi_96"] + np.float32(shift)
+    tiles[0]["origin_96_zyx"] = (0, 0, move)
+    for i, t in enumerate(tiles):
         t["fg_96"] = np.ones(t["phi_96"].shape, bool)
-    for t, x in ((tiles[0], 20), (tiles[1], 0)):
-        t["fg_96"][:, :, x : x + 16] = shared == "full"
-        t["fg_96"][12, 14:17, x + 8] = shared != "none"
+        t["fg_96"][:, :, slice(20, 36) if i == 0 else slice(0, 16 * (i == 1))] = False
     out, solved = stitch_tiles_volume(tiles, taper_margin_96=4), _as_solved(monkeypatch, tiles)
     assert solved["signs"].tolist() == raw
     assert out["signs"].tolist() == [-1 if turned else 1, -1, 1, 1, 1]
-    first, rest = np.s_[:, :, :20], np.s_[:, :, 36:]
-    assert np.array_equal(out["phi_96_aligned"][first], solved["phi_96_aligned"][first] * (-1 if turned else 1))
-    assert np.array_equal(out["phi_96_aligned"][rest], -solved["phi_96_aligned"][rest])
+    flip = np.full(out["phi_96_aligned"].shape, -1)
+    if not turned:
+        flip[:, :, :36] = 1
+    assert np.array_equal(out["phi_96_aligned"], flip * solved["phi_96_aligned"])
+    assert _reblend(tiles, out) == pytest.approx(out["phi_96_aligned"], abs=1e-4)
 
 
 @pytest.mark.parametrize("raw", [[1, 1, 1, 1, 1], [1, 1, -1, 1, 1], [-1, 1, -1, -1, 1], [1, 1, 1, 1, -1, -1, -1, -1]])

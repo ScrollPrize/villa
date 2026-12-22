@@ -342,10 +342,11 @@ def _tile_overlap_slices(
     shape_i: tuple[int, int, int],
     orig_j: tuple[int, int, int],
     shape_j: tuple[int, int, int],
+    min_size: int = 4,
 ) -> tuple[tuple[slice, slice, slice], tuple[slice, slice, slice]] | None:
     lo = [max(orig_i[a], orig_j[a]) for a in range(3)]
     hi = [min(orig_i[a] + shape_i[a], orig_j[a] + shape_j[a]) for a in range(3)]
-    if any(hi[a] - lo[a] < 4 for a in range(3)):
+    if any(hi[a] - lo[a] < min_size for a in range(3)):
         return None
     si = tuple(slice(lo[a] - orig_i[a], hi[a] - orig_i[a]) for a in range(3))
     sj = tuple(slice(lo[a] - orig_j[a], hi[a] - orig_j[a]) for a in range(3))
@@ -628,43 +629,6 @@ def _tile_set_flips(
     return flips, stats
 
 
-def _phases_meet(phi_i: np.ndarray, phi_j: np.ndarray, both: np.ndarray) -> bool:
-    """Whether two solved phases agree to half a wrap on average over the voxels that both tiles write (``both``)."""
-    return bool(both.any()) and float(np.abs(phi_i - phi_j)[both].mean()) < 0.5
-
-
-def _tile_links(
-    tiles: list[dict], signs: np.ndarray, offsets: np.ndarray, *, band_thresh: float, taper_margin_96: int
-) -> list[tuple[int, int]]:
-    """Pairs of tiles that keep their relative sign and offset.
-
-    These are the pairs tied by the offset solve (4 or more of tapered joint foreground) or by the sign solve (band),
-    and the pairs with a thinner overlap that the blend still joins because their solved phases meet there.
-    """
-    tapers = [_raised_cosine_taper_3d(t["phi_96"].shape, margin=taper_margin_96) for t in tiles]
-    pairs = []
-    for i, ti in enumerate(tiles):
-        for j in range(i + 1, len(tiles)):
-            tj = tiles[j]
-            ov = _tile_overlap_slices(
-                tuple(int(v) for v in ti["origin_96_zyx"]), ti["phi_96"].shape,
-                tuple(int(v) for v in tj["origin_96_zyx"]), tj["phi_96"].shape,
-            )
-            if ov is None:
-                continue
-            sl_i, sl_j = ov
-            w = tapers[i][sl_i] * tapers[j][sl_j]
-            both = np.ones(w.shape, dtype=bool)
-            if "fg_96" in ti and "fg_96" in tj:
-                both = ti["fg_96"][sl_i] & tj["fg_96"][sl_j]
-                w = w * (both | ((ti["band_96"][sl_i] > band_thresh) & (tj["band_96"][sl_j] > band_thresh)))
-            if float(w.sum()) >= 4.0 or _phases_meet(
-                signs[i] * ti["phi_96"][sl_i] + offsets[i], signs[j] * tj["phi_96"][sl_j] + offsets[j], both
-            ):
-                pairs.append((i, j))
-    return pairs
-
-
 def stitch_tiles_volume(
     tiles: list[dict],
     *,
@@ -676,7 +640,7 @@ def stitch_tiles_volume(
 ) -> dict[str, object]:
     """End-to-end tiled stitching: Z_2 sign-sync -> continuous offset sync -> taper blend -> ONE global align.
 
-    Last, whole sets of linked tiles are mirrored to the direction most of their tiles were written in.
+    Last, whole sets of overlapping tiles are mirrored to the direction most of their tiles were written in.
 
     Each tile dict contains `origin_96_zyx`, `phi_96`, `band_96`, and optional `Q_96` `(5, D, H, W)`.
     Returns stitched `phi_96_aligned`, `band_96`, optional `Q_96`, `origin_96_zyx`, `signs`, `offsets`, and stats.
@@ -692,7 +656,14 @@ def stitch_tiles_volume(
         umbilicus_96_yx=umbilicus_96_yx,
         branch_cut_angle_rad=branch_cut_angle_rad,
     )
-    links = _tile_links(tiles, signs, offsets, band_thresh=band_thresh_z2, taper_margin_96=taper_margin_96)
+    # The blend mixes every voxel of an overlap, so tiles that overlap at all have to turn together
+    boxes = [(tuple(int(v) for v in t["origin_96_zyx"]), t["phi_96"].shape) for t in tiles]
+    links = [
+        (i, j)
+        for i in range(len(tiles))
+        for j in range(i + 1, len(tiles))
+        if _tile_overlap_slices(*boxes[i], *boxes[j], min_size=1) is not None
+    ]
     flips, orient_stats = _tile_set_flips(signs, _linked_tiles(len(tiles), links))
     z2_stats.update(orient_stats)
 
@@ -708,7 +679,7 @@ def stitch_tiles_volume(
     has_Q = all("Q_96" in t for t in tiles)
     Q_num = np.zeros((5, *out_shape), dtype=np.float64) if has_Q else None
     w_den = np.zeros(out_shape, dtype=np.float64)
-    turn = np.zeros(out_shape, dtype=np.float64)  # flips of the tiles blended at each voxel, by their weight
+    turn = np.ones(out_shape, dtype=np.int8)  # the flip that all tiles blended at a voxel share
 
     for i, t in enumerate(tiles):
         o = np.asarray(t["origin_96_zyx"], dtype=np.int64) - mins
@@ -721,7 +692,7 @@ def stitch_tiles_volume(
         if has_Q and Q_num is not None:
             Q_num[(slice(None), *sl)] += w[None] * np.asarray(t["Q_96"], dtype=np.float64)
         w_den[sl] += w
-        turn[sl] += w * float(flips[i])
+        turn[sl] = flips[i]
 
     valid = w_den > 0.0
     phi_raw = np.zeros(out_shape, dtype=np.float32)
@@ -743,7 +714,7 @@ def stitch_tiles_volume(
     # levels of all sets stay where the alignment put them.
     c_global = float(c_glob[0].item())
     phi_aligned = phi_al_t[0, 0].numpy()
-    mirrored = turn < 0.0
+    mirrored = turn < 0
     phi_aligned[mirrored] *= -1.0
     phi_raw[mirrored] = phi_aligned[mirrored] + c_global
     signs, offsets = signs * flips, np.where(flips < 0, 2.0 * c_global - offsets, offsets)

@@ -908,23 +908,26 @@ def test_stage2_orients_a_set_without_changing_the_solve(tmp_path, monkeypatch, 
 
 
 @pytest.mark.parametrize("raw", [[1, -1, -1, 1], [1, -1, -1, -1, 1]])
-@pytest.mark.parametrize("shift", [0, 3])
-def test_stage2_keeps_a_thin_contact_as_solved(tmp_path, monkeypatch, raw, shift):
-    # Tiles of one ramp whose last tile shares only a bar of foreground one voxel wide with its neighbour, too little
-    # for the solve but blended by the writer. When the solved phases meet there the last tile turns with the others.
-    # When they are three wraps apart there is nothing to keep, and it stays as the model wrote it.
+@pytest.mark.parametrize("bars", [[0], [3], [0, 2], []])
+def test_stage2_turns_tiles_with_a_thin_contact_together(tmp_path, monkeypatch, raw, bars):
+    # Tiles of one ramp whose last tile shares only bars of foreground one voxel wide with its neighbour, too little for
+    # the solve but blended by the writer, each with the solved phases that many wraps apart. Whatever they are, all
+    # tiles turn together. Without a bar the last tile stays as the model wrote it.
     s2, step, last = 96, 77, len(raw) - 1
     ramp = 0.125 * np.broadcast_to(np.arange(s2 + step * last), (s2, s2, s2 + step * last))
     specs = []
     for t, s in enumerate(raw):
         phi = ramp[:, :, step * t : step * t + s2]
         band = np.exp(-0.5 * ((phi - np.round(phi)) / 0.18) ** 2) * 255.0
+        phi = s * phi + 5 * (t == last - 1)
         fg = np.ones(phi.shape, bool)
-        for x in [step] * (t == last - 1) + [0] * (t == last):
-            fg[:, :, x : x + s2 - step] = False
-            fg[48, 48, x : x + s2 - step] = True
-        phi = np.where(fg, s * phi + {last - 1: 5, last: shift}.get(t, 0), 40.0)
-        IV._save_phase_tile(tmp_path / f"t{t:07d}.bin", phi.astype(np.float32), band, fg)
+        if t >= last - 1:
+            shared = np.s_[:, :, step:] if t == last - 1 else np.s_[:, :, : s2 - step]
+            fg[shared] = False
+            for k, wraps in enumerate(bars):
+                fg[shared][48, 30 + 30 * k] = True
+                phi[shared][48, 30 + 30 * k] += wraps * (t == last)
+        IV._save_phase_tile(tmp_path / f"t{t:07d}.bin", np.where(fg, phi, 40.0).astype(np.float32), band, fg)
         specs.append(IV.TileSpec(idx=t, grid_zyx=(0, 0, t), origin_zyx=(0, 0, 2 * step * t), valid_shape_zyx=(192, 192, 192)))
     # an umbilicus along y says nothing about a ramp along x, so the tile majority decides
     kw = dict(side=192, overlap=38, umbilicus_yx=(1e5, 96.0), sync_workers=1)
@@ -932,14 +935,27 @@ def test_stage2_keeps_a_thin_contact_as_solved(tmp_path, monkeypatch, raw, shift
     monkeypatch.setattr(IV, "_tile_set_flips", lambda signs, sets, radial=None: (np.ones(len(signs), np.int8), {}))
     solved = IV.run_stage2_phase_sync(specs, tmp_path, **kw)
 
-    def written(sync, t, x):
-        phi = IV._load_phase_tile(tmp_path / f"t{t:07d}.bin")[0][48, 48, x : x + s2 - step]
+    def written(sync, t):
+        phi = IV._load_phase_tile(tmp_path / f"t{t:07d}.bin")[0]
         return sync["signs"][str(t)] * phi + sync["offsets"][str(t)] + sync["c_global"]
 
-    assert out["z2_stats"]["orientation_rule"] == "tile_majority" and out["z2_stats"]["tile_sets"] == (1 if shift == 0 else 2)
-    step_out = written(out, last - 1, step) - written(out, last, 0)
-    step_solved = written(solved, last - 1, step) - written(solved, last, 0)
-    if shift == 0:
-        assert np.abs(step_solved).max() < 0.02 and np.abs(step_out).max() < 0.02
-    else:
-        assert np.abs(step_solved).min() > 2.9 and out["signs"][str(last)] == raw[last]
+    for k, wraps in enumerate(bars):
+        apart = written(solved, last - 1)[48, 30 + 30 * k, step:] - written(solved, last)[48, 30 + 30 * k, : s2 - step]
+        assert np.abs(np.abs(apart) - wraps).max() < 0.02
+    assert out["z2_stats"]["orientation_rule"] == "tile_majority" and out["z2_stats"]["tile_sets"] == (1 if bars else 2)
+    for t in range(len(raw)):
+        flip = -1 if sum(raw if bars else raw[:last]) < 0 and (bars or t < last) else 1
+        assert np.abs(written(out, t) - flip * written(solved, t)).max() < 1e-5
+
+
+def test_stage2_turns_tiles_together_across_a_narrow_overlap(tmp_path):
+    # the overlap is 2 voxels at half resolution, less than the solve looks at, but the writer blends it
+    phi = 0.1 * np.broadcast_to(np.arange(96), (96, 96, 96)).astype(np.float32)
+    band = np.exp(-0.5 * ((phi - np.round(phi)) / 0.18) ** 2) * 255.0
+    specs = []
+    for t, s in enumerate([1, -1, 1]):
+        IV._save_phase_tile(tmp_path / f"t{t:07d}.bin", s * phi, band, np.ones(phi.shape, bool))
+        specs.append(IV.TileSpec(idx=t, grid_zyx=(0, 0, t), origin_zyx=(0, 0, 188 * t), valid_shape_zyx=(192, 192, 192)))
+    out = IV.run_stage2_phase_sync(specs, tmp_path, side=192, overlap=4, umbilicus_yx=(96.0, 1e5), sync_workers=1)
+    assert out["z2_stats"]["edges"] == 0 and out["z2_stats"]["tile_sets"] == 1
+    assert len(set(out["signs"].values())) == 1

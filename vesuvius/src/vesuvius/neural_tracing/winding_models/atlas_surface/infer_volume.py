@@ -77,7 +77,6 @@ from vesuvius.neural_tracing.winding_models.atlas_surface.model import (
 )
 from vesuvius.neural_tracing.winding_models.atlas_surface.tiled_stitch import (
     _linked_tiles,
-    _phases_meet,
     _raised_cosine_taper_3d,
     _segment_crosses_radial_branch_cut,
     _solve_z2_from_edges,
@@ -1821,20 +1820,18 @@ def run_stage2_phase_sync(
 
     # The solve leaves every set of overlapping tiles free to flip. Only now, with the umbilicus, the branch cut and the
     # rounding to integers settled, whole sets are reflected, so each set is stored as solved or exactly mirrored.
-    # The writer also blends overlaps too thin for the solve, so those link two sets when their solved phases meet.
+    # The writer blends all foreground that two tiles share, also overlaps too thin for the solve, so a single shared
+    # voxel is enough to keep two tiles in one set.
     links = [(e[2], e[3]) for e in raw_pair_edges]
     sets = _linked_tiles(n_act, links)
     for ti, tj in pairs_global:
         li, lj = id_to_local[ti], id_to_local[tj]
-        ov = _tile_overlap_slices(orig96[ti], (s2, s2, s2), orig96[tj], (s2, s2, s2))
+        ov = _tile_overlap_slices(orig96[ti], (s2, s2, s2), orig96[tj], (s2, s2, s2), min_size=1)
         if ov is None or sets[li] == sets[lj]:
             continue
-        sl_i, sl_j = ov
-        pi96, _, fgi = _load_phase_tile(phase_tile_dir / f"t{ti:07d}.bin")
-        pj96, _, fgj = _load_phase_tile(phase_tile_dir / f"t{tj:07d}.bin")
-        pi_s = signs_arr[li] * pi96[sl_i] + offsets_arr[li]
-        pj_s = signs_arr[lj] * pj96[sl_j] + offsets_arr[lj]
-        if _phases_meet(pi_s, pj_s, fgi[sl_i] & fgj[sl_j]):
+        fgi = _load_phase_tile(phase_tile_dir / f"t{ti:07d}.bin")[2]
+        fgj = _load_phase_tile(phase_tile_dir / f"t{tj:07d}.bin")[2]
+        if (fgi[ov[0]] & fgj[ov[1]]).any():
             links.append((li, lj))
     flips, orient_stats = _tile_set_flips(signs_arr, _linked_tiles(n_act, links), radial)
     # the writer adds c_global to every offset, hence the 2 c_global
