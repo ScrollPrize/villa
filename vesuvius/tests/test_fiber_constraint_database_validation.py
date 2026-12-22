@@ -25,7 +25,7 @@ def geometry_graph(root, *, corrupt_arc=False, arc_a=None, workers=2, packed=Tru
     fields=dict(edge_uuid=uuid.UUID(uid(100)).bytes,
         arc_a=encode_fiber_arc(arc_a if arc_a is not None else (25. if corrupt_arc else 15.)),arc_b=encode_fiber_arc(5.),
         normal_a=encode_fiber_direction([0.,0.,1.]),normal_b=encode_fiber_direction([0.,0.,1.]),
-        connector=encode_fiber_direction([-5.,-5.,1.]),winding_distance=encode_fiber_winding(1.),extra=None)
+        connector=encode_fiber_direction([-5.,-5.,1.]),winding_distance=encode_fiber_winding(1.),angle=b'\x00',extra=None)  # angle unknown (code 0)
     record=dict(uuid=uid(100),a=uid(1),b=uid(2),kind='parallel',
         a_anchor={},b_anchor={})
     edge=dict(record=record,extensions=[dict(table=table['name'],values=[fields.get(c['name']) for c in table['columns']])])

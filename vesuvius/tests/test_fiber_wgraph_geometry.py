@@ -1,5 +1,6 @@
 """Production winding optimizer and fixed-assignment adapter regressions."""
 import os
+import uuid
 import numpy as np
 import pytest
 
@@ -111,7 +112,16 @@ def test_uv_direct_child_passes_owned_arrays_to_solver_without_staging(tmp_path,
         assert run=='winding-run'
         return dict(selected_winding=np.array([2,3,9]),component=np.array([0,0,1]))
     monkeypatch.setattr(stages,'_fiber_columns',fiber_columns)
-    monkeypatch.setattr(stages,'_base_database',lambda *args:'source.vcobj')
+    # The graph is read from the store the sign run pinned as its geometry input.
+    pinned=dict(role='input_0',store_uuid=str(uuid.UUID(int=1)),generation_uuid=uuid.UUID(int=2).bytes,commit_sequence=4)
+    def run_inputs(database,run):
+        assert database=='winding.vcobj' and run=='sign-run'
+        return [pinned,dict(pinned,role='input_1')]
+    def base_database(c,prior_source):
+        assert prior_source==dict(store_uuid=str(uuid.UUID(int=1)),generation=str(uuid.UUID(int=2)),commit_sequence=4)
+        return 'source.vcobj'
+    monkeypatch.setattr(stages,'_run_inputs',run_inputs)
+    monkeypatch.setattr(stages,'_base_database',base_database)
     monkeypatch.setattr(stages,'_graph',lambda *args:graph)
     monkeypatch.setattr(graph_store,'workflow_volume',lambda *args:'measured-volume')
     monkeypatch.setattr(full,'PackedPaths',Paths);monkeypatch.setattr(full,'event_batches',forbidden)

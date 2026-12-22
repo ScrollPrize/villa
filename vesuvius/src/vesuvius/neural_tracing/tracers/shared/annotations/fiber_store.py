@@ -122,7 +122,7 @@ def _view_line_ranges(view, nodes, line_offsets):
     begin = np.zeros(len(nodes), np.int64)
     end = np.diff(np.asarray(line_offsets, dtype=np.int64))
     if len(manual):
-        stored = view.read_geometry_arrays('line_points', nodes=[nodes[i] for i in manual])
+        stored = view.read_geometry_arrays('line_points', nodes=[nodes[i] for i in manual], include_tails=True)
         if not np.array_equal(np.diff(np.asarray(stored.offsets, dtype=np.int64)), end[manual]):
             raise ValueError('Mapped and stored fiber lines differ in length')
         sizes = np.diff(control_offsets)[manual]
@@ -139,7 +139,8 @@ def _view_rows(view, volume, *, require_lines=True, raw=False):
     for start in range(0, len(records), WRITE_BATCH):
         selected = records[start:start+WRITE_BATCH]
         nodes = list(range(start, start+len(selected)))
-        packed = view.read_geometry_arrays('line_points', nodes=nodes, volume=volume)
+        # The stored line with tails: line_range below is measured in it.
+        packed = view.read_geometry_arrays('line_points', nodes=nodes, volume=volume, include_tails=True)
         values, offsets = packed.values, packed.offsets
         if raw:
             begin, end = np.zeros(len(nodes), np.int64), np.diff(np.asarray(offsets, dtype=np.int64))
@@ -501,7 +502,7 @@ class FiberStore(Sequence):
         if index not in self._cache:
             row = self.catalog[index]
             with self.store().graph_read(versions=[row['reference']], edge_limit=0) as view:
-                xyz = view.read_geometry_arrays('line_points').values
+                xyz = view.read_geometry_arrays('line_points', include_tails=True).values
                 xyz = xyz[slice(*annotated_line_range(view.read_geometry_arrays('control_points').values, xyz))]
             self._require_unchanged()
             if len(xyz) < 2 or not np.isfinite(xyz).all():

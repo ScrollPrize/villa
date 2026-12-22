@@ -12,9 +12,9 @@ import numpy as np
 from vc_object_store import CollectionReader, fiber_graph_solve_table, fiber_graph_solve_row, write_extension_store, store_position_from_json
 
 PREFIX = 'ext_fiber_graph_solve_'
-CACHE_FORMAT = 3
+CACHE_FORMAT = 4
 CACHE_COLUMNS = ('ids','uuid_bytes','lengths','event_ids','edge_uuid_bytes','i','j','arc_a','arc_b',
-                 'normal_a','normal_b','connector','distance','parallel','valid_a','valid_b','valid_connector','angle')
+                 'normal_a','normal_b','connector','distance','parallel','valid_a','valid_b','valid_connector','crossing_findings','crossing_alternative','angle')
 
 
 def configure_solver_sqlite(config):
@@ -257,7 +257,8 @@ class FiberGraph:
         for name in CACHE_COLUMNS:
             np.save(root/(name+'.npy'),getattr(self,name),allow_pickle=False)
         manifest = dict(format_version=CACHE_FORMAT,source=self.source, volume=self.volume,
-                        columns=list(CACHE_COLUMNS),measurement_info=self.measurement_info)
+                        columns=list(CACHE_COLUMNS),measurement_info=self.measurement_info,
+                        has_crossing_findings=self.has_crossing_findings)
         (root/'manifest.json').write_text(json.dumps(manifest, sort_keys=True))
 
     @classmethod
@@ -278,6 +279,7 @@ class FiberGraph:
             raise ValueError('Constraint snapshot changed; use a new graph cache')
         result = object.__new__(cls)
         result.source, result.volume = info['source'], info['volume']
+        result.has_crossing_findings = info['has_crossing_findings']
         result.measurement_info=info['measurement_info'];result.tables={PREFIX+'constraints':result.measurement_info}
         for name in info['columns']:
             setattr(result, name, np.load(root/(name+'.npy'), mmap_mode='r', allow_pickle=False))

@@ -398,7 +398,7 @@ def test_measurement_frame_and_registered_geometry(tmp_path):
     table['provisioning']['fiber_source']=fiber_source_version(path)
     fields=dict(edge_uuid=uuid.UUID(uid(100)).bytes,arc_a=encode_fiber_arc(0),arc_b=encode_fiber_arc(0),
                 normal_a=encode_fiber_direction([0,0,0]),normal_b=encode_fiber_direction([0,0,0]),
-                connector=encode_fiber_direction([0,0,0]),winding_distance=encode_fiber_winding(.5),extra=None)
+                connector=encode_fiber_direction([0,0,0]),winding_distance=encode_fiber_winding(.5),angle=b'\x00',extra=None)  # angle unknown (code 0)
     edge=dict(record=dict(uuid=uid(100),a=uid(1),b=uid(2),kind='perpendicular',
                          a_anchor={},b_anchor={}),
               extensions=[dict(table=table['name'],values=[fields.get(c['name']) for c in table['columns']])])

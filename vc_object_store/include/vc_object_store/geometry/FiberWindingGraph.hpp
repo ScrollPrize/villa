@@ -246,6 +246,11 @@ struct WindingEventRelation {
     // not, because a target below the minimum is not a relation it can state.
     double measuredTarget=0;
 };
+// A winding separation is NaN (none measured) or finite and not negative.
+inline void requireWindingSeparation(double distance)
+{
+    if(!std::isnan(distance)&&(!std::isfinite(distance)||distance<0))throw std::invalid_argument("invalid measured winding separation");
+}
 inline WindingEventRelation windingEventRelation(const PackedFiberGeometry& geometry,const WindingEvent& event)
 {
     using namespace winding_graph_detail;
@@ -262,7 +267,7 @@ inline WindingEventRelation windingEventRelation(const PackedFiberGeometry& geom
     // NaN is a measured relation without a winding distance: it yields no
     // automatic arc but still witnesses enclosures.
     const bool hasDistance=!std::isnan(distance);
-    if(hasDistance&&(!std::isfinite(distance)||distance<0))throw std::invalid_argument("invalid measured winding separation");
+    requireWindingSeparation(distance);
     out.withoutDistance=!hasDistance&&weight>0;
     const auto plus=hasDistance?integerTarget(distance,1,delta,parallel,event.perpendicularOffset,event.farther):0;
     const auto minus=hasDistance?integerTarget(distance,-1,delta,parallel,event.perpendicularOffset,event.farther):0;
@@ -366,6 +371,8 @@ inline WindingEventConstraints windingEventConstraints(const PackedFiberGeometry
 {
     WindingEventConstraints out;
     event.distance*=options.windingScale;
+    // As measured: the calibration below clamps at zero, which would hide a negative measurement.
+    requireWindingSeparation(event.distance);
     const double dot=event.normalA[0]*event.normalB[0]+event.normalA[1]*event.normalB[1]+event.normalA[2]*event.normalB[2];
     if(options.crossingFilter&&!event.parallel){
         const auto use=fiberCrossingUse(event.crossingFindings,event.crossingAlternative,dot,int(event.signA*event.signB));
