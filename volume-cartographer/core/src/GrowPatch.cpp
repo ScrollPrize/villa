@@ -1,4 +1,7 @@
 #include <atomic>
+#include <cstring>
+#include <cstdint>
+#include <memory>
 #include <stdexcept>
 #include <utility>
 #include "vc/tracer/SheetGrowth.hpp"
@@ -796,10 +799,25 @@ private:
     double max_distance_;
 };
 
+// resume_freeze_old (opt-in, off by default): the cells of the resumed grid whose XYZ never change.
+struct FrozenCells {
+    cv::Size grid;            // work grid size when the cells were recorded
+    cv::Rect area;            // the resumed rectangle in the work grid
+    cv::Mat_<uint8_t> mask;   // area.size(); 1 = imported cell, held constant
+    cv::Mat_<cv::Vec3f> ref;  // area.size(); XYZ as read from the resumed surface (shares its buffer, no copy)
+    // Per trace, for the log.
+    std::atomic<long long> problems{0};
+    std::atomic<long long> blocks{0};
+    // Set inside parallel regions instead of throwing; checked after they join.
+    std::atomic<bool> unmapped{false};
+};
+
 struct TraceParameters {
     cv::Mat_<uint8_t> state;
     cv::Mat_<cv::Vec3d> dpoints;
     float unit;
+    // resume_freeze_old: null when the option is off.
+    std::shared_ptr<FrozenCells> frozen;
 };
 
 enum LossType {
@@ -1878,6 +1896,78 @@ void masked_blur(cv::Mat_<T>& img, const cv::Mat_<uchar>& mask) {
 
 static void local_optimization(const cv::Rect &roi, const cv::Mat_<uchar> &mask, TraceParameters &params, const TraceData &trace_data, LossSettings &settings, int flags);
 
+// resume_freeze_old: make constant every parameter block of the problem that is the XYZ of a frozen cell.
+// Called after the residuals are added and right before ceres::Solve, in every problem of the tracer.
+// Runs inside OpenMP parallel regions, so it never throws: a block it cannot place in the work grid sets
+// `unmapped`, which frozen_cells_problem() reports after the region has joined.
+static void freeze_old_blocks(ceres::Problem &problem, const TraceParameters &params)
+{
+    FrozenCells* fz = params.frozen.get();
+    if (!fz) return;
+    if (params.dpoints.size() != fz->grid || !params.dpoints.isContinuous()) {
+        fz->unmapped.store(true, std::memory_order_relaxed);
+        return;
+    }
+    std::vector<double*> blocks;
+    problem.GetParameterBlocks(&blocks);
+    const auto base = reinterpret_cast<std::uintptr_t>(params.dpoints.ptr<double>(0));
+    const std::uintptr_t cell = sizeof(cv::Vec3d);
+    const std::uintptr_t end = base + std::uintptr_t(params.dpoints.total()) * cell;
+    long long n = 0;
+    for (double* b : blocks) {
+        const auto a = reinterpret_cast<std::uintptr_t>(b);
+        if (a < base || a >= end) continue;
+        if ((a - base) % cell != 0) {
+            fz->unmapped.store(true, std::memory_order_relaxed);
+            continue;
+        }
+        const std::uintptr_t idx = (a - base) / cell;
+        const int r = int(idx / std::uintptr_t(params.dpoints.cols));
+        const int c = int(idx % std::uintptr_t(params.dpoints.cols));
+        if (!fz->area.contains(cv::Point(c, r)) || !fz->mask(r - fz->area.y, c - fz->area.x)) continue;
+        if (!problem.IsParameterBlockConstant(b)) {
+            problem.SetParameterBlockConstant(b);
+            ++n;
+        }
+    }
+    fz->problems.fetch_add(1, std::memory_order_relaxed);
+    fz->blocks.fetch_add(n, std::memory_order_relaxed);
+}
+
+// resume_freeze_old: empty when every frozen cell is still valid and bit for bit as imported, else what went wrong.
+// Call only outside parallel regions.
+static std::string frozen_cells_problem(const TraceParameters &params)
+{
+    const FrozenCells* fz = params.frozen.get();
+    if (!fz) return {};
+    if (params.dpoints.size() != fz->grid || params.state.size() != fz->grid)
+        return "the work grid changed size";
+    if (fz->unmapped.load())
+        return "a solver parameter block could not be matched to a work grid cell";
+    int moved = 0;
+    for (int j = 0; j < fz->area.height; ++j)
+        for (int i = 0; i < fz->area.width; ++i) {
+            if (!fz->mask(j, i)) continue;
+            const int r = fz->area.y + j, c = fz->area.x + i;
+            const cv::Vec3d ref(fz->ref(j, i));  // float -> double is exact
+            if (!(params.state(r, c) & STATE_LOC_VALID) ||
+                std::memcmp(&params.dpoints(r, c), &ref, sizeof(cv::Vec3d)) != 0)
+                ++moved;
+        }
+    if (moved) return std::to_string(moved) + " frozen points changed";
+    return {};
+}
+
+// resume_freeze_old (opt-in, off by default): absent or false = off.
+static bool read_resume_freeze_old(const nlohmann::json &params)
+{
+    const auto it = params.find("resume_freeze_old");
+    if (it == params.end()) return false;
+    if (!it->is_boolean())
+        throw std::invalid_argument("resume_freeze_old must be true or false");
+    return it->get<bool>();
+}
+
 //optimize within a radius, setting edge points to constant
 static bool inpaint(const cv::Rect &roi, const cv::Mat_<uchar> &mask, TraceParameters &params, const TraceData &trace_data, const LossSettings::MergerLockSettings &ml)
 {
@@ -1959,6 +2049,7 @@ static void local_optimization(const cv::Rect &roi, const cv::Mat_<uchar> &mask,
     // options.minimizer_progress_to_stdout = true;
     ceres::Solver::Summary summary;
     trace_data.seed_anchor.apply(problem);
+    freeze_old_blocks(problem, params);
     ceres::Solve(options, &problem, &summary);
 
     // std::cout << "inpaint solve " << summary.BriefReport() << std::endl;
@@ -2075,6 +2166,7 @@ static float local_optimization(int radius, const cv::Vec2i &p, TraceParameters 
     ceres::Solver::Summary summary;
 
     trace_data.seed_anchor.apply(problem);
+    freeze_old_blocks(problem, params);
     ceres::Solve(options, &problem, &summary);
 
     if (timing) {
@@ -2110,6 +2202,27 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
         }
     }
     const auto growthMethod = params.value("growth_method", std::string("default"));
+
+    // resume_freeze_old (opt-in, off by default): the resumed points stay exactly where they are.
+    // Checked before any mode returns, so the option is never ignored silently.
+    const bool freeze_old = read_resume_freeze_old(params);
+    if (freeze_old) {
+        std::string why;
+        if (growthMethod != "default") why = "growth_method must be default";
+        else if (!resume_surf) why = "it needs a resumed surface (--resume)";
+        else if (!corrections.getAllCollections().empty()) why = "corrections are not supported";
+        else if (params.value("growth_scale", 0) != 0 || scale != 1.0f) why = "a change of scale (growth_scale) is not supported";
+        else if (params.value("rewind_gen", -1) != -1) why = "rewind (rewind_gen) is not supported";
+        else if (params.value("inpaint", false)) why = "inpaint is not supported";
+        else if (params.value("resume_opt", std::string("skip")) != "skip") why = "resume_opt must be skip";
+        else if (params.contains("neural_socket")) why = "the neural tracer is not supported";
+        else if (params.value("cell_reopt_mode", false)) why = "cell_reopt_mode is not supported";
+        else if (params.value("repair_selected_exclusions", false)) why = "repair_selected_exclusions is not supported";
+        if (!why.empty())
+            throw std::runtime_error("resume_freeze_old: " + why);
+        std::cout << "resume_freeze_old: on (resumed points are held constant in every solve)" << std::endl;
+    }
+
     if (growthMethod != "default") {
         if (growthMethod != "projection" && growthMethod != "streamline")
             throw std::invalid_argument("growth_method must be default, projection or streamline");
@@ -2919,9 +3032,32 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
         if (!resume_surf) return surf;
 
         const cv::Point offset(resume_pad_x - used_area_safe.x, resume_pad_y - used_area_safe.y);
-        return finish_resume_surface(surf, output_surface_scale, growth_scale_factor,
+        QuadSurface* finished = finish_resume_surface(surf, output_surface_scale, growth_scale_factor,
                                      exact_growth_output_size_for_fill(surf), offset,
                                      input_exclusions, corrected_resume, repair_cells, working_repair_cells);
+        if (const FrozenCells* fz = trace_params.frozen.get()) {
+            // Every frozen cell must come out bit for bit as imported (float -> double -> float is exact).
+            std::unique_ptr<QuadSurface> guard(finished);
+            const auto& out = *std::as_const(*finished).rawPointsPtr();
+            int bad = 0, n = 0;
+            for (int j = 0; j < fz->area.height; ++j)
+                for (int i = 0; i < fz->area.width; ++i) {
+                    if (!fz->mask(j, i)) continue;
+                    ++n;
+                    const cv::Point oc(fz->area.x + i - used_area_safe.x, fz->area.y + j - used_area_safe.y);
+                    if (oc.x < 0 || oc.y < 0 || oc.x >= out.cols || oc.y >= out.rows ||
+                        std::memcmp(&out(oc), &fz->ref(j, i), sizeof(cv::Vec3f)) != 0)
+                        ++bad;
+                }
+            if (bad) {
+                delete timer;
+                throw std::runtime_error("resume_freeze_old: " + std::to_string(bad) + " of " + std::to_string(n) +
+                                         " frozen points differ in the output surface");
+            }
+            std::cout << "resume_freeze_old: output check OK, " << n << " frozen points identical" << std::endl;
+            guard.release();
+        }
+        return finished;
     };
 
     cv::Vec3f vx = {1,0,0};
@@ -3032,6 +3168,24 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
                             trace_data.seed_anchor.matches(&trace_params.dpoints(r,c)[0]))
                         trace_data.seed_anchor.bind(&trace_params.dpoints(r,c)[0]);
             trace_data.seed_anchor.verify();
+        }
+        if (freeze_old) {
+            // Checked once here, outside any parallel region; freeze_old_blocks() relies on it.
+            if (!trace_params.dpoints.isContinuous() || trace_params.state.size() != trace_params.dpoints.size() ||
+                (resume_area & cv::Rect(cv::Point(), trace_params.dpoints.size())) != resume_area)
+                throw std::runtime_error("resume_freeze_old: unexpected work grid layout");
+            auto fz = std::make_shared<FrozenCells>();
+            fz->grid = trace_params.dpoints.size();
+            fz->area = resume_area;
+            fz->ref = resume_points;
+            fz->mask = cv::Mat_<uint8_t>(resume_area.size(), uint8_t(0));
+            for (int j = 0; j < resume_area.height; ++j)
+                for (int i = 0; i < resume_area.width; ++i)
+                    if (trace_params.state(resume_area.y + j, resume_area.x + i) & STATE_LOC_VALID)
+                        fz->mask(j, i) = 1;
+            std::cout << "resume_freeze_old: " << cv::countNonZero(fz->mask)
+                      << " resumed points frozen" << std::endl;
+            trace_params.frozen = std::move(fz);
         }
         if (imported_zero_generation_points > 0) {
             std::cout << "Resume import preserved " << imported_zero_generation_points
@@ -3521,6 +3675,10 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
 
     // Prepare a new set of Ceres options used later during local solves
     log_seed_anchor("after-initial-optimization");
+    if (const std::string problem = frozen_cells_problem(trace_params); !problem.empty()) {
+        delete timer;
+        throw std::runtime_error("resume_freeze_old: " + problem + " before growth");
+    }
     ceres::Solver::Options options;
     options.linear_solver_type = ceres::DENSE_QR;
     options.minimizer_progress_to_stdout = false;
@@ -3869,6 +4027,7 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
 
                     ceres::Solver::Summary summary;
                     trace_data.seed_anchor.apply(problem);
+                    freeze_old_blocks(problem, trace_params);
                     ceres::Solve(options, &problem, &summary);
 
                     local_optimization(1, p, trace_params, trace_data, gen_loss, true, false);
@@ -4032,6 +4191,15 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
         }
 
         log_seed_anchor("after-generation");
+        if (const FrozenCells* fz = trace_params.frozen.get()) {
+            if (const std::string problem = frozen_cells_problem(trace_params); !problem.empty()) {
+                delete timer;
+                throw std::runtime_error("resume_freeze_old: " + problem + " in generation " + std::to_string(generation));
+            }
+            std::cout << "resume_freeze_old: generation " << generation << " check OK ("
+                      << fz->problems.load() << " problems, " << fz->blocks.load()
+                      << " blocks held constant so far)" << std::endl;
+        }
         cands.resize(0);
 
         // --- Speed Reporting ---
