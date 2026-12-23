@@ -2411,30 +2411,60 @@ class PreprocessCosOmezarrTests(unittest.TestCase):
 
 @mock.patch.object(preprocess_wrapper, "_fuse_tile_3axis", None)
 class IntegrateDirectionsTests(unittest.TestCase):
-	def test_rejects_short_axis_before_writing(self):
+	def test_rejects_incompatible_axis_before_writing(self):
 		with tempfile.TemporaryDirectory() as tmp:
 			root = Path(tmp)
 			axis = root / "axis.zarr"
-			ref = ZarrWriter.create(axis, shape=(5, 4, 4, 4), chunks=(1, 4, 4, 4), dtype="uint8")
-			ref.attrs["preprocess_params"] = {"crop_xyzwhd": [1, 1, 1, 3, 3, 3]}
+			full = (5, 4, 4, 4)
+			ref = ZarrWriter.create(axis, shape=full, chunks=(1, 4, 4, 4), dtype="uint8")
+			ref.attrs["preprocess_params"] = {"scaledown": 2, "crop_xyzwhd": [2, 2, 2, 6, 6, 6]}
+			cases = [
+				((4, 4, 4), {}, "shape"),
+				((2, 4, 4, 4), {}, "shape"),
+				((4, 2, 4, 4), {}, "shape"),
+				((4, 4, 2, 4), {}, "shape"),
+				((4, 4, 4, 3), {}, "shape"),
+				(full, {"scaledown": 1}, "scaledown"),
+				(full, {"crop_xyzwhd": [4, 0, 0, 4, 8, 8]}, "crop"),
+				(full, {"crop_xyzwhd": [0, 0, 0, 8, 6, 8]}, "crop"),
+				(full, {"crop_xyzwhd": [0, 0, 0, 8, 8, 6]}, "crop"),
+				(full, {"crop_xyzwhd": [0, 1, 0, 8, 7, 8]}, "sampling grid"),
+			]
 			for name in ("y", "x"):
-				for shape in ((4, 4, 4), (2, 4, 4, 4), (4, 2, 4, 4), (4, 4, 2, 4), (4, 4, 4, 3)):
-					with self.subTest(axis=name, shape=shape):
-						folder = root / f"{name}-{shape}"
-						short = folder / "short.zarr"
-						ZarrWriter.create(short, shape=shape, chunks=shape, dtype="uint8")
-						y, x = (short, axis) if name == "y" else (axis, short)
+				for i, (shape, params, error) in enumerate(cases):
+					with self.subTest(axis=name, shape=shape, params=params):
+						folder = root / f"{name}-{i}"
+						other = folder / "other.zarr"
+						vol = ZarrWriter.create(other, shape=shape, chunks=shape, dtype="uint8")
+						vol.attrs["preprocess_params"] = params
+						y, x = (other, axis) if name == "y" else (axis, other)
 						out = folder / "output.zarr"
 						out.mkdir()
 						previous = out / "previous.txt"
 						previous.write_bytes(b"previous export")
-						with self.assertRaisesRegex(ValueError, f"{name}-volume"):
+						with self.assertRaisesRegex(ValueError, f"{name}-volume .*{error}"):
 							preprocess_wrapper.run_integrate_directions(
 								z_volume_path=str(axis), y_volume_path=str(y), x_volume_path=str(x),
 								output_path=str(out),
 							)
 						self.assertEqual(list(out.iterdir()), [previous])
 						self.assertEqual(previous.read_bytes(), b"previous export")
+
+	def test_integrates_only_the_samples_written_from_an_odd_crop_origin(self):
+		with tempfile.TemporaryDirectory() as tmp:
+			root = Path(tmp)
+			paths = {}
+			for name, crop in (("z", [3, 1, 1, 4, 4, 3]), ("y", [1, 1, 1, 6, 6, 6]), ("x", [3, 1, 1, 4, 4, 3])):
+				path = root / f"{name}.zarr"
+				vol = ZarrWriter.create(path, shape=(5, 4, 4, 4), chunks=(1, 4, 4, 4), dtype="uint8")
+				vol[:] = 128
+				vol.attrs["preprocess_params"] = {"scaledown": 2, "crop_xyzwhd": crop}
+				paths[f"{name}_volume_path"] = str(path)
+			out = root / "output.zarr"
+			preprocess_wrapper.run_integrate_directions(**paths, output_path=str(out))
+			expected = np.zeros((4, 4, 4), dtype=bool)
+			expected[:2, :2, 1:3] = True
+			np.testing.assert_array_equal(open_zarr(out)[0] > 0, expected)
 
 	def test_only_requires_four_channels_and_coverage_of_the_crop(self):
 		with tempfile.TemporaryDirectory() as tmp:
