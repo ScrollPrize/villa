@@ -98,6 +98,10 @@ def run(
 	params = dict(a.attrs.get("preprocess_params", {}) or {})
 	scaledown = int(params.get("scaledown", 1) or 1)
 	first_filled_level = _first_filled_level_from_downscale(scaledown)
+	if levels <= first_filled_level:
+		raise ValueError(
+			f"--levels must be at least {first_filled_level + 1} for scaledown={scaledown}, got {levels}"
+		)
 
 	c_in, z_full, y_full, x_full = (int(v) for v in a.shape)
 	zs0, ys0, xs0 = 0, 0, 0
@@ -350,7 +354,7 @@ def main(argv: list[str] | None = None) -> int:
 	inp.add_argument("--manifest", help="Input .lasagna.json manifest.")
 	p.add_argument("--output-prefix", required=True,
 		help="Output prefix; files become <prefix>_<channel>.ome.zarr")
-	p.add_argument("--levels", type=int, default=5, help="Number of pyramid levels to create.")
+	p.add_argument("--levels", type=int, default=5, help="Number of pyramid levels to create, including level 0 and the input level.")
 	p.add_argument("--chunk", type=int, default=32, help="Chunk size in x/y/z.")
 	p.add_argument("--workers", type=int, default=0,
 				   help="Number of parallel workers (default: cpu_count).")

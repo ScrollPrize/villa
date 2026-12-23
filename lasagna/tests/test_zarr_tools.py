@@ -106,11 +106,33 @@ def test_rechunk_rebuild_scales_of_normal_pair(tmp_path, monkeypatch):
     np.testing.assert_array_equal(open_zarr(nx / "1")[...], _moment_pool2x_normals(nx_data, ny_data)[0])
 
 
-def _czyx(path: Path, data: np.ndarray, channels) -> Path:
+def _czyx(path: Path, data: np.ndarray, channels, *, scaledown=1) -> Path:
     array = ZarrWriter.create(path, shape=data.shape, chunks=(1, 8, 8, 8), dtype=np.uint8)
     array[:] = data
-    array.attrs["preprocess_params"] = {"scaledown": 1, "channels": channels}
+    array.attrs["preprocess_params"] = {"scaledown": scaledown, "channels": channels}
     return path
+
+
+@pytest.mark.parametrize("scaledown, levels, minimum", [(1, 0, 1), (2, 1, 2), (4, 1, 3)])
+def test_convert_fit_rejects_too_few_levels_before_overwriting(tmp_path, scaledown, levels, minimum):
+    data = _volume((1, 8, 8, 8))
+    src = _czyx(tmp_path / "fit.zarr", data, ["cos"], scaledown=scaledown)
+    out = tmp_path / "out_cos.ome.zarr"
+    out.mkdir()
+    marker = out / "keep"
+    marker.write_bytes(b"original")
+
+    with pytest.raises(ValueError, match=rf"--levels.*at least {minimum}"):
+        convert.run(input_path=str(src), output_prefix=str(tmp_path / "out"), levels=levels, chunk=8, workers=1)
+    assert marker.read_bytes() == b"original"
+
+
+def test_convert_fit_accepts_minimum_levels(tmp_path):
+    data = _volume((1, 8, 8, 8))
+    src = _czyx(tmp_path / "fit.zarr", data, ["cos"], scaledown=2)
+    convert.run(input_path=str(src), output_prefix=str(tmp_path / "out"), levels=2, chunk=8, workers=1,
+                base_shape=(16, 16, 16))
+    np.testing.assert_array_equal(open_zarr(tmp_path / "out_cos.ome.zarr" / "1")[...], data[0])
 
 
 def test_mix_channels_takes_named_channel_from_other(tmp_path, monkeypatch):
