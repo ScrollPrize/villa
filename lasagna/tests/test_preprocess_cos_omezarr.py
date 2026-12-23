@@ -225,6 +225,21 @@ class _RaisingProductAdapter(_IdentityProductAdapter):
 
 
 class PreprocessCosOmezarrTests(unittest.TestCase):
+	def test_preprocess_writes_bfloat16_predictions(self):
+		with tempfile.TemporaryDirectory() as td:
+			source = _write_zarr_array(Path(td) / "input.zarr", (1, 4, 4))
+			output = Path(td) / "output.zarr"
+			pred = torch.tensor([0.5, 0.125, 0.25, 0.75], dtype=torch.bfloat16).view(1, 4, 1, 1)
+			with mock.patch("preprocess_cos_omezarr.load_unet"), mock.patch(
+				"preprocess_cos_omezarr.unet_infer_tiled", return_value=pred.expand(1, 4, 4, 4)
+			):
+				cli_main([
+					"--input", str(source), "--output", str(output), "--unet-checkpoint", "unused.pt",
+					"--device", "cpu", "--tile-size", "4", "--overlap", "0", "--border", "0", "--scaledown", "1",
+				])
+			expected = np.array([127, 125, 63, 191, 255], dtype=np.uint8)
+			np.testing.assert_array_equal(open_zarr(output)[:, 0], np.broadcast_to(expected[:, None, None], (5, 4, 4)))
+
 	def test_native_accumulator_matches_numpy_for_half_float_and_strides(self):
 		module = shared_predict3d._accumulator_native_module()
 		if not module:
