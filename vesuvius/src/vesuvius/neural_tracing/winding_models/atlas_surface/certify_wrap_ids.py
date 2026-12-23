@@ -1,22 +1,25 @@
 """Step 2.3: High-Z re-partitioned window index & non-circular per-scroll patch-graph certification.
 
-1. Re-partitions `window_index_192_fixed.json` (never mutating the source file) into a new
-   versioned index (`window_index_192_v9_highz_cert.json`) with per-scroll `vol_shape_zyx` and
-   strict top-1/3 high-Z holdout (`z_cut = (2 * z_max) // 3`):
+1. Re-partitions a window index (never mutating the source file) into a versioned index with
+   per-scroll `vol_shape_zyx` and strict top-1/3 high-Z holdout (`z_cut = (2 * z_max) // 3`):
      - `train_windows`: strictly `low_xyz[2] + side + jitter_vx + MARGIN <= z_cut` AND outside
        the bottom-2/3 `1024^3` tile holdout.
      - `val_highz_pool`: `low_xyz[2] >= z_cut + 64` (top 1/3 held-out Z).
      - `val_tile_pool`: bottom-2/3 `1024^3` tile holdout (`low_xyz[2] + side + jitter + MARGIN <= z_cut`).
      - Buffer windows (`z_cut - (side + jitter + MARGIN) < low_xyz[2] < z_cut + 64`) are dropped.
 
-2. Certifies integer wrap-ID offsets via frozen `AtlasMiniH.from_pretrained()` `band_p` normal
-   streamlines with **ballistic cavity coasting** (holding direction constant when `band_p < 0.25`
-   and blending smoothly over `band_p in [0.25, 0.60]`), strictly split across disjoint graphs
-   (`train` vs `val_highz` vs `val_tile` — zero high-Z leakage, zero `v5` fallback):
+2. Certifies integer wrap-ID offsets via `AtlasV9Model` (`band_p`, `Q` sheet normals via
+   `eigendecomp_Q_3x3`, and continuous `phi_192`; legacy `AtlasMiniH` optional) with **ballistic
+   cavity coasting**, strictly split across disjoint graphs (`train` vs `val_highz` vs `val_tile`):
+     - Per-patch `phi_192` jumping-sheet audit (`p95 - p05 <= 0.65`, `IQR <= 0.35`).
+     - Grazing-angle rejection (`|dot(d_arrive, n_target)| >= 0.70`).
      - Dual-threshold hysteresis agreement: `(peak > 0.60, valley < 0.20)` == `(peak > 0.50, valley < 0.35)`.
+     - Dual-oracle `phi_192` agreement: `||dphi_ray| - delta| <= 0.25` with matching sign.
      - High spatial consensus: >= 85% agreement across >= 24 streamlines reaching target (`<= 1.5 vx`).
-     - Bidirectional agreement: forward `A -> B` and backward `B -> A` agree on `(delta, dir_a, dir_b)`.
-     - Global scroll-graph & cube-wide cycle consistency: `o_v = s_uv * o_u` and `k_AC == k_AB + k_BC`.
+     - Bidirectional agreement: forward `A -> B` and backward `B -> A` agree on `(delta, dir_a, dir_b, phi_sgn)`.
+     - `ATLAS-30K` `group_uuid` same-sheet (`delta == 0`) consistency & propagation.
+     - Global scroll-graph cycle consistency (`o_v = s_uv * o_u`, `k_AC == k_AB + k_BC`) + in-cube
+       normal-stacking `k`-collision guard.
 """
 from __future__ import annotations
 
@@ -579,6 +582,39 @@ def _trilinear_sample_np(vol: np.ndarray, pts_zyx: np.ndarray) -> np.ndarray:
     ).T
 
 
+def filter_jumping_patches_phi(
+    patches_data: dict[int, dict[str, np.ndarray]],
+    phi_192: np.ndarray,
+    *,
+    max_phi_span: float = 0.65,
+    max_phi_iqr: float = 0.35,
+) -> tuple[dict[int, dict[str, np.ndarray]], list[int], dict[int, dict[str, float]]]:
+    """Audit each patch against continuous `phi_192` to catch sheets that jump across wraps inside a cube.
+
+    Returns `(clean_patches_data, jumping_pids, stats_by_pid)` where `stats_by_pid[pid]` contains
+    `phi_med`, `phi_span` (`p95 - p05`), and `phi_iqr` (`p75 - p25`).
+    """
+    clean: dict[int, dict[str, np.ndarray]] = {}
+    jumping: list[int] = []
+    stats: dict[int, dict[str, float]] = {}
+    for pid, pd in patches_data.items():
+        pts = pd["pts_zyx"]
+        if pts.shape[0] == 0:
+            continue
+        vals = _trilinear_sample_np(phi_192, pts)
+        p05, p25, p50, p75, p95 = np.percentile(vals, [5.0, 25.0, 50.0, 75.0, 95.0])
+        span = float(p95 - p05)
+        iqr = float(p75 - p25)
+        stats[int(pid)] = {"phi_med": float(p50), "phi_span": span, "phi_iqr": iqr}
+        if span > float(max_phi_span) or iqr > float(max_phi_iqr):
+            jumping.append(int(pid))
+        else:
+            pd_copy = dict(pd)
+            pd_copy["phi_med"] = float(p50)
+            clean[int(pid)] = pd_copy
+    return clean, sorted(jumping), stats
+
+
 def _extract_streamline_observations(
     pos_hist: np.ndarray,
     dir_hist: np.ndarray,
@@ -595,6 +631,9 @@ def _extract_streamline_observations(
     hit_radius_vx: float = 1.5,
     strict_thresh: tuple[float, float] = (0.60, 0.20),
     loose_thresh: tuple[float, float] = (0.50, 0.35),
+    min_arrive_dot: float = 0.70,
+    phi_192: np.ndarray | None = None,
+    phi_hist: np.ndarray | None = None,
     record_paths: bool = False,
 ) -> tuple[list[dict], list[dict]]:
     """Shared exact arrival detection (with lossless 96^3 occupancy broad-phase) + hysteresis counting."""
@@ -671,14 +710,31 @@ def _extract_streamline_observations(
     observations: list[dict] = []
     paths: list[dict] = []
     trim_steps = max(1, int(round(2.0 / float(step_vx))))
-    for (ri, dp), (t_end, _d_end, nn_end, _t_last) in best_by_ray_dst.items():
+    items = list(best_by_ray_dst.items())
+    phi_start_all = phi_end_all = None
+    if items:
+        if phi_hist is not None:
+            r_arr = np.array([k[0] for k, _ in items], dtype=np.int32)
+            t_arr = np.array([v[0] for _, v in items], dtype=np.int32)
+            phi_start_all = phi_hist[r_arr, 0]
+            phi_end_all = phi_hist[r_arr, t_arr]
+        elif phi_192 is not None:
+            r_arr = np.array([k[0] for k, _ in items], dtype=np.int32)
+            t_arr = np.array([v[0] for _, v in items], dtype=np.int32)
+            phi_start_all = _trilinear_sample_np(phi_192, pos_hist[r_arr, 0])
+            phi_end_all = _trilinear_sample_np(phi_192, pos_hist[r_arr, t_arr])
+
+    for idx_it, ((ri, dp), (t_end, _d_end, nn_end, _t_last)) in enumerate(items):
+        d_arrive = dir_hist[ri, t_end]
+        n_target = all_nrms[nn_end]
+        dot_b = float(np.dot(d_arrive, n_target))
+        # Reject grazing hits (|dot| < min_arrive_dot) whose arrival sign dir_b is numerically unstable
+        if abs(dot_b) < float(min_arrive_dot):
+            continue
         pa = int(src_pid[ri])
         prof = bp_hist[ri, : t_end + 1]
         c_strict = count_hysteresis_peaks(prof, strict_thresh[0], strict_thresh[1], trim_steps=trim_steps)
         c_loose = count_hysteresis_peaks(prof, loose_thresh[0], loose_thresh[1], trim_steps=trim_steps)
-        d_arrive = dir_hist[ri, t_end]
-        n_target = all_nrms[nn_end]
-        dot_b = float(np.dot(d_arrive, n_target))
         dir_b = 1 if dot_b >= 0.0 else -1
         obs = {
             "p_a": pa,
@@ -689,7 +745,10 @@ def _extract_streamline_observations(
             "c_loose": int(c_loose),
             "length_vx": float(t_end) * float(step_vx),
             "min_bp": float(prof.min()),
+            "arrive_dot": float(abs(dot_b)),
         }
+        if phi_start_all is not None and phi_end_all is not None:
+            obs["dphi"] = float(phi_end_all[idx_it] - phi_start_all[idx_it])
         observations.append(obs)
         if record_paths:
             paths.append({
@@ -758,6 +817,8 @@ def trace_ballistic_streamlines_cube(
     hit_radius_vx: float = 1.5,
     strict_thresh: tuple[float, float] = (0.60, 0.20),
     loose_thresh: tuple[float, float] = (0.50, 0.35),
+    min_arrive_dot: float = 0.70,
+    phi_192: np.ndarray | None = None,
     rng: np.random.Generator | None = None,
     record_paths: bool = False,
 ) -> tuple[list[dict], list[dict]]:
@@ -833,12 +894,224 @@ def trace_ballistic_streamlines_cube(
         all_pts, all_nrms, all_pids, side,
         step_vx=step_vx, hit_radius_vx=hit_radius_vx,
         strict_thresh=strict_thresh, loose_thresh=loose_thresh,
+        min_arrive_dot=min_arrive_dot, phi_192=phi_192,
         record_paths=record_paths,
     )
 
 
-def trace_ballistic_streamlines_cube_gpu(
-    field_4ch_gpu,
+def _filter_jumping_patches_phi_gpu(
+    patches_data: dict[int, dict[str, np.ndarray]],
+    phi_192_gpu,
+    *,
+    max_phi_span: float = 0.65,
+    max_phi_iqr: float = 0.35,
+) -> tuple[dict[int, dict[str, np.ndarray]], list[int], dict[int, dict[str, float]]]:
+    """Exact GPU version of `filter_jumping_patches_phi` (~0.2 ms, avoids copying 28 MB `phi_192` to CPU)."""
+    import torch
+    import torch.nn.functional as F
+
+    if not patches_data:
+        return {}, [], {}
+    side = int(phi_192_gpu.shape[0])
+    inv_span = 2.0 / float(side - 1)
+    pids: list[int] = []
+    pts_list: list[np.ndarray] = []
+    offs = [0]
+    for pid, pd in patches_data.items():
+        pts = pd["pts_zyx"]
+        if pts.shape[0] == 0:
+            continue
+        pids.append(int(pid))
+        pts_list.append(pts)
+        offs.append(offs[-1] + int(pts.shape[0]))
+    if not pids:
+        return {}, [], {}
+    all_pts = np.concatenate(pts_list, axis=0).astype(np.float32)
+    with torch.inference_mode():
+        p_t = torch.from_numpy(all_pts).to(phi_192_gpu.device, non_blocking=True)
+        g = torch.stack((p_t[:, 2], p_t[:, 1], p_t[:, 0]), dim=-1) * inv_span - 1.0
+        vals_all = F.grid_sample(
+            phi_192_gpu[None, None], g.view(1, -1, 1, 1, 3),
+            mode="bilinear", padding_mode="border", align_corners=True,
+        )[0, 0, :, 0, 0].cpu().numpy()
+
+    clean: dict[int, dict[str, np.ndarray]] = {}
+    jumping: list[int] = []
+    stats: dict[int, dict[str, float]] = {}
+    for i, pid in enumerate(pids):
+        vals = vals_all[offs[i] : offs[i + 1]]
+        p05, p25, p50, p75, p95 = np.percentile(vals, [5.0, 25.0, 50.0, 75.0, 95.0])
+        span = float(p95 - p05)
+        iqr = float(p75 - p25)
+        stats[pid] = {"phi_med": float(p50), "phi_span": span, "phi_iqr": iqr}
+        if span > float(max_phi_span) or iqr > float(max_phi_iqr):
+            jumping.append(pid)
+        else:
+            pd_copy = dict(patches_data[pid])
+            pd_copy["phi_med"] = float(p50)
+            clean[pid] = pd_copy
+    return clean, sorted(jumping), stats
+
+
+try:
+    import triton as _triton
+    import triton.language as _tl
+
+    @_triton.jit
+    def _ballistic_trace_triton_kernel(
+        field_ptr, ct_ptr, pos0_ptr, dir0_ptr,
+        pos_out_ptr, dir_out_ptr, bp_out_ptr, phi_out_ptr, val_out_ptr,
+        n_rays, stride_fc, stride_fd, stride_fh, stride_cd, stride_ch,
+        step_vx, coast_lo, inv_coast_span,
+        SIDE: _tl.constexpr, MAX_STEPS: _tl.constexpr, HAS_PHI: _tl.constexpr, BLOCK_R: _tl.constexpr,
+    ):
+        pid = _tl.program_id(0)
+        r = pid * BLOCK_R + _tl.arange(0, BLOCK_R)
+        rmask = r < n_rays
+        T1 = MAX_STEPS + 1
+        s_max = float(SIDE - 1) - 1e-4
+        s_hi = float(SIDE - 2)
+
+        pz = _tl.load(pos0_ptr + r * 3 + 0, mask=rmask, other=0.0)
+        py = _tl.load(pos0_ptr + r * 3 + 1, mask=rmask, other=0.0)
+        px = _tl.load(pos0_ptr + r * 3 + 2, mask=rmask, other=0.0)
+        dz = _tl.load(dir0_ptr + r * 3 + 0, mask=rmask, other=0.0)
+        dy = _tl.load(dir0_ptr + r * 3 + 1, mask=rmask, other=1.0)
+        dx = _tl.load(dir0_ptr + r * 3 + 2, mask=rmask, other=0.0)
+        alive = rmask
+        bp_cur = _tl.zeros([BLOCK_R], dtype=_tl.float32)
+        nz = _tl.zeros([BLOCK_R], dtype=_tl.float32)
+        ny = _tl.zeros([BLOCK_R], dtype=_tl.float32)
+        nx = _tl.zeros([BLOCK_R], dtype=_tl.float32)
+
+        for t in range(0, MAX_STEPS + 1):
+            if t > 0:
+                n_norm = _tl.sqrt(nz * nz + ny * ny + nx * nx)
+                good_n = n_norm > 0.25
+                inv_n = 1.0 / _tl.maximum(n_norm, 1e-6)
+                nuz = _tl.where(good_n, nz * inv_n, dz)
+                nuy = _tl.where(good_n, ny * inv_n, dy)
+                nux = _tl.where(good_n, nx * inv_n, dx)
+                dot = nuz * dz + nuy * dy + nux * dx
+                sgn = _tl.where(dot >= 0.0, 1.0, -1.0)
+                naz = nuz * sgn
+                nay = nuy * sgn
+                nax = nux * sgn
+
+                alpha = _tl.minimum(_tl.maximum((bp_cur - coast_lo) * inv_coast_span, 0.0), 1.0)
+                om = 1.0 - alpha
+                dnz = om * dz + alpha * naz
+                dny = om * dy + alpha * nay
+                dnx = om * dx + alpha * nax
+                inv_dn = 1.0 / _tl.maximum(_tl.sqrt(dnz * dnz + dny * dny + dnx * dnx), 1e-6)
+                dnz = dnz * inv_dn
+                dny = dny * inv_dn
+                dnx = dnx * inv_dn
+
+                pnz = pz + step_vx * dnz
+                pny = py + step_vx * dny
+                pnx = px + step_vx * dnx
+
+                in_b = alive & (pnz >= 1.0) & (pnz <= s_hi) & (pny >= 1.0) & (pny <= s_hi) & (pnx >= 1.0) & (pnx <= s_hi)
+                iz = _tl.minimum(_tl.maximum(_tl.floor(pnz + 0.5).to(_tl.int32), 0), SIDE - 1)
+                iy = _tl.minimum(_tl.maximum(_tl.floor(pny + 0.5).to(_tl.int32), 0), SIDE - 1)
+                ix = _tl.minimum(_tl.maximum(_tl.floor(pnx + 0.5).to(_tl.int32), 0), SIDE - 1)
+                ctv = _tl.load(ct_ptr + iz * stride_cd + iy * stride_ch + ix, mask=in_b, other=0)
+                alive = in_b & (ctv > 0)
+
+                pz = _tl.where(alive, pnz, pz)
+                py = _tl.where(alive, pny, py)
+                px = _tl.where(alive, pnx, px)
+                dz = _tl.where(alive, dnz, dz)
+                dy = _tl.where(alive, dny, dy)
+                dx = _tl.where(alive, dnx, dx)
+
+            cz = _tl.minimum(_tl.maximum(pz, 0.0), s_max)
+            cy = _tl.minimum(_tl.maximum(py, 0.0), s_max)
+            cx = _tl.minimum(_tl.maximum(px, 0.0), s_max)
+            z0 = _tl.floor(cz).to(_tl.int32)
+            y0 = _tl.floor(cy).to(_tl.int32)
+            x0 = _tl.floor(cx).to(_tl.int32)
+            fz = cz - z0.to(_tl.float32)
+            fy = cy - y0.to(_tl.float32)
+            fx = cx - x0.to(_tl.float32)
+            omz = 1.0 - fz
+            omy = 1.0 - fy
+            omx = 1.0 - fx
+            w000 = omz * omy * omx
+            w001 = omz * omy * fx
+            w010 = omz * fy * omx
+            w011 = omz * fy * fx
+            w100 = fz * omy * omx
+            w101 = fz * omy * fx
+            w110 = fz * fy * omx
+            w111 = fz * fy * fx
+
+            base = z0 * stride_fd + y0 * stride_fh + x0
+            o000 = base
+            o001 = base + 1
+            o010 = base + stride_fh
+            o011 = o010 + 1
+            o100 = base + stride_fd
+            o101 = o100 + 1
+            o110 = o100 + stride_fh
+            o111 = o110 + 1
+
+            smask = rmask if t == 0 else alive
+            c0 = field_ptr
+            bp_cur = (
+                _tl.load(c0 + o000, mask=smask, other=0.0) * w000 + _tl.load(c0 + o001, mask=smask, other=0.0) * w001
+                + _tl.load(c0 + o010, mask=smask, other=0.0) * w010 + _tl.load(c0 + o011, mask=smask, other=0.0) * w011
+                + _tl.load(c0 + o100, mask=smask, other=0.0) * w100 + _tl.load(c0 + o101, mask=smask, other=0.0) * w101
+                + _tl.load(c0 + o110, mask=smask, other=0.0) * w110 + _tl.load(c0 + o111, mask=smask, other=0.0) * w111
+            )
+            c1 = field_ptr + stride_fc
+            nz = (
+                _tl.load(c1 + o000, mask=smask, other=0.0) * w000 + _tl.load(c1 + o001, mask=smask, other=0.0) * w001
+                + _tl.load(c1 + o010, mask=smask, other=0.0) * w010 + _tl.load(c1 + o011, mask=smask, other=0.0) * w011
+                + _tl.load(c1 + o100, mask=smask, other=0.0) * w100 + _tl.load(c1 + o101, mask=smask, other=0.0) * w101
+                + _tl.load(c1 + o110, mask=smask, other=0.0) * w110 + _tl.load(c1 + o111, mask=smask, other=0.0) * w111
+            )
+            c2 = field_ptr + 2 * stride_fc
+            ny = (
+                _tl.load(c2 + o000, mask=smask, other=0.0) * w000 + _tl.load(c2 + o001, mask=smask, other=0.0) * w001
+                + _tl.load(c2 + o010, mask=smask, other=0.0) * w010 + _tl.load(c2 + o011, mask=smask, other=0.0) * w011
+                + _tl.load(c2 + o100, mask=smask, other=0.0) * w100 + _tl.load(c2 + o101, mask=smask, other=0.0) * w101
+                + _tl.load(c2 + o110, mask=smask, other=0.0) * w110 + _tl.load(c2 + o111, mask=smask, other=0.0) * w111
+            )
+            c3 = field_ptr + 3 * stride_fc
+            nx = (
+                _tl.load(c3 + o000, mask=smask, other=0.0) * w000 + _tl.load(c3 + o001, mask=smask, other=0.0) * w001
+                + _tl.load(c3 + o010, mask=smask, other=0.0) * w010 + _tl.load(c3 + o011, mask=smask, other=0.0) * w011
+                + _tl.load(c3 + o100, mask=smask, other=0.0) * w100 + _tl.load(c3 + o101, mask=smask, other=0.0) * w101
+                + _tl.load(c3 + o110, mask=smask, other=0.0) * w110 + _tl.load(c3 + o111, mask=smask, other=0.0) * w111
+            )
+
+            out_rt = r * T1 + t
+            _tl.store(pos_out_ptr + out_rt * 3 + 0, pz, mask=rmask)
+            _tl.store(pos_out_ptr + out_rt * 3 + 1, py, mask=rmask)
+            _tl.store(pos_out_ptr + out_rt * 3 + 2, px, mask=rmask)
+            _tl.store(dir_out_ptr + out_rt * 3 + 0, dz, mask=rmask)
+            _tl.store(dir_out_ptr + out_rt * 3 + 1, dy, mask=rmask)
+            _tl.store(dir_out_ptr + out_rt * 3 + 2, dx, mask=rmask)
+            _tl.store(bp_out_ptr + out_rt, bp_cur, mask=rmask)
+            _tl.store(val_out_ptr + out_rt, alive.to(_tl.uint8), mask=rmask)
+            if HAS_PHI:
+                c4 = field_ptr + 4 * stride_fc
+                phi_v = (
+                    _tl.load(c4 + o000, mask=smask, other=0.0) * w000 + _tl.load(c4 + o001, mask=smask, other=0.0) * w001
+                    + _tl.load(c4 + o010, mask=smask, other=0.0) * w010 + _tl.load(c4 + o011, mask=smask, other=0.0) * w011
+                    + _tl.load(c4 + o100, mask=smask, other=0.0) * w100 + _tl.load(c4 + o101, mask=smask, other=0.0) * w101
+                    + _tl.load(c4 + o110, mask=smask, other=0.0) * w110 + _tl.load(c4 + o111, mask=smask, other=0.0) * w111
+                )
+                _tl.store(phi_out_ptr + out_rt, phi_v, mask=rmask)
+except Exception:
+    _triton = None
+    _ballistic_trace_triton_kernel = None
+
+
+def _step_ballistic_streamlines_gpu(
+    field_gpu,
     ct_gpu,
     patches_data: dict[int, dict[str, np.ndarray]],
     *,
@@ -847,56 +1120,83 @@ def trace_ballistic_streamlines_cube_gpu(
     max_steps: int = 240,
     coast_lo: float = 0.25,
     coast_hi: float = 0.60,
-    hit_radius_vx: float = 1.5,
-    strict_thresh: tuple[float, float] = (0.60, 0.20),
-    loose_thresh: tuple[float, float] = (0.50, 0.35),
     rng: np.random.Generator | None = None,
-    record_paths: bool = False,
-) -> tuple[list[dict], list[dict]]:
-    """Exact GPU-accelerated ballistic streamline tracer (`field_4ch_gpu`: `(1, 4, D, H, W)` fp32
-    containing `(band_p, nz, ny, nx)` on GPU; `ct_gpu`: `(D, H, W)` uint8 on GPU).
+) -> dict | None:
+    """Run ONLY the GPU streamline integration (~9 ms/cube with fused Triton kernel, fallback to PyTorch).
 
-    Avoids copying 113 MB/cube of `(band_p, normal_zyx)` to CPU and executes all 240 trilinear
-    steps in ~8 ms on GPU via `F.grid_sample(..., align_corners=True)`, matching CPU identically.
+    `field_gpu` has shape `(1, 4, D, H, W)` `(band_p, nz, ny, nx)` or `(1, 5, D, H, W)` appending `phi_192`.
     """
     import torch
     import torch.nn.functional as F
 
     if rng is None:
         rng = np.random.default_rng(0)
-    side = int(field_4ch_gpu.shape[2])
+    has_phi = int(field_gpu.shape[1]) >= 5
+    side = int(field_gpu.shape[2])
     prep = _prepare_streamline_seeds(patches_data, seeds_per_patch, rng)
     if prep is None:
-        return [], []
+        return None
     pos_np, dvec_np, src_pid, src_sign, all_pts, all_nrms, all_pids = prep
     n_rays = int(pos_np.shape[0])
-    dev = field_4ch_gpu.device
+    dev = field_gpu.device
     inv_span = 2.0 / float(side - 1)
     coast_span = max(float(coast_hi - coast_lo), 1e-4)
 
     with torch.inference_mode():
         pos = torch.from_numpy(pos_np).to(dev)
         dvec = torch.from_numpy(dvec_np).to(dev)
+        if _ballistic_trace_triton_kernel is not None and dev.type == "cuda" and field_gpu.shape[2] == field_gpu.shape[3] == field_gpu.shape[4]:
+            f_c = field_gpu[0].contiguous()
+            c_c = ct_gpu.contiguous()
+            pos_hist = torch.empty((n_rays, max_steps + 1, 3), dtype=torch.float32, device=dev)
+            dir_hist = torch.empty((n_rays, max_steps + 1, 3), dtype=torch.float32, device=dev)
+            bp_hist = torch.empty((n_rays, max_steps + 1), dtype=torch.float32, device=dev)
+            phi_hist = torch.empty((n_rays, max_steps + 1), dtype=torch.float32, device=dev) if has_phi else bp_hist
+            val_u8 = torch.empty((n_rays, max_steps + 1), dtype=torch.uint8, device=dev)
+            grid = (_triton.cdiv(n_rays, 128),)
+            _ballistic_trace_triton_kernel[grid](
+                f_c, c_c, pos.contiguous(), dvec.contiguous(),
+                pos_hist, dir_hist, bp_hist, phi_hist, val_u8,
+                n_rays, f_c.stride(0), f_c.stride(1), f_c.stride(2), c_c.stride(0), c_c.stride(1),
+                float(step_vx), float(coast_lo), 1.0 / coast_span,
+                SIDE=side, MAX_STEPS=int(max_steps), HAS_PHI=1 if has_phi else 0, BLOCK_R=128,
+            )
+            return {
+                "pos_hist": pos_hist.cpu().numpy(),
+                "dir_hist": dir_hist.cpu().numpy(),
+                "bp_hist": bp_hist.cpu().numpy(),
+                "phi_hist": phi_hist.cpu().numpy() if has_phi else None,
+                "valid_step": val_u8.cpu().numpy().astype(bool),
+                "src_pid": src_pid,
+                "src_sign": src_sign,
+                "all_pts": all_pts,
+                "all_nrms": all_nrms,
+                "all_pids": all_pids,
+                "side": side,
+            }
+
         alive = torch.ones((n_rays,), dtype=torch.bool, device=dev)
 
         bp_hist = torch.zeros((n_rays, max_steps + 1), dtype=torch.float32, device=dev)
+        phi_hist = torch.zeros((n_rays, max_steps + 1), dtype=torch.float32, device=dev) if has_phi else None
         pos_hist = torch.zeros((n_rays, max_steps + 1, 3), dtype=torch.float32, device=dev)
         dir_hist = torch.zeros((n_rays, max_steps + 1, 3), dtype=torch.float32, device=dev)
         valid_step = torch.zeros((n_rays, max_steps + 1), dtype=torch.bool, device=dev)
 
-        def _sample4(p_zyx: torch.Tensor) -> torch.Tensor:
-            # F.grid_sample expects (1, R, 1, 1, 3) in (x, y, z) order on [-1, 1] with align_corners=True
+        def _sample(p_zyx: torch.Tensor) -> torch.Tensor:
             g = torch.stack((p_zyx[:, 2], p_zyx[:, 1], p_zyx[:, 0]), dim=-1) * inv_span - 1.0
-            s4 = F.grid_sample(
-                field_4ch_gpu, g.view(1, -1, 1, 1, 3),
+            s = F.grid_sample(
+                field_gpu, g.view(1, -1, 1, 1, 3),
                 mode="bilinear", padding_mode="border", align_corners=True,
             )
-            return s4[0, :, :, 0, 0].transpose(0, 1)  # (R, 4): [bp, nz, ny, nx]
+            return s[0, :, :, 0, 0].transpose(0, 1)  # (R, 4|5)
 
-        s0 = _sample4(pos)
+        s0 = _sample(pos)
         bp_cur = s0[:, 0]
         n_cur = s0[:, 1:4]
         bp_hist[:, 0] = bp_cur
+        if phi_hist is not None:
+            phi_hist[:, 0] = s0[:, 4]
         pos_hist[:, 0] = pos
         dir_hist[:, 0] = dvec
         valid_step[:, 0] = True
@@ -925,27 +1225,141 @@ def trace_ballistic_streamlines_cube_gpu(
 
             pos = torch.where(alive[:, None], p_new, pos)
             dvec = torch.where(alive[:, None], d_new, dvec)
-            s_new = _sample4(pos)
+            s_new = _sample(pos)
             bp_cur = s_new[:, 0]
             n_cur = s_new[:, 1:4]
 
             pos_hist[:, t] = pos
             dir_hist[:, t] = dvec
             bp_hist[:, t] = bp_cur
+            if phi_hist is not None:
+                phi_hist[:, t] = s_new[:, 4]
             valid_step[:, t] = alive
 
-        pos_hist_np = pos_hist.cpu().numpy()
-        dir_hist_np = dir_hist.cpu().numpy()
-        bp_hist_np = bp_hist.cpu().numpy()
-        valid_step_np = valid_step.cpu().numpy()
+        return {
+            "pos_hist": pos_hist.cpu().numpy(),
+            "dir_hist": dir_hist.cpu().numpy(),
+            "bp_hist": bp_hist.cpu().numpy(),
+            "phi_hist": phi_hist.cpu().numpy() if phi_hist is not None else None,
+            "valid_step": valid_step.cpu().numpy(),
+            "src_pid": src_pid,
+            "src_sign": src_sign,
+            "all_pts": all_pts,
+            "all_nrms": all_nrms,
+            "all_pids": all_pids,
+            "side": side,
+        }
 
+
+def trace_ballistic_streamlines_cube_gpu(
+    field_4ch_gpu,
+    ct_gpu,
+    patches_data: dict[int, dict[str, np.ndarray]],
+    *,
+    seeds_per_patch: int = 96,
+    step_vx: float = 0.5,
+    max_steps: int = 240,
+    coast_lo: float = 0.25,
+    coast_hi: float = 0.60,
+    hit_radius_vx: float = 1.5,
+    strict_thresh: tuple[float, float] = (0.60, 0.20),
+    loose_thresh: tuple[float, float] = (0.50, 0.35),
+    min_arrive_dot: float = 0.70,
+    phi_192: np.ndarray | None = None,
+    rng: np.random.Generator | None = None,
+    record_paths: bool = False,
+) -> tuple[list[dict], list[dict]]:
+    """Exact GPU-accelerated ballistic streamline tracer (`field_4ch_gpu`: `(1, 4|5, D, H, W)` fp32)."""
+    step_pack = _step_ballistic_streamlines_gpu(
+        field_4ch_gpu,
+        ct_gpu,
+        patches_data,
+        seeds_per_patch=seeds_per_patch,
+        step_vx=step_vx,
+        max_steps=max_steps,
+        coast_lo=coast_lo,
+        coast_hi=coast_hi,
+        rng=rng,
+    )
+    if step_pack is None:
+        return [], []
     return _extract_streamline_observations(
-        pos_hist_np, dir_hist_np, bp_hist_np, valid_step_np, src_pid, src_sign,
-        all_pts, all_nrms, all_pids, side,
+        step_pack["pos_hist"], step_pack["dir_hist"], step_pack["bp_hist"], step_pack["valid_step"],
+        step_pack["src_pid"], step_pack["src_sign"],
+        step_pack["all_pts"], step_pack["all_nrms"], step_pack["all_pids"], step_pack["side"],
         step_vx=step_vx, hit_radius_vx=hit_radius_vx,
         strict_thresh=strict_thresh, loose_thresh=loose_thresh,
+        min_arrive_dot=min_arrive_dot, phi_192=phi_192, phi_hist=step_pack["phi_hist"],
         record_paths=record_paths,
     )
+
+
+def _postprocess_cube_worker(payload: dict) -> dict:
+    """ProcessPoolExecutor worker: runs CPU streamline arrival extraction + V-fiber tracking with zero GIL contention."""
+    obs: list[dict] = []
+    tp = payload["trace_pack"]
+    if tp is not None:
+        obs, _ = _extract_streamline_observations(
+            tp["pos_hist"], tp["dir_hist"], tp["bp_hist"], tp["valid_step"],
+            tp["src_pid"], tp["src_sign"],
+            tp["all_pts"], tp["all_nrms"], tp["all_pids"], tp["side"],
+            step_vx=payload["step_vx"],
+            min_arrive_dot=payload["min_arrive_dot"],
+            phi_hist=tp["phi_hist"],
+            record_paths=False,
+        )
+
+    pair_hit_cnt: Counter[tuple[int, int]] = Counter()
+    for o in obs:
+        if float(o.get("length_vx", 0.0)) >= 3.0:
+            pa, pb = int(o["p_a"]), int(o["p_b"])
+            pair_hit_cnt[(min(pa, pb), max(pa, pb))] += 1
+    stacked_pairs = [[a, b] for (a, b), c in pair_hit_cnt.items() if c >= 8]
+
+    vf = payload["vf_pack"]
+    if vf is not None:
+        out_p = Path(vf["out_path"])
+        if not out_p.is_file():
+            peaks = vf["peaks"]
+            if peaks is None:
+                tracks = []
+            else:
+                from vesuvius.neural_tracing.winding_models.atlas_surface.fiber_labels import track_clean_vfibers_cube
+                tracks = track_clean_vfibers_cube(vf["pv_u8"], None, vf["normal_i8"], precomputed_peaks=peaks)
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            offs = [0]
+            pts_l, nrm_l, obs_l, hw_l = [], [], [], []
+            for tr in tracks:
+                p_a = np.asarray(tr["pts_zyx"], dtype=np.float32)
+                pts_l.append(p_a)
+                nrm_l.append(np.asarray(tr["nrms_zyx"], dtype=np.float32))
+                obs_l.append(np.asarray(tr["obs"], dtype=np.uint8))
+                hw_l.append(float(tr["hw_b"]))
+                offs.append(offs[-1] + len(p_a))
+            tmp_p = out_p.with_suffix(".tmp.npz")
+            lx_v, ly_v, lz_v = vf["low_xyz"]
+            np.savez(
+                tmp_p,
+                origin_zyx=np.array([lz_v, ly_v, lx_v], dtype=np.int32),
+                track_off=np.asarray(offs, dtype=np.int32),
+                pts_zyx=np.concatenate(pts_l, axis=0) if pts_l else np.zeros((0, 3), np.float32),
+                nrms_zyx=np.concatenate(nrm_l, axis=0) if nrm_l else np.zeros((0, 3), np.float32),
+                obs=np.concatenate(obs_l, axis=0) if obs_l else np.zeros((0,), np.uint8),
+                hw_b=np.asarray(hw_l, dtype=np.float32),
+            )
+            os.replace(tmp_p, out_p)
+
+    return {
+        "gkey": f"{payload['split_key']}:{payload['scroll_idx']}",
+        "obs": obs,
+        "present_rec": {
+            "split_key": payload["split_key"],
+            "win_idx": payload["win_idx"],
+            "patches": payload["patches"],
+            "ignored_patches": payload["ignored_patches"],
+            "stacked_pairs": stacked_pairs,
+        },
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -958,53 +1372,81 @@ def solve_scroll_patch_graph(
     *,
     min_rays: int = 24,
     min_consensus: float = 0.85,
+    max_phi_err: float = 0.20,
+    patch_groups: dict[int, str] | None = None,
 ) -> tuple[dict[int, tuple[int, int, int]], dict]:
     """Solve globally cycle-consistent `(comp_id, orientation o_i, wrap_id k_i)` per patch.
 
-    Enforces ALL FOUR plan criteria:
-      1. Dual-threshold hysteresis agreement (`c_strict == c_loose >= 1`)
-      2. Spatial consensus `>= min_consensus` (`0.85`) across `>= min_rays` (`24`) reaching rays
-      3. Bidirectional agreement (`A -> B` and `B -> A` match on `(delta, dir_a_fwd == -dir_a_bwd, dir_b_fwd == -dir_b_bwd)`)
-      4. Global scroll-graph cycle consistency (`o_v = s_uv * o_u` and `k_v - k_u = (o_u * dir_u) * delta`)
+    Enforces ALL criteria (Strict Dual-Oracle Agreement):
+      1. Dual-threshold `band_p` hysteresis agreement (`c_strict == c_loose >= 1`)
+      2. When `"dphi"` is present (`AtlasV9` oracle): strict agreement with continuous `phi_192`,
+         requiring `||dphi| - c_strict| <= max_phi_err` with matching sign across rays and reverse
+         traversal (catches BOTH `phi_192` air-crack hallucinations AND `band_p` fused-sheet undercounts).
+      3. Spatial consensus `>= min_consensus` (`0.85`) across `>= min_rays` (`24`) reaching rays
+      4. Bidirectional agreement (`A -> B` and `B -> A` match on `(delta, dir_a, dir_b[, phi_sgn])`)
+      5. Same-sheet `group_uuid` consistency (if `patch_groups` is provided): forbids `delta >= 1`
+         within a group, rejects edges creating `k_u != k_v` for same-group patches, and propagates
+         consistent `(comp_id, k)` to uncertified group partners.
+      6. Global scroll-graph cycle consistency (`o_v = s_uv * o_u` and `k_v - k_u = (o_u * dir_u) * delta`)
 
     Returns `(patch_assignments, diagnostics)` where:
       - `patch_assignments`: `{patch_idx: (comp_id, o_i, k_i)}`
       - `diagnostics`: summary counters + list of certified edges & rejected edges.
     """
+    pg = {int(k): str(v) for k, v in patch_groups.items() if v} if patch_groups else {}
+    n_same_group_rejected = 0
+    n_phi_rejected_rays = 0
+
     # Group observations by directed pair (p_a, p_b)
     directed: dict[tuple[int, int], list[dict]] = defaultdict(list)
     for obs in pair_observations:
         pa, pb = int(obs["p_a"]), int(obs["p_b"])
-        if pa != pb:
-            directed[(pa, pb)].append(obs)
+        if pa == pb:
+            continue
+        ga, gb = pg.get(pa), pg.get(pb)
+        if ga is not None and ga == gb:
+            n_same_group_rejected += 1
+            continue
+        directed[(pa, pb)].append(obs)
 
-    # Criteria 1 & 2: per-directed-pair hysteresis + spatial consensus
+    # Criteria 1, 2 & 3: strict dual-oracle (band_p hysteresis == phi_192) + spatial consensus
     dir_accepted: dict[tuple[int, int], dict] = {}
     for (pa, pb), obs_list in directed.items():
         n_tot = len(obs_list)
         if n_tot < int(min_rays):
             continue
-        # Vote on (delta, dir_a, dir_b) ONLY for rays where strict == loose >= 1
-        votes: Counter[tuple[int, int, int]] = Counter()
+        # Vote on (delta, dir_a, dir_b, phi_sgn) ONLY for rays where strict == loose >= 1
+        # AND ||dphi| - delta| <= max_phi_err when dphi is present
+        votes: Counter[tuple[int, int, int, int]] = Counter()
         for o in obs_list:
             cs, cl = int(o["c_strict"]), int(o["c_loose"])
-            if cs == cl and cs >= 1:
-                votes[(cs, int(o["dir_a"]), int(o["dir_b"]))] += 1
+            if cs != cl or cs < 1:
+                continue
+            if "dphi" in o and o["dphi"] is not None:
+                dp = float(o["dphi"])
+                if abs(abs(dp) - float(cs)) > float(max_phi_err):
+                    n_phi_rejected_rays += 1
+                    continue
+                psgn = 1 if dp >= 0.0 else -1
+            else:
+                psgn = 0
+            votes[(cs, int(o["dir_a"]), int(o["dir_b"]), psgn)] += 1
         if not votes:
             continue
-        (delta, dir_a, dir_b), n_agree = votes.most_common(1)[0]
+        (delta, dir_a, dir_b, phi_sgn), n_agree = votes.most_common(1)[0]
         consensus = float(n_agree) / float(n_tot)
         if consensus >= float(min_consensus):
             dir_accepted[(pa, pb)] = {
                 "delta": int(delta),
                 "dir_a": int(dir_a),
                 "dir_b": int(dir_b),
+                "phi_sgn": int(phi_sgn),
                 "n_rays": int(n_tot),
                 "n_agree": int(n_agree),
                 "consensus": consensus,
             }
 
-    # Criterion 3: bidirectional agreement on canonical unordered pair (u < v)
+    # Criterion 4: bidirectional agreement on canonical unordered pair (u < v)
     bidir_edges: list[dict] = []
     undir_pairs = sorted({(min(a, b), max(a, b)) for (a, b) in dir_accepted.keys()})
     for u, v in undir_pairs:
@@ -1014,11 +1456,14 @@ def solve_scroll_patch_graph(
             continue
         # Forward: leaves u along dir_u_f * n_u, arrives at v along dir_v_f * n_v.
         # Backward: leaves v along dir_v_b * n_v, arrives at u along dir_u_b * n_u.
-        # Consistent reverse traversal has dir_u_b == -dir_u_f AND dir_v_b == -dir_v_f!
+        # Consistent reverse traversal has dir_u_b == -dir_u_f AND dir_v_b == -dir_v_f,
+        # and when phi_sgn != 0, fwd["phi_sgn"] == -bwd["phi_sgn"]!
+        phi_sign_ok = (fwd["phi_sgn"] == 0 and bwd["phi_sgn"] == 0) or (fwd["phi_sgn"] == -bwd["phi_sgn"])
         if (
             fwd["delta"] == bwd["delta"]
             and fwd["dir_a"] == -bwd["dir_b"]
             and fwd["dir_b"] == -bwd["dir_a"]
+            and phi_sign_ok
         ):
             s_uv = int(fwd["dir_a"] * fwd["dir_b"])  # o_v = s_uv * o_u
             bidir_edges.append({
@@ -1153,6 +1598,19 @@ def solve_scroll_patch_graph(
 
     accepted_edges: list[dict] = []
     cycle_rejected = len(rejected_edges)
+    group_cycle_rejected = 0
+    # Track per-UF-root group -> relative k map so merging never violates same-group k_p == k_q
+    root_group_k: dict[int, dict[str, int]] = {}
+
+    def _ensure_root_groups(r: int) -> dict[str, int]:
+        if r not in root_group_k:
+            gm: dict[str, int] = {}
+            gr = pg.get(r)
+            if gr is not None:
+                gm[gr] = 0
+            root_group_k[r] = gm
+        return root_group_k[r]
+
     for ei, e in surviving:
         u, v, d, du, suv = e["u"], e["v"], e["delta"], e["dir_u"], e["s_uv"]
         ru, ou, ku = _find(u)
@@ -1172,6 +1630,22 @@ def solve_scroll_patch_graph(
             #   => k_rv = k_ru + o_ru * (ku + ou * du * d - (ov * suv * ou) * kv)
             o_rv_rel = ov * suv * ou
             k_rv_rel = ku + ou * du * d - o_rv_rel * kv
+            if pg:
+                g_ru = _ensure_root_groups(ru)
+                g_rv = _ensure_root_groups(rv)
+                conflict = False
+                for g_id, k_in_rv in g_rv.items():
+                    k_mapped = k_rv_rel + o_rv_rel * k_in_rv
+                    if g_id in g_ru and g_ru[g_id] != k_mapped:
+                        conflict = True
+                        break
+                if conflict:
+                    cycle_rejected += 1
+                    group_cycle_rejected += 1
+                    continue
+                for g_id, k_in_rv in g_rv.items():
+                    g_ru[g_id] = k_rv_rel + o_rv_rel * k_in_rv
+                del root_group_k[rv]
             parent[rv] = ru
             rel_o[rv] = o_rv_rel
             rel_k[rv] = k_rv_rel
@@ -1193,11 +1667,35 @@ def solve_scroll_patch_graph(
         for node, o_n, k_n in members:
             patch_assignments[int(node)] = (int(comp_id), int(o_n), int(k_n - min_k))
 
+    # Propagate certified (comp_id, k) across ATLAS-30K same-sheet group_uuid partners
+    # ONLY when all certified members of that group agree on a single (comp_id, k).
+    n_group_propagated = 0
+    if pg and patch_assignments:
+        group_cert: dict[str, set[tuple[int, int]]] = defaultdict(set)
+        group_all_nodes: dict[str, list[int]] = defaultdict(list)
+        for pid, g_id in pg.items():
+            group_all_nodes[g_id].append(pid)
+            rec = patch_assignments.get(pid)
+            if rec is not None:
+                group_cert[g_id].add((rec[0], rec[2]))
+        for g_id, ck_set in group_cert.items():
+            if len(ck_set) != 1:
+                continue
+            cid, k_val = next(iter(ck_set))
+            for pid in group_all_nodes[g_id]:
+                if pid not in patch_assignments:
+                    patch_assignments[pid] = (int(cid), 0, int(k_val))
+                    n_group_propagated += 1
+
     diag = {
         "n_directed_raw": len(directed),
         "n_directed_accepted": len(dir_accepted),
         "n_bidir_edges": len(bidir_edges),
         "n_cycle_rejected": int(cycle_rejected),
+        "n_group_cycle_rejected": int(group_cycle_rejected),
+        "n_same_group_rejected": int(n_same_group_rejected),
+        "n_phi_rejected_rays": int(n_phi_rejected_rays),
+        "n_group_propagated": int(n_group_propagated),
         "n_final_edges": len(accepted_edges),
         "n_components": len({v[0] for v in patch_assignments.values()}),
         "n_certified_patches": len(patch_assignments),
@@ -1206,23 +1704,65 @@ def solve_scroll_patch_graph(
     return patch_assignments, diag
 
 
+def select_single_component_wrap_ids(
+    assign: dict[int, tuple[int, int, int]],
+    present_pids: list[int] | set[int] | None = None,
+) -> dict[int, int]:
+    """Select the single largest connected component from `assign` (restricted to `present_pids` if given)
+    and shift its minimum wrap ID to 0, guaranteeing no two disconnected components share `k=0`."""
+    pids = list(assign.keys()) if present_pids is None else [int(p) for p in present_pids]
+    by_comp: dict[int, list[tuple[int, int]]] = defaultdict(list)
+    for p_i in pids:
+        rec = assign.get(int(p_i))
+        if rec is not None:
+            comp_id, _o_i, k_i = rec
+            by_comp[comp_id].append((int(p_i), int(k_i)))
+    if not by_comp:
+        return {}
+    best_comp = max(
+        by_comp.keys(),
+        key=lambda cid: (len({k for _, k in by_comp[cid]}), len(by_comp[cid]), -cid),
+    )
+    items = by_comp[best_comp]
+    distinct_ks = sorted({k for _, k in items})
+    if len(distinct_ks) < 2:
+        return {}
+    k_min = distinct_ks[0]
+    return {int(p_i): int(k_i - k_min) for p_i, k_i in items}
+
+
 def assign_window_wrap_ids(
     windows: list[dict],
     scroll_patch_assignments: dict[int, dict[int, tuple[int, int, int]]],
     window_present_patches: dict[int, list[int]],
+    *,
+    window_stacked_pairs: dict[int, list[tuple[int, int]] | set[tuple[int, int]]] | None = None,
+    window_ignored_patches: dict[int, list[int]] | None = None,
+    collision_stats: dict[str, int] | None = None,
 ) -> tuple[int, int]:
     """Populate `win["wrap_ids"]` for each window using only the largest certified component present.
 
     Guarantees all certified `wrap_ids` inside a single cube come from ONE connected, globally
-    cycle-consistent component of the same split's scroll graph (zero cross-component offset bugs).
+    cycle-consistent component of the same split's scroll graph (zero cross-component offset bugs),
+    drops any normal-stacked same-`k` collisions, and records `win["ignored_patches"]` when given.
     Returns `(n_certified_windows, n_adjacent_pairs)`.
     """
     n_cert_win = 0
     n_adj_pairs = 0
+    n_k_collisions = 0
+    n_ignored_total = 0
     for wi, win in enumerate(windows):
         s_i = int(win["scroll_idx"])
         assign = scroll_patch_assignments.get(s_i)
-        present = window_present_patches.get(wi, [])
+        ignored = sorted({int(p) for p in (window_ignored_patches.get(wi, []) if window_ignored_patches else [])})
+        if ignored:
+            win["ignored_patches"] = ignored
+            n_ignored_total += len(ignored)
+        else:
+            win.pop("ignored_patches", None)
+        ignored_set = set(ignored)
+
+        present = [int(p) for p in window_present_patches.get(wi, []) if int(p) not in ignored_set]
         if not assign or len(present) < 2:
             win.pop("wrap_ids", None)
             continue
@@ -1240,7 +1780,23 @@ def assign_window_wrap_ids(
             by_comp.keys(),
             key=lambda cid: (len({k for _, k in by_comp[cid]}), len(by_comp[cid]), -cid),
         )
-        items = by_comp[best_comp]
+        items = list(by_comp[best_comp])
+
+        # In-cube normal-stacking k-collision guard: if two patches physically stack along the
+        # sheet normal inside this cube yet received the same k, drop both from wrap_ids!
+        if window_stacked_pairs is not None:
+            stacked = {(min(int(a), int(b)), max(int(a), int(b))) for a, b in window_stacked_pairs.get(wi, ())}
+            if stacked:
+                k_by_p = {p: k for p, k in items}
+                bad_p: set[int] = set()
+                for a, b in stacked:
+                    if a in k_by_p and b in k_by_p and k_by_p[a] == k_by_p[b]:
+                        bad_p.add(a)
+                        bad_p.add(b)
+                        n_k_collisions += 1
+                if bad_p:
+                    items = [(p, k) for p, k in items if p not in bad_p]
+
         distinct_ks = sorted({k for _, k in items})
         if len(distinct_ks) < 2:
             win.pop("wrap_ids", None)
@@ -1251,6 +1807,9 @@ def assign_window_wrap_ids(
         for a_i in range(len(distinct_ks) - 1):
             if distinct_ks[a_i + 1] - distinct_ks[a_i] == 1:
                 n_adj_pairs += 1
+    if collision_stats is not None:
+        collision_stats["n_k_collisions"] = int(n_k_collisions)
+        collision_stats["n_ignored_patches"] = int(n_ignored_total)
     return n_cert_win, n_adj_pairs
 
 
@@ -1327,14 +1886,22 @@ def draw_sheet_contours_on_ax(
         if iw >= 0:
             col = cmap(0.08 + 0.84 * (iw - k_lo) / span)
             ls = "solid"
+            lbl = f"k={iw}"
+            face = col
+        elif iw == -2:
+            col = (1.0, 0.18, 0.18, 0.95)
+            ls = "dotted"
+            lbl = "JUMP"
+            face = (0.85, 0.10, 0.10, 0.92)
         else:
             col = (0.85, 0.85, 0.85, 0.85)
             ls = "dashed"
+            lbl = "unc"
+            face = "dimgray"
         ax.contour(mask2d.astype(np.float32), levels=[0.5], colors=[col], linewidths=lw, linestyles=ls)
         if add_labels:
             ys, xs = np.nonzero(mask2d)
             mid_i = len(ys) // 2
-            lbl = f"k={iw}" if iw >= 0 else "unc"
             ax.text(
                 float(xs[mid_i]),
                 float(ys[mid_i]),
@@ -1347,7 +1914,7 @@ def draw_sheet_contours_on_ax(
                 path_effects=[pe.withStroke(linewidth=2.4, foreground="black")],
                 bbox=dict(
                     boxstyle="round,pad=0.14",
-                    facecolor=col if iw >= 0 else "dimgray",
+                    facecolor=face,
                     edgecolor="black",
                     alpha=0.88,
                     lw=0.6,
@@ -1391,12 +1958,14 @@ def save_certification_diagnostic_figure(
     title: str,
     *,
     z_slice: int | None = None,
+    jumping_patches: set[int] | list[int] | None = None,
+    oracle_name: str = "AtlasV9",
 ) -> None:
     """Save a crisp 2x3 human-verifiable certification audit figure:
       [0,0] Raw untouched CT (count wraps directly with your eyes)
-      [0,1] Raw CT + continuous thin GT sheet centerlines colored by certified `k` + high-contrast badges
-      [0,2] Raw CT + representative ballistic streamlines with cyan dots on every counted wrap peak + `dk`
-      [1,0] AtlasMiniH `band_p` + thin GT sheet curves & `k` badges (oracle cross-check)
+      [0,1] Raw CT + continuous thin GT sheet centerlines colored by certified `k` (+ red `JUMP` if flagged)
+      [0,2] Raw CT + representative ballistic streamlines with cyan dots on every counted wrap peak + `dk` & `dphi`
+      [1,0] Oracle `band_p` + thin GT sheet curves & `k` badges (oracle cross-check)
       [1,1] 1D `band_p` profile: longest agreed multi-wrap ray with counted peaks & thresholds
       [1,2] 1D `band_p` profile: deepest cavity-coasting agreed ray (lowest `min_bp`) with thresholds
     """
@@ -1406,8 +1975,12 @@ def save_certification_diagnostic_figure(
     import matplotlib.pyplot as plt
 
     side = int(ct_np.shape[0])
+    jump_set = {int(p) for p in (jumping_patches or ())}
     pids_sorted = sorted(patches_data.keys())
-    wids_sorted = [int(patch_wrap_ids.get(pid, -1)) for pid in pids_sorted]
+    wids_sorted = [
+        -2 if pid in jump_set else int(patch_wrap_ids.get(pid, -1))
+        for pid in pids_sorted
+    ]
 
     # Pick a Z slice maximizing visible certified sheets if not explicitly provided
     if z_slice is None:
@@ -1461,9 +2034,17 @@ def save_certification_diagnostic_figure(
     # [0, 2] Raw CT + clean representative rays (1 per distinct certified pair) with cyan peak dots
     axes[0, 2].imshow(ct_np[z_sl], cmap="gray", vmin=vmin, vmax=vmax)
     draw_sheet_contours_on_ax(axes[0, 2], sheet_masks, wids_sorted, lw=1.0, add_labels=False)
+    def _ray_agreed(r: dict) -> bool:
+        if r["c_strict"] != r["c_loose"] or r["c_strict"] < 1:
+            return False
+        if "dphi" in r and r["dphi"] is not None:
+            if abs(abs(float(r["dphi"])) - float(r["c_strict"])) > 0.20:
+                return False
+        return True
+
     cert_rays = [
         r for r in paths
-        if r["c_strict"] == r["c_loose"] and r["c_strict"] >= 1
+        if _ray_agreed(r)
         and r["p_a"] in patch_wrap_ids and r["p_b"] in patch_wrap_ids
         and abs(float(r["pts_zyx"][0, 0]) - z_sl) <= 8.0
         and abs(float(r["pts_zyx"][-1, 0]) - z_sl) <= 8.0
@@ -1485,26 +2066,27 @@ def save_certification_diagnostic_figure(
             axes[0, 2].scatter(pts[tmax, 2], pts[tmax, 1], s=42, color="cyan", edgecolors="black", zorder=8)
         mid_p = pts[len(pts) // 2]
         ka, kb = patch_wrap_ids[r["p_a"]], patch_wrap_ids[r["p_b"]]
+        dphi_s = f" dφ={r['dphi']:+.2f}" if "dphi" in r and r["dphi"] is not None else ""
         axes[0, 2].text(
             float(mid_p[2]),
             float(mid_p[1]),
-            f"dk={r['c_strict']} (|{kb}-{ka}|)",
+            f"dk={r['c_strict']}(|{kb}-{ka}|){dphi_s}",
             color="yellow",
-            fontsize=8.5,
+            fontsize=8.2,
             fontweight="bold",
             path_effects=[pe.withStroke(linewidth=2.4, foreground="black")],
         )
     axes[0, 2].set_title(f"3. Ballistic Rays + Counted Peaks ({len(shown_rays)} cert pairs)", fontsize=10)
     axes[0, 2].axis("off")
 
-    # [1, 0] AtlasMiniH band_p + GT curves (oracle cross-check)
+    # [1, 0] Oracle band_p + GT curves (oracle cross-check)
     axes[1, 0].imshow(band_p[z_sl], cmap="inferno", vmin=0.0, vmax=1.0)
     draw_sheet_contours_on_ax(axes[1, 0], sheet_masks, wids_sorted, lw=1.2, add_labels=True)
-    axes[1, 0].set_title("4. AtlasMiniH band_p + GT curves (oracle check)", fontsize=10)
+    axes[1, 0].set_title(f"4. {oracle_name} band_p + GT curves (oracle check)", fontsize=10)
     axes[1, 0].axis("off")
 
     # [1, 1] & [1, 2]: Two clean 1D band_p profiles (longest multi-wrap agreed & deepest cavity agreed)
-    agreed = [p for p in paths if p["c_strict"] == p["c_loose"] and p["c_strict"] >= 1]
+    agreed = [p for p in paths if _ray_agreed(p) and p["p_a"] in patch_wrap_ids and p["p_b"] in patch_wrap_ids]
     examples: list[tuple[str, dict | None]] = [
         ("5. Longest agreed multi-wrap ray", max(agreed, key=lambda x: (x["c_strict"], x["length_vx"])) if agreed else None),
         ("6. Deepest cavity-coasting agreed ray", min(agreed, key=lambda x: (x["min_bp"], -x["length_vx"])) if agreed else None),
@@ -1529,13 +2111,14 @@ def save_certification_diagnostic_figure(
         ax.axhline(0.25, color="red", linestyle="-.", linewidth=0.8, label="coast <0.25")
         ax.set_ylim(-0.02, 1.05)
         ax.set_xlabel("Arc length (vx)")
-        ax.set_ylabel("AtlasMiniH band_p")
+        ax.set_ylabel(f"{oracle_name} band_p")
         ka = patch_wrap_ids.get(ex["p_a"], -1)
         kb = patch_wrap_ids.get(ex["p_b"], -1)
         k_str = f" (k={ka}->k={kb})" if (ka >= 0 and kb >= 0) else ""
+        dphi_t = f" dφ={ex['dphi']:+.2f}" if "dphi" in ex and ex["dphi"] is not None else ""
         ax.set_title(
             f"{etitle}{k_str}\np{ex['p_a']}->p{ex['p_b']} len={ex['length_vx']:.1f}vx "
-            f"dk={ex['c_strict']} (strict==loose) min_bp={ex['min_bp']:.2f}",
+            f"dk={ex['c_strict']}{dphi_t} min_bp={ex['min_bp']:.2f}",
             fontsize=9.5,
         )
         if ci == 0:
@@ -1622,7 +2205,11 @@ def _open_scroll_shapes(scrolls: list[dict], cache_dir: Path | None) -> list[lis
         if "vol_shape_zyx" in s and len(s["vol_shape_zyx"]) == 3:
             shapes.append([int(v) for v in s["vol_shape_zyx"]])
             continue
-        vol = open_zarr(s["volume"], level=0, cache_dir=str(cache_dir) if cache_dir else None)
+        vol = open_zarr(
+            s["volume"],
+            level=int(s.get("volume_level", 0)),
+            cache_dir=str(cache_dir) if cache_dir else None,
+        )
         shapes.append([int(v) for v in vol.shape])
     return shapes
 
@@ -1632,13 +2219,14 @@ def run_certification(args: argparse.Namespace) -> None:
     from torch.utils.data import DataLoader, Dataset
     from vc_reader import tifxyz
     from vc_reader.reader import MemoryCache, open_zarr
-    from vesuvius.neural_tracing.winding_models.atlas_winding.atlas_mini_h import AtlasMiniH
 
     shard_dir = args.shard_dir or (args.out_index.parent / f"{args.out_index.stem}_shards")
     shard_dir.mkdir(parents=True, exist_ok=True)
     repart_path = shard_dir / "repartitioned_base.json"
 
-    if args.repartition_only or (args.rank == 0 and not repart_path.is_file()):
+    if args.skip_repartition:
+        base_index = json.loads(args.index_path.read_text())
+    elif args.repartition_only or (args.rank == 0 and not repart_path.is_file()):
         raw_index = json.loads(args.index_path.read_text())
         shapes = _open_scroll_shapes(raw_index["scrolls"], args.cache_dir)
         base_index = repartition_highz_index(
@@ -1670,9 +2258,15 @@ def run_certification(args: argparse.Namespace) -> None:
         _merge_certification_shards(base_index, shard_dir, args)
         return
 
-    # Build task list across ALL 3 strictly separate split pools:
-    # ("train_windows", wi), ("val_highz_pool", wi), ("val_tile_pool", wi)
-    split_keys = ("train_windows", "val_highz_pool", "val_tile_pool")
+    want_vfibers = bool(args.vfiber_out and args.afv_dir)
+    vfiber_out_dir = Path(args.vfiber_out) if want_vfibers else None
+    if vfiber_out_dir is not None:
+        vfiber_out_dir.mkdir(parents=True, exist_ok=True)
+
+    # Build task list across split pools:
+    # When --train-only is set, certify train_windows only and keep ref val_windows untouched!
+    # When --vfiber-out is set, include single-patch train_windows too so 100% get clean thin-oval V-fibers!
+    split_keys = ("train_windows",) if args.train_only else ("train_windows", "val_highz_pool", "val_tile_pool")
     all_tasks: list[tuple[str, int]] = []
     for sk in split_keys:
         wlist = base_index.get(sk, [])
@@ -1681,7 +2275,7 @@ def run_certification(args: argparse.Namespace) -> None:
         elif sk in ("val_highz_pool", "val_tile_pool") and args.max_val_pool_windows > 0:
             wlist = wlist[: args.max_val_pool_windows]
         for wi, w in enumerate(wlist):
-            if int(w.get("n_patches", 0)) >= 2:
+            if int(w.get("n_patches", 0)) >= 2 or (want_vfibers and sk == "train_windows"):
                 all_tasks.append((sk, wi))
 
     # Sort by (scroll_idx, low_xyz) for Zarr disk-cache locality
@@ -1701,8 +2295,11 @@ def run_certification(args: argparse.Namespace) -> None:
             self.side = int(idx_data["side"])
             self.scrolls = idx_data["scrolls"]
             self.cache_dir = cache_dir
+            self.afv_dir = str(args.afv_dir) if want_vfibers else ""
+            self.vfiber_out_dir = str(vfiber_out_dir) if vfiber_out_dir is not None else ""
             self._mem_cache = None
             self._vols: dict[int, object] = {}
+            self._afv_store = None
             self._surfs: OrderedDict[str, tuple[np.ndarray, np.ndarray]] = OrderedDict()
             self.boxes_zyx: list[tuple[np.ndarray, np.ndarray]] = []
             for s in self.scrolls:
@@ -1715,13 +2312,19 @@ def run_certification(args: argparse.Namespace) -> None:
                     hi = np.zeros((0, 3), dtype=np.float32)
                 self.boxes_zyx.append((lo, hi))
 
+        def _get_afv_store(self):
+            if self._afv_store is None and self.afv_dir:
+                from vesuvius.neural_tracing.winding_models.atlas_surface.fiber_labels import FiberLabelStore
+                self._afv_store = FiberLabelStore(self.afv_dir, cache_mb=128)
+            return self._afv_store
+
         def _get_vol(self, s_idx: int):
             if s_idx not in self._vols:
                 if self._mem_cache is None:
                     self._mem_cache = MemoryCache(256 << 20)
                 self._vols[s_idx] = open_zarr(
                     self.scrolls[s_idx]["volume"],
-                    level=0,
+                    level=int(self.scrolls[s_idx].get("volume_level", 0)),
                     cache_dir=str(self.cache_dir) if self.cache_dir else None,
                     memory_cache=self._mem_cache,
                 )
@@ -1769,8 +2372,18 @@ def run_certification(args: argparse.Namespace) -> None:
                 rng,
                 seeds_per_patch=args.seeds_per_patch,
             )
-            if len(pdata) < 2:
+            if len(pdata) < 2 and not (want_vfibers and sk == "train_windows"):
                 return None
+            afv_code_t = None
+            vf_out_path = ""
+            if want_vfibers and sk == "train_windows":
+                sname = self.scrolls[s_idx]["scroll"]
+                out_p = Path(self.vfiber_out_dir) / sname / f"win_{lz:05d}_{ly:05d}_{lx:05d}.npz"
+                if not out_p.is_file():
+                    vf_out_path = str(out_p)
+                    afv_code_t = torch.from_numpy(
+                        np.ascontiguousarray(self._get_afv_store().read_window(sname, (lz, ly, lx), s))
+                    )
             return {
                 "split_key": sk,
                 "win_idx": wi,
@@ -1779,6 +2392,8 @@ def run_certification(args: argparse.Namespace) -> None:
                 "low_xyz": [lx, ly, lz],
                 "ct": torch.from_numpy(np.ascontiguousarray(ct)),
                 "patches_data": pdata,
+                "afv_code": afv_code_t,
+                "vf_out_path": vf_out_path,
             }
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -1786,12 +2401,48 @@ def run_certification(args: argparse.Namespace) -> None:
         torch.backends.cuda.matmul.allow_tf32 = True
         torch.backends.cudnn.allow_tf32 = True
         torch.set_float32_matmul_precision("high")
-    model = AtlasMiniH.from_pretrained(args.atlas_mini_h_path or None).to(device).eval()
-    if device.type == "cuda":
-        from vesuvius.neural_tracing.winding_models.triton_kernels import convert_conv3d_to_channels_last_3d
-        convert_conv3d_to_channels_last_3d(model.decoder)
-        if not args.no_compile:
-            model = torch.compile(model)
+
+    oracle_mode = str(args.oracle).lower()
+    if oracle_mode == "atlas_v9":
+        from vesuvius.neural_tracing.winding_models.atlas_surface.infer_volume import (
+            _apply_perm_3d,
+            _extract_view_fields,
+            _fuse_tta_views_single,
+            _inv_perm_3d,
+            _inv_q5_perm,
+            _select_side_perm,
+        )
+        from vesuvius.neural_tracing.winding_models.atlas_surface.model import eigendecomp_Q_3x3
+        from vesuvius.neural_tracing.winding_models.atlas_surface.train import build_v9_model, load_v9_config
+
+        if not args.atlas_ckpt or not args.atlas_cfg:
+            raise ValueError("--atlas-ckpt and --atlas-cfg are required when --oracle=atlas_v9")
+        v9_cfg = load_v9_config(Path(args.atlas_cfg))
+        model = build_v9_model(v9_cfg, init_backbone="none", grad_checkpointing=False).to(device)
+        ck = torch.load(str(args.atlas_ckpt), map_location="cpu", weights_only=False)
+        sd = {
+            k.replace("_orig_mod.", "").replace("module.", ""): v
+            for k, v in (ck.get("ema_model") or ck.get("model")).items()
+        }
+        model.load_state_dict(sd, strict=True)
+        model.eval()
+        if device.type == "cuda":
+            model.enable_channels_last_3d()
+            if not args.no_compile:
+                model = torch.compile(model)
+        oracle_label = "AtlasV9"
+    elif oracle_mode == "atlas_mini_h":
+        from vesuvius.neural_tracing.winding_models.atlas_winding.atlas_mini_h import AtlasMiniH
+
+        model = AtlasMiniH.from_pretrained(args.atlas_mini_h_path or None).to(device).eval()
+        if device.type == "cuda":
+            from vesuvius.neural_tracing.winding_models.triton_kernels import convert_conv3d_to_channels_last_3d
+            convert_conv3d_to_channels_last_3d(model.decoder)
+            if not args.no_compile:
+                model = torch.compile(model)
+        oracle_label = "AtlasMiniH"
+    else:
+        raise ValueError(f"Unsupported --oracle={args.oracle!r}; expected 'atlas_v9' or 'atlas_mini_h'")
 
     ds = _CertDataset(base_index, my_tasks, args.cache_dir)
     loader = DataLoader(
@@ -1804,11 +2455,30 @@ def run_certification(args: argparse.Namespace) -> None:
         pin_memory=(device.type == "cuda"),
     )
 
-    # Compact per-(split_key, scroll_idx) edge observations + per-window present patches
+    # Compact per-(split_key, scroll_idx) edge observations + per-window metadata
     obs_by_group: dict[str, list[dict]] = defaultdict(list)
     present_by_window: list[dict] = []
     vis_done = 0
     vis_dir = Path(args.vis_dir) if args.vis_dir else None
+
+    # Background ProcessPoolExecutor (spawn, zero GIL contention!) for CPU streamline arrival + V-fiber tracking
+    import multiprocessing as mp
+    from concurrent.futures import ProcessPoolExecutor
+    from vesuvius.neural_tracing.winding_models.atlas_surface.fiber_labels import extract_vfiber_peaks_gpu
+
+    n_post_workers = max(4, int(args.vfiber_workers))
+    post_pool = ProcessPoolExecutor(max_workers=n_post_workers, mp_context=mp.get_context("spawn")) if device.type == "cuda" else None
+    post_futs: list = []
+    max_inflight = max(16, n_post_workers * 3)
+
+    def _consume_post_result(res: dict) -> None:
+        if res["obs"]:
+            obs_by_group[res["gkey"]].extend(res["obs"])
+        present_by_window.append(res["present_rec"])
+
+    def _drain_post(limit: int = 0) -> None:
+        while len(post_futs) > limit:
+            _consume_post_result(post_futs.pop(0).result())
 
     t0 = time.time()
     n_done = 0
@@ -1827,11 +2497,55 @@ def run_certification(args: argparse.Namespace) -> None:
         with torch.inference_mode(), torch.autocast(
             device_type=device.type, dtype=torch.bfloat16, enabled=(device.type == "cuda")
         ):
-            band_logits, normal_xyz = model(ct_in)
-            band_p_g = band_logits[:real_b, 0:1].float().sigmoid()
-            # Convert AtlasMiniH (x, y, z) normal channels -> (z, y, x) immediately on GPU!
-            normal_zyx_g = normal_xyz[:real_b, [2, 1, 0]].float()
-            field_4ch_b = torch.cat((band_p_g, normal_zyx_g), dim=1)  # (B, 4, D, H, W) on GPU
+            if oracle_mode == "atlas_v9":
+                x_in = ct_in.unsqueeze(1)
+                out0 = model(x_in, phase_only=False)
+                if str(args.tta) == "z_plus_side_2":
+                    bp0, q0, p192_0, _ = _extract_view_fields(out0, side, need_phi_192=True, align_phi_192=True)
+                    assert p192_0 is not None
+                    bsz_in = int(x_in.shape[0])
+                    perms = [_select_side_perm(q0[bi], bp0[bi]) for bi in range(bsz_in)]
+                    x_side = torch.stack([_apply_perm_3d(x_in[bi], perms[bi]) for bi in range(bsz_in)], dim=0)
+                    out1 = model(x_side, phase_only=False)
+                    bp1, q1, p192_1, _ = _extract_view_fields(out1, side, need_phi_192=True, align_phi_192=True)
+                    assert p192_1 is not None
+                    bp_list, q_list, p_list = [], [], []
+                    for bi in range(real_b):
+                        pm = perms[bi]
+                        bp_f, q_f, p_f = _fuse_tta_views_single(
+                            [p192_0[bi], _inv_perm_3d(p192_1[bi], pm)],
+                            [bp0[bi], _inv_perm_3d(bp1[bi], pm)],
+                            [q0[bi], _inv_q5_perm(q1[bi], pm)],
+                        )
+                        bp_list.append(bp_f)
+                        q_list.append(q_f)
+                        p_list.append(p_f)
+                    bp_all = torch.stack(bp_list, dim=0)
+                    Q_all = torch.stack(q_list, dim=0)
+                    phi_all = torch.stack(p_list, dim=0)
+                else:
+                    bp_all, Q_all, phi_all, _ = _extract_view_fields(
+                        out0, side, need_phi_192=True, align_phi_192=False
+                    )
+                    bp_all = bp_all[:real_b]
+                    Q_all = Q_all[:real_b]
+                    phi_all = phi_all[:real_b] if phi_all is not None else None
+                band_p_g = bp_all.unsqueeze(1).float()
+                eigvec_zyx, aniso, _, _ = eigendecomp_Q_3x3(Q_all, channel_dim=1)
+                # Weight unit normal by Q anisotropy so isotropic cavities (<0.25) trigger ballistic coasting
+                normal_zyx_g = (eigvec_zyx * aniso.unsqueeze(1)).float()
+                phi_192_b = phi_all.float() if phi_all is not None else None
+            else:
+                band_logits, normal_xyz = model(ct_in)
+                band_p_g = band_logits[:real_b, 0:1].float().sigmoid()
+                normal_zyx_g = normal_xyz[:real_b, [2, 1, 0]].float()
+                eigvec_zyx = normal_zyx_g / normal_zyx_g.norm(dim=1, keepdim=True).clamp_min(1e-6)
+                phi_192_b = None
+            field_b = (
+                torch.cat((band_p_g, normal_zyx_g, phi_192_b.unsqueeze(1)), dim=1)
+                if phi_192_b is not None
+                else torch.cat((band_p_g, normal_zyx_g), dim=1)
+            )
 
         for bi, it in enumerate(batch):
             sk = it["split_key"]
@@ -1839,61 +2553,184 @@ def run_certification(args: argparse.Namespace) -> None:
             s_idx = int(it["scroll_idx"])
             want_vis = (vis_dir is not None) and (args.rank == 0) and (vis_done < args.n_vis)
             rng_tr = np.random.default_rng(77000 + wi)
-            if device.type == "cuda":
-                obs, paths = trace_ballistic_streamlines_cube_gpu(
-                    field_4ch_b[bi : bi + 1],
-                    ct_t[bi],
-                    it["patches_data"],
-                    seeds_per_patch=args.seeds_per_patch,
-                    step_vx=args.step_vx,
-                    max_steps=args.max_steps,
-                    rng=rng_tr,
-                    record_paths=want_vis,
+            raw_pdata = it["patches_data"]
+
+            if device.type == "cuda" and post_pool is not None and not want_vis:
+                jumping_pids: list[int] = []
+                if phi_192_b is not None:
+                    clean_pdata, jumping_pids, _ = _filter_jumping_patches_phi_gpu(
+                        raw_pdata,
+                        phi_192_b[bi],
+                        max_phi_span=args.max_patch_phi_span,
+                        max_phi_iqr=args.max_patch_phi_iqr,
+                    )
+                else:
+                    clean_pdata = raw_pdata
+
+                trace_pack = None
+                if len(clean_pdata) >= 2:
+                    trace_pack = _step_ballistic_streamlines_gpu(
+                        field_b[bi : bi + 1],
+                        ct_t[bi],
+                        clean_pdata,
+                        seeds_per_patch=args.seeds_per_patch,
+                        step_vx=args.step_vx,
+                        max_steps=args.max_steps,
+                        rng=rng_tr,
+                    )
+
+                vf_pack = None
+                if want_vfibers and sk == "train_windows" and it.get("vf_out_path") and it.get("afv_code") is not None:
+                    afv_code_cpu = it["afv_code"]
+                    peaks = extract_vfiber_peaks_gpu(afv_code_cpu.to(device, non_blocking=True))
+                    normal_i8 = (
+                        (eigvec_zyx[bi] * 127.0).round().clamp(-127, 127).to(torch.int8).cpu().numpy()
+                        if peaks is not None
+                        else None
+                    )
+                    vf_pack = {
+                        "out_path": it["vf_out_path"],
+                        "low_xyz": it["low_xyz"],
+                        "peaks": peaks,
+                        "pv_u8": afv_code_cpu[1].numpy() if peaks is not None else None,
+                        "normal_i8": normal_i8,
+                    }
+
+                post_futs.append(post_pool.submit(_postprocess_cube_worker, {
+                    "split_key": sk,
+                    "win_idx": wi,
+                    "scroll_idx": s_idx,
+                    "patches": sorted(clean_pdata.keys()),
+                    "ignored_patches": jumping_pids,
+                    "step_vx": float(args.step_vx),
+                    "min_arrive_dot": float(args.min_arrive_dot),
+                    "trace_pack": trace_pack,
+                    "vf_pack": vf_pack,
+                }))
+                # Non-blocking drain of already-completed futures + backpressure cap
+                while post_futs and post_futs[0].done():
+                    _consume_post_result(post_futs.pop(0).result())
+                if len(post_futs) > max_inflight:
+                    _drain_post(max_inflight)
+                n_done += 1
+                continue
+
+            # Inline path (CPU mode or diagnostic figure generation for the first n_vis cubes on rank 0)
+            phi_np = phi_192_b[bi].cpu().numpy() if phi_192_b is not None else None
+            jumping_pids = []
+            if phi_np is not None:
+                clean_pdata, jumping_pids, _ = filter_jumping_patches_phi(
+                    raw_pdata,
+                    phi_np,
+                    max_phi_span=args.max_patch_phi_span,
+                    max_phi_iqr=args.max_patch_phi_iqr,
                 )
             else:
-                obs, paths = trace_ballistic_streamlines_cube(
-                    band_p_g[bi, 0].cpu().numpy(),
-                    normal_zyx_g[bi].cpu().numpy(),
-                    it["ct"].numpy(),
-                    it["patches_data"],
-                    seeds_per_patch=args.seeds_per_patch,
-                    step_vx=args.step_vx,
-                    max_steps=args.max_steps,
-                    rng=rng_tr,
-                    record_paths=want_vis,
-                )
+                clean_pdata = raw_pdata
+
+            if len(clean_pdata) >= 2:
+                if device.type == "cuda":
+                    obs, paths = trace_ballistic_streamlines_cube_gpu(
+                        field_b[bi : bi + 1],
+                        ct_t[bi],
+                        clean_pdata,
+                        seeds_per_patch=args.seeds_per_patch,
+                        step_vx=args.step_vx,
+                        max_steps=args.max_steps,
+                        min_arrive_dot=args.min_arrive_dot,
+                        phi_192=phi_np,
+                        rng=rng_tr,
+                        record_paths=want_vis,
+                    )
+                else:
+                    obs, paths = trace_ballistic_streamlines_cube(
+                        band_p_g[bi, 0].cpu().numpy(),
+                        normal_zyx_g[bi].cpu().numpy(),
+                        it["ct"].numpy(),
+                        clean_pdata,
+                        seeds_per_patch=args.seeds_per_patch,
+                        step_vx=args.step_vx,
+                        max_steps=args.max_steps,
+                        min_arrive_dot=args.min_arrive_dot,
+                        phi_192=phi_np,
+                        rng=rng_tr,
+                        record_paths=want_vis,
+                    )
+            else:
+                obs, paths = [], []
+
+            pair_hit_cnt: Counter[tuple[int, int]] = Counter()
+            for o in obs:
+                if float(o.get("length_vx", 0.0)) >= 3.0:
+                    pa, pb = int(o["p_a"]), int(o["p_b"])
+                    pair_hit_cnt[(min(pa, pb), max(pa, pb))] += 1
+            stacked_pairs = [[a, b] for (a, b), c in pair_hit_cnt.items() if c >= 8]
+
             gkey = f"{sk}:{s_idx}"
             if obs:
                 obs_by_group[gkey].extend(obs)
             present_by_window.append({
                 "split_key": sk,
                 "win_idx": wi,
-                "patches": sorted(it["patches_data"].keys()),
+                "patches": sorted(clean_pdata.keys()),
+                "ignored_patches": jumping_pids,
+                "stacked_pairs": stacked_pairs,
             })
             if want_vis and len(obs) >= 16:
-                local_assign, local_diag = solve_scroll_patch_graph(obs, min_rays=12, min_consensus=0.85)
-                local_wids = {p: k for p, (_cid, _o, k) in local_assign.items()}
+                pg_scroll = {
+                    pi: p.get("same_wrap_group")
+                    for pi, p in enumerate(base_index["scrolls"][s_idx]["patches"])
+                    if p.get("same_wrap_group")
+                }
+                local_assign, local_diag = solve_scroll_patch_graph(
+                    obs,
+                    min_rays=12,
+                    min_consensus=0.85,
+                    max_phi_err=args.max_phi_err,
+                    patch_groups=pg_scroll or None,
+                )
+                local_wids = select_single_component_wrap_ids(local_assign, list(clean_pdata.keys()))
                 if len(set(local_wids.values())) >= 2:
                     lx, ly, lz = it["low_xyz"]
                     save_certification_diagnostic_figure(
                         vis_dir / f"cert_cube{vis_done:02d}_{it['scroll']}_z{lz}.png",
                         it["ct"].numpy(),
                         band_p_g[bi, 0].cpu().numpy(),
-                        it["patches_data"],
+                        raw_pdata,
                         paths,
                         local_wids,
-                        f"Step 2.3 Ballistic Cert | {sk} {it['scroll']} ({lx},{ly},{lz}) | "
-                        f"rays={len(obs)} cert_edges={local_diag['n_final_edges']} cert_patches={len(local_wids)}/{len(it['patches_data'])}",
+                        f"{oracle_label} Cert | {sk} {it['scroll']} ({lx},{ly},{lz}) | "
+                        f"rays={len(obs)} edges={local_diag['n_final_edges']} "
+                        f"cert={len(local_wids)}/{len(raw_pdata)} jump={len(jumping_pids)}",
+                        jumping_patches=jumping_pids,
+                        oracle_name=oracle_label,
                     )
                     vis_done += 1
+            if want_vfibers and sk == "train_windows" and it.get("vf_out_path") and it.get("afv_code") is not None:
+                afv_code_cpu = it["afv_code"]
+                peaks = extract_vfiber_peaks_gpu(afv_code_cpu.to(device, non_blocking=True)) if device.type == "cuda" else None
+                normal_i8 = (eigvec_zyx[bi] * 127.0).round().clamp(-127, 127).to(torch.int8).cpu().numpy()
+                _postprocess_cube_worker({
+                    "split_key": sk, "win_idx": wi, "scroll_idx": s_idx,
+                    "patches": [], "ignored_patches": [], "step_vx": float(args.step_vx),
+                    "min_arrive_dot": float(args.min_arrive_dot), "trace_pack": None,
+                    "vf_pack": {
+                        "out_path": it["vf_out_path"], "low_xyz": it["low_xyz"],
+                        "peaks": peaks, "pv_u8": afv_code_cpu[1].numpy(), "normal_i8": normal_i8,
+                    },
+                })
             n_done += 1
 
-        if n_done % 100 < real_b:
+        if n_done % 50 < real_b:
             dt = max(time.time() - t0, 1e-3)
             print(
                 f"[rank {args.rank}/{args.world}] {n_done}/{len(my_tasks)} ({n_done/dt:.2f} win/s, eta={(len(my_tasks)-n_done)/max(n_done/dt, 1e-3)/60:.1f}m)",
                 flush=True,
             )
+
+    if post_pool is not None:
+        _drain_post(0)
+        post_pool.shutdown()
 
     shard_path = shard_dir / f"obs_rank{args.rank:02d}.json"
     tmp = shard_path.with_suffix(".tmp.json")
@@ -1909,6 +2746,8 @@ def run_certification(args: argparse.Namespace) -> None:
 def _merge_certification_shards(base_index: dict, shard_dir: Path, args: argparse.Namespace) -> None:
     obs_by_group: dict[str, list[dict]] = defaultdict(list)
     present_by_split: dict[str, dict[int, list[int]]] = defaultdict(dict)
+    ignored_by_split: dict[str, dict[int, list[int]]] = defaultdict(dict)
+    stacked_by_split: dict[str, dict[int, list[tuple[int, int]]]] = defaultdict(dict)
 
     shard_files = sorted(shard_dir.glob("obs_rank*.json"))
     if not shard_files:
@@ -1919,24 +2758,48 @@ def _merge_certification_shards(base_index: dict, shard_dir: Path, args: argpars
         for gkey, olist in data["obs_by_group"].items():
             obs_by_group[gkey].extend(olist)
         for rec in data["present_by_window"]:
-            present_by_split[rec["split_key"]][int(rec["win_idx"])] = [int(p) for p in rec["patches"]]
+            sk = rec["split_key"]
+            wi = int(rec["win_idx"])
+            present_by_split[sk][wi] = [int(p) for p in rec["patches"]]
+            if rec.get("ignored_patches"):
+                ignored_by_split[sk][wi] = [int(p) for p in rec["ignored_patches"]]
+            if rec.get("stacked_pairs"):
+                stacked_by_split[sk][wi] = [(int(a), int(b)) for a, b in rec["stacked_pairs"]]
 
     cert_summary: dict[str, dict] = {}
-    for sk in ("train_windows", "val_highz_pool", "val_tile_pool"):
+    merge_splits = ("train_windows",) if args.train_only else ("train_windows", "val_highz_pool", "val_tile_pool")
+    for sk in merge_splits:
         scroll_assign: dict[int, dict[int, tuple[int, int, int]]] = {}
         tot_bidir = tot_cyc_rej = tot_final = tot_patches = 0
+        tot_phi_rej = tot_grp_rej = tot_grp_prop = 0
         for s_idx in range(len(base_index["scrolls"])):
             olist = obs_by_group.get(f"{sk}:{s_idx}", [])
             if not olist:
                 continue
+            # NOTE: NEVER pass raw ATLAS-30K group_uuid as same-wrap patch_groups!
+            # Multi-revolution group_uuids (e.g. PHercMANB f83d03cf, 353 mm across 521 patches)
+            # wind around the umbilicus and re-enter the same 192^3 cube on DIFFERENT wraps (dk != 0).
+            # Only pass explicitly verified same-wrap local clusters (`same_wrap_group`) if present.
+            pg_scroll = {
+                pi: p.get("same_wrap_group")
+                for pi, p in enumerate(base_index["scrolls"][s_idx].get("patches", []))
+                if p.get("same_wrap_group")
+            }
             assign, diag = solve_scroll_patch_graph(
-                olist, min_rays=args.min_rays, min_consensus=args.min_consensus
+                olist,
+                min_rays=args.min_rays,
+                min_consensus=args.min_consensus,
+                max_phi_err=args.max_phi_err,
+                patch_groups=pg_scroll or None,
             )
             scroll_assign[s_idx] = assign
             tot_bidir += diag["n_bidir_edges"]
             tot_cyc_rej += diag["n_cycle_rejected"]
             tot_final += diag["n_final_edges"]
             tot_patches += diag["n_certified_patches"]
+            tot_phi_rej += diag.get("n_phi_rejected_rays", 0)
+            tot_grp_rej += diag.get("n_same_group_rejected", 0) + diag.get("n_group_cycle_rejected", 0)
+            tot_grp_prop += diag.get("n_group_propagated", 0)
 
         if sk == "train_windows":
             # Keep every training component, including patches entering a jittered
@@ -1945,8 +2808,14 @@ def _merge_certification_shards(base_index: dict, shard_dir: Path, args: argpars
                 str(si): {str(pi): [component, k] for pi, (component, _, k) in assignments.items()}
                 for si, assignments in scroll_assign.items()
             }
+        cstats: dict[str, int] = {}
         n_cert_w, n_adj_p = assign_window_wrap_ids(
-            base_index[sk], scroll_assign, present_by_split.get(sk, {})
+            base_index[sk],
+            scroll_assign,
+            present_by_split.get(sk, {}),
+            window_stacked_pairs=stacked_by_split.get(sk),
+            window_ignored_patches=None,
+            collision_stats=cstats,
         )
         cert_summary[sk] = {
             "total_windows": len(base_index[sk]),
@@ -1956,22 +2825,29 @@ def _merge_certification_shards(base_index: dict, shard_dir: Path, args: argpars
             "cycle_rejected_edges": int(tot_cyc_rej),
             "final_graph_edges": int(tot_final),
             "certified_patches": int(tot_patches),
+            "phi_rejected_rays": int(tot_phi_rej),
+            "group_rejected": int(tot_grp_rej),
+            "group_propagated_patches": int(tot_grp_prop),
+            "k_collisions_dropped": int(cstats.get("n_k_collisions", 0)),
+            "jumping_patches_ignored": int(cstats.get("n_ignored_patches", 0)),
         }
         print(
             f"[cert-merge {sk}] cert_win={n_cert_w}/{len(base_index[sk])} | "
-            f"adj_dk1={n_adj_p} | edges={tot_final} (bidir={tot_bidir}, cycle_rej={tot_cyc_rej}) | "
-            f"cert_patches={tot_patches}",
+            f"adj_dk1={n_adj_p} | edges={tot_final} (bidir={tot_bidir}, cyc_rej={tot_cyc_rej}) | "
+            f"cert_patches={tot_patches} (grp_prop={tot_grp_prop}) | "
+            f"jump_ign={cstats.get('n_ignored_patches', 0)} k_coll={cstats.get('n_k_collisions', 0)}",
             flush=True,
         )
 
-    # Re-select fixed deterministic scroll-balanced ~128 val_windows NOW prioritizing certified pairs!
-    base_index["val_windows"] = select_balanced_val_windows(
-        base_index["val_highz_pool"],
-        base_index["val_tile_pool"],
-        max_val_windows=args.max_val_windows,
-        highz_val_frac=args.highz_val_frac,
-        seed=42,
-    )
+    # Re-select val_windows ONLY if we actually re-certified val pools; otherwise preserve exact ref val_windows!
+    if not args.train_only:
+        base_index["val_windows"] = select_balanced_val_windows(
+            base_index["val_highz_pool"],
+            base_index["val_tile_pool"],
+            max_val_windows=args.max_val_windows,
+            highz_val_frac=args.highz_val_frac,
+            seed=42,
+        )
     n_val_cert = sum(
         1 for w in base_index["val_windows"]
         if len(set((w.get("wrap_ids") or {}).values())) >= 2
@@ -1999,6 +2875,10 @@ def main() -> None:
     ap.add_argument("--out-index", type=Path, required=True, help="Output window_index_192_v9_highz_cert.json")
     ap.add_argument("--cache-dir", type=Path, default=Path("/scratch/sean/volume_cache"))
     ap.add_argument("--shard-dir", type=Path, default=None)
+    ap.add_argument("--oracle", type=str, default="atlas_v9", choices=("atlas_v9", "atlas_mini_h"))
+    ap.add_argument("--tta", type=str, default="z_plus_side_2", choices=("none", "z_plus_side_2"), help="TTA mode for atlas_v9 oracle (default: regular Z-up + best ortho side view)")
+    ap.add_argument("--atlas-ckpt", type=str, default="/scratch/sean/winding_atlas/runs/v8far_cleaned_v1_warm7k/best.pt")
+    ap.add_argument("--atlas-cfg", type=str, default="/scratch/sean/winding_atlas/audit_v7_sel/v8far_cleaned_v1_warm7k.json")
     ap.add_argument("--atlas-mini-h-path", type=str, default="")
     ap.add_argument("--batch", type=int, default=4)
     ap.add_argument("--workers", type=int, default=6)
@@ -2012,7 +2892,16 @@ def main() -> None:
     ap.add_argument("--max-steps", type=int, default=240)
     ap.add_argument("--min-rays", type=int, default=24)
     ap.add_argument("--min-consensus", type=float, default=0.85)
+    ap.add_argument("--min-arrive-dot", type=float, default=0.70)
+    ap.add_argument("--max-phi-err", type=float, default=0.20)
+    ap.add_argument("--max-patch-phi-span", type=float, default=0.65)
+    ap.add_argument("--max-patch-phi-iqr", type=float, default=0.35)
     ap.add_argument("--repartition-only", action="store_true")
+    ap.add_argument("--skip-repartition", action="store_true", help="Use --index-path directly without repartitioning")
+    ap.add_argument("--train-only", action="store_true", help="Certify train_windows only and keep existing val_windows intact")
+    ap.add_argument("--afv-dir", type=str, default="", help="AFV fiber label root for Stage-3 V-fiber extraction")
+    ap.add_argument("--vfiber-out", type=str, default="", help="Output dir for per-window Atlas-Q thin-oval V-fiber tracks")
+    ap.add_argument("--vfiber-workers", type=int, default=8, help="CPU threads for V-fiber peak tracking per GPU rank")
     ap.add_argument("--merge-only", action="store_true")
     ap.add_argument("--max-train-windows", type=int, default=0, help="0 = all train windows")
     ap.add_argument("--max-val-pool-windows", type=int, default=0, help="0 = all val pool windows")

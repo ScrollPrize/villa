@@ -105,8 +105,8 @@ def _pred_for(code: torch.Tensor, *, swap: bool = False) -> torch.Tensor:
     return torch.cat([(ph * 2 - 1)[None] * 12, (pv * 2 - 1)[None] * 12, q, q])
 
 
-def test_fiber_loss_prefers_correct_predictions_and_swaps_only_on_flat_cubes():
-    from vesuvius.neural_tracing.winding_models.atlas_surface.losses import fiber_label_loss, flat_sheet_cubes
+def test_fiber_loss_prefers_correct_predictions():
+    from vesuvius.neural_tracing.winding_models.atlas_surface.losses import fiber_label_loss
 
     s = 8
     code = _label_code(s, (0.0, 0.6, 0.8), h=True)[None]
@@ -115,8 +115,6 @@ def test_fiber_loss_prefers_correct_predictions_and_swaps_only_on_flat_cubes():
     l_good, _ = fiber_label_loss(good, code, *ident)
     l_bad, _ = fiber_label_loss(bad, code, *ident)
     assert float(l_good) < 0.05 < float(l_bad)
-    l_flat, m = fiber_label_loss(bad, code, *ident, flat_cubes=torch.tensor([True]))
-    assert abs(float(l_flat) - float(l_good)) < 1e-4 and float(m["fiber_swapped_cubes"]) == 1.0
     # a wrong axis costs direction loss
     wrong = good.clone()
     wrong[0, 2:] = _pred_for(_label_code(s, (1.0, 0.0, 0.0), h=True))[2:]
@@ -127,13 +125,6 @@ def test_fiber_loss_prefers_correct_predictions_and_swaps_only_on_flat_cubes():
     l_none, m_none = fiber_label_loss(pred, torch.full_like(code, MISSING), *ident)
     l_none.backward()
     assert float(l_none) == 0.0 and pred.grad is not None and float(m_none["fiber_cubes"]) == 0.0
-
-    # flat cubes: the scroll's z is component perm.index(0) after O_h
-    n = torch.zeros(2, 3, 4, 4, 4, dtype=torch.int8)
-    n[0, 1] = 127      # cube 0 normal along component 1
-    n[1, 2] = 127      # cube 1 normal along component 2
-    perm = torch.tensor([[1, 0, 2], [1, 0, 2]])   # z became component 1
-    assert flat_sheet_cubes(n, perm).tolist() == [True, False]
 
 
 def test_fiber_loss_follows_the_sample_o_h_transform():
@@ -326,19 +317,17 @@ def test_fiber_loss_compiled_terms_match_eager():
     code = torch.stack([encode_fiber_labels(fat.float(), torch.zeros(shape), ax),
                         encode_fiber_labels(torch.zeros(shape), fat.float(), ax)]).cuda()
     flips, perm = torch.zeros(2, 3, dtype=torch.bool), torch.arange(3).repeat(2, 1)
-    flat = torch.tensor([False, True], device="cuda")
     thin = {"sigma": 2.0, "half_width": 0.6, "min_voxels": 5, "heat_sigma": 1.5}
     base = torch.randn(2, 12, *shape, device="cuda")
     res = []
     for compiled in (False, True):
         pred = base.clone().requires_grad_(True)
-        loss, m = fiber_label_loss(pred, code, flips, perm, flat_cubes=flat, thin=thin, pos_weight_max=30.0,
+        loss, m = fiber_label_loss(pred, code, flips, perm, thin=thin, pos_weight_max=30.0,
                                    compile_terms=compiled)
         loss.backward()
-        res.append((loss.detach(), pred.grad, m["fiber_swapped_cubes"]))
+        res.append((loss.detach(), pred.grad))
     assert torch.allclose(res[0][0], res[1][0], rtol=1e-4, atol=1e-6)
     assert torch.allclose(res[0][1], res[1][1], rtol=1e-3, atol=1e-8)
-    assert torch.equal(res[0][2], res[1][2])
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="vc_reader EDT runs on CUDA")
@@ -539,7 +528,7 @@ def test_config_rejects_l1_presence_without_tent(tmp_path):
         train.load_v9_config(bad_dec)
     good_dec = tmp_path / "good_dec.json"
     good_dec.write_text(json.dumps({**base, "fiber_decoder": True, "fiber_thin_tent": 3.0,
-                                    "fiber_fg_weight": 6.0, "fiber_body_weight": 1.0, "fiber_any_weight": 1.0}))
+                                    "fiber_fg_weight": 6.0, "fiber_body_weight": 1.0}))
     cfg_dec = train.load_v9_config(good_dec)
     assert cfg_dec["fiber_decoder"] is True and cfg_dec["fiber_fg_weight"] == 6.0
 
@@ -573,7 +562,7 @@ def test_fiber_decoder_parallel_branch_warm_starts_and_bypasses_block_192():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="vc_reader EDT runs on CUDA")
-def test_fiber_v2_loss_fg_body_any_and_tent3_metrics():
+def test_fiber_v2_loss_fg_body_and_tent3_metrics():
     from vesuvius.neural_tracing.winding_models.atlas_surface.losses import fiber_label_loss, fiber_label_metrics
     from vesuvius.neural_tracing.winding_models.atlas_surface.model import normal_to_Q
 
@@ -581,75 +570,44 @@ def test_fiber_v2_loss_fg_body_any_and_tent3_metrics():
     tent3 = {**thin, "tent": 3.0}
     tg = fiber_targets(code, *ident, tent3)
     t_h, p_h = tg["t_h"], tg["w_h"]
-    pred = torch.zeros(1, 15, *t_h.shape[1:], device="cuda")
+    pred = torch.zeros(1, 14, *t_h.shape[1:], device="cuda")
     pred[:, 0] = torch.logit(t_h.clamp(1e-4, 1 - 1e-4))
     pred[:, 1] = -10.0
     pred[:, 2:7] = normal_to_Q(tg["axis"], channel_dim=1)
     pred[:, 12] = torch.logit(p_h.clamp(1e-4, 1 - 1e-4))
     pred[:, 13] = -10.0
-    pred[:, 14] = torch.logit(t_h.clamp(1e-4, 1 - 1e-4))
     flips, perm = torch.zeros(1, 3, dtype=torch.bool), torch.arange(3)[None]
 
-    kw = dict(thin=tent3, dice_weight=0.0, fg_weight=6.0, body_weight=1.0, body_dice_weight=0.5, any_weight=1.0)
+    kw = dict(thin=tent3, dice_weight=0.0, fg_weight=6.0, body_weight=1.0, body_dice_weight=0.5)
     l_best, m_best = fiber_label_loss(pred, code, flips, perm, **kw)
-    assert "fiber_body_bce" in m_best and "fiber_body_dice" in m_best and "fiber_any" in m_best
+    assert "fiber_body_bce" in m_best and "fiber_body_dice" in m_best
     for shift in (-0.5, 0.5):
         moved = pred.clone(); moved[:, 0] += shift
         assert float(fiber_label_loss(moved, code, flips, perm, **kw)[0]) > float(l_best)
 
-    # Metrics work at tent=3.0 including ring (4-5 vx), body_dice, and any_peak/ring
+    # Metrics work at tent=3.0 including ring (4-5 vx) and body_dice
     m = fiber_label_metrics(pred[0], code[0], thin=tent3)
     assert m["fiber_ridge_prec_h"] > 0.95 and m["fiber_ridge_rec_h"] > 0.95
     assert m["fiber_ridge_peak_h"] > 0.99 and m["fiber_ridge_ring_h"] < 0.01
     assert m["fiber_body_dice_h"] > 0.99
-    assert m["fiber_any_peak"] > 0.99 and m["fiber_any_ring"] < 0.01
 
-    # Compiled vs eager match on 15-ch output with flat swap
+    # Compiled vs eager match on 14-ch output
     torch.manual_seed(0)
     noisy = pred + 0.5 * torch.randn_like(pred)
-    flat = torch.tensor([True], device="cuda")
     g1 = noisy.clone().requires_grad_(True)
-    l1, _ = fiber_label_loss(g1, code, flips, perm, flat_cubes=flat, compile_terms=False, **kw)
+    l1, _ = fiber_label_loss(g1, code, flips, perm, compile_terms=False, **kw)
     g2 = noisy.clone().requires_grad_(True)
-    l2, _ = fiber_label_loss(g2, code, flips, perm, flat_cubes=flat, compile_terms=True, **kw)
+    l2, _ = fiber_label_loss(g2, code, flips, perm, compile_terms=True, **kw)
     (l1 + l2).backward()
     assert torch.allclose(l1, l2, rtol=1e-4, atol=1e-6)
     assert torch.allclose(g1.grad, g2.grad, rtol=1e-3, atol=1e-8)
 
     # bf16 pred (FiberDecoder under autocast) produces finite loss & grads matching fp32 closely
     g_bf = noisy.to(torch.bfloat16).detach().requires_grad_(True)
-    l_bf, _ = fiber_label_loss(g_bf, code, flips, perm, flat_cubes=torch.tensor([True]), compile_terms=True, **kw)
+    l_bf, _ = fiber_label_loss(g_bf, code, flips, perm, compile_terms=True, **kw)
     l_bf.backward()
     assert torch.isfinite(l_bf) and torch.isfinite(g_bf.grad).all()
     assert torch.allclose(l_bf, l2, rtol=1e-2, atol=1e-3)
-
-
-def test_worker_flat_sheet_int8_matches_flat_sheet_cubes():
-    from vesuvius.neural_tracing.winding_models.atlas_surface.losses import flat_sheet_cubes
-
-    rng = np.random.default_rng(42)
-    for perm in itertools.permutations(range(3)):
-        # Test random, flat, upright, and all-zero normal volumes
-        for mode in ("rand", "flat", "upright", "empty"):
-            if mode == "empty":
-                t_norm = np.zeros((3, 8, 8, 8), dtype=np.int8)
-            elif mode == "flat":
-                t_norm = np.zeros((3, 8, 8, 8), dtype=np.int8)
-                t_norm[perm.index(0)] = 110
-            elif mode == "upright":
-                t_norm = np.zeros((3, 8, 8, 8), dtype=np.int8)
-                t_norm[(perm.index(0) + 1) % 3] = 110
-            else:
-                t_norm = rng.integers(-127, 128, size=(3, 8, 8, 8), dtype=np.int8)
-            n0 = t_norm[0].astype(np.int32)
-            n1 = t_norm[1].astype(np.int32)
-            n2 = t_norm[2].astype(np.int32)
-            known = (n0 * n0 + n1 * n1 + n2 * n2) > 4032
-            cnt = int(known.sum())
-            z_idx = perm.index(0)
-            worker_flat = (int((known & (np.abs(t_norm[z_idx].astype(np.int16)) >= 89)).sum()) > 0.5 * cnt) if cnt > 0 else False
-            ref = bool(flat_sheet_cubes(torch.from_numpy(t_norm)[None], torch.tensor([perm]), min_abs_nz=0.7)[0])
-            assert worker_flat == ref, (perm, mode, worker_flat, ref)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA Triton filter_small_cc_3d & compiled losses test")
@@ -804,20 +762,139 @@ def test_fiber_sheet_ortho_loss_is_zero_when_orthogonal_and_scale_invariant():
     q_v = normal_to_Q(t_v, channel_dim=1)
     bp = torch.full((1, 1, *shape), 0.9)
     ct = torch.ones((1, *shape))
-    # Build 15-ch fiber pred with strong body logits
-    fib_ortho = torch.cat([torch.zeros(1, 2, *shape), q_h, q_v, torch.full((1, 3, *shape), 4.0)], dim=1)
+    # Build 14-ch fiber pred with strong body logits; V parallel to n must NOT incur any ortho loss!
+    fib_ortho = torch.cat([torch.zeros(1, 2, *shape), q_h, q_n, torch.full((1, 2, *shape), 4.0)], dim=1)
     l_ok, m_ok = fiber_sheet_ortho_loss(q_n, fib_ortho, bp, ct)
     assert float(l_ok) < 1e-5 and float(m_ok["fiber_ortho_nt2"]) < 1e-4
 
     # Scale invariance: scaling Q_n or Q_h by 5x or 0.2x still gives 0 when orthogonal
-    l_sc, _ = fiber_sheet_ortho_loss(5.0 * q_n, torch.cat([torch.zeros(1, 2, *shape), 0.2 * q_h, 3.0 * q_v, torch.full((1, 3, *shape), 4.0)], dim=1), bp, ct)
+    l_sc, _ = fiber_sheet_ortho_loss(5.0 * q_n, torch.cat([torch.zeros(1, 2, *shape), 0.2 * q_h, 3.0 * q_v, torch.full((1, 2, *shape), 4.0)], dim=1), bp, ct)
     assert float(l_sc) < 1e-4
 
-    # Parallel (t_h = n) has high loss and drives gradients into BOTH Q_pred and Q_h!
+    # Parallel (t_h = n) has high loss and drives gradients into Q_pred and Q_h ONLY (never Q_v or body logits)!
     q_n_g = q_n.clone().requires_grad_(True)
-    fib_bad = torch.cat([torch.zeros(1, 2, *shape), q_n.clone(), q_v, torch.full((1, 3, *shape), 4.0)], dim=1).requires_grad_(True)
+    fib_bad = torch.cat([torch.zeros(1, 2, *shape), q_n.clone(), q_n.clone(), torch.full((1, 2, *shape), 4.0)], dim=1).requires_grad_(True)
     l_bad, m_bad = fiber_sheet_ortho_loss(q_n_g, fib_bad, bp, ct)
-    assert float(l_bad) > 0.4 and float(m_bad["fiber_ortho_nt2"]) > 0.45
+    assert float(l_bad) > 0.8 and float(m_bad["fiber_ortho_nt2"]) > 0.95
     l_bad.backward()
     assert float(q_n_g.grad.abs().sum()) > 0 and float(fib_bad.grad[:, 2:7].abs().sum()) > 0
+    assert float(fib_bad.grad[:, 7:12].abs().sum()) == 0.0  # V axis is NOT constrained by sheet normal!
     assert float(fib_bad.grad[:, 12:].abs().sum()) == 0.0  # body logits are detached!
+
+
+def test_clean_6ch_dual_masked_concentric_hv_encode_decode_and_loss():
+    """Verify 6-ch clean dual-masked concentric H/V encoding, independent valid_h / valid_v masks,
+    exact along-sheet-only negatives (zero cross-sheet negatives), and thin-oval V-fiber tracking."""
+    from vesuvius.neural_tracing.winding_models.atlas_surface.fiber_labels import (
+        decode_fiber_labels_oh,
+        encode_clean_fiber_labels,
+        rasterize_concentric_hfiber_box,
+        rasterize_concentric_vfiber_cube,
+        track_clean_vfibers_cube,
+    )
+    from vesuvius.neural_tracing.winding_models.atlas_surface.losses import fiber_label_loss, fiber_targets
+
+    # 1) Concentric H-fiber rasterizer: sheet in XY plane (z=16, normal=+Z), H-fiber along +X at y=24, width=10
+    shape = (32, 48, 48)
+    xs = np.linspace(4.0, 44.0, 41, dtype=np.float32)
+    pts_h = np.stack([np.full_like(xs, 16.0), np.full_like(xs, 24.0), xs], axis=-1)
+    nrm_h = np.zeros_like(pts_h); nrm_h[:, 0] = 1.0  # normal = +Z
+    gy, gx = np.meshgrid(np.arange(4, 44, dtype=np.float32), np.arange(4, 44, dtype=np.float32), indexing="ij")
+    patch_pts = np.stack([np.full_like(gy, 16.0), gy, gx], axis=-1).reshape(-1, 3)
+
+    pos_h, amb_h, neg_h, cl_h, axis_h = rasterize_concentric_hfiber_box(
+        [(pts_h, nrm_h, 10.0)], [], patch_pts, np.zeros(3, dtype=np.int32), shape
+    )
+    assert pos_h[16, 24, 24] and cl_h[16, 24, 24] > 0.95
+    # Across-sheet (+/- n = z=16 +- 5) MUST NEVER be marked negative (strictly along-sheet neg only!)
+    assert not neg_h[11, 24, 24] and not neg_h[21, 24, 24]
+    # Along-sheet outside Amber (y = 24 + 5 + 4 + 2 = 35, z=16) MUST be Cyan negative!
+    assert neg_h[16, 35, 24] and neg_h[16, 13, 24]
+    # Amber halo in across-sheet direction (z=16 +- 4 = 12, 20) is ignored (~pos & ~neg)
+    assert amb_h[12, 24, 24] and not pos_h[12, 24, 24] and not neg_h[12, 24, 24]
+
+    # 2) Thin-oval border-to-border V-fiber tracker & rasterizer on a synthetic 96^3 cube (sheet normal=+X)
+    S = 96
+    pv_raw = np.zeros((S, S, S), dtype=np.float32)
+    axis_v_in = np.zeros((3, S, S, S), dtype=np.float32)
+    axis_v_in[0] = 1.0  # vertical along +Z
+    normal_q = np.zeros((3, S, S, S), dtype=np.float32)
+    normal_q[2] = 1.0  # sheet normal = +X -> along-sheet b = Y!
+    zz, yy, xx = np.meshgrid(np.arange(S), np.arange(S), np.arange(S), indexing="ij")
+    # Put one border-to-border vertical fiber at (y=48, x=48), oval wider in Y than X, plus one short floating stub!
+    pv_raw = np.exp(-0.5 * (((yy - 48.0) / 4.0) ** 2 + ((xx - 48.0) / 2.0) ** 2)).astype(np.float32)
+    # Punch a 20-vx H-fiber crossing gap in the middle (z=40..59) -> must be bridged as Amber link!
+    pv_raw[40:60] = 0.0
+    # Add a floating stub at (y=20, x=20, z=30..50) -> must be rejected by border-to-border filter!
+    stub = np.exp(-0.5 * (((yy - 20.0) / 2.5) ** 2 + ((xx - 20.0) / 2.0) ** 2)).astype(np.float32)
+    pv_raw[30:50] = np.maximum(pv_raw[30:50], stub[30:50])
+
+    tracks = track_clean_vfibers_cube(pv_raw, axis_v_in, normal_q)
+    assert len(tracks) == 1, f"Expected 1 border-to-border track (stub rejected), got {len(tracks)}"
+    pos_v, amb_v, neg_v, cl_v, axis_v = rasterize_concentric_vfiber_cube(tracks, pv_raw, (S, S, S))
+    assert pos_v[20, 48, 48] and cl_v[20, 48, 48] > 0.9
+    # Bridged gap z=50 is Amber (NOT pos, NOT neg)
+    assert amb_v[50, 48, 48] and not pos_v[50, 48, 48] and not neg_v[50, 48, 48]
+    # Thin oval check: wider along sheet Y (pos_v at y=48+3, x=48) than across sheet X (NOT pos_v at y=48, x=48+2)
+    assert pos_v[20, 51, 48] and not pos_v[20, 48, 50]
+    # Zero cross-sheet negatives along X!
+    assert not neg_v[20, 48, 53] and not neg_v[20, 48, 43]
+    # Along-sheet Cyan negative flanking along Y!
+    assert neg_v[20, 48 + 9, 48] or neg_v[20, 48 + 8, 48]
+
+    # 3) 6-ch encode -> decode -> fiber_targets -> fiber_label_loss with DISJOINT valid_h and valid_v masks!
+    vh = torch.from_numpy(pos_h | neg_h)
+    vv = torch.zeros(shape, dtype=torch.bool)
+    pv_small = torch.zeros(shape, dtype=torch.float32)
+    clv_small = torch.zeros(shape, dtype=torch.float32)
+    vv[4:10, 4:10, 4:10] = True  # completely disjoint from vh (which is around z=16)!
+    pv_small[6:8, 6:8, 6:8] = 1.0
+    clv_small[6:8, 6:8, 6:8] = 1.0
+    axis_m = torch.from_numpy(axis_h)
+    axis_m[0, 6:8, 6:8, 6:8] = 1.0
+    code6 = encode_clean_fiber_labels(
+        torch.from_numpy(pos_h.astype(np.float32)), pv_small,
+        torch.from_numpy(cl_h), clv_small, axis_m, vh, vv,
+    )
+    assert code6.shape == (6, *shape) and code6.dtype == torch.uint8
+    flips = torch.zeros((1, 3), dtype=torch.bool)
+    perm = torch.tensor([[0, 1, 2]], dtype=torch.long)
+    ft = fiber_targets(code6[None], flips, perm, thin={"tent": 3.0})
+    assert torch.equal(ft["valid_h"][0], vh)
+    assert torch.equal(ft["valid_v"][0], vv)
+    assert not (ft["valid_h"][0] & ft["valid_v"][0]).any()
+    pred = torch.zeros((1, 14, *shape), requires_grad=True)
+    loss, met = fiber_label_loss(
+        pred, code6[None], flips, perm,
+        body_weight=0.5, fg_weight=6.0, thin=None,
+    )
+    assert torch.isfinite(loss) and float(loss) > 0.0 and float(met["fiber_cubes"]) == 1.0
+    loss.backward()
+    # Both H and V heads receive gradients strictly on their own valid masks!
+    assert float(pred.grad[0, 0][vh].abs().sum()) > 0 and float(pred.grad[0, 0][~vh].abs().sum()) == 0.0
+    assert float(pred.grad[0, 1][vv].abs().sum()) > 0 and float(pred.grad[0, 1][~vv].abs().sum()) == 0.0
+    assert float(pred.grad[0, 12][vh].abs().sum()) > 0 and float(pred.grad[0, 12][~vh].abs().sum()) == 0.0
+    assert float(pred.grad[0, 13][vv].abs().sum()) > 0 and float(pred.grad[0, 13][~vv].abs().sum()) == 0.0
+
+
+@pytest.mark.parametrize("from_decoder", [False, True])
+def test_warm_start_keeps_the_first_14_channels_of_a_15_channel_fibre_head(from_decoder, capsys):
+    from vesuvius.neural_tracing.winding_models.atlas_surface.model import DECODER_WIDTHS, AtlasV9Model
+    from vesuvius.neural_tracing.winding_models.atlas_surface.train import _warm_start_from_ema
+
+    torch.manual_seed(0)
+    kw = dict(init_backbone="none", grad_checkpointing=False, fiber_head=True)
+    wide = dict(kw, widths=(DECODER_WIDTHS[0], DECODER_WIDTHS[1], 128, 64), decoder_ctx_96=True)
+    old = (AtlasV9Model(**kw, fiber_decoder=True, fiber_decoder_checkpoint=False) if from_decoder
+           else AtlasV9Model(**wide, fiber_out_channels=15))
+    sd = old.state_dict()
+    if from_decoder:                                                       # a checkpoint from when it had 15 outputs
+        for k in ("heads.fiber.out_proj.weight", "heads.fiber.out_proj.bias"):
+            sd[k] = torch.cat([sd[k], torch.randn_like(sd[k][:1])])
+    new = AtlasV9Model(**wide, fiber_out_channels=14)
+    _warm_start_from_ema(new, {"ema_model": sd})
+    assert "kept fibre output channels 0-13" in capsys.readouterr().out
+    ct = torch.rand(1, 32, 32, 32) * 255
+    with torch.no_grad():
+        a, b = old.eval()(ct)["fiber"], new.eval()(ct)["fiber"]
+    assert b.shape[1] == 14 and torch.allclose(a[:, :14], b, atol=1e-5, rtol=1e-5)

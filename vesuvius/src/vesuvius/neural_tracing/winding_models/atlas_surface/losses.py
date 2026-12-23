@@ -821,10 +821,14 @@ def phase_gt_loss(
             _reduce_cube_vec(iso_all.index_select(0, nc_idx_t), iso_ws, case_b_iso_losses, case_b_iso_w)
 
         # Vectorized per-cube fractional loss
-        frac_ids = [
-            si for si in s_indices
-            if (si not in cert_set if direct else (int(wid_list[si]) < 0 and n_sh > 1 and fractional_weight > 0))
-        ]
+        frac_ids = (
+            [
+                si for si in s_indices
+                if (si not in cert_set if direct else (int(wid_list[si]) < 0 and n_sh > 1))
+            ]
+            if fractional_weight > 0
+            else []
+        )
         if frac_ids:
             f_idx_t = _h2d_async(frac_ids, p_final.device, torch.long)
             f_p = p_final.index_select(0, f_idx_t)
@@ -2583,22 +2587,23 @@ def snap_slope_loss(
 
 
 def fiber_targets(code: torch.Tensor, flips, perm, thin: dict | None = None) -> dict[str, torch.Tensor]:
-    """Decode a (B, 4, Z, Y, X) label code on its device and finish the O_h transform of the axis per sample
+    """Decode a (B, 4 or 6, Z, Y, X) label code on its device and finish the O_h transform of the axis per sample
     (`flips`/`perm`: (B, 3) tensors or lists).
 
-    Adds per family f in (h, v): `w_f`, the label probability (the fibre body, weights the axis loss), `t_f`, the
-    presence target, and `valid_f`. Without `thin`, t_f = p_f and valid_f = valid. With `thin` (keyword arguments of
-    `fiber_labels.thin_fiber_mask`), t_f is the family's ~1-voxel centre line and its dropped tiny line pieces are
-    removed from valid_f (ignored). With `thin["heat_sigma"]` > 0, t_f is instead a Gaussian ridge of that width
-    around the line, inside the fibre body (`fiber_labels.line_heatmap`). With `thin["tent"]` = T > 0, t_f is
-    max(0, 1 - d/T), d the distance to the nearest line (no body mask; `fiber_labels.line_tent`), and voxels where an
-    unlabelled or out-of-crop line could be nearer are removed from valid_f."""
+    For 6-channel clean dual-masked concentric stores (`cl_h`, `cl_v` precomputed), uses independent
+    `valid_h`, `valid_v` masks and exact centerline tents directly without running `thin_fiber_masks`.
+    For legacy 4-channel AFV stores, preserves identical `thin_fiber_masks` / `line_tent` behavior."""
     t = decode_fiber_labels_oh(code, flips, perm)
     for f in ("h", "v"):
         t[f"w_{f}"] = t[f"p_{f}"]
+        t[f"valid_body_{f}"] = t[f"valid_{f}"]
+    if "cl_h" in t and "cl_v" in t:
+        for f in ("h", "v"):
+            t[f"t_{f}"] = t[f"cl_{f}"]
+        return t
     if thin is None:
         for f in ("h", "v"):
-            t[f"t_{f}"], t[f"valid_{f}"] = t[f"p_{f}"], t["valid"]
+            t[f"t_{f}"] = t[f"p_{f}"]
         return t
 
     heat_sigma = float(thin.get("heat_sigma", 0.0))
@@ -2614,8 +2619,9 @@ def fiber_targets(code: torch.Tensor, flips, perm, thin: dict | None = None) -> 
     ign_pair = ign_hv.chunk(2, dim=0)
     for idx_f, f in enumerate(("h", "v")):
         lines, ign = lines_pair[idx_f], ign_pair[idx_f]
+        vf = t[f"valid_{f}"]
         if tent > 0:
-            known = t["valid"] & ~ign
+            known = vf & ~ign
             tt, unsure = zip(*(line_tent(ln, known[b], tent) for b, ln in enumerate(lines)))
             t[f"t_{f}"] = torch.stack(tt)
             t[f"valid_{f}"] = known & ~torch.stack(unsure)
@@ -2623,24 +2629,11 @@ def fiber_targets(code: torch.Tensor, flips, perm, thin: dict | None = None) -> 
             t[f"t_{f}"] = torch.stack([
                 line_heatmap(ln, t[f"p_{f}"][b] > 0.5, heat_sigma) for b, ln in enumerate(lines)
             ])
-            t[f"valid_{f}"] = t["valid"] & ~ign
+            t[f"valid_{f}"] = vf & ~ign
         else:
             t[f"t_{f}"] = lines.float()
-            t[f"valid_{f}"] = t["valid"] & ~ign
+            t[f"valid_{f}"] = vf & ~ign
     return t
-
-
-def flat_sheet_cubes(target_normal: torch.Tensor, perm: torch.Tensor, *, min_abs_nz: float = 0.7) -> torch.Tensor:
-    """(B,) bool: cubes whose labelled sheet normals mostly point along the scroll axis z (median |n_z| > min_abs_nz).
-    The scroll's z is component perm.index(0) after the sample's O_h transform. The AFV model mixes up H and V on such
-    cubes (19-21% of fibre voxels wrong per cube at median, against 0.2-2.2% on upright cubes)."""
-    n = target_normal.float() * (1.0 / 127.0)
-    known = n.square().sum(dim=1) > 0.25
-    z_idx = (perm == 0).int().argmax(dim=1)
-    nz = n.gather(1, z_idx.view(-1, 1, 1, 1, 1).expand(-1, 1, *n.shape[2:]))[:, 0].abs()
-    cnt = known.sum(dim=(1, 2, 3))
-    frac = ((nz > min_abs_nz) & known).sum(dim=(1, 2, 3)) / cnt.clamp_min(1)
-    return (cnt > 0) & (frac > 0.5)
 
 
 def _soft_dice_loss(prob: torch.Tensor, target: torch.Tensor, valid: torch.Tensor) -> torch.Tensor:
@@ -2649,13 +2642,11 @@ def _soft_dice_loss(prob: torch.Tensor, target: torch.Tensor, valid: torch.Tenso
     return 1.0 - (2.0 * inter + 1.0) / (denom + 1.0)
 
 
-def _fiber_assignment_terms(pred, axis, has_axis, valid_body, t_a, valid_a, w_a, t_b, valid_b, w_b,
+def _fiber_assignment_terms(pred, axis, has_axis, valid_body_a, valid_body_b, t_a, valid_a, w_a, t_b, valid_b, w_b,
                             pos_weight_max: float, l1_scale: float = 0.0, fg_weight: float = 0.0,
                             body_dice_weight: float = 0.5):
     """Per-cube (presence loss, soft Dice, axis error, body BCE, body Dice) of `fiber_label_loss` with prediction
-    family H scored against label family a and V against b. The presence loss is soft-target BCE (optionally
-    foreground-weighted by `1 + fg_weight * target`, or balanced via `pos_weight_max`), or with `l1_scale` > 0 the
-    mean `l1_scale * |sigmoid(logit) - target|` over valid voxels."""
+    family H scored against label family a and V against b (with independent `valid_body_a` / `valid_body_b` masks)."""
     lh, lv = pred[:, 0].float(), pred[:, 1].float()
     qh, qv = pred[:, 2:7].float(), pred[:, 7:12].float()
     q_t = normal_to_Q(axis, channel_dim=1)
@@ -2693,30 +2684,20 @@ def _fiber_assignment_terms(pred, axis, has_axis, valid_body, t_a, valid_a, w_a,
          + wmean(q_frobenius_sq(qv - q_t, channel_dim=1), w_b * has_axis))
     if pred.shape[1] >= 14:
         bh, bv = pred[:, 12].float(), pred[:, 13].float()
-        vb = valid_body.float()
-        vb_sum = vb.sum(dim=(1, 2, 3)).clamp_min(1.0)
+        vba = valid_body_a.float()
+        vbb = valid_body_b.float()
         b_bce = (
-            (F.binary_cross_entropy_with_logits(bh, w_a, reduction="none") * vb).sum(dim=(1, 2, 3)) / vb_sum
-            + (F.binary_cross_entropy_with_logits(bv, w_b, reduction="none") * vb).sum(dim=(1, 2, 3)) / vb_sum
+            (F.binary_cross_entropy_with_logits(bh, w_a, reduction="none") * vba).sum(dim=(1, 2, 3)) / vba.sum(dim=(1, 2, 3)).clamp_min(1.0)
+            + (F.binary_cross_entropy_with_logits(bv, w_b, reduction="none") * vbb).sum(dim=(1, 2, 3)) / vbb.sum(dim=(1, 2, 3)).clamp_min(1.0)
         )
-        b_dice = _soft_dice_loss(bh.sigmoid(), w_a, vb) + _soft_dice_loss(bv.sigmoid(), w_b, vb)
+        b_dice = _soft_dice_loss(bh.sigmoid(), w_a, vba) + _soft_dice_loss(bv.sigmoid(), w_b, vbb)
     else:
         b_bce = torch.zeros_like(l_bce)
         b_dice = torch.zeros_like(l_bce)
     return l_bce, l_dice, d, b_bce, b_dice
 
 
-def _fiber_any_term(l_any, t_h, valid_h, t_v, valid_v, fg_weight: float = 0.0):
-    """Per-cube O_h-invariant any-fibre centerline loss against max(t_h, t_v)."""
-    t_any = torch.maximum(t_h, t_v)
-    v = (valid_h & valid_v).float()
-    w = v * (1.0 + fg_weight * t_any) if fg_weight > 0.0 else v
-    per = F.binary_cross_entropy_with_logits(l_any.float(), t_any, reduction="none")
-    return (per * w).sum(dim=(1, 2, 3)) / w.sum(dim=(1, 2, 3)).clamp_min(1.0)
-
-
 _fiber_assignment_terms_compiled = None
-_fiber_any_term_compiled = None
 
 
 def fiber_label_loss(
@@ -2725,7 +2706,6 @@ def fiber_label_loss(
     flips: torch.Tensor,
     perm: torch.Tensor,
     *,
-    flat_cubes: torch.Tensor | None = None,
     bce_weight: float = 1.0,
     dice_weight: float = 1.0,
     dir_weight: float = 1.0,
@@ -2733,31 +2713,28 @@ def fiber_label_loss(
     fg_weight: float = 0.0,
     body_weight: float = 0.0,
     body_dice_weight: float = 0.5,
-    any_weight: float = 0.0,
     thin: dict | None = None,
     presence_loss: str = "bce",
     compile_terms: bool = False,
 ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
-    """Fibre head loss against dense AFV labels; independent of the sheet, band and phase targets.
+    """Fibre head loss against fibre labels; independent of the sheet, band and phase targets.
 
-    pred: (B, 12 or 15, Z, Y, X) = logit P(H), logit P(V), Q of the H axis (5), Q of the V axis (5),
-    and optionally (15 ch) logit P(H body), logit P(V body), logit P(any fibre centerline).
+    pred: (B, 12 or 14, Z, Y, X) = logit P(H), logit P(V), Q of the H axis (5), Q of the V axis (5),
+    and optionally (14 ch) logit P(H body), logit P(V body).
     Per cube, over labelled voxels: soft-target BCE + soft Dice of each family's presence, and for each family the
     Frobenius error of its axis tensor against the label axis, weighted by that family's label probability (the whole
     fibre body). With `thin` (see `fiber_targets`) the presence targets are ~1-voxel centre lines (or tents) instead.
     `fg_weight` > 0 weights presence BCE per voxel by `1 + fg_weight * target`, amplifying peaks without collapsing
     under uncertainty (exact optimum p = target where deterministic, zero sigmoid saturation).
-    `body_weight` > 0 supervises channels 12:14 against the dense AFV fibre body probabilities `p_h`, `p_v`
-    (BCE + `body_dice_weight` * soft Dice), participating in the `flat_cubes` H/V swap.
-    `any_weight` > 0 supervises channel 14 against `max(t_h, t_v)` (strictly O_h- and H/V-swap-invariant).
+    `body_weight` > 0 supervises channels 12:14 against the fibre body probabilities `p_h`, `p_v`
+    (BCE + `body_dice_weight` * soft Dice) on each family's independent validity mask (`valid_body_h`, `valid_body_v`).
     `pos_weight_max` > 1 balances the BCE per cube and family: positives weigh negatives/positives (at most
     `pos_weight_max`), so sparse targets cannot be met by predicting no fibre anywhere.
-    On `flat_cubes` the H/V assignment of the labels is not trusted: the loss takes the lower of the labels as given and
-    with H and V swapped. Cubes without labelled voxels add nothing (the head still joins the graph, for DDP).
+    Cubes without labelled voxels add nothing (the head still joins the graph, for DDP).
     `presence_loss="l1"` (tent targets only) replaces the presence BCE by the L1 error of the truncated distance,
     `T * |sigmoid(logit) - t|` in voxels (T = `thin["tent"]`): its optimum is the median target rather than the mean,
     so uncertain line positions do not flatten the peak. Logged as `fiber_l1` instead of `fiber_bce`.
-    `compile_terms` runs each assignment's per-cube terms as one torch.compile'd graph (fused 192³ passes).
+    `compile_terms` runs the per-cube terms as one torch.compile'd graph (fused 192³ passes).
     """
     if presence_loss not in ("bce", "l1"):
         raise ValueError(f"fibre presence_loss must be 'bce' or 'l1', got {presence_loss!r}")
@@ -2771,52 +2748,21 @@ def fiber_label_loss(
     axis = t["axis"]
     has_axis = t["has_axis"].float()
     terms = _fiber_assignment_terms
-    any_fn = _fiber_any_term
     if compile_terms and pred.is_cuda:
-        global _fiber_assignment_terms_compiled, _fiber_any_term_compiled
+        global _fiber_assignment_terms_compiled
         if _fiber_assignment_terms_compiled is None:
             _fiber_assignment_terms_compiled = torch.compile(_fiber_assignment_terms, dynamic=False)
-        if _fiber_any_term_compiled is None:
-            _fiber_any_term_compiled = torch.compile(_fiber_any_term, dynamic=False)
         terms = _fiber_assignment_terms_compiled
-        any_fn = _fiber_any_term_compiled
 
     use_body = float(body_weight) > 0.0 and pred.shape[1] >= 14
-    use_any = float(any_weight) > 0.0 and pred.shape[1] >= 15
-
-    def assignment(a, b):
-        """Prediction family H scored against label family a, V against b."""
-        return terms(pred, axis, has_axis, t["valid"], t[f"t_{a}"], t[f"valid_{a}"], t[f"w_{a}"],
-                     t[f"t_{b}"], t[f"valid_{b}"], t[f"w_{b}"], float(pos_weight_max), l1_scale,
-                     float(fg_weight), float(body_dice_weight))
-
-    b0, k0, d0, bb0, bd0 = assignment("h", "v")
-    body0 = bb0 + float(body_dice_weight) * bd0
-    tot0 = bce_weight * b0 + dice_weight * k0 + dir_weight * d0 + (float(body_weight) * body0 if use_body else 0.0)
-    swapped = torch.zeros_like(has)
-    tot, b_used, k_used, d_used, bb_used, bd_used = tot0, b0, k0, d0, bb0, bd0
-    flat_gpu = None
-    if flat_cubes is not None:
-        if not flat_cubes.is_cuda:
-            any_flat = bool(flat_cubes.any())
-            flat_gpu = flat_cubes.to(device=pred.device, dtype=torch.bool, non_blocking=True)
-        else:
-            any_flat = bool(flat_cubes.any())
-            flat_gpu = flat_cubes
-        if any_flat:
-            b1, k1, d1, bb1, bd1 = assignment("v", "h")
-            body1 = bb1 + float(body_dice_weight) * bd1
-            tot1 = bce_weight * b1 + dice_weight * k1 + dir_weight * d1 + (float(body_weight) * body1 if use_body else 0.0)
-            swapped = flat_gpu & (tot1 < tot0)
-            tot = torch.where(swapped, tot1, tot0)
-            b_used, k_used, d_used, bb_used, bd_used = (
-                torch.where(swapped, x1, x0) for x0, x1 in ((b0, b1), (k0, k1), (d0, d1), (bb0, bb1), (bd0, bd1))
-            )
-    if use_any:
-        l_any = any_fn(pred[:, 14], t["t_h"], t["valid_h"], t["t_v"], t["valid_v"], float(fg_weight))
-        tot = tot + float(any_weight) * l_any
-    else:
-        l_any = torch.zeros_like(b_used)
+    b_used, k_used, d_used, bb_used, bd_used = terms(
+        pred, axis, has_axis, t["valid_body_h"], t["valid_body_v"],
+        t["t_h"], t["valid_h"], t["w_h"],
+        t["t_v"], t["valid_v"], t["w_v"],
+        float(pos_weight_max), l1_scale, float(fg_weight), float(body_dice_weight),
+    )
+    body = bb_used + float(body_dice_weight) * bd_used
+    tot = bce_weight * b_used + dice_weight * k_used + dir_weight * d_used + (float(body_weight) * body if use_body else 0.0)
     w = has.float()
     n_cubes = w.sum()
     loss = (tot * w).sum() / n_cubes.clamp_min(1.0) + 0.0 * pred.float().sum()
@@ -2826,14 +2772,10 @@ def fiber_label_loss(
         "fiber_dice_loss": ((k_used * w).sum() / n_cubes.clamp_min(1.0)).detach(),
         "fiber_dir": ((d_used * w).sum() / n_cubes.clamp_min(1.0)).detach(),
         "fiber_cubes": n_cubes.detach(),
-        "fiber_flat_cubes": (flat_gpu & has).float().sum().detach() if flat_gpu is not None else n_cubes.detach() * 0,
-        "fiber_swapped_cubes": (swapped & has).float().sum().detach(),
     }
     if use_body:
         metrics["fiber_body_bce"] = ((bb_used * w).sum() / n_cubes.clamp_min(1.0)).detach()
         metrics["fiber_body_dice"] = ((bd_used * w).sum() / n_cubes.clamp_min(1.0)).detach()
-    if use_any:
-        metrics["fiber_any"] = ((l_any * w).sum() / n_cubes.clamp_min(1.0)).detach()
     return loss, metrics
 
 
@@ -2846,50 +2788,44 @@ def fiber_sheet_ortho_loss(
     beta: float = 0.05,
     min_prob: float = 0.35,
 ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
-    """Dense O(3)-equivariant cross-task orthogonality loss tying predicted sheet normal Q to predicted H/V
-    fibre axes Q_h, Q_v everywhere inside the scroll where both sheet and fibre are predicted (`n . t = 0`).
+    """Dense O(3)-equivariant cross-task orthogonality loss tying predicted sheet normal Q to the predicted H
+    fibre axis Q_h everywhere inside the scroll where both sheet and H fibre are predicted (`n . t_H = 0`).
 
-    For unit rank-1 nematic tensors Q_n = n n^T - I/3 and Q_t = t t^T - I/3, ||Q||_F^2 = 2/3 and
-    <Q_n, Q_t>_F = (n . t)^2 - 1/3. Using scale-invariant cosine similarity prevents cheating via norm scaling:
-        (n . t)^2 = (2/3) * <Q_n, Q_t>_F / (||Q_n||_F ||Q_t||_F) + 1/3  ->  0 when n perp t.
+    For unit rank-1 nematic tensors Q_n = n n^T - I/3 and Q_h = t_H t_H^T - I/3, ||Q||_F^2 = 2/3 and
+    <Q_n, Q_h>_F = (n . t_H)^2 - 1/3. Using scale-invariant cosine similarity prevents cheating via norm scaling:
+        (n . t_H)^2 = (2/3) * <Q_n, Q_h>_F / (||Q_n||_F ||Q_h||_F) + 1/3  ->  0 when n perp t_H.
 
-    Weights are detached (`fg * bp * p_body`), so gradients flow strictly into `Q_pred`, `Q_h`, and `Q_v`
-    without suppressing band or fibre presence predictions. Zero CUDA syncs and torch.compile-friendly.
+    Weights are detached (`fg * bp * p_h_body`), so gradients flow strictly into `Q_pred` and `Q_h`
+    without constraining V fibres or suppressing band/fibre presence predictions. Zero CUDA syncs and
+    torch.compile-friendly.
     """
     q_n = Q_pred.float()
     q_h = fiber_pred[:, 2:7].float()
-    q_v = fiber_pred[:, 7:12].float()
     n_sq = q_frobenius_sq(q_n, channel_dim=1)
     h_sq = q_frobenius_sq(q_h, channel_dim=1)
-    v_sq = q_frobenius_sq(q_v, channel_dim=1)
     eps = 1e-6
     cos_h = q_frobenius_dot(q_n, q_h, channel_dim=1) / ((n_sq + eps) * (h_sq + eps)).sqrt()
-    cos_v = q_frobenius_dot(q_n, q_v, channel_dim=1) / ((n_sq + eps) * (v_sq + eps)).sqrt()
     nt2_h = ((2.0 / 3.0) * cos_h + (1.0 / 3.0)).clamp_min(0.0)
-    nt2_v = ((2.0 / 3.0) * cos_v + (1.0 / 3.0)).clamp_min(0.0)
     err_h = F.smooth_l1_loss(nt2_h, torch.zeros_like(nt2_h), beta=float(beta), reduction="none")
-    err_v = F.smooth_l1_loss(nt2_v, torch.zeros_like(nt2_v), beta=float(beta), reduction="none")
 
     with torch.no_grad():
         bp = band_p.detach().float()[:, 0]
         fg = ((ct[:, 0] if ct.ndim == 5 else ct) > 0) if ct.numel() == bp.numel() else torch.ones_like(bp, dtype=torch.bool)
         use_body = int(fiber_pred.shape[1]) >= 14
         p_h = fiber_pred[:, 12 if use_body else 0].detach().float().sigmoid()
-        p_v = fiber_pred[:, 13 if use_body else 1].detach().float().sigmoid()
         mp = float(min_prob)
         w_h = (fg & (bp > mp) & (p_h > mp)).float() * bp * p_h
-        w_v = (fg & (bp > mp) & (p_v > mp)).float() * bp * p_v
-        w_sum = w_h.sum() + w_v.sum()
+        w_sum = w_h.sum()
         has_w = w_sum > 0.0
         w_denom = w_sum.clamp_min(1e-8)
 
-    zero = q_n.sum() * 0.0 + q_h.sum() * 0.0 + q_v.sum() * 0.0
-    raw_loss = ((err_h * w_h).sum() + (err_v * w_v).sum()) / w_denom
+    zero = q_n.sum() * 0.0 + q_h.sum() * 0.0
+    raw_loss = (err_h * w_h).sum() / w_denom
     loss = torch.where(has_w, raw_loss, zero) + zero
     with torch.no_grad():
         nt2_mean = torch.where(
             has_w,
-            ((nt2_h * w_h).sum() + (nt2_v * w_v).sum()) / w_denom,
+            (nt2_h * w_h).sum() / w_denom,
             q_n.new_zeros(()),
         )
     return loss, {"fiber_ortho_loss": loss.detach(), "fiber_ortho_nt2": nt2_mean.detach()}
@@ -2969,28 +2905,15 @@ def fiber_label_metrics(pred: torch.Tensor, code: torch.Tensor, flips=None, perm
                 if bool(ring.any()):
                     out[f"fiber_ridge_ring_{fam}"] = float(pv[ring].median())
         if pred.shape[0] >= 14:
-            vb = t["valid"]
+            vb = t[f"valid_body_{fam}"]
             bp = (pred[12 + i].float() > 0.0) & vb
             bg = (t[f"p_{fam}"] > 0.5) & vb
             bden = float(bp.sum() + bg.sum())
             if bden > 0:
                 out[f"fiber_body_dice_{fam}"] = 2.0 * float((bp & bg).sum()) / bden
-        sel = (t[f"p_{fam}"] > 0.5) & t["valid"] & t["has_axis"]
+        sel = (t[f"p_{fam}"] > 0.5) & t[f"valid_body_{fam}"] & t["has_axis"]
         if int(sel.sum()) > 0:
             vec, _, _, _ = eigendecomp_Q_3x3(pred[2 + 5 * i: 7 + 5 * i][:, sel].float(), channel_dim=0)
             cos = (vec * t["axis"][:, sel]).sum(dim=0).abs().clamp(max=1.0)
             out[f"fiber_axis_deg_{fam}"] = float(torch.rad2deg(torch.acos(cos)).median())
-    tent = float(thin.get("tent", 0.0)) if thin else 0.0
-    if pred.shape[0] >= 15 and tent > 0:
-        from vc_reader import transforms as vt
-
-        pa = pred[14].float().sigmoid()
-        va = t["valid_h"] & t["valid_v"]
-        line_any = ((t["t_h"] >= 1.0) | (t["t_v"] >= 1.0)) & va
-        if bool(line_any.any()):
-            out["fiber_any_peak"] = float(pa[line_any].median())
-            d_any = vt.DistanceTransform(mode="inside")((~line_any)[None])[0].float()
-            ring_any = (d_any >= 4.0) & (d_any <= 5.0) & va
-            if bool(ring_any.any()):
-                out["fiber_any_ring"] = float(pa[ring_any].median())
     return out

@@ -110,7 +110,7 @@ def normalize_ct(
 
 
 FIBER_CHANNELS = 12  # P(H) logit, P(V) logit, Q of the H axis (5), Q of the V axis (5)
-FIBER_V2_CHANNELS = 15  # + P(H body) logit, P(V body) logit, P(any fibre centerline) logit
+FIBER_V2_CHANNELS = 14  # + P(H body) logit, P(V body) logit
 
 
 def normal_to_Q(n_zyx: torch.Tensor, *, channel_dim: int = 1) -> torch.Tensor:
@@ -823,8 +823,8 @@ class FiberDecoder(nn.Module):
 
     Runs a dilated context stage at 96³ (~50+ vx RF at 192³ on top of `skip1`/`y_96`) and fuses with
     full-resolution `skip0 + ct_std` at 192³ (gradient-checkpointed by default so batch=3 fits in 80 GB).
-    Outputs `FIBER_V2_CHANNELS` (15): H/V centerline logits (0,1), H/V axis Q (2:7, 7:12),
-    H/V dense body logits (12,13), and O_h-invariant any-fibre centerline logit (14).
+    Outputs `FIBER_V2_CHANNELS` (14): H/V centerline logits (0,1), H/V axis Q (2:7, 7:12),
+    and H/V dense body logits (12,13).
     """
 
     def __init__(
@@ -851,7 +851,7 @@ class FiberDecoder(nn.Module):
         self.out_proj = nn.Conv3d(width_192, out_channels, 1)
         with torch.no_grad():
             self.out_proj.bias.zero_()
-            for idx in (0, 1, 12, 13, 14):
+            for idx in (0, 1, 12, 13):
                 if idx < out_channels:
                     self.out_proj.bias[idx] = -2.0
 
@@ -1021,7 +1021,7 @@ class AtlasV9Model(nn.Module):
 
         if fiber_head:
             # Fibres: logits of P(horizontal) and P(vertical) fibre, then one traceless axis tensor per family in the
-            # Q layout (5 channels each), plus optional dense body logits (12,13) and any-fibre logit (14).
+            # Q layout (5 channels each), plus optional dense body logits (12,13).
             if fiber_decoder:
                 self.heads["fiber"] = FiberDecoder(
                     c1,
@@ -1038,7 +1038,7 @@ class AtlasV9Model(nn.Module):
                 proj = nn.Conv3d(head_ch, f_out, 1)
                 with torch.no_grad():
                     proj.bias.zero_()
-                    for idx in (0, 1, 12, 13, 14):
+                    for idx in (0, 1, 12, 13):
                         if idx < f_out:
                             proj.bias[idx] = -2.0
                 self.heads["fiber"] = proj

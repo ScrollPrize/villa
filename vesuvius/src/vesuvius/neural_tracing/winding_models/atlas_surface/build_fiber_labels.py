@@ -122,8 +122,9 @@ def plan_jobs(index: dict, pseudo_manifests: list[str]) -> list[dict]:
         for w in index[split]:
             s = int(w["scroll_idx"])
             jobs.append(dict(kind="win", scroll=scrolls[s]["scroll"], volume=scrolls[s]["volume"],
+                             volume_level=int(scrolls[s].get("volume_level", 0)),
                              core_lo=tuple(int(v) for v in w["low_xyz"][::-1]), core=WIN_CORE))
-    vol_by_name = {s["scroll"]: s["volume"] for s in scrolls}
+    vol_by_name = {s["scroll"]: (s["volume"], int(s.get("volume_level", 0))) for s in scrolls}
     seen = set()
     for m in pseudo_manifests:
         data = json.loads(Path(m).read_text())
@@ -134,10 +135,12 @@ def plan_jobs(index: dict, pseudo_manifests: list[str]) -> list[dict]:
             seen.add(key)
             ct_path = str(it.get("ct_path", ""))
             npy = bool(ct_path) and os.path.isfile(ct_path)
-            volume = vol_by_name.get(str(it.get("scroll")))
-            if not npy and volume is None:
+            vol_info = vol_by_name.get(str(it.get("scroll")))
+            if not npy and vol_info is None:
                 continue
-            jobs.append(dict(kind="pseudo", scroll=str(it["scroll"]), volume=volume, key=key,
+            volume = vol_info[0] if vol_info is not None else None
+            volume_level = vol_info[1] if vol_info is not None else 0
+            jobs.append(dict(kind="pseudo", scroll=str(it["scroll"]), volume=volume, volume_level=volume_level, key=key,
                              core_lo=tuple(int(v) for v in it["zyx"]), core=PSEUDO_CORE, ct_path=ct_path if npy else ""))
     jobs.sort(key=lambda j: (j["scroll"], j["kind"], j["core_lo"]))
     return jobs
@@ -210,15 +213,16 @@ class Reader:
         self.connections = connections
         self._local = threading.local()
 
-    def _vol(self, url: str):
+    def _vol(self, url: str, level: int = 0):
         vols = getattr(self._local, "vols", None)
         if vols is None:
             vols = self._local.vols = {}
             self._local.mem = MemoryCache(self.cache_mb << 20)
-        if url not in vols:
-            vols[url] = open_zarr(url, level=0, cache_dir=self.cache_dir, memory_cache=self._local.mem, threads=4,
+        key = (url, int(level))
+        if key not in vols:
+            vols[key] = open_zarr(url, level=int(level), cache_dir=self.cache_dir, memory_cache=self._local.mem, threads=4,
                                   connections=self.connections, cache_writes=False)
-        return vols[url]
+        return vols[key]
 
     def tile(self, job: dict) -> np.ndarray:
         """The 320^3 uint8 input around the job's core, zero outside the volume (or around a saved pseudo crop)."""
@@ -230,7 +234,7 @@ class Reader:
             s = [min(n, job["core"]) for n in a.shape]
             out[halo:halo + s[0], halo:halo + s[1], halo:halo + s[2]] = a[:s[0], :s[1], :s[2]]
             return out
-        vol = self._vol(job["volume"])
+        vol = self._vol(job["volume"], int(job.get("volume_level", 0)))
         lo = np.array(job["core_lo"]) - halo
         src_lo = np.maximum(lo, 0)
         src_hi = np.minimum(lo + TILE, np.array(vol.shape))
@@ -262,6 +266,8 @@ def main() -> None:
     ap.add_argument("--cache-mb", type=int, default=256, help="in-memory chunk cache per reader thread")
     ap.add_argument("--max-jobs", type=int, default=0, help="stop after this many tiles (0 = all)")
     ap.add_argument("--only", default="", help="win, pseudo or empty for both")
+    ap.add_argument("--scrolls", default="", help="comma-separated scroll names to include (empty = all)")
+    ap.add_argument("--batch", type=int, default=2, help="GPU inference batch size (default 2)")
     ap.add_argument("--no-compile", action="store_true")
     ap.add_argument("--log-every", type=float, default=30.0)
     args = ap.parse_args()
@@ -274,10 +280,17 @@ def main() -> None:
     jobs = plan_jobs(index, args.pseudo_manifest)
     if args.only:
         jobs = [j for j in jobs if j["kind"] == args.only]
+    if args.scrolls:
+        keep_sc = {s.strip() for s in args.scrolls.split(",") if s.strip()}
+        jobs = [j for j in jobs if j["scroll"] in keep_sc]
     reader = Reader(args.cache_dir, args.cache_mb, args.connections)
     shapes = {}
     for s in index["scrolls"]:
-        shapes[s["scroll"]] = tuple(int(v) for v in s["vol_shape_zyx"]) if s.get("vol_shape_zyx") else tuple(reader._vol(s["volume"]).shape)
+        shapes[s["scroll"]] = (
+            tuple(int(v) for v in s["vol_shape_zyx"])
+            if s.get("vol_shape_zyx")
+            else tuple(reader._vol(s["volume"], int(s.get("volume_level", 0))).shape)
+        )
     outputs = Outputs(args.out, shapes)
     todo = [j for j in jobs if not outputs.done(j)]
     n_written = len(jobs) - len(todo)
@@ -320,44 +333,77 @@ def main() -> None:
     stats = dict(done=0, empty=0, failed=0, gpu_s=0.0, wait_s=0.0)
     t_start = time.time()
     t_log = t_start
-    for _ in range(len(todo)):
+    bs = max(1, int(args.batch))
+    buf: list[tuple[dict, np.ndarray]] = []
+
+    def _flush_batch(items: list[tuple[dict, np.ndarray]]) -> None:
+        if not items:
+            return
+        tg = time.time()
+        real_b = len(items)
+        xs = []
+        for job_i, ct_i in items:
+            x_i = torch.from_numpy(ct_i).to(dev, non_blocking=True).float()[None, None]
+            xs.append(normalize_ct(x_i))
+        x_b = torch.cat(xs, dim=0)
+        if not args.no_compile and real_b < bs:
+            x_in = torch.cat([x_b, x_b[-1:].expand(bs - real_b, -1, -1, -1, -1)], dim=0)
+        else:
+            x_in = x_b
+        x_in = x_in.contiguous(memory_format=torch.channels_last_3d)
+        with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
+            seg_b, axis_xyz_b = fn(x_in)
+        for bi, (job_i, _) in enumerate(items):
+            halo = (TILE - job_i["core"]) // 2
+            core = slice(halo, halo + job_i["core"])
+            p = torch.softmax(seg_b[bi, :, core, core, core].float(), dim=0)
+            axis = axis_xyz_b[bi, [2, 1, 0], core, core, core].float()
+            code = encode_fiber_labels(p[2], p[1], axis, ignore=p.argmax(dim=0) == 3).cpu()
+            pending.append(pool.submit(outputs.write, job_i, code.numpy()))
+        stats["gpu_s"] += time.time() - tg
+
+    last_scroll = ""
+    for idx_t in range(len(todo)):
         tw = time.time()
         job, ct = in_q.get()
         stats["wait_s"] += time.time() - tw
+        last_scroll = job["scroll"]
         if ct is None:
             stats["failed"] += 1
             continue
-        tg = time.time()
         halo = (TILE - job["core"]) // 2
         core = slice(halo, halo + job["core"])
         if not ct[core, core, core].any():
             code = torch.full((4, job["core"], job["core"], job["core"]), 0, dtype=torch.uint8)
             stats["empty"] += 1
+            pending.append(pool.submit(outputs.write, job, code.numpy()))
+            stats["done"] += 1
         else:
-            x = torch.from_numpy(ct).to(dev, non_blocking=True).float()[None, None]
-            x = normalize_ct(x).contiguous(memory_format=torch.channels_last_3d)
-            with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
-                seg, axis_xyz = fn(x)
-            p = torch.softmax(seg.float()[0, :, core, core, core], dim=0)
-            axis = axis_xyz.float()[0, [2, 1, 0], core, core, core]
-            # The AFV 'intersection' class is not used: voxels where it is the most likely class are stored as MISSING
-            # (no label), and H and V are the model's own two classes.
-            code = encode_fiber_labels(p[2], p[1], axis, ignore=p.argmax(dim=0) == 3).cpu()
-        stats["gpu_s"] += time.time() - tg
-        pending.append(pool.submit(outputs.write, job, code.numpy()))
+            buf.append((job, ct))
+            if len(buf) >= bs:
+                _flush_batch(buf)
+                stats["done"] += len(buf)
+                buf = []
+        if idx_t == len(todo) - 1 and buf:
+            _flush_batch(buf)
+            stats["done"] += len(buf)
+            buf = []
         pending = [f for f in pending if not f.done() or f.result() is not None]
         while len(pending) > 4 * args.writers:  # bound the backlog of compressed writes
             pending.pop(0).result()
-        stats["done"] += 1
         now = time.time()
         if now - t_log >= args.log_every or stats["done"] == len(todo):
             el = now - t_start
-            rate = stats["done"] / el
+            rate = stats["done"] / max(el, 1e-6)
             print(f"{time.strftime('%H:%M:%S')} tiles {stats['done']}/{len(todo)} ({stats['empty']} empty, {stats['failed']} failed), "
                   f"{rate:.2f} tiles/s, elapsed {el / 60:.1f} min, ETA {(len(todo) - stats['done']) / max(rate, 1e-9) / 60:.1f} min | "
-                  f"GPU {stats['gpu_s'] / el:.0%} busy, waiting for input {stats['wait_s'] / el:.0%}, write backlog {len(pending)}, "
-                  f"current {job['scroll']}", flush=True)
+                  f"GPU {stats['gpu_s'] / max(el, 1e-6):.0%} busy, waiting for input {stats['wait_s'] / max(el, 1e-6):.0%}, write backlog {len(pending)}, "
+                  f"current {last_scroll}", flush=True)
             t_log = now
+    if buf:
+        _flush_batch(buf)
+        stats["done"] += len(buf)
+        buf = []
     for f in pending:
         f.result()
     pool.shutdown()

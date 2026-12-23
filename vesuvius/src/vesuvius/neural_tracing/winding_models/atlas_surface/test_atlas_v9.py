@@ -167,6 +167,118 @@ def test_scroll_graph_cycle_consistency_rejects_bad_edge():
     assert set(wins[0]["wrap_ids"].values()) == {0, 1, 2}
 
 
+def test_certify_wrap_ids_v9_guards_phi_group_grazing_and_k_collision():
+    """Verify all 5 v9 certification guards: jumping-sheet filter, grazing rejection, dual-oracle phi,
+    ATLAS-30K group_uuid consistency/propagation, and in-cube normal-stacking k-collision guard."""
+    from vesuvius.neural_tracing.winding_models.atlas_surface.certify_wrap_ids import (
+        filter_jumping_patches_phi,
+    )
+
+    side = 64
+    zz = np.arange(side, dtype=np.float32)[:, None, None]
+    # True wraps at z=16 (phi=0), z=32 (phi=1), z=48 (phi=2) -> phi = (z - 16) / 16
+    phi_vol = np.broadcast_to((zz - 16.0) / 16.0, (side, side, side)).astype(np.float32).copy()
+    # Fused gap between z=32 and z=48: band_p stays high (0.55) so hysteresis misses the valley!
+    band_p = np.exp(-0.5 * ((zz - 16.0) / 1.5) ** 2) + np.exp(-0.5 * ((zz - 32.0) / 1.5) ** 2) + np.exp(-0.5 * ((zz - 48.0) / 1.5) ** 2)
+    band_p = np.broadcast_to(band_p, (side, side, side)).astype(np.float32).copy()
+    band_p[32:49] = np.maximum(band_p[32:49], 0.55)  # fused sheets 1 & 2 -> hysteresis sees 1 peak instead of 2!
+    ct = np.full((side, side, side), 128, dtype=np.uint8)
+    normal_zyx = np.zeros((3, side, side, side), dtype=np.float32)
+    normal_zyx[0] = 1.0
+
+    def _plane(z_val: float, tilted_normal: tuple[float, float, float] = (1.0, 0.0, 0.0)):
+        yy, xx = np.meshgrid(np.linspace(10.0, 54.0, 22), np.linspace(10.0, 54.0, 22), indexing="ij")
+        pts = np.stack([np.full_like(yy, z_val), yy, xx], axis=-1).reshape(-1, 3).astype(np.float32)
+        nv = np.array(tilted_normal, dtype=np.float32)
+        nv /= np.linalg.norm(nv)
+        nrm = np.broadcast_to(nv[None, :], pts.shape).copy()
+        return {"pts_zyx": pts, "normals_zyx": nrm, "seed_pts": pts[::4], "seed_nrms": nrm[::4]}
+
+    # 1) Jumping sheet spans z=16..34 (phi=0.0..1.125) -> must be flagged & excluded!
+    yy, xx = np.meshgrid(np.linspace(10.0, 54.0, 22), np.linspace(10.0, 54.0, 22), indexing="ij")
+    z_jump = 16.0 + 18.0 * (yy - 10.0) / 44.0
+    pts_jump = np.stack([z_jump, yy, xx], axis=-1).reshape(-1, 3).astype(np.float32)
+    nrm_jump = np.zeros_like(pts_jump); nrm_jump[:, 0] = 1.0
+    pdata = {
+        0: _plane(16.0),
+        1: _plane(32.0),
+        2: _plane(48.0),
+        9: {"pts_zyx": pts_jump, "normals_zyx": nrm_jump, "seed_pts": pts_jump[::4], "seed_nrms": nrm_jump[::4]},
+        # Grazing target patch (normal perpendicular to +Z ray!) -> must be rejected by min_arrive_dot!
+        8: _plane(24.0, tilted_normal=(0.05, 1.0, 0.0)),
+    }
+    clean, jumping, _ = filter_jumping_patches_phi(pdata, phi_vol, max_phi_span=0.65, max_phi_iqr=0.35)
+    assert jumping == [9]
+    assert set(clean.keys()) == {0, 1, 2, 8}
+
+    # 2) Trace with strict dual-oracle (band_p hysteresis == phi_192) + grazing filter:
+    #   - 0 <-> 8 has grazing |dot|=0.05 < 0.70 -> zero accepted hits
+    #   - 0 <-> 2 has fused gap (band_p counts 1 while dphi=+2.00) -> REJECTED by strict dual-oracle!
+    #   - 0 <-> 1 has clean valley (band_p counts 1 AND dphi=+1.00) -> certified delta=1!
+    obs, _ = trace_ballistic_streamlines_cube(
+        band_p, normal_zyx, ct, clean, seeds_per_patch=48, max_steps=120,
+        min_arrive_dot=0.70, phi_192=phi_vol, rng=np.random.default_rng(11),
+    )
+    assert all(o["p_b"] != 8 for o in obs), "Grazing rays onto patch 8 must be dropped"
+    # Patch 10 shares group_uuid with patch 1 -> must receive propagated k=k_1!
+    assign, diag = solve_scroll_patch_graph(
+        obs, min_rays=12, min_consensus=0.85, max_phi_err=0.20,
+        patch_groups={1: "grp_sheet1", 10: "grp_sheet1"},
+    )
+    assert diag["n_phi_rejected_rays"] > 0
+    assert 0 in assign and 1 in assign and 10 in assign
+    assert 2 not in assign, "Discrepant 0<->2 pair (band_p=1 vs dphi=2) must be rejected by strict dual-oracle"
+    assert abs(assign[1][2] - assign[0][2]) == 1
+    assert assign[10][2] == assign[1][2] and diag["n_group_propagated"] == 1
+
+    # 2b) Air-crack phi hallucination (band_p=3 vs dphi=4.0) OR cavity skip (band_p=3 vs dphi=2.0) MUST be rejected!
+    bad_phi_obs = [
+        {"p_a": 0, "p_b": 7, "dir_a": 1, "dir_b": 1, "c_strict": 3, "c_loose": 3, "dphi": 4.00}
+        for _ in range(30)
+    ] + [
+        {"p_a": 7, "p_b": 0, "dir_a": -1, "dir_b": -1, "c_strict": 3, "c_loose": 3, "dphi": -4.00}
+        for _ in range(30)
+    ] + [
+        {"p_a": 0, "p_b": 6, "dir_a": 1, "dir_b": 1, "c_strict": 3, "c_loose": 3, "dphi": 2.00}
+        for _ in range(30)
+    ] + [
+        {"p_a": 6, "p_b": 0, "dir_a": -1, "dir_b": -1, "c_strict": 3, "c_loose": 3, "dphi": -2.00}
+        for _ in range(30)
+    ]
+    a_bad, d_bad = solve_scroll_patch_graph(bad_phi_obs, min_rays=12, max_phi_err=0.20)
+    assert d_bad["n_phi_rejected_rays"] == 120
+    assert d_bad["n_final_edges"] == 0 and len(a_bad) == 0
+
+    # 3) Same-group delta>=1 rays must be blocked
+    bad_same_grp = [
+        {"p_a": 1, "p_b": 10, "dir_a": 1, "dir_b": 1, "c_strict": 1, "c_loose": 1, "dphi": 1.0}
+        for _ in range(30)
+    ] + [
+        {"p_a": 10, "p_b": 1, "dir_a": -1, "dir_b": -1, "c_strict": 1, "c_loose": 1, "dphi": -1.0}
+        for _ in range(30)
+    ]
+    _, diag_sg = solve_scroll_patch_graph(bad_same_grp, min_rays=12, patch_groups={1: "gA", 10: "gA"})
+    assert diag_sg["n_same_group_rejected"] == 60
+    assert diag_sg["n_final_edges"] == 0
+
+    # 4) In-cube normal-stacking k-collision guard: if p=1 and p=10 share k=1 yet are normal-stacked, drop both!
+    wins = [{"scroll_idx": 0, "low_xyz": [0, 0, 0], "n_patches": 3}]
+    cstats: dict[str, int] = {}
+    n_cw, _ = assign_window_wrap_ids(
+        wins,
+        {0: {0: (0, 1, 0), 1: (0, 1, 1), 10: (0, 0, 1), 5: (0, 1, 2)}},
+        {0: [0, 1, 10, 5]},
+        window_stacked_pairs={0: [(1, 10)]},
+        window_ignored_patches={0: [9]},
+        collision_stats=cstats,
+    )
+    assert n_cw == 1
+    assert cstats["n_k_collisions"] == 1
+    assert wins[0]["ignored_patches"] == [9]
+    assert set(wins[0]["wrap_ids"].keys()) == {"0", "5"}
+
+
+
 def test_extract_valid_quads_interior_erosion_no_shared_edge_holes():
     """Interior quad erosion rejects only open patch boundaries, keeping all interior quads intact."""
     # 6x6 vertex grid -> 5x5 quads; interior (1-cell eroded) is 3x3 = 9 quads
@@ -1575,3 +1687,21 @@ def test_warm_start_adds_zero_wider_reach_layers_to_a_trained_snap_head():
     a, b = old.heads["snap"](feat, phi, bp), new.heads["snap"](feat, phi, bp)
     assert a.abs().max() > 1e-3 and torch.equal(a, b)
     assert all((p == 0).all() for p in new.heads["snap"].extra.parameters())
+
+
+def test_nonfinite_gradients_are_detected_before_the_optimizer_step():
+    import torch
+
+    from vesuvius.neural_tracing.winding_models.atlas_surface.train import clip_group_grads
+
+    a, b, frozen = (torch.nn.Parameter(torch.ones(3)) for _ in range(3))
+    opt = torch.optim.AdamW([{"name": "decoder", "params": [a], "lr": 1e-2}, {"name": "heads", "params": [b], "lr": 1e-2},
+                             {"name": "backbone", "params": [frozen], "lr": 0.0}])
+    a.grad, b.grad = torch.full((3,), 10.0), torch.full((3,), 0.1)
+    norms, ok = clip_group_grads(opt, 1.0)
+    assert ok and set(norms) == {"decoder", "heads"}                        # a delayed group is not looked at
+    assert float(norms["decoder"]) == pytest.approx(300 ** 0.5) and float(a.grad.norm()) == pytest.approx(1.0, abs=1e-4)
+    for bad in (float("nan"), float("inf")):
+        a.grad, b.grad = torch.ones(3), torch.tensor([0.0, bad, 0.0])
+        norms, ok = clip_group_grads(opt, 1.0)
+        assert not ok and torch.isfinite(norms["decoder"]) and not torch.isfinite(norms["heads"])

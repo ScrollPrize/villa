@@ -56,9 +56,6 @@ Keys (all off by default):
 - `fiber_head`: build the head. `fiber_lr` (default `head_lr`).
 - `fiber_loss_weight` (0 = off), with `fiber_bce_weight`, `fiber_dice_weight`, `fiber_dir_weight` inside
   `fiber_label_loss` (presence BCE and soft Dice per family; axis-tensor error weighted by the family's label).
-- `fiber_flat_swap` (true), `fiber_flat_min_abs_nz` (0.7): on cubes whose labelled sheet normals mostly point along the
-  scroll axis, the loss takes the lower of the labels as given and with H and V swapped, since the AFV model confuses
-  the two families there.
 - `fiber_bce_pos_weight_max` (1 = plain BCE): balance the presence BCE per cube and family, with positives weighted by
   negatives/positives up to this cap. Needed with `fiber_thin`: centre lines are ~0.3% of voxels, and plain BCE is then
   met by predicting no fibre anywhere (Dice 0 at step 500 in the first thin run). Not needed with `fiber_thin_tent`.
@@ -90,16 +87,15 @@ Keys (all off by default):
   other parameters, and the new layers start without Adam state.
 - `fiber_decoder` (false), `fiber_decoder_checkpoint` (true): replaces the single-scale 32-ch `FiberHead` with a
   parallel multi-scale 96³→192³ `FiberDecoder` tapping shared `y_96`, `skip1`, `skip0` and normalized CT (`ct_std`)
-  directly without sharing the 32-ch `block_192` sheet bottleneck. Outputs 15 channels (`FIBER_V2_CHANNELS`: 12
-  standard channels + H/V dense body logits at 12:14 + O_h-invariant any-fibre centerline logit at 14). Gradients flow
+  directly without sharing the 32-ch `block_192` sheet bottleneck. Outputs 14 channels (`FIBER_V2_CHANNELS`: 12
+  standard channels + H/V dense body logits at 12:14). Gradients flow
   into the shared trunk/decoder (`y_96`, `skip1`, `skip0`, `down_projection`, ViT backbone).
 - `fiber_fg_weight` (0): per-voxel presence BCE weighting `1 + fg_weight * target` (keeps exact optimum `p = target`
   where deterministic without sigmoid gradient vanishing or L1 collapse).
-- `fiber_body_weight` (0), `fiber_body_dice_weight` (0.5): supervises channels 12:14 against dense AFV fibre bodies
-  (`p_h`, `p_v`) with BCE + soft Dice, participating in the `flat_cubes` H/V swap.
-- `fiber_any_weight` (0): supervises channel 14 against `max(t_h, t_v)` (strictly O_h- and H/V-swap-invariant).
+- `fiber_body_weight` (0), `fiber_body_dice_weight` (0.5): supervises channels 12:14 against fibre bodies
+  (`p_h`, `p_v`) with BCE + soft Dice on each family's independent validity mask.
 - `fiber_ortho_weight` (0): dense O(3)-equivariant orthogonality loss tying predicted sheet normal `Q` to predicted
-  H/V fibre axes `Q_h`/`Q_v` (`(n · t)^2 -> 0` via scale-invariant Frobenius cosine) weighted by detached `fg * bp * p_body`.
+  H-fibre axis `Q_h` (`(n · t_H)^2 -> 0` via scale-invariant Frobenius cosine) weighted by detached `fg * bp * p_h_body`.
 - `decoder_width_96` (64), `decoder_width_192` (32), `decoder_ctx_48` (false), `decoder_ctx_96` (false),
   `fiber_out_channels` (null): unified shared-decoder setup widening `CleanTrilinearDecoder` at `96³` (e.g. `128` ch
   with `GroupNorm(16, 128)` `ctx_96`) and `192³` (e.g. `64` ch with `GroupNorm(16, 64)` `block_192`) plus zero-init
@@ -151,6 +147,22 @@ Profiling: with `ATLAS_PROFILE_DIR=<dir>` (single process) the trainer runs the 
 `ATLAS_PROFILE_WAIT` steps (25) for 5 steps, writes `table_*.txt` and `trace.json` to the folder, and stops;
 `ATLAS_PROFILE_SHAPES=1` records input shapes. Steps are annotated `atlas/model_forward`, `atlas/forward_and_losses`,
 `atlas/backward` and `atlas/fiber_loss`.
+
+## Air as Background
+
+`air_labels.py` marks voxels that are certainly air and trains the sheet band and the H/V fibre presence and body towards 0
+there. The mask is built on the GPU in each training step (vc_reader distance transforms), so it needs no stored labels;
+the exact rule is in the module's docstring. Validation targets do not change.
+
+- `air_levels` ({} = off): `{scroll: [air, papyrus]}` grey levels of the uint8 CT; scrolls that are not listed get no air.
+  Print them for an index with `python -u -m vesuvius.neural_tracing.winding_models.atlas_surface.air_labels --index
+  <window_index.json> --cache-dir <volume_cache>`.
+- `air_afv_dir`: `build_fiber_labels.py` output covering the training windows. Air stays 4 voxels away from any AFV fibre
+  (P > 0.1), and there is none where AFV has no output.
+- `air_weight` (0.15): weight of an air voxel relative to a labelled voxel. All air of a crop together weighs at most as
+  much as the crop's labels, and the label losses keep their own normalisation.
+
+The log shows `air(share=…, band=loss/mean P in air, fib=loss/mean P in air)`.
 
 ## Full-Volume Tiled Inference
 

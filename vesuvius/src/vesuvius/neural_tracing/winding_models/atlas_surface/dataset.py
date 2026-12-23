@@ -1236,6 +1236,8 @@ class AtlasV9Dataset(Dataset):
         hfiber_points_per_fiber: int = 48,
         hfiber_min_pts: int = 12,
         fiber_label_dir: str | None = None,
+        air_levels: dict[str, list[int]] | None = None,
+        air_afv_dir: str | None = None,
     ):
         assert split in ("train", "val"), f"Unsupported split={split!r}"
         self.side = int(side if side is not None else index_data.get("side", SIDE))
@@ -1408,8 +1410,27 @@ class AtlasV9Dataset(Dataset):
         self._hfiber_cache: HFiberCache | None = None
         self._fiber_label_dir = str(fiber_label_dir) if fiber_label_dir else None
         self._fiber_store: FiberLabelStore | None = None
+        self._air_levels = dict(air_levels) if (air_levels and split == "train") else {}
+        self._air_afv_dir = str(air_afv_dir) if air_afv_dir else ""
+        self._air_store: FiberLabelStore | None = None
+        if self._air_levels and not (Path(self._air_afv_dir) / "grid").is_dir():
+            raise FileNotFoundError(f"air_levels needs the AFV fibre labels: no grid/ folder in {self._air_afv_dir!r}")
 
-    def _fiber_code(self, read, flips, perm, t_norm: np.ndarray | None = None) -> dict:
+    def _air_inputs(self, scroll: str, low_zyx, ct_plain: np.ndarray, flips, perm) -> dict:
+        """What the training step needs to find air (`air_labels.air_mask`), in the sample's O_h frame: the CT before
+        intensity augmentation, the larger AFV fibre probability code, and the scroll's grey levels."""
+        if scroll not in self._air_levels or ct_plain.dtype != np.uint8:
+            return {}
+        if self._air_store is None:
+            self._air_store = FiberLabelStore(self._air_afv_dir, channels=("p_h", "p_v"))
+        p = self._air_store.read_window(scroll, low_zyx, self.side).max(axis=0)
+        return {
+            "air_ct": torch.from_numpy(ct_plain),
+            "air_fiber_p": torch.from_numpy(np.ascontiguousarray(apply_oh_np_vol(p, flips, perm))),
+            "air_levels": torch.tensor(self._air_levels[scroll], dtype=torch.float32),
+        }
+
+    def _fiber_code(self, read, flips, perm) -> dict:
         """Dense fibre label crop (see `fiber_labels.py`) in the sample's O_h frame, or nothing without a label dir.
         The axis components still need `oh_vector_components` with the returned flips and perm after decoding."""
         if self._fiber_label_dir is None:
@@ -1417,26 +1438,11 @@ class AtlasV9Dataset(Dataset):
         if self._fiber_store is None:
             self._fiber_store = FiberLabelStore(self._fiber_label_dir)
         code = oh_code_np(read(self._fiber_store), flips, perm)
-        out = {
+        return {
             "fiber_code": torch.from_numpy(code),
             "fiber_flips": torch.tensor(tuple(bool(f) for f in flips), dtype=torch.bool),
             "fiber_perm": torch.tensor(tuple(int(p) for p in perm), dtype=torch.long),
         }
-        if t_norm is not None:
-            # Exact worker-side `flat_sheet_cubes(..., min_abs_nz=0.7)` (zero GPU work & zero CUDA sync!).
-            # (n/127)^2 > 0.25 <=> sum(n_i^2) > 4032; |n_z|/127 > 0.7 <=> |n_z| >= 89.
-            n0 = t_norm[0].astype(np.int32)
-            n1 = t_norm[1].astype(np.int32)
-            n2 = t_norm[2].astype(np.int32)
-            known = (n0 * n0 + n1 * n1 + n2 * n2) > 4032
-            cnt = int(known.sum())
-            if cnt > 0:
-                z_idx = tuple(int(p) for p in perm).index(0)
-                is_flat = int((known & (np.abs(t_norm[z_idx].astype(np.int16)) >= 89)).sum()) > (0.5 * cnt)
-            else:
-                is_flat = False
-            out["fiber_is_flat"] = torch.tensor(is_flat, dtype=torch.bool)
-        return out
 
     def _get_hfiber_cache(self) -> HFiberCache | None:
         if not self._hfiber_cache_dirs:
@@ -1500,7 +1506,7 @@ class AtlasV9Dataset(Dataset):
                 self._mem_cache = MemoryCache(self.worker_cache_mb << 20)
             self._volumes[scroll_idx] = open_zarr(
                 self.scrolls[scroll_idx]["volume"],
-                level=0,
+                level=int(self.scrolls[scroll_idx].get("volume_level", 0)),
                 cache_dir=self.cache_dir,
                 memory_cache=self._mem_cache,
                 threads=1,
@@ -1709,7 +1715,7 @@ class AtlasV9Dataset(Dataset):
                 str(item["scroll"]), (bz, by, bx), off, flips1, perm1, rng
             )
             fiber = self._fiber_code(
-                lambda st: st.read_pseudo(Path(str(item["sheets_path"])).stem, off, self.side), flips1, perm1, t_norm
+                lambda st: st.read_pseudo(Path(str(item["sheets_path"])).stem, off, self.side), flips1, perm1
             )
             return {
                 **fiber,
@@ -1891,6 +1897,7 @@ class AtlasV9Dataset(Dataset):
                 else:
                     ct_pair_aug = None
 
+                ct_plain = ct
                 # Nonlinear CT intensity aug applied INDEPENDENTLY to ct and ct_pair (after code=3!)
                 if self.enable_intensity_aug:
                     ct = apply_nonlinear_ct_aug(ct, rng)
@@ -1908,8 +1915,10 @@ class AtlasV9Dataset(Dataset):
                 rng,
             )
             fiber = self._fiber_code(
-                lambda st: st.read_window(str(self.scrolls[s_idx]["scroll"]), low_zyx, self.side), flips1, perm1, t_norm
+                lambda st: st.read_window(str(self.scrolls[s_idx]["scroll"]), low_zyx, self.side), flips1, perm1
             )
+            if self.split == "train":
+                fiber.update(self._air_inputs(str(self.scrolls[s_idx]["scroll"]), low_zyx, ct_plain, flips1, perm1))
             return {
                 **fiber,
                 "ct": torch.from_numpy(ct),
@@ -2033,16 +2042,21 @@ def collate_v9_batch(items: list[dict]) -> dict:
     fiber = {}
     if any("fiber_code" in it for it in items):
         s = int(ct.shape[-1])
+        c_fib = next(int(it["fiber_code"].shape[0]) for it in items if "fiber_code" in it)
         fiber = {
             "fiber_code": torch.stack([
-                it["fiber_code"] if "fiber_code" in it else torch.full((4, s, s, s), FIBER_MISSING, dtype=torch.uint8)
+                it["fiber_code"] if "fiber_code" in it else torch.full((c_fib, s, s, s), FIBER_MISSING, dtype=torch.uint8)
                 for it in items
             ]),
             "fiber_flips": torch.stack([it.get("fiber_flips", torch.zeros(3, dtype=torch.bool)) for it in items]),
             "fiber_perm": torch.stack([it.get("fiber_perm", torch.arange(3)) for it in items]),
         }
-        if all("fiber_is_flat" in it for it in items):
-            fiber["fiber_is_flat"] = torch.stack([it["fiber_is_flat"] for it in items])
+
+    if any("air_ct" in it for it in items):   # items without air inputs get NaN levels = no air
+        blank = torch.zeros(ct.shape[1:], dtype=torch.uint8)
+        fiber["air_ct"] = torch.stack([it.get("air_ct", blank) for it in items])
+        fiber["air_fiber_p"] = torch.stack([it.get("air_fiber_p", blank) for it in items])
+        fiber["air_levels"] = torch.stack([it.get("air_levels", torch.full((2,), float("nan"))) for it in items])
 
     return {
         **fiber,
