@@ -247,6 +247,7 @@ function wireExport() {
     const box = $('exportBox'), scope = $('exportScope'), family = active ? active.family : query.get('family');
     const choices = [];
     if (active) choices.push([`This experiment: ${active.title}`, {experiment: active.id}]);
+    else if (page && page !== catalog.page) choices.push(['This page and the experiments it links to', {page}]);
     const group = catalog.families?.find(f => f.id === family);
     if (group) choices.push([`Family: ${group.title} (${plural(group.count, 'experiment')})`, {family: group.id}]);
     choices.push([`Whole study (${plural(catalog.experiments.length, 'experiment')})`, {}]);
@@ -254,7 +255,7 @@ function wireExport() {
     let timer;
     const show = ({state, folder, lines}) => {
         const running = state === 'running';
-        scope.disabled = $('exportStart').disabled = running;
+        scope.disabled = $('exportImages').disabled = $('exportStart').disabled = running;
         $('exportStop').hidden = !running;
         $('exportStatus').textContent = running ? 'Exporting to ' + folder
             : state === 'done' ? `Done. Open ${folder}/index.html` : state === 'failed' ? 'The export failed. Its incomplete folder was removed.'
@@ -270,7 +271,7 @@ function wireExport() {
     const update = () => attempt(() => request('export'));
     $('export').hidden = false;
     $('export').onclick = () => { box.showModal(); update(); };
-    $('exportStart').onclick = () => attempt(() => postExec('export', choices[scope.value][1]));
+    $('exportStart').onclick = () => attempt(() => postExec('export', {...choices[scope.value][1], small:$('exportImages').value === 'small'}));
     $('exportStop').onclick = () => attempt(() => postExec('export/stop', {}));
     $('exportClose').onclick = () => box.close();
 }

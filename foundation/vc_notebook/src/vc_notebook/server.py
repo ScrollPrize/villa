@@ -346,7 +346,7 @@ class _Request(BaseHTTPRequestHandler):
                 raise FileNotFoundError
             library = self.server.snapshot(refresh=True)
             if path == "/api/export":
-                return self.json(self.server.exports.start(library, experiment=payload.get("experiment"), family=payload.get("family")))
+                return self.json(self.server.exports.start(library, experiment=payload.get("experiment"), family=payload.get("family"), page=payload.get("page"), small=payload.get("small") is True))
             if path == "/api/export/stop":
                 return self.json(self.server.exports.stop())
             if path == "/api/state":
@@ -465,12 +465,14 @@ def main():
                         help="with --allow-exec: where the viewer's Export button writes (default: STUDY_exports next to the study)")
     parser.add_argument("--family", action="append", default=[], help="with --export: only this family (repeatable)")
     parser.add_argument("--experiment", action="append", default=[], help="with --export: only this experiment ID (repeatable)")
+    parser.add_argument("--page", action="append", default=[], help="with --export: only this page and the experiments it links to (repeatable)")
+    parser.add_argument("--small", action="store_true", help="with --export: store the TIFFs as JPEG, several times smaller, to look at and not to measure")
     parser.add_argument("--step", type=float, default=0.0005, help="with --export: rounding of TIFF values (default 0.0005)")
     args = parser.parse_args()
     try:
         if args.export:
             from .export import export
-            r = export(args.root, args.export, families=args.family, experiments=args.experiment, step=args.step,
+            r = export(args.root, args.export, families=args.family, experiments=args.experiment, pages=args.page, step=args.step, small=args.small,
                        report=lambda text: print(text, flush=True))
             print(f"{args.export}/index.html: {r['pages']} pages, {r['comparisons']} comparisons, {r['images']} TIFFs, "
                   f"{r['files']} files, {r['bytes'] / 1e9:.2f} GB (the TIFFs were {r['original_bytes'] / 1e9:.2f} GB)")

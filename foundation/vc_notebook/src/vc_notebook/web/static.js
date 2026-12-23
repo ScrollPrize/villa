@@ -82,13 +82,28 @@
         return out;
     }
 
+    // The gray levels of a JPEG as values. One from a page's own bytes may be read back, unlike a picture file.
+    async function shades(data, [zero, level], rows, cols) {
+        const image = await createImageBitmap(new Blob([data], {type:'image/jpeg'}), {colorSpaceConversion:'none'});
+        const canvas = document.createElement('canvas');
+        canvas.width = cols;
+        canvas.height = rows;
+        const context = canvas.getContext('2d', {willReadFrequently:true});
+        context.drawImage(image, 0, 0);
+        image.close();
+        const rgba = context.getImageData(0, 0, cols, rows).data, out = new Float32Array(rows*cols);
+        for (let i = 0; i < out.length; ++i) out[i] = zero + level*rgba[4*i];
+        return out;
+    }
+
     async function tile(info, step, ty, tx, rows, cols) {
         const cy = Math.floor(ty/PER), cx = Math.floor(tx/PER);
         const {tiles, text} = await chunk(info.folder + '/' + [step, cy, cx].join('-'));
         const across = Math.ceil(Math.min(CHUNK, Math.ceil(info.width/step) - cx*CHUNK)/TILE);
-        const [start, length, missing] = tiles[(ty%PER)*across + tx%PER];
+        const [start, length, missing, jpeg] = tiles[(ty%PER)*across + tx%PER];
         const packed = new Uint8Array(length);
         for (let i = 0; i < length; ++i) packed[i] = byte[text.charCodeAt(start+i)];
+        if (jpeg) return shades(packed, info.gray, rows, cols);
         const stream = new Blob([packed]).stream().pipeThrough(new DecompressionStream('deflate'));
         const values = decode(new Uint8Array(await new Response(stream).arrayBuffer()), rows, cols);
         return missing == null ? values : Float32Array.from(values, v => v === missing ? NaN : v);

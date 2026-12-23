@@ -1262,6 +1262,15 @@ def test_conclusions_are_listed_and_exported(tmp_path):
     (_, index), _ = exported_script(tmp_path / "one/content/data/catalog.js")
     assert index["catalog"]["conclusions"] == []
 
+    # One page brings the experiments that it links to, and opens first.
+    (study / "conclusions/other.md").write_text("# Other\n\n[a](../experiments/one/2026-12-21_1000_a/notebook.ipynb) [no](https://example.com/experiment/b)\n")
+    r = export(study, tmp_path / "page", pages=["conclusions/other.md"])
+    (_, index), _ = exported_script(tmp_path / "page/content/data/catalog.js")
+    assert index["home"] == "/read/conclusions/other.md" and (r["pages"], r["comparisons"]) == (2, 3)
+    assert [e["id"] for e in index["catalog"]["experiments"]] == ["a"] and [c["title"] for c in index["catalog"]["conclusions"]] == ["Other"]
+    with pytest.raises(ValueError, match="no page"):
+        export(study, tmp_path / "none", pages=["conclusions/missing.md"])
+
 
 def test_export_of_a_family_is_self_contained_and_bounded(tmp_path):
     from vc_notebook.export import export
@@ -1290,6 +1299,35 @@ def test_export_of_a_family_is_self_contained_and_bounded(tmp_path):
     assert 'href="#/notebook?section=conclusions">Conclusions</a>' in html
     assert 'href="#/notebook">Experiments</a>' in html
     assert not [p for p in out.rglob("*") if p.suffix in (".tif", ".npy")]
+
+
+def test_small_export_keeps_the_picture(tmp_path):
+    from io import BytesIO
+    from PIL import Image
+    from vc_notebook.export import export
+    source = shareable(tmp_path / "study")
+    y, x = np.mgrid[:1100, :4200]
+    source["ct"] = (0.1 + 0.05 * np.sin(x / 40) * np.cos(y / 30)).astype("f4")
+    source["ct"][5, 7] = np.nan
+    notebook.save_image(tmp_path / "study/experiments/one/2026-12-21_1000_a/images/ct.tif", source["ct"])
+    full, small = (export(tmp_path / "study", tmp_path / n, experiments=["a"], small=n == "small", workers=2) for n in ("full", "small"))
+    assert small["images"] == full["images"]
+    (_, run), _ = exported_script(tmp_path / "small/content/data/run-0.js")
+    assert "JPEG" in run["note"]
+    info, = run["rasters"].values()
+    zero, level = info["gray"]
+    assert (zero * info["scale"], (zero + 255 * level) * info["scale"]) == pytest.approx((-0.05, 0.25))
+    chunk = tmp_path / "small/content/images" / info["folder"] / "1-0-0.js"
+    (_, tiles), data = exported_script(chunk)
+    assert all(len(t) == 3 for t in tiles)                    # a missing pixel in this chunk: exact tiles
+    (_, tiles), data = exported_script(chunk.with_name("1-0-1.js"))
+    (at, size, missing, jpeg), = [t for t in tiles][:1]
+    gray = np.asarray(Image.open(BytesIO(data[at:at + size])))
+    want = source["ct"][:512, 4096:]
+    assert jpeg == 1 and missing is None and gray.shape == want.shape
+    np.testing.assert_allclose((zero + level * gray.astype("f8")) * info["scale"], want, atol=0.004)
+    labels = next((tmp_path / "small/content/images").glob("labels-*/1-0-0.js"))
+    assert labels.read_bytes() == (tmp_path / "full/content/images" / labels.parent.name / labels.name).read_bytes()
 
 
 @pytest.mark.skipif(not shutil.which("node"), reason="needs node")

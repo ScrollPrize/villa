@@ -278,7 +278,8 @@ def read_pyramid_raster(path, step=0, x=0, y=0, *, version=""):
 
 def _halve(a):
     """2 x 2 box average, rounded like the overviews vc_reader writes."""
-    a = np.pad(a, [(0, n % 2) for n in a.shape], mode="edge")
+    if any(n % 2 for n in a.shape):
+        a = np.pad(a, [(0, n % 2) for n in a.shape], mode="edge")
     corners = (np.s_[::2, ::2], np.s_[1::2, ::2], np.s_[::2, 1::2], np.s_[1::2, 1::2])
     if a.dtype.kind != "f":
         wide = a.astype(np.float64)
