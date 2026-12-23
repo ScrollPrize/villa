@@ -1208,6 +1208,41 @@ class PreprocessCosOmezarrTests(unittest.TestCase):
 				self.assertEqual(decide(device=device, output_exists=exists, marker_exists=marked,
 					keep_native=keep_native), expected)
 
+	@mock.patch("preprocess_cos_omezarr._HAS_CUPY", False)
+	@mock.patch("gpu_pause.gpu_pause_context", lambda: None)
+	def test_predict3d_missing_cupy_leaves_outputs_untouched(self):
+		with tempfile.TemporaryDirectory() as td, mock.patch.object(
+			LasagnaCosPredict3DAdapter, "load_model", return_value=_ConstantPredict3dModel(),
+		) as load_model:
+			root = Path(td)
+			scan = str(_write_zarr_array(root / "scan.zarr", (8, 8, 8)))
+			checkpoint = str(root / "model.pt")
+			torch.save({"patch_size": 8}, checkpoint)
+			provenance = root / "inference.json"
+			provenance.write_text('{"status": "completed"}')
+
+			with self.subTest("legacy CLI"):
+				with mock.patch("preprocess_cos_omezarr.open", create=True, side_effect=PermissionError), \
+					 self.assertRaisesRegex(ImportError, "pred-dt requires CuPy"):
+					cli_main([
+						"predict3d", "--input", scan, "--base-ref", scan, "--pred-dt", scan,
+						"--unet-checkpoint", checkpoint, "--device", "cpu", "--overlap", "0", "--border", "0",
+						"--output-format", "legacy", "--output", str(root / "run.lasagna.json"),
+					])
+				self.assertEqual(provenance.read_text(), '{"status": "completed"}')
+				self.assertFalse(list(root.glob("run*")))
+
+			with self.subTest("compact Python API"):
+				output = root / "new" / "run.zarr"
+				with self.assertRaisesRegex(ImportError, "pred-dt requires CuPy"):
+					run_preprocess_3d(
+						input_path=scan, base_ref=scan, pred_dt_path=scan,
+						output_path=str(output), unet3d_checkpoint=checkpoint, device="cpu",
+						crop_xyzwhd=None, tile_size=8, overlap=0, border=0,
+					)
+				self.assertFalse(output.parent.exists())
+			load_model.assert_not_called()
+
 	def _dispatch_predict3d_fixture(self, args):
 		"""Exercise real CLI provenance I/O; mock only expensive inference/procfs."""
 		with tempfile.TemporaryDirectory() as td, chdir(td):
@@ -1238,6 +1273,7 @@ class PreprocessCosOmezarrTests(unittest.TestCase):
 			self.assertTrue(provenance["artifacts"])
 			return run
 
+	@mock.patch("preprocess_cos_omezarr._HAS_CUPY", True)
 	def test_predict3d_cli_dispatch_preserves_legacy_args(self):
 		args = [
 			"predict3d",
@@ -2293,6 +2329,7 @@ class PreprocessCosOmezarrTests(unittest.TestCase):
 			old_raw = json.loads(backups[0].read_text(encoding="utf-8"))
 			self.assertIn("pred_dt", old_raw["groups"])
 
+	@mock.patch("preprocess_cos_omezarr._HAS_CUPY", True)
 	def test_predict3d_later_pred_dt_run_readds_manifest_group_and_reuses_output(self):
 		with tempfile.TemporaryDirectory() as td:
 			root = Path(td)
@@ -2430,6 +2467,7 @@ class ValidateLocalOutputTests(unittest.TestCase):
 					with self.assertRaisesRegex(ValueError, "would overwrite the input"):
 						_validate_local_output(str(run), str(input_path))
 
+	@mock.patch("preprocess_cos_omezarr._HAS_CUPY", True)
 	def test_predict3d_protects_inputs_in_generated_stores(self):
 		for option, store in (
 			("--input", "run_cos.ome.zarr"),

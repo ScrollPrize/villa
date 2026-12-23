@@ -761,6 +761,10 @@ def _edt_writer_proc(out_path, out_level, work_list, overlap, pZ, pY, pX,
 
 
 
+def _require_pred_dt_cupy() -> None:
+	if not _HAS_CUPY:
+		raise ImportError("pred-dt requires CuPy for GPU EDT")
+
 
 def _compute_pred_dt_slab(
 	*,
@@ -789,9 +793,7 @@ def _compute_pred_dt_slab(
 	order and runs GPU EDT, keeping the GPU saturated while I/O happens
 	in the background.
 	"""
-	if not _HAS_CUPY:
-		raise ImportError("pred-dt requires CuPy for GPU EDT")
-
+	_require_pred_dt_cupy()
 
 	_MAX_DT = 48
 	pZ, pY, pX = (int(v) for v in pred_zarr.shape)
@@ -1411,6 +1413,8 @@ def run_preprocess_3d(
 	pred_dt (if provided) is stored at cos_scaledown resolution with signed
 	distance encoding: outside=[80,127], inside=[128,175], no data=0.
 	"""
+	if pred_dt_path:
+		_require_pred_dt_cupy()
 	if tile_size is None:
 		_ckpt_meta = torch.load(unet3d_checkpoint, map_location="cpu", weights_only=False)
 		if not isinstance(_ckpt_meta, dict) or _ckpt_meta.get("patch_size") is None:
@@ -2682,7 +2686,7 @@ def main_predict3d(argv: list[str] | None = None) -> int:
 		help="Source volume to base (VC3D) coordinate factor.")
 	p.add_argument("--crop", "--crop-xyzwhd", dest="crop_xyzwhd", type=int, nargs=6, default=None,
 		metavar=("X", "Y", "Z", "W", "H", "D"), help="Crop region: x y z w h d.")
-	p.add_argument("--pred-dt", default=None, help="Prediction zarr for distance-to-surface channel.")
+	p.add_argument("--pred-dt", default=None, help="Prediction zarr for the distance-to-surface channel (requires CuPy).")
 	p.add_argument("--device", default=None,
 		help='Device, e.g. "cuda", "mps" or "cpu" (default: cuda if available, else mps, else cpu).')
 	p.add_argument("--devices", default=None,
@@ -2755,6 +2759,9 @@ def main_predict3d(argv: list[str] | None = None) -> int:
 		p.error("--input-cache-gib must be finite and >= 0")
 	if int(args.input_io_threads) <= 0:
 		p.error("--input-io-threads must be > 0")
+	# Reject before the failure handler can replace a completed inference.json.
+	if args.pred_dt:
+		_require_pred_dt_cupy()
 
 	try:
 		from inference_provenance import (
