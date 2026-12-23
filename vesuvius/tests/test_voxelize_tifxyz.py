@@ -1,4 +1,5 @@
 """Bicubic tifxyz voxelization, including the existing output formats."""
+import json
 import sys
 
 import numpy as np
@@ -272,7 +273,9 @@ def test_slabs_of_slices_change_nothing(tmp_path, monkeypatch, capsys, fmt):
         output = tmp_path / f'out-{slab_voxels}'
         monkeypatch.setattr(sys, 'argv', [
             'voxelize', str(tmp_path / 'in'), '--spatial-shape', '110', '15', '16', '--num_workers', '2',
-            '--format', fmt, '--output_path', str(output)])
+            '--format', fmt, '--output_path', str(output),
+            # Labels alone are painted without slabs.
+            *(['--output_normals', '--normals_output_path', f'{output}-normals'] if fmt == 'zarr' else [])])
         voxelizer.main()
         results.append({path.relative_to(output).as_posix(): path.read_bytes()
                         for path in output.rglob('*') if path.is_file()})
@@ -302,3 +305,109 @@ def test_tiles_outside_the_volume_are_not_sampled(tmp_path, monkeypatch):
     slices = whole // (shape[1] * shape[2])
     np.testing.assert_array_equal(ids, whole[(slices >= 990) & (slices < 1010)])
     assert len(calls) < 8
+
+
+def sample_everywhere(monkeypatch):
+    """Make the sampled path take one density for the whole surface, from its longest edges."""
+    def one_block(grid, *_):
+        longest = [np.nanmax(np.linalg.norm(np.diff(grid, axis=axis), axis=-1), initial=0) for axis in (0, 1)]
+        return [(0, 0, grid.shape[0] - 1, grid.shape[1] - 1, *(max(1, int(np.ceil(4 * float(edge)))) for edge in longest))], 0
+    monkeypatch.setattr(voxelizer, '_sampling_blocks', one_block)
+
+
+@pytest.mark.parametrize('chunk_size', [0, 40])
+@pytest.mark.parametrize('axes', [None, 'xyz', 'zxy'])
+def test_painted_labels_match_the_sampled_surfaces(tmp_path, monkeypatch, axes, chunk_size):
+    """Labels alone take their own path; with normals they come from ``points_at``."""
+    sample_everywhere(monkeypatch)
+    rng = np.random.default_rng(0)
+    row, col = np.mgrid[:21, :30].astype(np.float32)
+    for index in range(3):
+        xyz = np.stack((9.3 * col - 20 + 40 * index, 7.7 * row + 6 * np.sin(col), 5 * np.cos(row / 3) + 4 * row), axis=-1)
+        xyz += rng.normal(0, 0.4, xyz.shape)
+        xyz[:, 17:, 0] += 60 * (index == 1)  # a jump
+        mask = np.ones(row.shape, np.uint8)
+        mask[5:8, 4 * index:4 * index + 2] = mask[20, 3] = 0
+        tifxyz.write(tmp_path / 'in' / str(index), tifxyz.Surface(xyz.astype(np.float32), mask=mask), tile=16)
+    argv = ['voxelize', str(tmp_path / 'in'), '--spatial-shape', '70', '150', '530', '--num_workers', '3',
+            '--chunk_size', str(chunk_size)]
+    if axes:
+        matrix = [[1.1, 0.2, 0, 3.7], [-0.1, 0.9, 0.05, 2.3], [0.03, 0, 1.2, -4.1]]
+        (tmp_path / 'affine.json').write_text(json.dumps({'transformation_matrix': matrix}))
+        argv += ['--transform', str(tmp_path / 'affine.json'), '--transform-axis-order', axes]
+    results = []
+    for name, extra in (('painted', []), ('sampled', ['--output_normals', '--normals_output_path', str(tmp_path / 'n')])):
+        monkeypatch.setattr(sys, 'argv', [*argv, '--output_path', str(tmp_path / name), *extra])
+        voxelizer.main()
+        results.append({path.relative_to(tmp_path / name).as_posix(): path.read_bytes()
+                        for path in (tmp_path / name).rglob('*') if path.is_file()})
+    assert len(results[0]) > 20
+    assert results[0] == results[1]
+
+
+def assert_every_sample_is_painted(path, xyz, mask, shape, split):
+    """Paint two bricks that meet at x = ``split`` and compare with every sample of ``points_at``."""
+    tifxyz.write(path, tifxyz.Surface(xyz.astype(np.float32), mask=mask), tile=16)
+    (patches, matrix, *samples), blocks, _ = voxelizer._load_patches(path, None)
+    labels = np.zeros(shape, np.uint16)
+    for low, brick in ((0, labels[:, :, :split]), (split, labels[:, :, split:])):
+        voxelizer._paint(brick, (0, 0, low), 1, patches, blocks, matrix, *samples)
+    ids = voxelizer.process_surface(path, False, False, None, shape)[0]
+    np.testing.assert_array_equal(np.flatnonzero(labels), ids)
+    return ids
+
+
+def test_painting_reaches_every_voxel_of_extreme_cells(tmp_path, monkeypatch):
+    sample_everywhere(monkeypatch)
+    painted = 0
+    for seed in range(120):
+        rng = np.random.default_rng(seed)
+        size = rng.integers(2, 6, 2)
+        row, col = np.mgrid[:size[0], :size[1]]
+        if seed % 4 == 0:  # folded and twisted at random
+            xyz = rng.uniform(1, 90, (*size, 3))
+        else:
+            xyz = 60 + (np.stack((row, col), axis=-1) * rng.uniform(1, 25, 2)) @ rng.normal(0, 0.7, (2, 3))
+            xyz[rng.integers(size[0])] += rng.uniform(-90, 90, 3) * (seed % 4 == 1)
+            xyz = np.round(2 * xyz) / 2 if seed % 4 == 2 else xyz  # on the faces of the voxels
+        mask = (rng.random(size) > 0.1 * (seed % 3 == 0)).astype(np.uint8)
+        painted += len(assert_every_sample_is_painted(tmp_path / str(seed), xyz, mask, (70, 80, 90), 40))
+    assert painted > 50000
+
+
+def test_painting_reaches_where_slopes_of_opposite_corners_add_up(tmp_path, monkeypatch):
+    # The middle cell has its vertices at x = 972 and bulges to 1023.9, the first voxel of the next brick.
+    sample_everywhere(monkeypatch)
+    x = np.full((4, 4), 972.0)
+    x[1, [0, 3]] = x[3, [1, 2]] = 572
+    x[3, [0, 3]] = 172
+    row, col = np.mgrid[:4, :4]
+    xyz = np.stack((x, 8 * row + 5, 8 * col + 5), axis=-1)
+    ids = assert_every_sample_is_painted(tmp_path / 'bulge', xyz, None, (40, 40, 1100), 1024)
+    assert (ids % 1100 >= 1024).any()
+
+
+def test_sample_positions_round_like_the_sampled_path():
+    # Beyond 2 ** 24 samples float32 merges neighbours and can pass the last vertex.
+    for steps, size in ((7, 40), (1679, 10002), (200, 100001)):
+        count = (size - 1) * steps + 1
+        for start in (0, 256 * (count // 512), 256 * ((count - 1) // 256)):
+            expected = np.arange(start, min(start + 256, count), dtype=np.float32) / steps
+            np.testing.assert_array_equal([voxelizer._position(start + k, steps) for k in range(len(expected))], expected)
+        firsts = voxelizer._first_samples(steps, size)
+        assert firsts[-1] <= count and voxelizer._position(firsts[-1] - 1, steps) <= size - 1
+        for cell in (1, size // 2, size - 2):
+            assert voxelizer._position(firsts[cell] - 1, steps) < cell <= voxelizer._position(firsts[cell], steps)
+
+
+def test_an_unreadable_surface_leaves_the_existing_output(tmp_path, monkeypatch):
+    write_surface(tmp_path / 'in' / 'a')
+    output = tmp_path / 'out'
+    monkeypatch.setattr(sys, 'argv', ['voxelize', str(tmp_path / 'in'), '--spatial-shape', '10', '10', '10',
+                                      '--output_path', str(output)])
+    voxelizer.main()
+    before = {path: path.read_bytes() for path in output.rglob('*') if path.is_file()}
+    (tmp_path / 'in' / 'a' / 'x.tif').write_bytes(b'broken')
+    with pytest.raises(Exception):
+        voxelizer.main()
+    assert before == {path: path.read_bytes() for path in output.rglob('*') if path.is_file()}
