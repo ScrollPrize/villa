@@ -724,7 +724,7 @@ def _paint_cell(brick, low, label, patches, row, col, matrix, bounds, nets, step
         _frame(nets, u, w, frame)
         meets, extent = True, 0.0
         for k in range(3):
-            # The most a sample leaves the plane, by bending and by rounding.
+            # The most a sample leaves the plane, by bending and by its own rounding, half of that between two samples.
             slack[k] = (bounds[5, k] * wide * wide / 2 + bounds[7, k] * wide * high + bounds[6, k] * high * high / 2
                         + bounds[4, k] / 2)
             far = min(abs(slope_across[k]) * wide + abs(slope_down[k]) * high + slack[k],
@@ -740,15 +740,17 @@ def _paint_cell(brick, low, label, patches, row, col, matrix, bounds, nets, step
             continue
         small, flat, left_empty = extent <= 2, True, False
         if small:
-            total = reach = reach_side = reach_other = along = beyond = 0.0
+            total = reach = reach_side = reach_other = along = beyond = rise = fall = 0.0
             for k in range(3):
                 total += abs(normal[k])
+                rise, fall = rise + abs(slope_across[k]), fall + abs(slope_down[k])
                 reach += abs(normal[k]) * (0.5 + slack[k])
                 reach_side += abs(side[k]) * (0.5 + slack[k])
                 reach_other += abs(other[k]) * (0.5 + slack[k])
                 beyond += side[k] * slope_across[k]
                 along += other[k] * slope_down[k]
-            flat = beyond != 0 and along != 0
+            # Parallel slopes leave a normal made of rounding, about 1e-15 of their product, which rules out nothing.
+            flat = beyond != 0 and along != 0 and total > 1e-6 * rise * fall
             if not flat:  # folded onto a line, there is nothing to aim at
                 _paint_sample(brick, low, label, patches, row, col, matrix, steps, middle, between)
             reach_side, reach_other = reach_side + abs(beyond) * wide, reach_other + abs(along) * high
@@ -757,7 +759,7 @@ def _paint_cell(brick, low, label, patches, row, col, matrix, bounds, nets, step
                 for y in range(first[1], last[1] + 1):
                     level = ny * (y - centre[1]) + nz * (z - centre[2])
                     begin, end = first[0], last[0]
-                    if abs(nx) > 1e-9 * total:
+                    if flat and abs(nx) > 1e-9 * total:
                         at, half = centre[0] - level / nx, reach / abs(nx) + 1e-6
                         if at + half < begin or at - half > end:
                             continue

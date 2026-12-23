@@ -442,3 +442,12 @@ def test_fast_labels_keep_a_surface_folded_onto_a_line(tmp_path, monkeypatch):
     voxelizer._paint(labels, (0, 0, 0), 1, patches, blocks, True, matrix, *samples)
     ids = voxelizer.process_surface(tmp_path / 'line', False, False, None, labels.shape)[0]
     assert np.count_nonzero(labels) > 0.9 * len(ids)
+
+
+@pytest.mark.parametrize('xyz', [
+    [[(5, 2, 1), (5, 2, 1)], [(5, 2, 1), (29, 14, 9)]],
+    [[(5, 5, 7), (26, 15.5, 28)], [(11, 8, 13), (14, 9.5, 16)]],
+])
+def test_painting_does_not_trust_the_normal_of_a_cell_on_a_line(tmp_path, monkeypatch, xyz):
+    sample_everywhere(monkeypatch)
+    assert_every_sample_is_painted(tmp_path / 'line', np.array(xyz), None, (32, 32, 32), 16)
