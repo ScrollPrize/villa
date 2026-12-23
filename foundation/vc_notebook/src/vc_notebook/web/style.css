@@ -187,10 +187,26 @@ tbody tr:last-child td{border:none}
 tr:hover td{background:#18222a}
 #results td,#results th{white-space:nowrap;text-align:right}
 #results :is(td,th):first-child{text-align:left}
-#reader{max-width:1290px;margin:auto;display:grid;grid-template-columns:235px minmax(0,1fr);gap:clamp(26px,5vw,84px);padding:38px 36px 90px}
+#reader{max-width:1620px;margin:auto;display:grid;grid-template-columns:215px minmax(0,1fr);gap:clamp(24px,2.6vw,46px);padding:38px clamp(16px,2vw,32px) 90px}
 #outline{position:sticky;top:26px;max-height:calc(100dvh - 52px);overflow:auto;scrollbar-width:thin}
 #live{font:12px var(--mono);color:var(--accent);margin:0 0 16px}
-#execBox{position:sticky;top:0;z-index:5;margin:0 0 24px;padding:8px 12px;background:var(--panel);border:1px solid var(--edge);border-radius:3px;box-shadow:0 6px 14px #0006;display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+#pageBar{position:sticky;top:0;z-index:5;display:flex;align-items:center;justify-content:flex-end;gap:10px;margin:0 0 24px;pointer-events:none}
+#pageBar>*{pointer-events:auto}
+#pageBar:has(#execBox[hidden]){top:10px;height:36px;margin-bottom:-36px}
+#pageBar:has(#execBox[hidden]):has(#editBox:not([hidden]))~#document>:first-child h1{padding-right:110px}
+#editBox{display:flex;align-items:center;gap:10px;padding:0;border-radius:6px;background:var(--bg);box-shadow:0 0 0 6px var(--bg)}
+#editStatus{font:12px/1.4 var(--mono);color:var(--muted);max-width:44ch;padding-left:8px}
+#editStatus:empty{display:none}
+#editStatus.error{color:#ffb4a2}
+#edit{padding:5px 13px;font-size:14px;line-height:1.5}
+#execBox button:disabled{opacity:.5;cursor:default}
+#edit[aria-pressed=true]{background:var(--accent);border-color:var(--accent);color:#0d1f18}
+.editing{margin:0 0 14px}
+.editing textarea{display:block;width:100%;field-sizing:content;min-height:44px;margin:0 0 10px;padding:11px 14px;border:1px solid var(--edge);border-radius:6px;background:var(--panel);color:var(--text);font:14px/1.65 var(--mono);resize:none;overflow:hidden;scroll-margin-top:80px}
+.editing textarea.code{background:#0d1116;font-size:13px;white-space:pre;overflow-x:auto}
+.editing textarea:focus{outline:none;border-color:var(--accent)}
+.editing>pre{color:var(--muted);border:1px dashed var(--edge);border-radius:6px}
+#execBox{flex:1;min-width:0;padding:8px 12px;background:var(--panel);border:1px solid var(--edge);border-radius:3px;box-shadow:0 6px 14px #0006;display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 #execBox[hidden]{display:none}
 #execBox label{display:flex;align-items:center;gap:9px;flex:0 1 auto;min-width:0;color:var(--muted);font-size:11px;letter-spacing:.06em;text-transform:uppercase;font-weight:650;white-space:nowrap}
 #envSelect{font-size:13px;min-width:0;max-width:330px;text-transform:none;letter-spacing:0}
@@ -219,7 +235,7 @@ article .notebookSection summary:hover{background:var(--panel)}
 article .notebookSection summary :is(h2,h3){display:inline;margin:0 0 0 6px;color:var(--text);font-size:18px}
 article .notebookSection summary h3{font-size:16px;font-weight:550}
 article .notebookSection .notebookSection{margin-left:14px}
-article p,article ol,article ul{margin:12px 0;color:#cdd5dd;max-width:90ch}
+article p,article ol,article ul{margin:12px 0;color:#cdd5dd}
 article li{margin-bottom:8px}
 article li>p{margin:0}
 article strong{color:#f1f6fb}

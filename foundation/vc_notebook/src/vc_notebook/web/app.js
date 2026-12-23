@@ -27,6 +27,7 @@ const element = (tag, text) => Object.assign(document.createElement(tag), {textC
 const plural = (n, noun) => n + ' ' + noun + (n === 1 ? '' : 's');
 const execToken = document.querySelector('meta[name="vc-exec-token"]')?.content || '';
 let catalog, active, showingViewer, displayed, page, currentRun, version;
+let editor = null, opened = new Set();
 let execEnvs = [], execState = {running:false}, execTimer = null;
 
 function notice(message) {
@@ -59,7 +60,7 @@ function updateExecUI() {
     if (!enabled) return;
     const running = !!execState.running;
     const busyCell = running ? execState.cell_index : null;
-    $('runAll').disabled = running || !execEnvs.length;
+    $('runAll').disabled = running || !execEnvs.length || !!editor;
     $('stopKernel').hidden = !running;
     $('restartKernel').disabled = !execEnvs.length;
     $('envSelect').disabled = running;
@@ -608,7 +609,41 @@ document.addEventListener('click', event => {
 }, true);
 if (!saved) window.addEventListener('hashchange', () => revealHeading(location.hash)?.scrollIntoView());
 
-async function renderPage(refresh = false) {
+// One button starts and ends editing. The page is not redrawn meanwhile, whatever else changes in the study.
+async function toggleEdit() {
+    const button = $('edit'), status = (text, error = false) => {
+        $('editStatus').textContent = text;
+        $('editStatus').classList.toggle('error', error);
+    };
+    button.disabled = true;
+    try {
+        notice('');
+        if (!editor) {
+            opened = new Set([...$('document').querySelectorAll('details[open] > summary > [id]')].map(h => h.id));
+            const {edit} = await import('./edit.js');
+            editor = await edit({doc: $('document'), path: page, request, post: postExec, status});
+        } else {
+            await editor.flush();
+            if (editor.dirty() && !confirm('Some changes could not be saved. Leave editing and lose them?')) return;
+            const back = editor.close();
+            editor = null;
+            status('');
+            await renderPage(true, opened);
+            back();
+        }
+    } catch (e) {
+        notice(e.message);
+    } finally {
+        button.disabled = false;
+        button.textContent = editor ? '✓ Done' : '✎ Edit';
+        button.title = editor ? 'Show the finished page. Changes are already saved.' : 'Change the text of this page';
+        button.setAttribute('aria-pressed', String(!!editor));
+        updateExecUI();
+    }
+}
+
+async function renderPage(refresh = false, keep = []) {
+    if (editor) return;
     const doc = $('document');
     const old = [...doc.children].find(el => el.getBoundingClientRect().bottom >= 0);
     const top = old?.getBoundingClientRect().top;
@@ -632,10 +667,12 @@ async function renderPage(refresh = false) {
     $('studyState').replaceChildren(...(state ? [state] : []));
     $('headings').replaceChildren();
     $('download').hidden = !page;
+    $('editBox').hidden = !(page && catalog.execEnabled && execToken);
+    $('edit').onclick = toggleEdit;
     $('live').textContent = file ? (page.endsWith('.ipynb') ? file.count + ' saved cells' : 'Markdown') : 'Index';
     if (file) {
         // The server escapes code, disables raw HTML, and sanitizes rich outputs.
-        const expanded = new Set([...doc.querySelectorAll('details[open] > summary > [id]')].map(h => h.id));
+        const expanded = new Set([...doc.querySelectorAll('details[open] > summary > [id]')].map(h => h.id).concat([...keep]));
         doc.innerHTML = file.html;
         foldSections(doc, expanded);
         for (const a of doc.querySelectorAll('a')) {
@@ -654,6 +691,11 @@ async function renderPage(refresh = false) {
             if (heading.level === 'h3' && $(heading.id)?.closest('.notebookSection')) continue;
             const a = link(heading.title, '#' + heading.id);
             a.className = heading.level;
+            a.onclick = event => {
+                if (!editor) return;
+                event.preventDefault();
+                editor.find(heading.title);
+            };
             $('headings').append(a);
         }
         $('download').textContent = 'Download ' + page.split('.').pop() + ' ↓';
@@ -699,7 +741,7 @@ async function renderPage(refresh = false) {
 
 async function followSaves() {
     if (saved) return;
-    if (!document.hidden && displayed) {
+    if (!document.hidden && displayed && !editor) {
         try {
             const latest = await request('catalog');
             const next = latest.experiments.find(e => active?.id === e.id);

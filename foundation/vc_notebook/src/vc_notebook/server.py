@@ -19,7 +19,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 import numpy as np
 
 from .blind import Ballots
-from .catalog import Library, asset, checked, revision, set_state
+from .catalog import EditConflict, Library, asset, checked, page_sources, revision, save_source, set_state
 from .rule import write as write_rule
 from .render import Document
 
@@ -280,6 +280,11 @@ class _Request(BaseHTTPRequestHandler):
             if path == "/api/revision":
                 return self.json(revision(asset(library.root, page)))
             return self.json(Document(library, page).render())
+        if path == "/api/source" and self.server.executor is not None:
+            page = library.canonical(params["path"])
+            if page not in library.pages:
+                raise FileNotFoundError(page)
+            return self.json(page_sources(asset(library.root, page)))
         if path.startswith("/files/"):
             name = library.canonical(path[7:])
             file = asset(library.root, name)
@@ -362,6 +367,11 @@ class _Request(BaseHTTPRequestHandler):
             rel = library.canonical(str(payload.get("path", "")))
             if rel not in library.pages:
                 raise FileNotFoundError(rel)
+            if path == "/api/edit":
+                digest = save_source(asset(library.root, rel), int(payload["cell"]), str(payload["was"]), str(payload["source"]))
+                with self.server.lock:
+                    self.server.updated = float("-inf")      # titles and summaries may have changed
+                return self.json({"digest": digest})
             if path == "/api/exec":
                 indices = payload.get("cells")
                 if indices is None and "cell" in payload:
@@ -380,6 +390,8 @@ class _Request(BaseHTTPRequestHandler):
             pass
         except (FileNotFoundError, NotADirectoryError, PermissionError, KeyError):
             self.body("Not found", status=404)
+        except EditConflict as exc:
+            self.body(str(exc), status=409)
         except (TypeError, ValueError, RuntimeError, AttributeError, OSError, json.JSONDecodeError) as exc:
             self.body(str(exc), status=400)
 

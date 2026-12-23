@@ -1139,6 +1139,55 @@ def shareable(root):
     return dict(ct=ct, small=small, labels=labels)
 
 
+def test_pages_are_edited_in_place(tmp_path):
+    page = tmp_path / "experiments/sample/experiment.ipynb"
+    output = [{"output_type": "stream", "name": "stdout", "text": "2"}]
+    code = dict(id="c", cell_type="code", metadata={}, source=["1 + 1"], outputs=output, execution_count=1)
+    rule = dict(id="r", cell_type="code", metadata={"tags": ["rule"]}, source=["True"], outputs=[], execution_count=None)
+    book(page, metadata={"id": "sample", "title": "Sample"}, cells=[markdown("# Sample\n\nOld."), code, rule])
+    note = tmp_path / "conclusions/answer.md"
+    note.parent.mkdir()
+    note.write_text("# Answer\n\nNo.\n")
+    rel = "experiments/sample/experiment.ipynb"
+
+    with running(tmp_path) as get:                     # read-only by default
+        get("/api/source?path=" + rel, 404)
+        get("/api/edit", 501, method="POST", body=b"{}")
+
+    with running(tmp_path, allow_exec=True) as get:
+        token = re.search(r'vc-exec-token" content="([^"]+)"', get("/notebook")[1].decode())[1]
+        headers = {"Content-Type": "application/json", "X-VC-Token": token}
+        load = lambda path: json.loads(get("/api/source?path=" + path)[1])
+
+        def save(path, cell, was, source, status=200, headers=headers):
+            body = json.dumps(dict(path=path, cell=cell, was=was, source=source)).encode()
+            return get("/api/edit", status, method="POST", body=body, headers=headers)[1]
+
+        cells = load(rel)
+        assert [(c["kind"], c["source"]) for c in cells] == [("markdown", "# Sample\n\nOld."), ("code", "1 + 1"), ("rule", "True")]
+        save(rel, 0, cells[0]["digest"], "x", 403, {"Content-Type": "application/json"})
+        digest = json.loads(save(rel, 0, cells[0]["digest"], "# Sample\n\nNew µ."))["digest"]
+        assert digest == load(rel)[0]["digest"]
+        save(rel, 0, cells[0]["digest"], "# Sample\n\nFrom an older copy.", 409)
+        save(rel, 0, cells[0]["digest"], "# Sample\n\nNew µ.")          # the same text again is no conflict
+        save(rel, 1, cells[1]["digest"], "1 + 2\n")
+        save(rel, 2, cells[2]["digest"], "False", 400)
+        save(rel, 9, cells[1]["digest"], "x", 409)
+        saved = json.loads(page.read_text())["cells"]
+        assert "".join(saved[0]["source"]) == "# Sample\n\nNew µ." and saved[1]["source"] == ["1 + 2\n"]
+        assert saved[1]["outputs"] == output and saved[2]["source"] == ["True"]
+
+        only, = load("conclusions/answer.md")
+        save("conclusions/answer.md", 0, only["digest"], "# Answer\n\nYes.\n")
+        assert note.read_text() == "# Answer\n\nYes.\n"
+        assert json.loads(get("/api/catalog")[1])["conclusions"][0]["text"] == "Yes."
+        note.write_text("# Answer\n\nMaybe.\n")
+        save("conclusions/answer.md", 0, only["digest"], "# Answer\n\nNever.\n", 409)
+        assert note.read_text() == "# Answer\n\nMaybe.\n"
+        save("NOTHING.md", 0, only["digest"], "x", 404)
+        assert not [p for p in tmp_path.rglob("*.tmp")]
+
+
 def test_conclusions_are_listed_and_exported(tmp_path):
     from vc_notebook.catalog import Library
     from vc_notebook.export import export

@@ -7,6 +7,7 @@ import math
 import os
 import re
 from collections import Counter, defaultdict
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from functools import lru_cache
 import hashlib
@@ -52,24 +53,82 @@ def source_of(cell: dict) -> str:
     return "".join(source) if isinstance(source, list) else source
 
 
+def _digest(text):
+    return hashlib.sha256(text.encode()).hexdigest()[:16]
+
+
 def source_digest(cell: dict) -> str:
-    return hashlib.sha256(source_of(cell).encode()).hexdigest()[:16]
+    return _digest(source_of(cell))
 
 
-def edit_notebook(path, change):
-    """Read a notebook, let change(book) alter it, and replace the file at once. One edit at a time, also between the viewer
-    and the kernels' process: each holds a lock on the notebook's folder."""
+@contextmanager
+def _locked(path):
+    """One edit at a time, also between the viewer and the kernels' process: each holds a lock on the page's folder."""
     import fcntl
     folder = os.open(path.parent, os.O_RDONLY)
     try:
         fcntl.flock(folder, fcntl.LOCK_EX)
-        book = read_notebook(path)
-        change(book)
-        tmp = path.with_suffix(path.suffix + ".edit.tmp")
-        tmp.write_text(json.dumps(book, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
-        os.replace(tmp, path)
+        yield
     finally:
         os.close(folder)
+
+
+def _replace(path, text):
+    tmp = path.with_suffix(path.suffix + ".edit.tmp")
+    tmp.write_bytes(text.encode())
+    os.replace(tmp, path)
+
+
+def edit_notebook(path, change):
+    """Read a notebook, let change(book) alter it, and replace the file at once."""
+    with _locked(path):
+        book = read_notebook(path)
+        change(book)
+        _replace(path, json.dumps(book, indent=1, ensure_ascii=False) + "\n")
+
+
+class EditConflict(ValueError):
+    """The text on disk is no longer the one that was edited."""
+
+
+def _markdown_text(path):
+    return path.read_bytes().decode("utf-8").replace("\r\n", "\n")
+
+
+def page_sources(path):
+    """The text of each cell of a page as written, with a digest that save_source checks. A Markdown file is one cell."""
+    if path.suffix.lower() == ".ipynb":
+        from .rule import is_rule
+        cells = [dict(kind="rule" if is_rule(c) else c["cell_type"], source=source_of(c)) for c in read_notebook(path)["cells"]]
+    else:
+        cells = [dict(kind="markdown", source=_markdown_text(path))]
+    return [dict(c, digest=_digest(c["source"])) for c in cells]
+
+
+def save_source(path, index, was, source):
+    """Replace the text of one cell, only if its current text still has the digest `was`. Outputs stay. Returns the new digest."""
+    def check(old):
+        if _digest(old) not in (was, _digest(source)):
+            raise EditConflict("This text was changed somewhere else after you opened it for editing. "
+                               "Copy your version, leave editing, and edit again.")
+
+    if path.suffix.lower() == ".ipynb":
+        from .rule import is_rule
+
+        def change(book):
+            if not 0 <= index < len(book["cells"]):
+                raise EditConflict("This cell is no longer in the notebook.")
+            cell = book["cells"][index]
+            if is_rule(cell):
+                raise ValueError("The pass/fail rule has its own editor")
+            check(source_of(cell))
+            cell["source"] = source.splitlines(keepends=True)
+        edit_notebook(path, change)
+    else:
+        with _locked(path):
+            check(_markdown_text(path))
+            _replace(path, source)
+    return _digest(source)
 
 
 @lru_cache(maxsize=256)

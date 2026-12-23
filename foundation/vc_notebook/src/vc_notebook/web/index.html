@@ -72,12 +72,15 @@
     </div>
   </aside>
   <article>
+    <div id="pageBar">
     <div id="execBox" hidden>
       <label>Python env<select id="envSelect" aria-label="Python environment"></select></label>
       <button id="runAll" class="primary" title="Run all code cells">▶ Run all</button>
       <button id="stopKernel" hidden title="Interrupt running cell">■ Stop</button>
       <button id="restartKernel" title="Restart kernel">↻ Restart</button>
       <div id="execStatus" role="status"></div>
+    </div>
+    <div id="editBox" hidden><span id="editStatus" role="status"></span><button id="edit" class="primary">✎ Edit</button></div>
     </div>
     <div id="studyPath" hidden></div>
     <div id="studyState" hidden></div>
