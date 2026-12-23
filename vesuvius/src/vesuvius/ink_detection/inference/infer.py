@@ -1400,7 +1400,8 @@ def infer_single_zarr(
             and len(layer_indices) == configured_model.input_depth
             and np.all(np.diff(layer_indices) == 1) and min(output_shape) >= patch_size
             and mask is None and roi_bounds is None and not args.tta_mirror
-            and not loader_threads and args.num_workers == 4
+            and args.auto_loader
+            and output_shape[0] * output_shape[1] <= args.max_ram_accumulation_gb * 1024**3
             and not isinstance(configured_model.model, ProbabilityMeanEnsemble)):
         from .resident import groups, predict
 
@@ -1713,7 +1714,8 @@ def parse_args(argv: Sequence[str] | None = None):
     )
     parser.add_argument("--resolution", default="0")
     parser.add_argument(
-        "--num-workers", "--workers", dest="num_workers", type=int, default=4
+        "--num-workers", "--workers", dest="num_workers", type=int,
+        help="Loader processes (default 4, or a faster loader where one applies)",
     )
     parser.add_argument("--prefetch-factor", type=int, default=2)
     parser.add_argument(
@@ -1777,11 +1779,16 @@ def parse_args(argv: Sequence[str] | None = None):
     parser.add_argument("--compile-mode", default="reduce-overhead")
     parser.add_argument("--resident-mib", type=int, default=0 if sys.platform == "win32" else 2**31,
                         help="CUDA budget in MiB for resident inference (0 uses CPU readers, default on Windows)")
-    parser.add_argument("--no-compile", dest="compile_model", action="store_false")
+    parser.add_argument("--no-compile", dest="compile_model", action="store_false",
+                        help="Run eagerly, without torch.compile or a CUDA graph")
     parser.set_defaults(compile_model=True)
     args = parser.parse_args(argv)
     if args.resident_mib < 0:
         parser.error("--resident-mib must be nonnegative")
+    # Only a command that leaves the loader open may get another one.
+    args.auto_loader = args.num_workers is None and not args.loader_threads
+    if args.num_workers is None:
+        args.num_workers = 4
     if args.num_workers < 0:
         parser.error("--num-workers must be nonnegative")
     if args.prefetch_factor <= 0:
@@ -1818,7 +1825,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         device_type=args.device,
         compile_model=args.compile_model,
         compile_mode=args.compile_mode,
-        use_cuda_graph=not isinstance(configured.model, ProbabilityMeanEnsemble),
+        use_cuda_graph=args.compile_model and not isinstance(configured.model, ProbabilityMeanEnsemble),
     )
     configured = replace(configured, model=prepared_model)
     if args.folder is not None:
