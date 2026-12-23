@@ -1023,6 +1023,47 @@ combined stdout/stderr for every attempt remains available under
 
 
 
+## Snapping a fit onto the sheet
+
+`snap_to_sheet.py` post-processes the full-scroll concat of an export
+(`concat/wLLL-HHH`, with `half_in` / `half_out`): between horizontal fibers a
+fit can sit beside the sheet by a fraction of a winding, and this moves every
+vertex along its own normal, by a smooth shift, onto the sheet the winding
+surface model predicts (the `band` array of its output store).
+
+```bash
+CUDA_VISIBLE_DEVICES=6 python snap_to_sheet.py MESHES/concat/w002-080 OUT/concat/w002-080 \
+  --fields fields.zarr --inputs spiral-inputs.json \
+  [--spliced-meshes SPLICE_RUN/meshes/fitted_TAG]
+python flatten_fast.py OUT/concat/w002-080 --metric
+```
+
+- Targets are the band ridges on each vertex's normal ray; which ridge a
+  vertex takes is decided in rounds, nearest the current solution, so a vertex
+  with no sheet nearby follows its neighbours instead of jumping.
+- Vertices at horizontal fibers of the winding solve (read through
+  `--inputs`) stay where they are.
+- With `--spliced-meshes` (the meshes directory of a `splice_patches.py` run
+  of the same fit), the normal component of the splice's move is the target
+  wherever the splice replaced the fit, with a higher weight than the band.
+  Unlike the splice itself this leaves no step at patch borders, and it does
+  not take the patches' in-sheet movement.
+- Limits are stiff penalties: the gap to the next winding outward stays above
+  `--gap-min` of the fitted gap, the shift below `--shift-max` windings, and
+  its change between adjacent vertices below `--slope` voxels. They are
+  re-measured on the result and written to `OUT/snap.json` (`crossings` must
+  be 0; a handful of vertices can exceed `--shift-max`).
+
+The output has the concat's grid, `half_in` / `half_out` adjusted by the change
+of the gaps, and the channels `shift` (voxels along the outward normal) and
+`patched`. Stages are cached in `OUT.work` (`--work`) and skipped when present,
+so an interrupted run resumes; delete it afterwards. `--rows A B` runs a row
+range for trials. The solve runs in double precision on overlapping row slabs
+on one GPU; band sampling uses `--workers` processes.
+
+PHerc0332 (1504 x 70761 vertices, one shared A100): sampling 1 h on 16 cores,
+solve 3 h 40 min.
+
 ## Flattening a fitted checkpoint
 
 `flatten_spiral_checkpoint.py` is a standalone, one-shot exporter. It
