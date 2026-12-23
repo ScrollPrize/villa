@@ -1322,6 +1322,7 @@ def test_small_export_keeps_the_picture(tmp_path):
     assert all(len(t) == 3 for t in tiles)                    # a missing pixel in this chunk: exact tiles
     (_, tiles), data = exported_script(chunk.with_name("1-0-1.js"))
     (at, size, missing, jpeg), = [t for t in tiles][:1]
+    data = re.sub(rb"\\(.)", lambda m: {b"n": b"\n", b"r": b"\r"}.get(m[1], m[1]), data, flags=re.S)
     gray = np.asarray(Image.open(BytesIO(data[at:at + size])))
     want = source["ct"][:512, 4096:]
     assert jpeg == 1 and missing is None and gray.shape == want.shape
