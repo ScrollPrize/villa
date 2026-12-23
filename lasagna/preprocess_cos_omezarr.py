@@ -7,6 +7,7 @@ del _os
 import argparse
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
+import hashlib
 import json
 import math
 import os
@@ -180,20 +181,32 @@ def _grad_mag_factor_from_input_sd(input_sd: int) -> float:
 CONV3D_2D_KERNELS_MARKER = "conv3d_2d_kernels"
 
 
-class _ResumeCheckpointMismatch(ValueError):
+class _ResumeMismatch(ValueError):
 	"""Reject a resume without replacing the previous inference provenance."""
 
 
-def _sidecar_checkpoint_sha256(output: Path) -> str | None:
-	# Older outputs have no store marker. Sibling outputs share inference.json.
+def _input_location_sha256(location: str) -> str:
+	# Do not copy local paths or signed URLs into the prediction stores.
+	canonical = location.rstrip("/") if is_remote(location) else str(Path(location).resolve())
+	return hashlib.sha256(os.fsencode(canonical)).hexdigest()
+
+
+def _sidecar_identities(output: Path) -> tuple[str | None, str | None]:
+	# Older outputs have no store markers. Sibling outputs share inference.json.
 	try:
 		previous = json.loads((output.parent / "inference.json").read_text(encoding="utf-8"))
 	except (FileNotFoundError, ValueError):
-		return None
+		return None, None
 	if not isinstance(previous, dict) or previous.get("manifest") != output.name:
-		return None
+		return None, None
 	checkpoint = previous.get("checkpoint")
-	return checkpoint.get("sha256") if isinstance(checkpoint, dict) else None
+	inference = previous.get("inference")
+	source = inference.get("input") if isinstance(inference, dict) else None
+	location = source.get("location") if isinstance(source, dict) else None
+	return (
+		checkpoint.get("sha256") if isinstance(checkpoint, dict) else None,
+		_input_location_sha256(location) if isinstance(location, str) and location else None,
+	)
 
 
 class _MPSResumeRequired(ValueError):
@@ -1675,10 +1688,12 @@ def run_preprocess_3d(
 		),
 	)
 	# Only stores holding chunks constrain a resume: an interrupted setup can leave empty ones.
-	# The marker is a store attribute so it stays with the chunks it describes.
+	# Keep the resume markers with their chunks, even when a store is copied on its own.
 	kernel_stores = [Path(output_path)] if output_format == "compact" else [
 		Path(path) for path in (cos_omezarr_path, gm_omezarr_path, nx_omezarr_path, ny_omezarr_path)]
 	stored_kernels = set()
+	input_location_sha256 = _input_location_sha256(input_level.location)
+	stored_inputs = []
 	stored_checkpoints = []
 	for store in kernel_stores:
 		if any(path.is_file() and not path.name.startswith(".") for path in store.rglob("*")):
@@ -1686,16 +1701,25 @@ def run_preprocess_3d(
 			attrs = json.loads(attrs_path.read_text()) if attrs_path.is_file() else {}
 			stored_kernels.add(attrs.get(CONV3D_2D_KERNELS_MARKER, False))
 			stored_checkpoints.append(attrs.get("checkpoint_sha256"))
-	if checkpoint_sha256 is not None:
+			stored_inputs.append(attrs.get("input_location_sha256"))
+	if None in stored_inputs or (checkpoint_sha256 is not None and None in stored_checkpoints):
+		old_checkpoint, old_input = _sidecar_identities(output_location)
 		if None in stored_checkpoints:
-			stored_checkpoints.append(_sidecar_checkpoint_sha256(output_location))
-		if any(digest is not None and digest != checkpoint_sha256 for digest in stored_checkpoints):
-			if owned_input_level:
-				input_level.close()
-			raise _ResumeCheckpointMismatch(
-				f"{output_path}: existing prediction chunks use a different checkpoint. "
-				"Resume with the original checkpoint or choose a new output path."
-			)
+			stored_checkpoints.append(old_checkpoint)
+		if None in stored_inputs:
+			stored_inputs.append(old_input)
+	mismatch = None
+	if checkpoint_sha256 is not None and any(d not in (None, checkpoint_sha256) for d in stored_checkpoints):
+		mismatch = "checkpoint"
+	elif any(d not in (None, input_location_sha256) for d in stored_inputs):
+		mismatch = "input location"
+	if mismatch:
+		if owned_input_level:
+			input_level.close()
+		raise _ResumeMismatch(
+			f"{output_path}: existing prediction chunks use a different {mismatch}. "
+			f"Resume with the original {mismatch} or choose a new output path."
+		)
 	if len(stored_kernels) > 1:
 		raise ValueError(f"{output_path}: stores hold chunks from both 3-D convolution kernel paths; "
 			"delete them and rerun")
@@ -1776,6 +1800,8 @@ def run_preprocess_3d(
 	kernel_groups = [create_group(output_path)] if output_format == "compact" else [
 		output_groups[name] for name in ("cos", "grad_mag", "nx", "ny")]
 	for group in kernel_groups:
+		if group.attrs.get("input_location_sha256") != input_location_sha256:
+			group.attrs["input_location_sha256"] = input_location_sha256
 		if checkpoint_sha256 is not None and group.attrs.get("checkpoint_sha256") != checkpoint_sha256:
 			group.attrs["checkpoint_sha256"] = checkpoint_sha256
 		if group.attrs.get(CONV3D_2D_KERNELS_MARKER, False) != predict_adapter.conv3d_2d_kernels:
@@ -2924,7 +2950,7 @@ def main_predict3d(argv: list[str] | None = None) -> int:
 		)
 	except _MPSResumeRequired:
 		raise
-	except _ResumeCheckpointMismatch:
+	except _ResumeMismatch:
 		raise
 	except BaseException as error:
 		if input_level is not None:

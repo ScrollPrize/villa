@@ -414,6 +414,14 @@ manifest, fixed-depth circular Z accumulation, chunk-resume, and OME-Zarr pyrami
 behavior; product-specific Lasagna logic remains in
 `preprocess_cos_omezarr.py`.
 
+To resume, use the same input location and checkpoint. The CLI checks the
+resolved local path or remote URL and the checkpoint file digest before
+reusing prediction chunks. A symlink to the original input works. Use a
+new output path if the input data changes in place, since the location
+check cannot detect that. Older stores without these markers rely on the
+matching `inference.json` when available. If neither record exists, verify
+the inputs yourself before resuming.
+
 Whole-volume predict3d can use every visible CUDA device through the shared
 runner:
 
