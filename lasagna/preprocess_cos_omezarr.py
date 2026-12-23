@@ -355,6 +355,10 @@ def _pyrdown2d(arr: np.ndarray, *, factor: int) -> np.ndarray:
 	return out
 
 
+class _InputOverwriteError(ValueError):
+	"""Refuse an output before publishing any files, including failure provenance."""
+
+
 def _validate_local_output(output_path: str, *input_paths: str | None) -> None:
 	if is_remote(os.fspath(output_path)):
 		return
@@ -375,7 +379,7 @@ def _validate_local_output(output_path: str, *input_paths: str | None) -> None:
 				path.exists() and os.path.samestat(path.stat(), destination_stat)
 				for path in (resolved, *resolved.parents)
 			):
-				raise ValueError(f"output {output_path} would overwrite the input {input_path}")
+				raise _InputOverwriteError(f"output {output_path} would overwrite the input {input_path}")
 
 
 def run_preprocess(
@@ -1436,6 +1440,30 @@ def run_preprocess_3d(
 	output_location, output_format = resolve_output(output_path, output_format)
 	output_path = str(output_location)
 
+	out_dir = os.path.dirname(os.path.abspath(output_path))
+
+	# Derive zarr name prefix from JSON filename: "s5.lasagna.json" → "s5_"
+	json_stem = os.path.basename(output_path).removesuffix(".lasagna.json").removesuffix(".zarr")
+	prefix = f"{json_stem}_" if json_stem else ""
+
+	cos_omezarr_path = os.path.join(out_dir, f"{prefix}cos.ome.zarr")
+	gm_omezarr_path = os.path.join(out_dir, f"{prefix}grad_mag.ome.zarr")
+	nx_omezarr_path = os.path.join(out_dir, f"{prefix}nx.ome.zarr")
+	ny_omezarr_path = os.path.join(out_dir, f"{prefix}ny.ome.zarr")
+	dt_omezarr_path = os.path.join(out_dir, f"{prefix}pred_dt.ome.zarr") if pred_dt_path else None
+	if dt_omezarr_path and output_format == "compact":
+		# Resumable scratch only; the authoritative pred_dt joins the packed chunk.
+		dt_omezarr_path = os.path.join(out_dir, f".{prefix}pred_dt.staging.zarr")
+
+	# Legacy channel stores can be recreated on a shape mismatch. Compact
+	# inference removes the temporary pred_dt store when it finishes.
+	inputs = (input_path, base_ref, pred_dt_path, unet3d_checkpoint)
+	if output_format == "legacy":
+		for store in (cos_omezarr_path, gm_omezarr_path, nx_omezarr_path, ny_omezarr_path):
+			_validate_local_output(store, *inputs)
+	if dt_omezarr_path:
+		_validate_local_output(dt_omezarr_path, *inputs)
+
 	# The caller may hand over an already opened level (the CLI does); otherwise open one here.
 	owned_input_level = input_level is None
 	if input_level is None:
@@ -1495,12 +1523,7 @@ def run_preprocess_3d(
 		flush=True,
 	)
 
-	out_dir = os.path.dirname(os.path.abspath(output_path))
 	os.makedirs(out_dir, exist_ok=True)
-
-	# Derive zarr name prefix from JSON filename: "s5.lasagna.json" → "s5_"
-	json_stem = os.path.basename(output_path).removesuffix(".lasagna.json").removesuffix(".zarr")
-	prefix = f"{json_stem}_" if json_stem else ""
 
 	# Output dimensions for each resolution
 	cos_sd = max(1, int(cos_scaledown))
@@ -1606,16 +1629,6 @@ def run_preprocess_3d(
 					f"Dimension {dim}: expected {exp}, got {actual}. "
 					f"Check --base-ref or ensure the input zarr group has level 0."
 				)
-
-	# --- Create OME-Zarr outputs ---
-	cos_omezarr_path = os.path.join(out_dir, f"{prefix}cos.ome.zarr")
-	gm_omezarr_path = os.path.join(out_dir, f"{prefix}grad_mag.ome.zarr")
-	nx_omezarr_path = os.path.join(out_dir, f"{prefix}nx.ome.zarr")
-	ny_omezarr_path = os.path.join(out_dir, f"{prefix}ny.ome.zarr")
-	dt_omezarr_path = os.path.join(out_dir, f"{prefix}pred_dt.ome.zarr") if pred_dt_path else None
-	if dt_omezarr_path and output_format == "compact":
-		# Resumable scratch only; the authoritative pred_dt joins the packed chunk.
-		dt_omezarr_path = os.path.join(out_dir, f".{prefix}pred_dt.staging.zarr")
 
 	predict_adapter = LasagnaCosPredict3DAdapter(
 		checkpoint=unet3d_checkpoint,
@@ -2889,7 +2902,7 @@ def main_predict3d(argv: list[str] | None = None) -> int:
 			provenance, path=provenance_path, status="completed",
 			manifest_path=output_manifest,
 		)
-	except _MPSResumeRequired:
+	except (_MPSResumeRequired, _InputOverwriteError):
 		raise
 	except BaseException as error:
 		if input_level is not None:

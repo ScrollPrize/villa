@@ -2430,6 +2430,45 @@ class ValidateLocalOutputTests(unittest.TestCase):
 					with self.assertRaisesRegex(ValueError, "would overwrite the input"):
 						_validate_local_output(str(run), str(input_path))
 
+	def test_predict3d_protects_inputs_in_generated_stores(self):
+		for option, store in (
+			("--input", "run_cos.ome.zarr"),
+			("--base-ref", "run_grad_mag.ome.zarr"),
+			("--unet-checkpoint", "run_ny.ome.zarr"),
+			("--pred-dt", "run_pred_dt.ome.zarr"),
+			("--pred-dt", ".run_pred_dt.staging.zarr"),
+		):
+			with self.subTest(store=store), tempfile.TemporaryDirectory() as td:
+				root = Path(td)
+				compact = store.startswith(".")
+				destination = root / store
+				destination.mkdir()
+				scan = _write_zarr_array(root / "scan.zarr", (8, 8, 8))
+				checkpoint = root / "model.pt"
+				torch.save({"patch_size": 8}, checkpoint)
+				provenance = root / "inference.json"
+				provenance.write_text("{}")
+				inputs = {"--input": scan, "--base-ref": scan, "--unet-checkpoint": checkpoint}
+				source = checkpoint if option == "--unet-checkpoint" else scan
+				link = destination / source.name
+				link.symlink_to(source, target_is_directory=source.is_dir())
+				inputs[option] = link
+				args = [
+					"predict3d", "--output", str(root / ("run.zarr" if compact else "run.lasagna.json")),
+					"--output-format", "compact" if compact else "legacy",
+					"--device", "cpu", "--overlap", "0", "--border", "0",
+				]
+				for flag, path in inputs.items():
+					args.extend((flag, str(path)))
+				with mock.patch("gpu_pause.gpu_pause_context", return_value=None), self.assertRaisesRegex(
+					ValueError, "would overwrite the input",
+				):
+					cli_main(args)
+				self.assertTrue(link.is_symlink())
+				self.assertEqual(provenance.read_text(), "{}")
+				self.assertFalse((root / "run.zarr").exists())
+				self.assertFalse((root / "run_cos.ome.zarr" / ".zgroup").exists())
+
 	def test_allows_separate_or_missing_outputs(self):
 		from preprocess_cos_omezarr import _validate_local_output
 
