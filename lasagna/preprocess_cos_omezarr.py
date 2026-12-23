@@ -2381,6 +2381,15 @@ def _run_integrate_slab(
 		  f"read={t_read_wait:.1f}s compute={t_compute_total:.1f}s write={t_write_wait:.1f}s)")
 
 
+def _integration_axis_params(volume, axis: str) -> dict:
+	params = dict(volume.attrs.get("preprocess_params", {}))
+	# Older stores may not identify the plane of their direction channels.
+	declared = params.get("axis")
+	if declared is not None and declared != axis:
+		raise ValueError(f"{axis}-volume declares preprocessing axis {declared!r}")
+	return params
+
+
 def _integration_crop_bounds(crop, scaledown: int, shape_zyx: tuple[int, int, int]) -> tuple[int, ...]:
 	"""Return the half-open Z, Y, X ranges written by directional preprocessing."""
 	if crop is None:
@@ -2424,7 +2433,7 @@ def run_integrate_directions(
 		raise ValueError(f"z-volume must have shape (5, Z, Y, X), got {z_shape}")
 	_, ref_z, ref_y, ref_x = z_shape
 
-	z_params = dict(z_vol.attrs.get("preprocess_params", {}))
+	z_params = _integration_axis_params(z_vol, "z")
 	scaledown = int(z_params.get("scaledown", 1))
 
 	crop_param = z_params.get("crop_xyzwhd")
@@ -2447,7 +2456,7 @@ def run_integrate_directions(
 			)
 
 		# A full-size array may contain only a crop. Older stores can lack these attributes.
-		params = volume.attrs.get("preprocess_params", {})
+		params = _integration_axis_params(volume, axis)
 		axis_scaledown = int(params.get("scaledown", scaledown))
 		if axis_scaledown != scaledown:
 			raise ValueError(f"{axis}-volume scaledown {axis_scaledown} differs from z-volume scaledown {scaledown}")

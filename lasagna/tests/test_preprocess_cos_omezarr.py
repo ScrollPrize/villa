@@ -2450,6 +2450,25 @@ class IntegrateDirectionsTests(unittest.TestCase):
 						self.assertEqual(list(out.iterdir()), [previous])
 						self.assertEqual(previous.read_bytes(), b"previous export")
 
+	def test_rejects_a_volume_from_the_wrong_axis_before_writing(self):
+		with tempfile.TemporaryDirectory() as tmp:
+			root = Path(tmp)
+			paths = {}
+			for name in ("z", "y", "x"):
+				path = root / f"{name}.zarr"
+				vol = ZarrWriter.create(path, shape=(5, 2, 2, 2), chunks=(1, 2, 2, 2), dtype="uint8")
+				vol.attrs["preprocess_params"] = {"axis": name}
+				paths[f"{name}_volume_path"] = str(path)
+
+			out = root / "output.zarr"
+			for slot, actual in (("z", "x"), ("y", "x"), ("x", "y")):
+				with self.subTest(slot=slot):
+					wrong = dict(paths)
+					wrong[f"{slot}_volume_path"] = paths[f"{actual}_volume_path"]
+					with self.assertRaisesRegex(ValueError, f"{slot}-volume declares preprocessing axis '{actual}'"):
+						preprocess_wrapper.run_integrate_directions(**wrong, output_path=str(out))
+					self.assertFalse(out.exists())
+
 	def test_integrates_only_the_samples_written_from_an_odd_crop_origin(self):
 		with tempfile.TemporaryDirectory() as tmp:
 			root = Path(tmp)
@@ -2458,7 +2477,7 @@ class IntegrateDirectionsTests(unittest.TestCase):
 				path = root / f"{name}.zarr"
 				vol = ZarrWriter.create(path, shape=(5, 4, 4, 4), chunks=(1, 4, 4, 4), dtype="uint8")
 				vol[:] = 128
-				vol.attrs["preprocess_params"] = {"scaledown": 2, "crop_xyzwhd": crop}
+				vol.attrs["preprocess_params"] = {"axis": name, "scaledown": 2, "crop_xyzwhd": crop}
 				paths[f"{name}_volume_path"] = str(path)
 			out = root / "output.zarr"
 			preprocess_wrapper.run_integrate_directions(**paths, output_path=str(out))
