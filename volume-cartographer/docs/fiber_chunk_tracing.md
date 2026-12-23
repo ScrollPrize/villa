@@ -1757,7 +1757,6 @@ plus this section (distances here are base voxels):
   "workers": 128,
   "active_fibers": 1280,
   "seed_workers": 8,
-  "max_open": 32,
   "policy_grid_base": 8,
   "decision_base": 64,
   "maximum_base": 64000,
@@ -1767,9 +1766,19 @@ plus this section (distances here are base voxels):
 ```
 
 Set native `parallel_threads: 1` and leave `chunks.gpu_library` empty.
-`FiberStreamVolume.cpp` owns one shared C++ worker pool. Priority queues first
-serve ready collision/CT checks, then completion/admission, then beam advancement
-and bounded seed preparation. `active_fibers` defaults to ten times `workers`
+`FiberStreamVolume.cpp` owns one shared C++ worker pool. Jobs run oldest tile
+first (tiles are numbered in opening order; tile-independent publication and
+page writes come before all tiles), then by tier: collision/CT checks, then
+completion/admission, then beam advancement and seed preparation. A tile stays
+open until every one of its seeds is traced or covered, and many of its seeds
+trace at once. The next tile is opened only when the open tiles cannot keep the
+workers busy: fewer queued plus running jobs than `workers` while fiber slots
+remain, or every open tile still loading. Seeds are admitted `admit_batch`
+(default 16) at a time per tile. `max_open` (default 4096) only bounds memory.
+A fixed small open-tile count starved the pool: once all open tiles waited on
+their last few long fibers (other seeds parked behind them by the spread rule),
+no new work could start, and busy workers fell to the number of live fibers
+(PHerc0332, 96 workers, `max_open` 32: from 96 to about 40 within 10 minutes). `active_fibers` defaults to ten times `workers`
 and counts seed pairs (two directional trace states each), **not OS threads**.
 The legacy `rows` option is accepted as the fallback worker count.
 

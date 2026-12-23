@@ -356,6 +356,13 @@ class Stream:
         return self.progress(True)
 
 
+# Thread and queue sizes schedule the same tracing; a run may resume with others.
+SCHEDULING_OPTIONS=('workers','rows','active_fibers','seed_workers','max_open','admit_batch')
+
+def run_identity(effective):
+    stream={k:v for k,v in effective['stream'].items() if k not in SCHEDULING_OPTIONS}
+    return hashlib.sha256(json.dumps(dict(effective,stream=stream),sort_keys=True).encode()).hexdigest()
+
 def run_native(cfg,out):
     """Metadata-only adapter: all scheduling and tracing lives in C++."""
     options=dict(cfg['stream'])
@@ -370,7 +377,7 @@ def run_native(cfg,out):
     options.setdefault('box_base_xyz',[[0,0,0],list(shape[::-1])])
     keys=job_keys(base,field,chunks)
     effective=dict(cfg,trace=trace.to_dict(),stream=options,reverse_policy_version=1)
-    identity=hashlib.sha256(json.dumps(effective,sort_keys=True).encode()).hexdigest()
+    identity=run_identity(effective)
     record=out/'run.json'
     if record.exists():
         saved=json.loads(record.read_text())

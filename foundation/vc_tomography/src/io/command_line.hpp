@@ -186,13 +186,20 @@ inline void say(const std::string& line) {
     std::fflush(stdout);
 }
 
-// the local time as strftime formats it: kIso "2026-11-16T18:30:05", kTag "20261116_183005"
-constexpr const char* kIso = "%Y-%m-%dT%H:%M:%S";
+// the local time as strftime formats it: kTag "20261116_183005"
 constexpr const char* kTag = "%Y%m%d_%H%M%S";
 inline std::string now(const char* format) {
     const std::time_t t = std::time(nullptr);
     char b[32];
     std::strftime(b, sizeof b, format, std::localtime(&t));
+    return b;
+}
+// the time in UTC, ISO 8601 with its zone: "2026-11-16T17:30:05Z" (the records' "created"; a volume id derives
+// from it, so it says which zone it is in)
+inline std::string now_utc_iso() {
+    const std::time_t t = std::time(nullptr);
+    char b[32];
+    std::strftime(b, sizeof b, "%Y-%m-%dT%H:%M:%SZ", std::gmtime(&t));
     return b;
 }
 inline double seconds_since(std::chrono::steady_clock::time_point t0) {
