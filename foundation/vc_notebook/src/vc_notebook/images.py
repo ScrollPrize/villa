@@ -148,8 +148,9 @@ def check_image(path):
     path = os.fspath(path)
     ext = _suffix(path)
     if ext == ".png":
-        if vcr_images.open(path).dtype != np.uint8:
-            raise ValueError("PNG previews must be uint8")
+        with vcr_images.open(path) as reader:
+            if reader.dtype != np.uint8:
+                raise ValueError("PNG previews must be uint8")
         return
     if ext not in (".tif", ".tiff"):
         raise ValueError("expected a lossless TIFF slice or PNG preview")
@@ -227,7 +228,7 @@ def _layout(path, version):
 
 def _level_reader(path, level):
     # One reader per request: a SourceReader is not shared between threads, and decodes
-    # through one reader's cache would run one at a time.
+    # through one reader's cache would run one at a time. Close it: open, it keeps what it decoded.
     return vcr_images.open(path, level=level)
 
 
@@ -265,7 +266,8 @@ def read_pyramid_raster(path, step=0, x=0, y=0, *, version=""):
     rows, cols = -(-ext_h // step), -(-ext_w // step)
     ly1 = min(lh, ly0 + (rows - 1) * sub + 1)
     lx1 = min(lw, lx0 + (cols - 1) * sub + 1)
-    window = _level_reader(path, level)[ly0:ly1, lx0:lx1]
+    with _level_reader(path, level) as reader:
+        window = reader[ly0:ly1, lx0:lx1]
     if sub > 1:
         window = window[::sub, ::sub]
     if window.shape != (rows, cols):
@@ -298,8 +300,8 @@ def read_averaged_raster(path, step=0, x=0, y=0):
     Reads the whole area at full resolution, in parallel blocks.
     """
     path = os.fspath(path)
-    source = vcr_images.open(path)
-    h, w = source.shape
+    with vcr_images.open(path) as source:
+        (h, w), dtype = source.shape, source.dtype
     if step == 0:
         step, x, y = 1, 0, 0
         while max(w, h) > 2048 * step:
@@ -309,12 +311,13 @@ def read_averaged_raster(path, step=0, x=0, y=0):
         if not (0 <= x < w and 0 <= y < h):
             raise ValueError("invalid tile")
         y1, x1 = min(h, y + 512 * step), min(w, x + 512 * step)
-    out = np.empty((-(-(y1 - y) // step), -(-(x1 - x) // step)), dtype=source.dtype)
+    out = np.empty((-(-(y1 - y) // step), -(-(x1 - x) // step)), dtype=dtype)
     side = max(2048, step)
 
     def block(corner):
         r, c = corner
-        part = vcr_images.open(path)[r:min(y1, r + side), c:min(x1, c + side)]
+        with vcr_images.open(path) as reader:
+            part = reader[r:min(y1, r + side), c:min(x1, c + side)]
         for _ in range(step.bit_length() - 1):
             part = _halve(part)
         i, j = (r - y) // step, (c - x) // step

@@ -252,10 +252,19 @@ function wireExport() {
     if (group) choices.push([`Family: ${group.title} (${plural(group.count, 'experiment')})`, {family: group.id}]);
     choices.push([`Whole study (${plural(catalog.experiments.length, 'experiment')})`, {}]);
     scope.replaceChildren(...choices.map(([text], i) => new Option(text, i)));
+    // A whole study can open on a conclusion: the one being read, unless another is chosen.
+    const conclusions = catalog.conclusions || [], first = $('exportFirst');
+    first.replaceChildren(new Option('The list of experiments', ''), ...conclusions.map(c => new Option(c.title, c.page, false, c.page === page)));
+    const whole = () => Number(scope.value) === choices.length - 1;
+    scope.onchange = () => { $('exportFirstField').hidden = !whole() || !conclusions.length; };
+    scope.onchange();
     let timer;
-    const show = ({state, folder, lines}) => {
-        const running = state === 'running';
-        scope.disabled = $('exportImages').disabled = $('exportStart').disabled = running;
+    const show = ({state, folder, lines, cores, threads}) => {
+        const running = state === 'running', field = $('exportThreads');
+        if (!field.value) field.value = Math.min(localStorage.getItem('vc-export-threads') || threads, cores);
+        field.max = cores;
+        $('exportCores').textContent = `of ${cores} CPU cores. More is faster, but slows other work.`;
+        scope.disabled = first.disabled = $('exportImages').disabled = field.disabled = $('exportStart').disabled = running;
         $('exportStop').hidden = !running;
         $('exportStatus').textContent = running ? 'Exporting to ' + folder
             : state === 'done' ? `Done. Open ${folder}/index.html` : state === 'failed' ? 'The export failed. Its incomplete folder was removed.'
@@ -271,7 +280,13 @@ function wireExport() {
     const update = () => attempt(() => request('export'));
     $('export').hidden = false;
     $('export').onclick = () => { box.showModal(); update(); };
-    $('exportStart').onclick = () => attempt(() => postExec('export', {...choices[scope.value][1], small:$('exportImages').value === 'small'}));
+    $('exportStart').onclick = () => {
+        if (!$('exportThreads').reportValidity()) return;
+        const threads = $('exportThreads').valueAsNumber;
+        localStorage.setItem('vc-export-threads', threads);
+        attempt(() => postExec('export', {...choices[scope.value][1], small:$('exportImages').value === 'small', threads,
+            ...(whole() && first.value ? {first:first.value} : {})}));
+    };
     $('exportStop').onclick = () => attempt(() => postExec('export/stop', {}));
     $('exportClose').onclick = () => box.close();
 }

@@ -346,7 +346,8 @@ class _Request(BaseHTTPRequestHandler):
                 raise FileNotFoundError
             library = self.server.snapshot(refresh=True)
             if path == "/api/export":
-                return self.json(self.server.exports.start(library, experiment=payload.get("experiment"), family=payload.get("family"), page=payload.get("page"), small=payload.get("small") is True))
+                return self.json(self.server.exports.start(library, experiment=payload.get("experiment"), family=payload.get("family"), page=payload.get("page"), small=payload.get("small") is True, first=payload.get("first"),
+                                                           threads=payload.get("threads")))
             if path == "/api/export/stop":
                 return self.json(self.server.exports.stop())
             if path == "/api/state":
@@ -467,12 +468,14 @@ def main():
     parser.add_argument("--experiment", action="append", default=[], help="with --export: only this experiment ID (repeatable)")
     parser.add_argument("--page", action="append", default=[], help="with --export: only this page and the experiments it links to (repeatable)")
     parser.add_argument("--small", action="store_true", help="with --export: store the TIFFs as JPEG, several times smaller, to look at and not to measure")
+    parser.add_argument("--first", metavar="PAGE", help="with --export: the page that the copy opens on")
+    parser.add_argument("--threads", type=int, help="with --export: how many CPU cores to use (default: half of them, up to 8)")
     parser.add_argument("--step", type=float, default=0.0005, help="with --export: rounding of TIFF values (default 0.0005)")
     args = parser.parse_args()
     try:
         if args.export:
             from .export import export
-            r = export(args.root, args.export, families=args.family, experiments=args.experiment, pages=args.page, step=args.step, small=args.small,
+            r = export(args.root, args.export, families=args.family, experiments=args.experiment, pages=args.page, step=args.step, small=args.small, first=args.first, workers=args.threads,
                        report=lambda text: print(text, flush=True))
             print(f"{args.export}/index.html: {r['pages']} pages, {r['comparisons']} comparisons, {r['images']} TIFFs, "
                   f"{r['files']} files, {r['bytes'] / 1e9:.2f} GB (the TIFFs were {r['original_bytes'] / 1e9:.2f} GB)")

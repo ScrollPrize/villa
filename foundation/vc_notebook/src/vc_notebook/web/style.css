@@ -35,6 +35,9 @@ header:has(#comparisonField:not([hidden])){column-gap:16px}
 #exportBox{width:min(620px,94vw);padding:22px 24px;border:1px solid var(--edge);border-radius:8px;background:var(--panel);color:var(--text)}
 #exportBox::backdrop{background:#0009}
 #exportBox p{margin:7px 0 16px;color:#b0bfcc}
+#exportBox label[hidden]{display:none}
+#exportThreads{width:76px;padding:6px 8px;border:1px solid var(--edge);border-radius:4px;background:#1a2027;color:var(--text);font:inherit}
+#exportCores{margin-left:6px;color:var(--muted);font-weight:400}
 #exportBox label{display:grid;gap:5px;margin-top:10px;font-weight:600}
 #exportStatus{margin-top:14px;overflow-wrap:anywhere}
 #exportLog{max-height:230px;overflow:auto;margin:10px 0 0;padding:10px;border:1px solid var(--edge);border-radius:4px;background:#0f1419;font:12px/1.55 var(--mono);white-space:pre-wrap;overflow-wrap:anywhere}

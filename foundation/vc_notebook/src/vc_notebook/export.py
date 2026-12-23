@@ -76,36 +76,38 @@ def _script(path, name, *values, text=b""):
     path.write_bytes(b"vcData(" + head.encode("ascii") + b',"' + text + b'");\n')
 
 
-def _jpeg(gray):
-    from io import BytesIO
-    from PIL import Image
-    out = BytesIO()
-    Image.fromarray(gray).save(out, "JPEG", quality=QUALITY, optimize=True)
-    return out.getvalue()
+def _shades(values, step, gray, scale=1, offset=0):
+    """Samples as 0 to 255 over ``gray``: the value of 0 and the step of one level, both in rounding steps. None if
+    a pixel is missing."""
+    import cv2
+    if values.dtype not in (np.uint8, np.uint16, np.int16, np.float32, np.float64):
+        values = values.astype(np.float64)
+    if values.dtype.kind == "f" and not np.isfinite(values).all():
+        return None
+    return cv2.addWeighted(values, scale / step / gray[1], values, 0, (offset / step - gray[0]) / gray[1], dtype=cv2.CV_8U)
 
 
-def _gray(values, gray):
-    """Rounded values as 0 to 255 over ``gray``: the value of 0 and the step of one level, both in rounding steps."""
-    return np.clip(np.rint((values - gray[0]) / gray[1]), 0, 255).astype(np.uint8)
+def _jpeg(shades):
+    import cv2
+    return cv2.imencode(".jpg", shades, [cv2.IMWRITE_JPEG_QUALITY, QUALITY])[1].tobytes()
 
 
-def _write_chunk(folder, name, values, step, table=None, gray=None):
+def _write_chunk(folder, name, values, step, table=None, shades=None):
     """Round one chunk of physical values to ``step`` and store its tiles, row by row. With a ``table``, the
-    values are samples that index it for their rounded value. With ``gray``, tiles are JPEGs."""
-    shades = _gray(table, gray) if gray and table is not None else None
+    values are samples that index it for their rounded value. With ``shades``, its tiles are stored as JPEGs instead."""
     index, parts, at = [], [], 0
-    if table is None:
+    if table is None and shades is None:
         values = values / step
-    whole = table is not None or np.isfinite(values).all()
+    whole = table is not None or shades is not None or np.isfinite(values).all()
     for y in range(0, values.shape[0], TILE):
         for x in range(0, values.shape[1], TILE):
-            tile = values[y:y + TILE, x:x + TILE]
-            if gray and whole:
-                data = _jpeg(_gray(tile, gray) if shades is None else shades[tile])
+            if shades is not None:
+                data = _jpeg(shades[y:y + TILE, x:x + TILE])
                 index.append([at, len(data), None, 1])
                 parts.append(data)
                 at += len(data)
                 continue
+            tile = values[y:y + TILE, x:x + TILE]
             if table is not None:
                 tile = table[tile]
             finite = whole or np.isfinite(tile)
@@ -135,22 +137,44 @@ def stored_steps(width, height):
 def _full_chunk(path, folder, box, calibration, step, steps, gray=None):
     from vc_reader import images
     y, x, h, w = box
-    values, table = images.open(path)[y:y + h, x:x + w], None
-    scale, offset = calibration.get("scale", 1), calibration.get("offset", 0)
-    if values.dtype in (np.uint8, np.uint16):      # few enough values to round each once
+    with images.open(path) as reader:       # an open reader keeps what it decoded
+        values, table = reader[y:y + h, x:x + w], None
+    scale, offset, at = calibration.get("scale", 1), calibration.get("offset", 0), 1
+    shades = _shades(values, step, gray, scale, offset) if gray else None
+    if shades is None and values.dtype in (np.uint8, np.uint16):      # few enough values to round each once
         table = np.rint((np.arange(np.iinfo(values.dtype).max + 1) * scale + offset) / step)
         table = table.astype(np.int32) if np.abs(table).max() < 2**29 else None
-    if table is None:
+    if table is None and shades is None:
         values, scale, offset = values.astype(np.float64) * scale + offset, 1, 0
-    _write_chunk(folder, f"1-{y // CHUNK}-{x // CHUNK}", values, step, table, gray)
-    if table is not None:
+    _write_chunk(folder, f"1-{y // CHUNK}-{x // CHUNK}", values, step, table, shades)
+    if table is not None or shades is not None:
         values = values.astype(np.float32)
-    reduced, at = {}, 1
+    reduced = {}
+    if shades is not None and steps[-1] >= 4 and h % 4 == w % 4 == 0:      # two halvings at once
+        import cv2
+        values, at = cv2.resize(values, (w // 4, h // 4), interpolation=cv2.INTER_AREA), 4
+        if at in steps:
+            reduced[at] = (values * scale + offset).astype(np.float32)
     while at < steps[-1]:
         values, at = _halve(values), at * 2
         if at in steps:
             reduced[at] = (values * scale + offset).astype(np.float32)
     return y, x, reduced
+
+
+def _quiet():
+    """An encoding process: one thread, behind the user's other work."""
+    os.nice(10)
+    try:
+        import cv2
+        cv2.setNumThreads(1)
+    except ImportError:         # only a small copy needs it
+        pass
+
+
+def default_threads():
+    """Half of the CPU cores, up to 8: the computer stays usable."""
+    return max(1, min(8, (os.cpu_count() or 1) // 2))
 
 
 def _digest(path):
@@ -169,8 +193,13 @@ def _export_tiff(pool, path, folder, info, calibration):
         y, x, reduced = job.result()
         for s, part in reduced.items():
             levels[s][y // s:y // s + part.shape[0], x // s:x // s + part.shape[1]] = part
-    jobs = [pool.submit(_write_chunk, folder, f"{s}-{y // CHUNK}-{x // CHUNK}", level[y:y + CHUNK, x:x + CHUNK].astype(np.float64), step, None, info.get("gray"))
-            for s, level in levels.items() for y in range(0, level.shape[0], CHUNK) for x in range(0, level.shape[1], CHUNK)]
+    jobs = []
+    for s, level in levels.items():
+        for y in range(0, level.shape[0], CHUNK):
+            for x in range(0, level.shape[1], CHUNK):
+                part = level[y:y + CHUNK, x:x + CHUNK]
+                shades = _shades(part, step, info["gray"]) if info.get("gray") else None
+                jobs.append(pool.submit(_write_chunk, folder, f"{s}-{y // CHUNK}-{x // CHUNK}", part.astype(np.float64), step, None, shades))
     for job in jobs:
         job.result()
     return digest.result()
@@ -191,7 +220,7 @@ def bundle_scripts():
 
 
 class _Export:
-    def __init__(self, root, out, families, experiments, step, pages=(), small=False):
+    def __init__(self, root, out, families, experiments, step, pages=(), small=False, first=None):
         self.library = library = Library(root)
         self.out, self.content, self.step, self.small = out, out / "content", step, small
         known = {f["id"] for f in library.index["families"]} | {e["family"] for e in library.entries.values()}
@@ -212,6 +241,10 @@ class _Export:
         self.first = min(pages) if len(pages) == 1 else None
         if whole:
             self.pages |= {p for p in [library.index["page"], *library.index["notes"], *(c["page"] for c in library.index["conclusions"])] if p}
+        if first is not None:
+            self.first = library.canonical(first)
+            if self.first not in self.pages:
+                raise ValueError(f"the export has no page {first!r} to open on")
         counts = defaultdict(int)
         direct_counts = defaultdict(int)
         for e in self.entries:
@@ -370,7 +403,7 @@ class _Export:
         total, pixels = len(self.tiffs), sum(k["info"]["width"] * k["info"]["height"] for k in self.tiffs.values())
         report(f"{len(runs)} comparisons, {total} TIFFs to encode")
         manifest, done, told, began = [], 0, 0., time.monotonic()
-        with ProcessPoolExecutor(workers, mp_context=get_context("spawn"), initializer=os.nice, initargs=(10,)) as pool, ThreadPoolExecutor(max(2, workers // 2)) as threads:
+        with ProcessPoolExecutor(workers, mp_context=get_context("spawn"), initializer=_quiet) as pool, ThreadPoolExecutor(max(2, workers // 2)) as threads:
             def encode(known):
                 folder = self.content / "images" / known["key"]
                 sha = _export_tiff(pool, known["path"], folder, known["info"], known["calibration"])
@@ -423,16 +456,19 @@ class _Export:
                     errors=self.library.errors)
 
 
-def export(root, out, *, families=(), experiments=(), pages=(), step=STEP, small=False, workers=None, report=lambda text: None):
+def export(root, out, *, families=(), experiments=(), pages=(), step=STEP, small=False, first=None, workers=None, report=lambda text: None):
     """Write the study at ``root``, or only the named families, experiments and pages, to the new folder ``out``.
 
-    A page brings the experiments that it links to.
+    A page brings the experiments that it links to. The copy opens on the page ``first``. ``workers``: how many images' parts are encoded at once, by default
+    half as many as there are CPU cores, up to 8.
 
     Values of TIFFs are rounded to ``step`` in their physical unit, or to 1/500 of the narrowest display
     window of an image where that is finer. ``small`` stores them as JPEG instead. The study is only read. Returns a summary.
     """
     if small:
-        import PIL  # noqa: F401      before anything is written
+        import cv2  # noqa: F401      before anything is written
+    if workers is not None and workers < 1:
+        raise ValueError("expected at least one thread")
     if not step > 0:
         raise ValueError("expected a positive step")
     out = Path(out).absolute()
@@ -440,7 +476,7 @@ def export(root, out, *, families=(), experiments=(), pages=(), step=STEP, small
         raise ValueError(f"{out} exists and is not empty")
     if out.resolve().is_relative_to(Path(root).resolve()):
         raise ValueError("export to a folder outside the study")
-    return _Export(root, out, set(families), set(experiments), step, pages, small).run(workers or max(1, min(16, (os.cpu_count() or 1) - 2)), report)
+    return _Export(root, out, set(families), set(experiments), step, pages, small, first).run(workers or default_threads(), report)
 
 
 class Exports:
@@ -457,16 +493,21 @@ class Exports:
         with self.lock:
             running = self.process is not None and self.process.poll() is None
             state = "running" if running else None if self.process is None else "stopped" if self.stopped else "failed" if self.process.returncode else "done"
-            return dict(state=state, folder=str(self.out or self.folder), lines=self.lines[-200:])
+            return dict(state=state, folder=str(self.out or self.folder), lines=self.lines[-200:], cores=os.cpu_count() or 1, threads=default_threads())
 
-    def start(self, library, *, experiment=None, family=None, page=None, small=False):
+    def start(self, library, *, experiment=None, family=None, page=None, small=False, first=None, threads=None):
         """Export one experiment, one family, one page with the experiments it links to or, with none, the whole study to a new folder."""
         if page is not None and page not in library.pages:
             raise ValueError(f"no page {page!r}")
+        if first is not None and first not in library.pages:
+            raise ValueError(f"no page {first!r}")
         if experiment is not None and experiment not in library.entries:
             raise ValueError(f"no experiment {experiment!r}")
         if family is not None and family not in {f["id"] for f in library.index["families"]}:
             raise ValueError(f"no family {family!r}")
+        threads = default_threads() if threads is None else threads
+        if type(threads) is not int or not 1 <= threads <= (os.cpu_count() or 1):
+            raise ValueError(f"choose 1 to {os.cpu_count() or 1} threads")
         name = experiment if experiment is not None else family if family is not None else PurePosixPath(page).stem if page is not None else self.root.name
         only = [f"--page={page}"] if page is not None else [f"--experiment={experiment}"] if experiment is not None else [f"--family={family}"] if family is not None else []
         with self.lock:
@@ -477,7 +518,7 @@ class Exports:
             out = self.folder / stem
             out.mkdir()      # fails if it exists: what is removed after a failure is then always this export's own
             self.out, self.lines, self.stopped = out, [], False
-            self.process = subprocess.Popen([sys.executable, "-m", "vc_notebook", str(self.root), "--export", str(out), *only, *["--small"] * small], text=True, encoding="utf-8",
+            self.process = subprocess.Popen([sys.executable, "-m", "vc_notebook", str(self.root), "--export", str(out), *only, *["--small"] * small, f"--threads={threads}", *[f"--first={first}"] * (first is not None)], text=True, encoding="utf-8",
                                             errors="replace", stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
             Thread(target=self._follow, args=(self.process, out, self.lines), daemon=True).start()
         return self.status()

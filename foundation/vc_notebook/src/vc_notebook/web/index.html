@@ -27,10 +27,12 @@
   <h2 id="exportTitle">Export to share</h2>
   <p>Writes a folder with the pages, code, saved outputs and images. It opens in a browser without this server.</p>
   <label>What to export<select id="exportScope"></select></label>
+  <label id="exportFirstField">Opens on<select id="exportFirst"></select></label>
   <label>Images<select id="exportImages">
     <option value="small">Small: JPEG, to look at</option>
     <option value="full">Full: every value, to measure</option>
   </select></label>
+  <label>Threads<span><input id="exportThreads" type="number" min="1" step="1" required> <small id="exportCores"></small></span></label>
   <div id="exportStatus" role="status"></div>
   <pre id="exportLog" hidden></pre>
   <div class="actions"><button id="exportStart" class="primary">Export</button><button id="exportStop" hidden>■ Stop</button><button id="exportClose">Close</button></div>

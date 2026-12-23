@@ -1271,6 +1271,13 @@ def test_conclusions_are_listed_and_exported(tmp_path):
     with pytest.raises(ValueError, match="no page"):
         export(study, tmp_path / "none", pages=["conclusions/missing.md"])
 
+    # A whole study opens on the page that is asked for.
+    export(study, tmp_path / "first", first="conclusions/other.md")
+    (_, index), _ = exported_script(tmp_path / "first/content/data/catalog.js")
+    assert index["home"] == "/read/conclusions/other.md" and len(index["catalog"]["experiments"]) == len(library.index["experiments"])
+    with pytest.raises(ValueError, match="no page 'conclusions/missing.md' to open on"):
+        export(study, tmp_path / "none", first="conclusions/missing.md")
+
 
 def test_export_of_a_family_is_self_contained_and_bounded(tmp_path):
     from vc_notebook.export import export
@@ -1301,9 +1308,40 @@ def test_export_of_a_family_is_self_contained_and_bounded(tmp_path):
     assert not [p for p in out.rglob("*") if p.suffix in (".tif", ".npy")]
 
 
+def test_images_are_closed_after_reading(tmp_path, monkeypatch):
+    from vc_reader import images as reader_images
+    from vc_notebook import export, images
+    path, readers, plain = tmp_path / "a.tif", [], reader_images.open
+
+    class Watched:
+        def __init__(self, *args, **options):
+            self.reader, self.closed = plain(*args, **options), False
+            readers.append(self)
+
+        def __enter__(self):
+            return self.reader.__enter__()
+
+        def __exit__(self, *error):
+            self.closed = True
+            return self.reader.__exit__(*error)
+
+        def __getattr__(self, name):
+            return getattr(self.reader, name)
+
+        def __getitem__(self, window):
+            return self.reader[window]
+
+    notebook.save_image(path, np.random.default_rng(1).normal(0.1, 0.02, (1100, 1200)).astype("f4"), pyramid=True)
+    monkeypatch.setattr(reader_images, "open", Watched)
+    export._full_chunk(path, tmp_path / "out", (0, 0, 1100, 1200), {}, 0.0005, [1, 4])
+    images.read_averaged_raster(path, 2)
+    images.read_pyramid_raster(path, 0)
+    images.read_pyramid_raster(path, 2)
+    assert len(readers) >= 4 and all(r.closed for r in readers)
+
+
 def test_small_export_keeps_the_picture(tmp_path):
-    from io import BytesIO
-    from PIL import Image
+    import cv2
     from vc_notebook.export import export
     source = shareable(tmp_path / "study")
     y, x = np.mgrid[:1100, :4200]
@@ -1323,7 +1361,7 @@ def test_small_export_keeps_the_picture(tmp_path):
     (_, tiles), data = exported_script(chunk.with_name("1-0-1.js"))
     (at, size, missing, jpeg), = [t for t in tiles][:1]
     data = re.sub(rb"\\(.)", lambda m: {b"n": b"\n", b"r": b"\r"}.get(m[1], m[1]), data, flags=re.S)
-    gray = np.asarray(Image.open(BytesIO(data[at:at + size])))
+    gray = cv2.imdecode(np.frombuffer(data[at:at + size], np.uint8), cv2.IMREAD_GRAYSCALE)
     want = source["ct"][:512, 4096:]
     assert jpeg == 1 and missing is None and gray.shape == want.shape
     np.testing.assert_allclose((zero + level * gray.astype("f8")) * info["scale"], want, atol=0.004)
@@ -1354,12 +1392,17 @@ def test_export_button_runs_the_exporter(tmp_path):
             return state
 
         get("/api/export", 403, method="POST", body="{}")
-        assert json.loads(get("/api/export")[1]) == dict(state=None, folder=str(tmp_path / "study_exports"), lines=[])
+        cores = os.cpu_count()
+        assert json.loads(get("/api/export")[1]) == dict(state=None, folder=str(tmp_path / "study_exports"), lines=[],
+                                                         cores=cores, threads=max(1, min(8, cores // 2)))
+        for wrong in (0, cores + 1, "2", 1.5, True):
+            assert "threads" in post("/api/export", 400, experiment="a", threads=wrong)
         assert "no experiment" in post("/api/export", 400, experiment="missing")
         assert "no family" in post("/api/export", 400, family="missing")
+        assert "no page" in post("/api/export", 400, first="missing.md")
         assert not (tmp_path / "study_exports").exists()
 
-        assert post("/api/export", experiment="a")["state"] == "running"
+        assert post("/api/export", experiment="a", threads=1)["state"] == "running"
         assert "Another export" in post("/api/export", 400)
         done = finished()
         out = Path(done["folder"])

@@ -404,6 +404,10 @@ command's output. An export that is stopped or fails leaves no folder.
 window, several times smaller. The level and width sliders still work. Shapes and layers look the same, but the finest
 grain changes, so measure on the originals. Images shown without a window and exact integers stay as below.
 
+`--first PAGE` (**Opens on** in the box, for the whole study) is the page that `index.html` opens on, such as a conclusion.
+
+`--threads N` (**Threads** in the box) sets how many CPU cores the export uses. The default is half of them, up to 8.
+
 The study is only read. TIFF values are rounded to steps of 0.0005 in their physical unit (`--step`),
 or to 1/500 of the narrowest display window of an image where that is finer; unscaled integers stay
 exact. Each error is at most half a step, and the viewer's text states the steps. PNGs are copied
