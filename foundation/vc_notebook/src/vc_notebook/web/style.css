@@ -63,7 +63,7 @@ header:has(#comparisonField:not([hidden])){column-gap:16px}
 #groups h2{display:flex;align-items:baseline;gap:12px;font-size:20px;letter-spacing:-.018em;font-weight:600;margin:34px 0 9px}
 #groups h2 a{text-decoration:none}
 #groups h2 a:hover,#indexBook:hover,.study a:hover{text-decoration:underline}
-.study{display:grid;align-items:baseline;grid-template-columns:93px minmax(0,1fr) 126px;gap:16px;border-top:1px solid var(--edge);padding:17px 8px}
+.study{display:grid;align-items:baseline;grid-template-columns:93px minmax(0,1fr) 172px;gap:16px;border-top:1px solid var(--edge);padding:17px 8px}
 .study time span{display:block}
 .study a{text-decoration:none}
 .studyBody a{color:var(--text);font-size:16px;font-weight:570;letter-spacing:-.01em}
