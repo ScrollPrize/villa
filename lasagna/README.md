@@ -538,52 +538,51 @@ for axis=x, ZY-plane.
 
 ### Fusion and integration (`integrate` subcommand)
 
-After running preprocessing for all three axes, the `integrate` subcommand fuses
-cos and grad_mag using estimated 3D surface normal weights, and copies per-axis
-dir channels into a single output volume:
+Run preprocessing for **all three axes** with the same crop and scaledown.
+`integrate` uses the z-volume as the reference grid. It combines the three
+pairs of 2D directions into one 3D surface normal per voxel and uses the
+normal's in-plane projections to weight the fusion.
 
 ```bash
 python preprocess_cos_omezarr.py integrate \
-    --z-volume <Z_PREPROC>.zarr \
-    --y-volume <Y_PREPROC>.zarr \
-    --x-volume <X_PREPROC>.zarr \
-    --output <FUSED>.zarr \
-    --pred-dt <PRED_SURFACE>.zarr    # optional: distance-to-skeleton channel
+    --z-volume z_cos.zarr \
+    --y-volume y_cos.zarr \
+    --x-volume x_cos.zarr \
+    --output fused.zarr
 ```
 
-Output channels:
+The output is a `uint8` array with shape `(4, Z, Y, X)`. Add
+`--pred-dt pred_surface.zarr` to append a fifth channel from a 3D prediction
+in the original input coordinates.
 
-| Index | Name | Source |
-|-------|------|--------|
-| 0 | `cos` | **fused** — normal-weighted average of z/y/x cos |
-| 1 | `grad_mag` | **fused** — sum of z/y/x grad_mag / weight_sum |
-| 2 | `dir0` | z-volume (YX-plane directions) |
-| 3 | `dir1` | z-volume (YX-plane directions) |
-| 4 | `valid` | z-volume |
-| 5 | `dir0_y` | y-volume (ZX-plane directions, resized) |
-| 6 | `dir1_y` | y-volume (ZX-plane directions, resized) |
-| 7 | `dir0_x` | x-volume (ZY-plane directions, resized) |
-| 8 | `dir1_x` | x-volume (ZY-plane directions, resized) |
-| 9 | `pred_dt` | distance to skeleton (only if `--pred-dt` given) |
+| Index | Name | Encoding |
+|-------|------|----------|
+| 0 | `cos` | Weighted mean of the three cosine values |
+| 1 | `grad_mag` | Sum of the three gradient magnitudes divided by the sum of the weights |
+| 2 | `nx` | Encoded x component of the surface normal |
+| 3 | `ny` | Encoded y component of the surface normal |
+| 4 | `pred_dt` | Signed distance transform, only with `--pred-dt` |
 
-If only two axis volumes are provided the fusion falls back to z-only
-cos/grad_mag (no normal estimation).
+Use `grad_mag == 0` to identify invalid voxels. The per-axis `valid` and
+direction channels are absent from the fused array. Read the channel order
+from `preprocess_params.channels` in the output attributes.
 
 ### Full pipeline example
 
 ```bash
-VOLUME=<INPUT_VOLUME>.zarr/0
-CKPT=<UNET_CHECKPOINT>.pt
-CROP="<X> <Y> <Z> <W> <H> <D>"   # fullres coordinates
+# Set these paths and the crop (x y z width height depth) in full-resolution voxels.
+VOLUME=input.zarr/0
+CKPT=unet.pt
+CROP=(0 0 0 256 256 256)
 
 # 1. Preprocess each axis (same crop, same scaledown)
 for ax in z y x; do
     python preprocess_cos_omezarr.py \
-        --axis $ax \
-        --input $VOLUME \
+        --axis "$ax" \
+        --input "$VOLUME" \
         --output ${ax}_cos.zarr \
-        --unet-checkpoint $CKPT \
-        --crop $CROP
+        --unet-checkpoint "$CKPT" \
+        --crop "${CROP[@]}"
 done
 
 # 2. Fuse into single volume (optionally with pred-dt)
@@ -592,7 +591,7 @@ python preprocess_cos_omezarr.py integrate \
     --y-volume y_cos.zarr \
     --x-volume x_cos.zarr \
     --output fused.zarr \
-    --pred-dt <PRED_SURFACE>.zarr
+    --pred-dt pred_surface.zarr
 
 # 3. Convert to VC3D OME-Zarr for visualization
 python convert_fit_zarr_to_vc3d_omezarr.py \
@@ -600,7 +599,14 @@ python convert_fit_zarr_to_vc3d_omezarr.py \
     --output-prefix vc3d
 ```
 
-Step 3 produces one OME-Zarr pyramid per channel: `vc3d_cos.ome.zarr`,
-`vc3d_grad_mag.ome.zarr`, etc. Each pyramid has 5 levels (configurable via
-`--levels`) and reads `scaledown` from the input zarr metadata to place the
-crop at the correct absolute position in the pyramid.
+Step 3 writes `vc3d_cos.ome.zarr`, `vc3d_grad_mag.ome.zarr`, `vc3d_nx.ome.zarr`
+and `vc3d_ny.ome.zarr`, plus `vc3d_pred_dt.ome.zarr` if step 2 included
+`--pred-dt`. Each pyramid has five levels by default (`--levels`).
+
+With `--scaledown 4`, the converter writes the fused grid at level 2 and
+upsamples it twice to fill levels 1 and 0. By default it uses
+`preprocess_params.base_shape_zyx` for the level 0 shape. If that field is
+absent, it multiplies the stored Z, Y and X sizes by the power-of-two
+`scaledown` factor. The crop keeps its position within this grid. Pass
+`--base-shape Z Y X` to specify the exact original dimensions, for example
+when preprocessing rounded a dimension down.
