@@ -180,6 +180,22 @@ def _grad_mag_factor_from_input_sd(input_sd: int) -> float:
 CONV3D_2D_KERNELS_MARKER = "conv3d_2d_kernels"
 
 
+class _ResumeCheckpointMismatch(ValueError):
+	"""Reject a resume without replacing the previous inference provenance."""
+
+
+def _sidecar_checkpoint_sha256(output: Path) -> str | None:
+	# Older outputs have no store marker. Sibling outputs share inference.json.
+	try:
+		previous = json.loads((output.parent / "inference.json").read_text(encoding="utf-8"))
+	except (FileNotFoundError, ValueError):
+		return None
+	if not isinstance(previous, dict) or previous.get("manifest") != output.name:
+		return None
+	checkpoint = previous.get("checkpoint")
+	return checkpoint.get("sha256") if isinstance(checkpoint, dict) else None
+
+
 class _MPSResumeRequired(ValueError):
 	def __init__(self):
 		super().__init__(
@@ -1394,6 +1410,7 @@ def run_preprocess_3d(
 	profile_pipeline: bool = False,
 	product_accumulator_dtype: str = "float16",
 	output_format: str = "compact",
+	checkpoint_sha256: str | None = None,
 	on_output_start: Callable[[], None] | None = None,
 ) -> None:
 	"""Run 3D UNet inference and write .lasagna.json with OME-Zarr pyramids.
@@ -1662,11 +1679,23 @@ def run_preprocess_3d(
 	kernel_stores = [Path(output_path)] if output_format == "compact" else [
 		Path(path) for path in (cos_omezarr_path, gm_omezarr_path, nx_omezarr_path, ny_omezarr_path)]
 	stored_kernels = set()
+	stored_checkpoints = []
 	for store in kernel_stores:
 		if any(path.is_file() and not path.name.startswith(".") for path in store.rglob("*")):
 			attrs_path = store / ".zattrs"
-			stored_kernels.add(attrs_path.is_file()
-				and json.loads(attrs_path.read_text()).get(CONV3D_2D_KERNELS_MARKER, False))
+			attrs = json.loads(attrs_path.read_text()) if attrs_path.is_file() else {}
+			stored_kernels.add(attrs.get(CONV3D_2D_KERNELS_MARKER, False))
+			stored_checkpoints.append(attrs.get("checkpoint_sha256"))
+	if checkpoint_sha256 is not None:
+		if None in stored_checkpoints:
+			stored_checkpoints.append(_sidecar_checkpoint_sha256(output_location))
+		if any(digest is not None and digest != checkpoint_sha256 for digest in stored_checkpoints):
+			if owned_input_level:
+				input_level.close()
+			raise _ResumeCheckpointMismatch(
+				f"{output_path}: existing prediction chunks use a different checkpoint. "
+				"Resume with the original checkpoint or choose a new output path."
+			)
 	if len(stored_kernels) > 1:
 		raise ValueError(f"{output_path}: stores hold chunks from both 3-D convolution kernel paths; "
 			"delete them and rerun")
@@ -1747,6 +1776,8 @@ def run_preprocess_3d(
 	kernel_groups = [create_group(output_path)] if output_format == "compact" else [
 		output_groups[name] for name in ("cos", "grad_mag", "nx", "ny")]
 	for group in kernel_groups:
+		if checkpoint_sha256 is not None and group.attrs.get("checkpoint_sha256") != checkpoint_sha256:
+			group.attrs["checkpoint_sha256"] = checkpoint_sha256
 		if group.attrs.get(CONV3D_2D_KERNELS_MARKER, False) != predict_adapter.conv3d_2d_kernels:
 			group.attrs[CONV3D_2D_KERNELS_MARKER] = predict_adapter.conv3d_2d_kernels
 
@@ -2770,9 +2801,10 @@ def main_predict3d(argv: list[str] | None = None) -> int:
 	checkpoint_payload = torch.load(args.unet_checkpoint, map_location="cpu", weights_only=True)
 	checkpoint_meta = checkpoint_payload if isinstance(checkpoint_payload, dict) else {}
 	effective_tile_size = args.tile_size if args.tile_size is not None else checkpoint_meta.get("patch_size")
+	checkpoint_sha256 = sha256_file(args.unet_checkpoint)
 	provenance.update({
 		"checkpoint": {
-			"sha256": sha256_file(args.unet_checkpoint),
+			"sha256": checkpoint_sha256,
 			"name": Path(args.unet_checkpoint).name,
 			"architecture": "lasagna_3d",
 			"model_patch_size": checkpoint_meta.get("model_patch_size"),
@@ -2880,6 +2912,7 @@ def main_predict3d(argv: list[str] | None = None) -> int:
 		input_connections=int(args.input_connections),
 		read_ahead_tiles=int(args.read_ahead_tiles),
 		input_level=input_level,
+		checkpoint_sha256=checkpoint_sha256,
 		on_output_start=lambda: write_provenance(provenance_path, provenance),
 		)
 		input_level.close()
@@ -2890,6 +2923,8 @@ def main_predict3d(argv: list[str] | None = None) -> int:
 			manifest_path=output_manifest,
 		)
 	except _MPSResumeRequired:
+		raise
+	except _ResumeCheckpointMismatch:
 		raise
 	except BaseException as error:
 		if input_level is not None:

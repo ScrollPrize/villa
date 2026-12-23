@@ -1146,6 +1146,57 @@ class PreprocessCosOmezarrTests(unittest.TestCase):
 			with self.assertRaises(ValueError):
 				kernels_used(legacy)
 
+	def test_predict3d_resume_checks_checkpoint_before_reusing_chunks(self):
+		for layout, name in (("compact", "volume.zarr"), ("legacy", "volume.lasagna.json")):
+			with self.subTest(layout=layout), tempfile.TemporaryDirectory() as td:
+				root = Path(td)
+				bundle = root / "bundle"
+				bundle.mkdir()
+				output = bundle / name
+				scan = _write_zarr_array(root / "input.zarr", (8, 8, 8))
+				model = root / "model.pt"
+				torch.save({"patch_size": 8}, model)
+				original = root / "original.pt"
+				shutil.copyfile(model, original)
+				args = [
+					"predict3d", "--input", str(scan), "--base-ref", str(scan),
+					"--output", str(output), "--output-format", layout, "--device", "cpu",
+					"--border", "0", "--overlap", "0", "--levels", "2", "--ome-chunk", "4",
+					"--cos-scaledown", "1", "--scaledown", "2", "--ome-compressor", "blosc-zstd",
+					"--flush-workers", "0", "--input-cache-gib", "0", "--input-io-threads", "1",
+					"--unet-checkpoint",
+				]
+
+				def snapshot():
+					return {p.relative_to(bundle): p.read_bytes() for p in bundle.rglob("*") if p.is_file()}
+
+				def reject_change():
+					before = snapshot()
+					with self.assertRaisesRegex(ValueError, "different checkpoint"):
+						cli_main(args + [str(model)])
+					self.assertEqual(snapshot(), before)
+
+				pause = types.ModuleType("gpu_pause")
+				pause.gpu_pause_context = lambda: None
+				with mock.patch.dict(sys.modules, {"gpu_pause": pause}), mock.patch.object(
+					_train_module(), "build_model", return_value=(_ConstantPredict3dModel(), None, None, False),
+				):
+					self.assertEqual(cli_main(args + [str(model)]), 0)
+					torch.save({"patch_size": 8, "step": 2}, model)
+					sidecar = bundle / "inference.json"
+					saved = sidecar.read_bytes()
+					sidecar.unlink()  # Copied stores must carry their own checkpoint identity.
+
+					reject_change()
+					sidecar.write_bytes(saved)
+					for store in bundle.glob("*.zarr"):
+						del create_group(store).attrs["checkpoint_sha256"]
+					reject_change()  # Older outputs recorded the digest only in inference.json.
+					# Another output in the same directory can own the sidecar.
+					sidecar.write_text(json.dumps({"manifest": "other.zarr", "checkpoint": {"sha256": "0" * 64}}))
+					self.assertEqual(cli_main(args + [str(original)]), 0)
+					reject_change()
+
 	def test_predict3d_rejected_device_resume_preserves_completed_bundle(self):
 		from lasagna.inference_provenance import validate_portable_bundle
 
