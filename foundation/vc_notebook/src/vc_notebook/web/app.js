@@ -25,7 +25,8 @@ const familyUrl = (id, search = '', sort = '', section = '') => {
 };
 const element = (tag, text) => Object.assign(document.createElement(tag), {textContent:text});
 const plural = (n, noun) => n + ' ' + noun + (n === 1 ? '' : 's');
-const execToken = document.querySelector('meta[name="vc-exec-token"]')?.content || '';
+const tokenOf = doc => doc.querySelector('meta[name="vc-exec-token"]')?.content || '';
+let execToken = tokenOf(document);
 let catalog, active, showingViewer, displayed, page, currentRun, version;
 let editor = null, opened = new Set();
 let execEnvs = [], execState = {running:false}, execTimer = null;
@@ -43,11 +44,19 @@ async function request(path, params = {}) {
 }
 
 async function postExec(endpoint, payload) {
-    const response = await fetch('/api/' + endpoint, {
+    const send = () => fetch('/api/' + endpoint, {
         method: 'POST',
         headers: {'Content-Type': 'application/json', 'X-VC-Token': execToken},
         body: JSON.stringify(payload),
     });
+    let response = await send();
+    if (response.status === 403) {      // the viewer was restarted since this page was opened, and has a new token
+        const token = tokenOf(new DOMParser().parseFromString(await (await fetch(location.pathname)).text(), 'text/html'));
+        if (token && token !== execToken) {
+            execToken = token;
+            response = await send();
+        }
+    }
     if (!response.ok) throw Error(await response.text());
     return response.json();
 }
@@ -202,7 +211,8 @@ async function initExec() {
     try {
         const info = await request('envs');
         execEnvs = info.envs || [];
-        if (info.notice) notice(info.notice);
+        if (info.notice && localStorage.getItem('vc-kernel-notice') !== info.notice) notice(info.notice);     // once, not on every page
+        localStorage.setItem('vc-kernel-notice', info.notice || '');
         const sel = $('envSelect');
         sel.replaceChildren(...execEnvs.map(e => {
             const opt = new Option(e.label, e.id);

@@ -19,7 +19,8 @@ from urllib.parse import parse_qs, unquote, urlsplit
 import numpy as np
 
 from .blind import Ballots
-from .catalog import EditConflict, Library, asset, checked, page_sources, revision, save_source, set_state
+from .catalog import Library, asset, checked, revision, set_state
+from .edit import EditConflict, Removed, arrange_cells, page_sources, save_source
 from .rule import write as write_rule
 from .render import Document
 
@@ -313,6 +314,11 @@ class _Request(BaseHTTPRequestHandler):
         if self.server.executor is None and self.server.ballots is None:
             return self.send_error(501, "Unsupported method ('POST')")
         try:
+            length = int(self.headers.get("Content-Length", "0"))
+            if length < 0 or length > (1 << 20):
+                self.close_connection = True
+                return self.body("Invalid request size", status=400)
+            data = self.rfile.read(length)      # also of a refused request: what is left would be taken for the next one
             port = self.server.server_port
             allowed_hosts = (f"127.0.0.1:{port}", f"localhost:{port}")
             if self.headers.get("Host", "") not in allowed_hosts:
@@ -323,10 +329,7 @@ class _Request(BaseHTTPRequestHandler):
             token = self.headers.get("X-VC-Token", "")
             if not hmac.compare_digest(token, self.server.exec_token):
                 return self.body("Invalid execution token", status=403)
-            length = int(self.headers.get("Content-Length", "0"))
-            if length < 0 or length > (1 << 20):
-                return self.body("Invalid request size", status=400)
-            payload = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
+            payload = json.loads(data.decode("utf-8")) if data else {}
             url = urlsplit(self.path)
             path = unquote(url.path)
             if path == "/api/blind/vote" and self.server.ballots:
@@ -372,6 +375,13 @@ class _Request(BaseHTTPRequestHandler):
                 with self.server.lock:
                     self.server.updated = float("-inf")      # titles and summaries may have changed
                 return self.json({"digest": digest})
+            if path == "/api/cells":
+                if self.server.executor.status(rel)["running"]:
+                    raise ValueError("Cells can be moved, added and deleted once the running ones are done.")
+                result = arrange_cells(asset(library.root, rel), payload["was"], payload["cells"], self.server.removed)
+                with self.server.lock:
+                    self.server.updated = float("-inf")
+                return self.json(result)
             if path == "/api/exec":
                 indices = payload.get("cells")
                 if indices is None and "cell" in payload:
@@ -418,6 +428,7 @@ def create_server(root, port, textures, extensions, *, allow_exec=False, pythons
     server.raster_cache = _RasterCache()
     server.ballots = Ballots(votes) if votes else None
     server.updated = monotonic()
+    server.removed = Removed()
     if allow_exec:
         from .export import Exports
         from .runner import RunnerClient

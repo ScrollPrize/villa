@@ -201,9 +201,27 @@ tr:hover td{background:#18222a}
 #edit{padding:5px 13px;font-size:14px;line-height:1.5}
 #execBox button:disabled{opacity:.5;cursor:default}
 #edit[aria-pressed=true]{background:var(--accent);border-color:var(--accent);color:#0d1f18}
-.editing{margin:0 0 14px}
-.editing textarea{display:block;width:100%;field-sizing:content;min-height:44px;margin:0 0 10px;padding:11px 14px;border:1px solid var(--edge);border-radius:6px;background:var(--panel);color:var(--text);font:14px/1.65 var(--mono);resize:none;overflow:hidden;scroll-margin-top:80px}
-.editing textarea.code{background:#0d1116;font-size:13px;white-space:pre;overflow-x:auto}
+.editList{position:relative}
+.editing{position:relative;margin:0 0 2px;padding-left:34px;scroll-margin-top:64px}
+.tools{position:absolute;left:0;top:0;display:flex;flex-direction:column;gap:2px}
+.tools button{width:27px;height:25px;padding:0;border-color:transparent;background:none;color:var(--muted);font-size:14px;line-height:1}
+.tools button:hover,.tools button:focus-visible{background:var(--panel);border-color:var(--edge);color:var(--text)}
+.tools .grip{cursor:grab;touch-action:none;font-size:17px}
+.adders{display:flex;justify-content:center;gap:8px;height:24px;margin:2px 0;opacity:.45}
+.adders:hover,.adders:focus-within{opacity:1}
+.adders button{padding:0 10px;font-size:12px;line-height:20px;border-color:transparent;background:none;color:var(--muted)}
+.adders button:hover,.adders button:focus-visible{background:var(--panel);border-color:var(--edge);color:var(--text)}
+.deleted{margin:0 0 12px 34px;padding:7px 14px;border:1px dashed var(--edge);border-radius:6px;color:var(--muted);font-size:13px}
+.deleted button{margin:0 4px;padding:2px 10px;font-size:12px}
+.arranging{cursor:grabbing;user-select:none}
+.arranging .editing{height:58px;margin-bottom:6px;overflow:hidden}
+.arranging .editing>*{pointer-events:none}
+.arranging .editing textarea{height:56px;scrollbar-width:none;min-height:0;field-sizing:fixed;overflow:hidden}
+.arranging :is(.adders,.output){display:none}
+.arranging .dragged{opacity:.45}
+.dropLine{position:absolute;left:34px;right:0;height:3px;border-radius:2px;background:var(--accent);pointer-events:none}
+.editing textarea{display:block;width:100%;field-sizing:content;min-height:44px;margin:0;padding:11px 14px;border:1px solid var(--edge);border-radius:6px;background:var(--panel);color:var(--text);font:14px/1.65 var(--mono);resize:none;overflow:hidden;scroll-margin-top:80px}
+.editing textarea.code{margin:0;border-radius:6px;background:#0d1116;font-size:13px;white-space:pre;overflow-x:auto}
 .editing textarea:focus{outline:none;border-color:var(--accent)}
 .editing>pre{color:var(--muted);border:1px dashed var(--edge);border-radius:6px}
 #execBox{flex:1;min-width:0;padding:8px 12px;background:var(--panel);border:1px solid var(--edge);border-radius:3px;box-shadow:0 6px 14px #0006;display:flex;align-items:center;gap:8px;flex-wrap:wrap}

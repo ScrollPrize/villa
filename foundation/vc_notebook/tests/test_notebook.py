@@ -282,6 +282,7 @@ def running(root, *, keep=False, **kwargs):
             finally:
                 conn.close()
 
+        get.port = server.server_port
         try:
             yield get
         finally:
@@ -1186,6 +1187,56 @@ def test_pages_are_edited_in_place(tmp_path):
         assert note.read_text() == "# Answer\n\nMaybe.\n"
         save("NOTHING.md", 0, only["digest"], "x", 404)
         assert not [p for p in tmp_path.rglob("*.tmp")]
+
+
+def test_cells_are_moved_added_and_deleted(tmp_path):
+    page = tmp_path / "experiments/sample/experiment.ipynb"
+    output = [{"output_type": "stream", "name": "stdout", "text": "2"}]
+    code = dict(id="c", cell_type="code", metadata={"k": 1}, source=["1 + 1"], outputs=output, execution_count=1)
+    rule = dict(id="r", cell_type="code", metadata={"tags": ["rule"]}, source=["True"], outputs=[], execution_count=None)
+    book(page, metadata={"id": "sample", "title": "Sample"}, cells=[markdown("# Sample"), code, rule])
+    rel = "experiments/sample/experiment.ipynb"
+    (tmp_path / "NOTE.md").write_text("# Note\n")
+    cells = lambda: json.loads(page.read_text())["cells"]
+
+    with running(tmp_path, allow_exec=True) as get:
+        token = re.search(r'vc-exec-token" content="([^"]+)"', get("/notebook")[1].decode())[1]
+        headers = {"Content-Type": "application/json", "X-VC-Token": token}
+
+        # A page that was open while the viewer restarted: refused, then it reads the new token over the same connection.
+        connection = HTTPConnection("127.0.0.1", get.port, timeout=30)
+        connection.request("POST", "/api/cells", b'{"path": "x"}', {"X-VC-Token": "old"})
+        reply = connection.getresponse()
+        assert reply.status == 403 and reply.read()
+        connection.request("GET", "/notebook")
+        assert token in connection.getresponse().read().decode()
+        connection.close()
+
+        def arrange(was, order, status=200, path=rel):
+            body = json.dumps(dict(path=path, was=[dict(id=c["id"], digest=c["digest"]) for c in was], cells=order)).encode()
+            data = get("/api/cells", status, method="POST", body=body, headers=headers)[1]
+            return json.loads(data) if status == 200 else data.decode()
+
+        first = json.loads(get("/api/source?path=" + rel)[1])
+        before = cells()
+        for order in ([0, 0, 1, 2], [0, 1, 2, 3], [0, -1, 1, 2], [0, 1], [0, 1, 2, {"kind": "raw", "source": ""}]):      # [0, 1] drops the rule
+            arrange(first, order, 400)
+        arrange([dict(first[0], digest="other"), *first[1:]], [1, 0, 2], 409)
+        arrange(first[:2], [1, 0], 409)
+        arrange(first, [0, 1, 2, {"restore": "none"}], 409)
+        arrange(first, [0], 400, "NOTE.md")
+        assert cells() == before
+
+        now = arrange(first, [2, 0, {"kind": "code", "source": "x = 1\ny = 2"}, 1])
+        assert now["removed"] == {} and [c["id"] for c in now["cells"]] == [c.get("id") for c in cells()]
+        assert [cells()[i] for i in (0, 1, 3)] == [before[2], before[0], before[1]]
+        assert cells()[2]["source"] == ["x = 1\n", "y = 2"] and cells()[2]["outputs"] == []
+        arrange(first, [0, 1, 2], 409)                     # from an older copy
+
+        gone = arrange(now["cells"], [0, 1, 2])
+        assert len(cells()) == 3
+        back = arrange(gone["cells"], [0, {"restore": gone["removed"]["3"]}, 1, 2])
+        assert cells()[1] == before[1] and len(back["cells"]) == 4      # with its output and metadata
 
 
 def test_conclusions_are_listed_and_exported(tmp_path):

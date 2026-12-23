@@ -95,7 +95,9 @@ worker otherwise), persists cell outputs atomically back into `.ipynb`, and enfo
 
 The **Edit** button at the top right of every page then edits it in place: each cell of a notebook, or each
 section of a Markdown file, becomes a text box that saves as you type. The same button, now **Done**, shows the
-finished page. Outputs are kept, and a cell or file that was changed elsewhere in the meantime is not overwritten.
+finished page. Drag a block by its handle (or press ↑ or ↓ on it) to move it, click ✕ to delete it, and **+ Text** or
+**+ Code** to add one. A deletion can be undone until you click **Done**. Notebook cells cannot be moved, added or
+deleted while cells run. Outputs are kept, and a cell or file that was changed elsewhere in the meantime is not overwritten.
 
 Open [the index](http://127.0.0.1:8624/notebook). The reader links to the comparison viewer and
 back to the selected experiment. The server polls for saved changes while the page is visible.

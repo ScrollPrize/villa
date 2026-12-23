@@ -168,8 +168,9 @@ class RunnerClient:
         hello = self._ask("hello")
         if hello["version"] == _version() or not hello["kernels"]:
             return ""
-        return ("These kernels run on vc_notebook from before its last update. When they are done, start the viewer with --stop-kernels "
-                "to use the new code: " + ", ".join(k["page"] for k in hello["kernels"]))
+        n = len(hello["kernels"])
+        return (f"{n} open kernel{'s' * (n > 1)} still use{'s' * (n == 1)} the vc_notebook code from before its last update. Everything keeps working. "
+                "To update, start the viewer with --stop-kernels: cell outputs are kept, variables are not.")
 
     def shutdown_all(self) -> None:
         """Nothing: the kernels outlive this client."""
