@@ -2443,6 +2443,31 @@ class ValidateLocalOutputTests(unittest.TestCase):
 			_validate_local_output(str(root / "missing.zarr"), str(volume), None)
 			_validate_local_output(str(other), "s3://bucket/volume.zarr")
 
+	def test_integrate_missing_distance_backends_preserves_output(self):
+		with tempfile.TemporaryDirectory() as tmp:
+			root = Path(tmp)
+			axis = root / "axis.zarr"
+			ZarrWriter.create(axis, shape=(5, 4, 4, 4), chunks=(1, 4, 4, 4), dtype="uint8")
+			pred = _write_zarr_array(root / "pred.zarr", (4, 4, 4))
+			existing = root / "existing.zarr"
+			existing.mkdir()
+			previous = existing / "previous.txt"
+			previous.write_bytes(b"previous export")
+
+			with mock.patch.multiple(preprocess_wrapper, _HAS_CUPY=False, _HAS_EDT=False):
+				for output in (root / "fresh.zarr", existing):
+					with self.subTest(output=output.name):
+						with self.assertRaisesRegex(ImportError, "pred-dt requires CuPy"):
+							cli_main([
+								"integrate", "--z-volume", str(axis), "--y-volume", str(axis),
+								"--x-volume", str(axis), "--output", str(output), "--pred-dt", str(pred),
+							])
+						if output == existing:
+							self.assertEqual(list(output.iterdir()), [previous])
+							self.assertEqual(previous.read_bytes(), b"previous export")
+						else:
+							self.assertFalse(output.exists())
+
 
 if __name__ == "__main__":
 	unittest.main()
