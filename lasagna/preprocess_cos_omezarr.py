@@ -40,7 +40,7 @@ except ImportError:
 	_HAS_NUMBA = False
 import torch
 import vc_reader
-from vc_reader.reader import ZarrWriter, create_group, open_zarr
+from vc_reader.reader import ArrayMeta, ZarrWriter, create_group, open_zarr
 from vc_reader.reader.auth import is_remote
 
 try:
@@ -1742,6 +1742,29 @@ def run_preprocess_3d(
 		output_adapter = OmeZarrOutputAdapter(
 			products=predict_adapter.output_products, n_levels=n_levels,
 		)
+	# Resume looks up chunks on the requested grid, but writes replace whole stored
+	# chunks. Check every level before publishing provenance or touching any store.
+	output_stores = {
+		Path(output_adapter.channel_path(channel)): product.level
+		for product in predict_adapter.output_products for channel in product.channels
+	}
+	if dt_omezarr_path and output_format == "compact":
+		output_stores[Path(dt_omezarr_path)] = cos_level  # Separate staging pyramid.
+	for store, first_level in output_stores.items():
+		for level in range(first_level, n_levels):
+			array = store / str(level)
+			metadata = array / ".zarray"
+			if not metadata.is_file():
+				continue
+			stored = ArrayMeta.from_zarray(json.loads(metadata.read_text())).chunks[-3:]
+			expected = tuple(min(size, oc) for size in _omezarr_level_shape(base_shape_zyx, level))
+			if stored != expected:
+				if owned_input_level:
+					input_level.close()
+				raise _ResumeMismatch(
+					f"{array}: different chunk grid (stored {stored}, requested {expected}). "
+					"Resume with the original --ome-chunk or choose a new output path."
+				)
 	cos_product = predict_adapter.cos_product
 	normal_product = predict_adapter.normal_product
 	output_regions = {

@@ -1153,7 +1153,7 @@ class PreprocessCosOmezarrTests(unittest.TestCase):
 		self.assertNotEqual(digest(url), digest("s3://bucket/volume.zarr/3"))
 		self.assertNotEqual(digest(url), digest("s3:/bucket/volume.zarr/2"))
 
-	def test_predict3d_resume_checks_checkpoint_and_input_before_reusing_chunks(self):
+	def test_predict3d_resume_checks_checkpoint_input_and_chunk_grid(self):
 		for layout, name in (("compact", "volume.zarr"), ("legacy", "volume.lasagna.json")):
 			with self.subTest(layout=layout), tempfile.TemporaryDirectory() as td:
 				root = Path(td)
@@ -1171,7 +1171,7 @@ class PreprocessCosOmezarrTests(unittest.TestCase):
 				args = [
 					"predict3d", "--base-ref", str(scan),
 					"--output", str(output), "--output-format", layout, "--device", "cpu",
-					"--border", "0", "--overlap", "0", "--levels", "2", "--ome-chunk", "4",
+					"--border", "0", "--overlap", "0", "--levels", "2",
 					"--cos-scaledown", "1", "--scaledown", "2", "--ome-compressor", "blosc-zstd",
 					"--flush-workers", "0", "--input-cache-gib", "0", "--input-io-threads", "1",
 					"--unet-checkpoint",
@@ -1180,13 +1180,13 @@ class PreprocessCosOmezarrTests(unittest.TestCase):
 				def snapshot():
 					return {p.relative_to(bundle): p.read_bytes() for p in bundle.rglob("*") if p.is_file()}
 
-				def predict(source, checkpoint):
-					return cli_main(args + [str(checkpoint), "--input", str(source)])
+				def predict(source, checkpoint, chunk=8):
+					return cli_main(args + [str(checkpoint), "--input", str(source), "--ome-chunk", str(chunk)])
 
-				def reject_change(source, checkpoint, reason):
+				def reject_change(source, checkpoint, reason, chunk=8):
 					before = snapshot()
 					with self.assertRaisesRegex(ValueError, "different " + reason):
-						predict(source, checkpoint)
+						predict(source, checkpoint, chunk)
 					self.assertEqual(snapshot(), before)
 
 				pause = types.ModuleType("gpu_pause")
@@ -1195,7 +1195,9 @@ class PreprocessCosOmezarrTests(unittest.TestCase):
 					_train_module(), "build_model", return_value=(_ConstantPredict3dModel(), None, None, False),
 				):
 					self.assertEqual(predict(scan, model), 0)
-					self.assertEqual(predict(alias, original), 0)
+					reject_change(scan, model, "chunk grid", chunk=4)
+					# Both 8 and 16 clamp to the same grid on this small volume.
+					self.assertEqual(predict(alias, original, chunk=16), 0)
 					torch.save({"patch_size": 8, "step": 2}, model)
 					sidecar = bundle / "inference.json"
 					saved = sidecar.read_bytes()
@@ -1221,6 +1223,19 @@ class PreprocessCosOmezarrTests(unittest.TestCase):
 					alias.unlink()
 					alias.symlink_to(other, target_is_directory=True)
 					reject_change(alias, original, "input")
+
+	def test_predict3d_resume_checks_coarse_levels_before_writing(self):
+		with tempfile.TemporaryDirectory() as td:
+			root = Path(td)
+			scan = _write_zarr_array(root / "input.zarr", (8, 8, 8))
+			output = root / "volume.lasagna.json"
+			_write_predict3d_manifest(output, {})
+			self._run_predict3d_until_model_build(input_path=scan, output_path=output)
+			# Leave every native grid intact, changing only the last level of ny.
+			level = root / "volume_ny.ome.zarr" / "2"
+			ZarrWriter.create_like(level, ZarrWriter.open(level), chunks=(1, 1, 1), overwrite=True)
+			with self.assertRaisesRegex(ValueError, r"volume_ny.*--ome-chunk"):
+				self._run_predict3d_until_model_build(input_path=scan, output_path=output)
 
 	def test_predict3d_rejected_device_resume_preserves_completed_bundle(self):
 		from lasagna.inference_provenance import validate_portable_bundle
