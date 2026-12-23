@@ -712,8 +712,10 @@ def _paint_cell(brick, low, label, patches, row, col, matrix, bounds, nets, step
     while count:
         count -= 1
         top, bottom, left, right = rects[count]
-        if top == bottom and left == right:
-            _paint_sample(brick, low, label, patches, row, col, matrix, steps, top, left)
+        if (bottom - top + 1) * (right - left + 1) <= 8:  # sooner tried than ruled out
+            for i in range(top, bottom + 1):
+                for j in range(left, right + 1):
+                    _paint_sample(brick, low, label, patches, row, col, matrix, steps, i, j)
             continue
         middle, between = (top + bottom) // 2, (left + right) // 2
         u, w = _position(between, steps[1]) - np.float64(col), _position(middle, steps[0]) - np.float64(row)
