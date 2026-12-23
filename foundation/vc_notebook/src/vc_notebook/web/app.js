@@ -317,16 +317,19 @@ try { showHidden = localStorage.getItem('vc_notebook_show_hidden') === 'yes'; } 
 const listed = e => showHidden || !hiding(e).length;
 
 // The state of the work on an experiment. Only a server that may run cells may also write one to a notebook.
-const STATES = ['active', 'paused', 'completed', 'archived', 'abandoned'];
-const capital = s => s[0].toUpperCase() + s.slice(1);
-const inState = e => !stateFilter || (stateFilter === 'none' ? !e.state : e.state === stateFilter);
+const STATES = ['active', 'paused', 'completed', 'completed:positive', 'completed:negative', 'inconclusive', 'archived', 'abandoned'];
+const capital = s => (s[0].toUpperCase() + s.slice(1)).replace(':', ': ');
+const stateClass = s => 'state ' + s.replace(':', ' ');
+// "completed" finds both outcomes too.
+const hasState = (e, s) => s === 'none' ? !e.state : e.state === s || !!e.state?.startsWith(s + ':');
+const inState = e => !stateFilter || hasState(e, stateFilter);
 
 function stateBadge(e, changed) {
     if (e.state === undefined) return null;      // a server started before states existed
     if (!(catalog.execEnabled && execToken && e.page?.endsWith('.ipynb')))
-        return e.state ? Object.assign(element('span', capital(e.state)), {className: 'state ' + e.state}) : null;
+        return e.state ? Object.assign(element('span', capital(e.state)), {className: stateClass(e.state)}) : null;
     const select = document.createElement('select');
-    const show = () => { select.className = 'state ' + (e.state || 'unset'); select.value = e.state || ''; };
+    const show = () => { select.className = stateClass(e.state || 'unset'); select.value = e.state || ''; };
     select.add(new Option('No state', ''));
     for (const s of STATES) select.add(new Option(capital(s), s));
     select.setAttribute('aria-label', 'State of ' + e.title);
@@ -345,7 +348,7 @@ function stateBadge(e, changed) {
 
 function stateChoice(entries) {
     $('state').hidden = !entries.some(e => e.state !== undefined);
-    const select = $('state'), n = s => entries.filter(e => (e.state || 'none') === s).length;
+    const select = $('state'), n = s => entries.filter(e => hasState(e, s)).length;
     select.replaceChildren(new Option(`All states (${entries.length})`, ''),
         ...STATES.map(s => new Option(`${capital(s)} (${n(s)})`, s)), new Option(`No state (${n('none')})`, 'none'));
     select.value = stateFilter;

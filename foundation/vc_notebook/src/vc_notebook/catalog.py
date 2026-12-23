@@ -201,7 +201,7 @@ def _runs(entry, meta):
                  images=images, window=meta.get("window", {})) for key, images in groups.items()]
 
 
-STATES = ("active", "paused", "completed", "archived", "abandoned")
+STATES = ("active", "paused", "completed", "completed:positive", "completed:negative", "inconclusive", "archived", "abandoned")
 
 
 def _state(meta):

@@ -107,6 +107,10 @@ def test_experiment_state_is_shown_checked_and_changed(tmp_path):
         assert state(get)["sample"] == "paused" and page.stat().st_mtime_ns == written
         saved = json.loads(page.read_text())
         assert saved["metadata"]["vc_tomography"] == {"id": "sample", "title": "Sample", "state": "paused"} and len(saved["cells"]) == 1
+        for value in ("completed:positive", "completed:negative", "inconclusive"):
+            get("/api/state", 200, method="POST", body=send("sample", value), headers=headers)
+            assert state(get)["sample"] == value
+        get("/api/state", 400, method="POST", body=send("sample", "completed:maybe"), headers=headers)
         get("/api/state", 400, method="POST", body=send("sample", "asleep"), headers=headers)
         get("/api/state", 400, method="POST", body=send("plain", "active"), headers=headers)
         get("/api/state", 404, method="POST", body=send("missing", "active"), headers=headers)

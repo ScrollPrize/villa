@@ -96,6 +96,9 @@ select.state option{background:var(--panel);color:var(--text)}
 .state.active{color:#8edbc2;background:#173a30}
 .state.paused{color:#f0c38b;background:#3b2a12}
 .state.completed{color:#91c5ff;background:#162d45}
+.state.completed.positive{color:#7fdc9a;background:#15381f}
+.state.completed.negative{color:#d9a6ff;background:#33204a}
+.state.inconclusive{color:#e6df86;background:#35321a}
 .state.archived{color:#a4b1be;background:#262e36}
 .state.abandoned{color:#ff9d94;background:#3c1b19}
 .state.unset{color:#74818d;border-style:dashed;border-color:#46525d;font-weight:500}

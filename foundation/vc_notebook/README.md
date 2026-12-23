@@ -230,8 +230,14 @@ rebuild an older one.
 
 ### Mark the state of an experiment
 
-`metadata.vc_tomography.state` is `active`, `paused`, `completed`, `archived` or `abandoned`. The experiments page shows it next
-to the title and filters by it. A server started with `--allow-exec` also changes it: choose a state on the experiments page or
+`metadata.vc_tomography.state` is one of:
+
+- `active`, `paused`, `archived` or `abandoned`;
+- `completed:positive`, when the results support the hypothesis, or `completed:negative`, when they do not;
+- `completed`, without an outcome;
+- `inconclusive`, when the work is done but the data cannot answer the question.
+
+The experiments page shows it next to the title and filters by it; the filter `completed` includes both outcomes. A server started with `--allow-exec` also changes it: choose a state on the experiments page or
 at the top of the experiment, and it is written to the notebook.
 
 ### Pass/fail rule
