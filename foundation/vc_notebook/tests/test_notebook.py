@@ -689,6 +689,7 @@ def test_cells_show_check_and_publish(tmp_path, monkeypatch, kind):
     book(page, metadata={"id": "a", "title": "A"}, cells=[
         markdown("# A"),
         code("show", f"import base64\nclass Plot:\n    def _repr_png_(self): return base64.b64decode('{png}')\ndisplay(Plot())\nmarkdown('| a |\\n| - |\\n| **b** |')\nPlot()"),
+        code("rows", "table([{'run': 'a_b|<i>', 'error': .5}], {'run': 'Run', 'error': 'Error'})"),
         code("publish", "import numpy as np\nimage = np.arange(12, dtype='f4').reshape(3, 4)\npublish_image('images/one.tif', image, pixel_um=2.4)\n"
                         "publish_image('images/two.tif', image + 1)\npublish_file('results/scores.json', {'x': [1, 2]})\n"
                         "publish_comparison('slices', 'Slices', ['images/one.tif', {'src': 'images/two.tif', 'label': 'Second'}], window={'level': 5, 'width': 10})"),
@@ -715,6 +716,23 @@ def test_cells_show_check_and_publish(tmp_path, monkeypatch, kind):
         html = json.loads(get("/api/page?" + urlencode({"path": name}))[1])["html"]
         assert html.count('class="check passed"') == 1 and html.count('class="check failed"') == 2 and html.count("check stopped") == 1
         assert "expected 0.9 to 1.1" in html and "<strong>b</strong>" in html
+        assert "<td>a_b|&lt;i&gt;</td>" in html and '<td style="text-align:right">0.5000</td>' in html
+
+
+def test_table_from_plain_data():
+    from vc_notebook.cells import table_data
+
+    lines = lambda *a, **k: table_data(*a, **k)["text/plain"].split("\n")
+    marked = table_data([{"run": "a_b|*c*", "fit": .64, "n": 3}, {"run": "x", "fit": None, "late": True}])["text/markdown"].split("\n")
+    assert marked == ["| run | fit | n | late |", "| --- | ---: | ---: | --- |", "| a\\_b\\|\\*c\\* | 0.6400 | 3 |  |", "| x |  |  | True |"]
+    assert lines([[1, 2.5], [10, 123456.7]], ["n", "size"]) == [" n    size", " 1   2.500", "10  123457"]
+    assert lines({"fit": {"a": 1, "b": 2}, "fbp": {"a": 3, "b": 4}}, {"b": "Best"}) == ["     Best", "fit     2", "fbp     4"]
+    assert lines(np.array([[1., 2.]], "f4"), ["x", "y"], digits=2) == ["  x    y", "1.0  2.0"] and lines({"a": np.float32(.5)}, ["", "v"])[1] == "a  0.5000"
+    for bad in (([{"a": 1}], ["b"]), ([[1, 2], [3]],), ([[1, 2]], ["one"]), ([],), ([{"a": 1}, [2]],)):
+        with pytest.raises(ValueError, match="table"):
+            table_data(*bad)
+    pd = pytest.importorskip("pandas")
+    assert lines(pd.DataFrame({"a": [1, 2]}, index=["x", "y"])) == ["   a", "x  1", "y  2"] and lines(pd.DataFrame({"a": [1]})) == ["a", "1"]
 
 
 def test_rule_is_set_first_and_judges_published_results(tmp_path):
@@ -745,9 +763,9 @@ def test_rule_is_set_first_and_judges_published_results(tmp_path):
         (page.parent / "results" / "scores.json").write_text('{"fit": 1, "fbp": 2}')
         assert rule()["verdict"] == "changed"
         assert recheck() == "failed" and rule()["verdict"] == "failed"
-        send("check('fit', results['scores']['fit'], high=1); check('fbp', results['scores']['fbp'], 2, 2)")
+        send("check('fit', results['scores']['fit'], high=1); check('fbp', results['scores']['fbp'], 2, 2); table(results['scores'])")
         assert rule()["verdict"] == "changed" and rule()["after_results"] is True
-        assert recheck() == "passed" and len(cell()["outputs"]) == 2
+        assert recheck() == "passed" and len(cell()["outputs"]) == 3
         for source, said in (("results['scores']['fit']", "not true or false"), ("x = 1", "judged nothing"), ("results['none']", "there are: scores"), ("import os; os._exit(1)", "without a verdict")):
             send(source)
             assert recheck() == "error" and said in cell()["outputs"][-1]["evalue"]

@@ -155,7 +155,8 @@ def judge(source: str, folder: Path, emit) -> dict:
     show = lambda data: emit({"output_type": "display_data", "data": data, "metadata": {}})
     ns = {"__name__": "__main__", "results": _Results(folder, read), "image": image, "check": check, "np": np, "math": math,
           "display": lambda *values: [show(cells.bundle(v)) for v in values] and None,
-          "markdown": lambda text: show({"text/markdown": str(text), "text/plain": str(text)})}
+          "markdown": lambda text: show({"text/markdown": str(text), "text/plain": str(text)}),
+          "table": lambda rows, columns=None, digits=4: show(cells.table_data(rows, columns, digits))}
     try:
         value = cells.run_cell(source, "<rule>", ns)
         if value is not None and not (judged and value is judged[-1]["passed"]):

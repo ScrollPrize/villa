@@ -57,7 +57,8 @@ Every kernel, also on another machine, has these functions. The other machine do
 | Function | What it does |
 | --- | --- |
 | `display(value, ...)` | Shows figures, images, tables and anything else. Figures left open in pyplot appear by themselves. |
-| `markdown(text)` | Shows Markdown, for example a table. |
+| `markdown(text)` | Shows Markdown. |
+| `table(rows, columns=None, digits=4)` | Shows a table: from a list of dicts or of lists, a dict with one row per key, a 2-D array or a pandas table. `columns` picks and orders the columns, or names those of plain lists, and `{"key": "Heading"}` renames them. Numbers are right-aligned, with `digits` significant digits. |
 | `check(label, value, low, high)` | Shows green if the value, or every value of an array, lies within the limits, and red if not. Without limits the value itself must be true. A failure stops the cells that follow, unless `stop=False`. |
 | `publish_image("images/a.tif", array)` | Saves an array with `save_image`, whose `pixel_um`, `pyramid`, `scale` and `offset` it takes. A `uint8` array may also go to `images/` or `previews/` as PNG. |
 | `publish_file("results/a.json", value)` | Saves text, bytes, a list or dict as JSON, or the file that a `pathlib.Path` names. |
@@ -68,6 +69,7 @@ Every kernel, also on another machine, has these functions. The other machine do
 gpu(20)
 volume = reconstruct(scan)
 check("noise over expected", noise(volume), .9, 1.1)
+table([{"method": "FBP", "error": .1234}, {"method": "fit", "error": .0987}])
 publish_image("images/01-fbp.tif", volume[0], pixel_um=2.4)
 publish_comparison("fbp", "FBP", ["images/01-fbp.tif"], window={"level": .1, "width": .4})
 ```

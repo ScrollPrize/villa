@@ -1,4 +1,4 @@
-"""What code cells can call besides Python itself: display, markdown, check, publish_image, publish_file, publish_comparison and gpu.
+"""What code cells can call besides Python itself: display, markdown, table, check, publish_image, publish_file, publish_comparison and gpu.
 
 Every kernel runs the text of this file, also on another machine: it needs only the standard library (publish_image also
 NumPy). As a script it runs a command when the GPU is free, in one queue with the cells:
@@ -76,6 +76,61 @@ def judge(label, value, low=None, high=None):
 
 def check_text(result):
     return f"{'PASS' if result['passed'] else 'FAIL'} {result['label']}: {result['value']}" + (f" (expected {result['limits']})" if result["limits"] else "")
+
+
+def table_data(rows, columns=None, digits=4):
+    """What table() shows, as MIME types: a Markdown table and the same in plain text."""
+    plain = lambda v: v.item() if hasattr(v, "item") and getattr(v, "ndim", 0) == 0 else v.tolist() if hasattr(v, "tolist") else v
+    labels = dict(columns) if isinstance(columns, dict) else {}
+    names = list(columns) if columns is not None else None
+    if hasattr(rows, "itertuples") and hasattr(rows, "columns"):      # a pandas table, with its row labels unless they only count
+        keys = list(rows.columns)
+        data = [dict(zip(keys, r)) for r in rows.itertuples(index=False, name=None)]
+        if list(rows.index) != list(range(len(data))):
+            data = [{rows.index.name or "": i, **r} for i, r in zip(rows.index, data)]
+        rows = data
+    elif isinstance(rows, dict):                                       # one row for each key
+        values = [(k, plain(v)) for k, v in rows.items()]
+        rows = [{"": k, **v} if isinstance(v, dict) else [k, *(v if isinstance(v, (list, tuple)) else [v])] for k, v in values]
+        if names is not None and rows and all(isinstance(r, dict) for r in rows) and "" not in names:
+            names = ["", *names]
+    rows = [r if isinstance(r, dict) else plain(r) for r in plain(rows)]
+    if rows and all(isinstance(r, dict) for r in rows):
+        names = names if names is not None else list(dict.fromkeys(k for r in rows for k in r))
+        unknown = [n for n in names if not any(n in r for r in rows)]
+        if unknown:
+            raise ValueError(f"table: no row has {', '.join(map(repr, unknown))}")
+        rows = [[r.get(n) for n in names] for r in rows]
+    elif any(isinstance(r, dict) for r in rows):
+        raise ValueError("table: give every row as a dict, or none")
+    else:
+        rows = [list(r) if isinstance(r, (list, tuple)) else [r] for r in rows]
+        width = max(map(len, rows), default=len(names or ()))
+        names = names if names is not None else [""] * width
+        if len(names) != width or any(len(r) != width for r in rows):
+            raise ValueError(f"table: {len(names)} columns, but rows of {sorted({len(r) for r in rows})} values")
+    if not names:
+        raise ValueError("table: nothing to show")
+
+    def text(v):
+        v = plain(v)
+        if v is None:
+            return ""
+        if isinstance(v, (list, tuple)):
+            return ", ".join(map(text, v))
+        if isinstance(v, float) and math.isfinite(v):
+            return f"{v:.0f}" if 10 ** digits <= abs(v) < 1e15 else f"{v:#.{digits}g}".rstrip(".")
+        return " ".join(str(v).split())
+
+    number = lambda v: isinstance(plain(v), (int, float)) and not isinstance(plain(v), bool)
+    right = [any(number(r[i]) for r in rows) and all(r[i] is None or number(r[i]) for r in rows) for i in range(len(names))]
+    lines = [[text(labels.get(n, n)) for n in names]] + [[text(v) for v in r] for r in rows]
+    literal = lambda t: re.sub(r"([\\`*_~\[\]<>|&!])", r"\\\1", t)
+    marked = ["| " + " | ".join(map(literal, line)) + " |" for line in lines]
+    marked.insert(1, "| " + " | ".join("---:" if r else "---" for r in right) + " |")
+    widths = [max(len(line[i]) for line in lines) for i in range(len(names))]
+    padded = ["  ".join(t.rjust(w) if r else t.ljust(w) for t, w, r in zip(line, widths, right)).rstrip() for line in lines]
+    return {"text/markdown": "\n".join(marked), "text/plain": "\n".join(padded)}
 
 
 # The GPU queue. Whoever holds the lock file has the turn; it is released when its process ends.
@@ -187,8 +242,13 @@ def install(ns, call, emit):
             emit(bundle(value))
 
     def markdown(text):
-        """Show Markdown text, for example a table."""
+        """Show Markdown text."""
         emit({"text/markdown": str(text), "text/plain": str(text)})
+
+    def table(rows, columns=None, digits=4):
+        """Show rows as a table: a list of dicts or of lists, a dict with one row per key, a 2-D array or a pandas table.
+        columns: which to show, or the headings of rows without names; a dict also renames them. digits: significant digits."""
+        emit(table_data(rows, columns, digits))
 
     def check(label, value, low=None, high=None, *, stop=True):
         """Show whether a value lies within its limits (or is true). A failure stops the cells that follow, unless stop=False."""
@@ -229,7 +289,7 @@ def install(ns, call, emit):
         """Wait for this machine's GPU: for the turn, which the cell keeps until it ends, and for free_gb of free memory."""
         turn.wait(free_gb, index, timeout, say=lambda text: print(text, flush=True))
 
-    for f in (markdown, check, publish_file, publish_image, publish_comparison, gpu):
+    for f in (markdown, table, check, publish_file, publish_image, publish_comparison, gpu):
         ns[f.__name__] = f
     ns.setdefault("display", display)
     ns["CheckFailed"] = CheckFailed
