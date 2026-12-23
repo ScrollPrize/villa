@@ -69,6 +69,21 @@ def build_parser():
     for option, key, meaning in SPLICE_THRESHOLD_OPTIONS:
         parser.add_argument(option, type=float, default=None, dest=key,
                             help=f'splicing profile: {meaning} (default: SPLICING_METRICS_CONFIG / metrics_config)')
+    parser.add_argument('--patch-uuids-file', default=None,
+                        help='select only the patches whose UUIDs this text file lists, one per line '
+                             '(not split across batches: --batch-size must be at least their count)')
+    parser.add_argument('--splice-fiber-relevant', action='store_true',
+                        help='judge a patch only on its quads touching a horizontal fiber that lies on the fit, '
+                             'on its target winding (satisfaction_metrics.FiberRelevance)')
+    parser.add_argument('--splice-fiber-touch', type=float, default=3.0,
+                        help='with --splice-fiber-relevant: cell size (fit voxels) of the touch test')
+    parser.add_argument('--splice-fiber-on-spiral', type=float, default=2.0,
+                        help='with --splice-fiber-relevant: a fiber point lies on the fit within this many fit voxels '
+                             'of its winding in spiral space')
+    parser.add_argument('--splice-fiber-min-quads', type=int, default=4,
+                        help='with --splice-fiber-relevant: the least touched quads of a spliced patch')
+    parser.add_argument('--splice-residual-cap', type=float, default=1.0,
+                        help='with --splice-fiber-relevant: splice only quads within this many windings of the target')
     parser.add_argument('--splice-satisfied-quads-only', action='store_true', default=None,
                         dest='splice_satisfied_quads_only',
                         help="splice only the satisfied quads of the patches used (default: all their quads)")
@@ -93,6 +108,35 @@ def splicing_overrides(args):
     """The splicing thresholds the command line sets."""
     keys = [key for _, key, _ in SPLICE_THRESHOLD_OPTIONS] + ['splice_satisfied_quads_only']
     return {key: getattr(args, key) for key in keys if getattr(args, key) is not None}
+
+
+def fiber_relevance(ctx, args):
+    """satisfaction_metrics.FiberRelevance of the fit's horizontal fiber
+    points that lie on the fit."""
+    import math
+    import torch
+    from sample_spiral import get_theta_and_radii
+    from satisfaction_metrics import FiberRelevance
+    loss = ctx.fiber_cc_loss
+    model = ctx.spiral_and_transform
+    transform = model.get_slice_to_spiral_transform()
+    dr = model.get_dr_per_winding().detach()
+    index = torch.nonzero(~loss.vertical).squeeze(-1)
+    projected = []
+    with torch.no_grad():
+        for begin in range(0, index.numel(), 1 << 20):
+            spiral = transform(loss.zyx[index[begin:begin + (1 << 20)]])
+            theta, _, shifted = get_theta_and_radii(spiral[..., 1:], dr)
+            target = torch.round(shifted / dr) * dr
+            on = (shifted - target).abs() <= args.splice_fiber_on_spiral
+            radius = target + theta / (2 * math.pi) * dr
+            projected.append(torch.stack(
+                [spiral[..., 0], torch.sin(theta) * radius, torch.cos(theta) * radius], dim=-1)[on])
+    projected = torch.cat(projected)
+    print(f'fiber-relevant splice: {index.numel():,} horizontal fiber points, {projected.shape[0]:,} on the fit '
+          f'(within {args.splice_fiber_on_spiral:g} fit voxels)', flush=True)
+    return FiberRelevance(projected, args.splice_fiber_touch, args.splice_fiber_min_quads,
+                          args.splice_residual_cap)
 
 
 def splice_config(checkpoint_config, object_store=None, patch_tags=None, position=None):
@@ -178,6 +222,13 @@ def main(argv=None):
         parser.error(str(error))
     print(f'loaded in {time.perf_counter() - started:.0f}s', flush=True)
 
+    if args.patch_uuids_file:
+        with open(args.patch_uuids_file) as f:
+            patch_config['object_store_patch_uuids'] = [line.strip() for line in f if line.strip()]
+    relevance = None
+    if args.splice_fiber_relevant:
+        import satisfaction_metrics
+        relevance = satisfaction_metrics.FIBER_RELEVANCE = fiber_relevance(ctx, args)
     batches = PatchBatches(patch_config, batch_size=args.batch_size, workers=args.workers,
                            cache_directory=args.cache)
     for line in batches.lines:
@@ -191,9 +242,15 @@ def main(argv=None):
                    'patch_uuids': patch_config['object_store_patch_uuids'],
                    'fit_volume_uuid': patch_config['fit_volume_uuid'],
                    'selected_patches': len(batches),
-                   'splicing_thresholds': thresholds}, f, indent=2)
+                   'splicing_thresholds': thresholds,
+                   'fiber_relevant': None if relevance is None else {
+                       'touch': args.splice_fiber_touch, 'on_spiral': args.splice_fiber_on_spiral,
+                       'min_quads': args.splice_fiber_min_quads, 'residual_cap': args.splice_residual_cap}}, f, indent=2)
     print(f'splicing thresholds: {thresholds}', flush=True)
     ctx.write_final_outputs('fitted', patch_batches=batches, splicing_overrides=overrides)
+    if relevance is not None:
+        for line in relevance.lines():
+            print(line)
     print(f'done in {time.perf_counter() - started:.0f}s', flush=True)
     return 0
 

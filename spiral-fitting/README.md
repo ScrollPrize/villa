@@ -810,6 +810,22 @@ except that the PNG satisfaction overlay is not drawn. `satisfaction_metrics_fit
 also counts `splice_eligible_patches`, the patches the splice used (those
 passing the splicing profile, whole or along their boundary).
 
+`--splice-fiber-relevant` judges a patch only where horizontal fibers pin the
+fit: the horizontal fiber points lying on the fit (within
+`--splice-fiber-on-spiral` fit voxels of their winding in spiral space) are
+projected onto that winding, and a patch quad is *touched* when its own
+projection onto its target winding has such a point within one to two cells of
+`--splice-fiber-touch` fit voxels (`satisfaction_metrics.FiberRelevance`). A
+patch is used when it has at least `--splice-fiber-min-quads` touched quads and
+`satisfied_patch_quad_fraction` of them meet the usual radius and distance
+tolerances; the boundary alternative is off, and only its quads within
+`--splice-residual-cap` windings of the target are written. The log ends with
+the counts and with how many patches other distance tolerances and fractions
+would accept; `splice_inputs.json` records the settings. Without the flag the
+splice is unchanged. `--patch-uuids-file` restricts the splice to the UUIDs a
+text file lists (one per line); the selection is not split across batches, so
+`--batch-size` must be at least their count.
+
 ### Frames and units
 
 The fit's unit is the reference-volume voxel (ZYX), whatever the stored

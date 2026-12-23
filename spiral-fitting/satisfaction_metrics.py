@@ -66,6 +66,62 @@ def splicing_thresholds(splicing_overrides=None):
 PATCH_EVALUATION_CHUNK_SIZE = 65536
 
 
+# splice_patches.py --splice-fiber-relevant sets this (a FiberRelevance): the
+# splicing profile then judges a patch only on its quads that touch a
+# horizontal fiber lying on the fit, on the patch's target winding.
+FIBER_RELEVANCE = None
+
+
+class FiberRelevance:
+    """Horizontal fiber points lying on the fit, projected onto their winding
+    of the ideal spiral (spiral space) and held as a set of occupied cells of
+    ``cell`` fit voxels, dilated by one cell: ``touch`` tells which spiral-space
+    points (quad centres projected onto their target winding) have such a
+    fiber point within one to two cells.
+
+    With it, the splicing profile accepts a patch when at least
+    satisfied_patch_quad_fraction of its touched quads are satisfied (radius
+    and distance tolerances as usual) and it has at least ``min_quads`` of
+    them; the boundary alternative is off. The splice then writes the quads of
+    an accepted patch whose shifted radius is within ``residual_cap`` windings
+    of the target winding."""
+    _OFFSET = 1 << 20
+
+    def __init__(self, projected, cell, min_quads, residual_cap):
+        self.cell = float(cell)
+        self.min_quads = int(min_quads)
+        self.residual_cap = float(residual_cap)
+        ijk = torch.floor(projected / self.cell).long()
+        keys = []
+        for dz in (-1, 0, 1):
+            for dy in (-1, 0, 1):
+                for dx in (-1, 0, 1):
+                    keys.append(torch.unique(self._key(ijk + torch.tensor([dz, dy, dx], device=ijk.device))))
+        self.keys = torch.unique(torch.cat(keys))
+        self.stats = Counter()
+        self.table = Counter()
+
+    def _key(self, ijk):
+        ijk = ijk + self._OFFSET
+        return (ijk[..., 0] << 42) | (ijk[..., 1] << 21) | ijk[..., 2]
+
+    def touch(self, points):
+        key = self._key(torch.floor(points.to(self.keys.device) / self.cell).long())
+        index = torch.searchsorted(self.keys, key).clamp_max(self.keys.numel() - 1)
+        return self.keys[index] == key
+
+    def lines(self):
+        s = self.stats
+        out = [f"fiber-relevant splice: {s['patches']:,} patches, {s['patches_touched']:,} touch >= {self.min_quads} fiber quads, "
+               f"{s['eligible']:,} accepted ({s['eligible_whole_patch_rule']:,} by the whole-patch rule at the same thresholds, "
+               f"{s['eligible_both']:,} by both)",
+               f"fiber-relevant splice: {s['quads']:,} quads, {s['quads_touched']:,} touch a fiber; accepted patches hold "
+               f"{s['quads_eligible']:,} quads, {s['quads_spliceable']:,} within the residual cap"]
+        for (distance, fraction), count in sorted(self.table.items()):
+            out.append(f"fiber-relevant splice: distance tolerance {distance:g}, fraction {fraction:g}: {count:,} patches accepted")
+        return out
+
+
 @dataclass
 class PatchSatisfactionProfile:
     satisfied_patches: torch.Tensor
@@ -289,6 +345,9 @@ def _evaluate_patch_satisfaction_packed(
     safe_target_raw = torch.where(target_set, target_raw, shifted)
     scan_residual = torch.empty(count, dtype=torch.float32, device=quad_device)
     inverse_batches = 0
+    relevance = FIBER_RELEVANCE if include_splicing else None
+    touched = (torch.zeros(count, dtype=torch.bool, device=quad_device)
+               if relevance is not None else None)
     with torch.no_grad():
         for begin, end in _patch_aligned_chunks(offsets_np):
             theta_batch = theta[begin:end].to(device=device)
@@ -303,6 +362,8 @@ def _evaluate_patch_satisfaction_packed(
             scan_residual[begin:end] = torch.linalg.norm(
                 target_scroll - center_scroll[begin:end].to(device=device),
                 dim=-1).to(device=quad_device)
+            if touched is not None:
+                touched[begin:end] = relevance.touch(target_spiral).to(device=quad_device)
             inverse_batches += 1
     spiral_residual = (shifted - safe_target_raw).abs()
     del center_scroll
@@ -356,6 +417,43 @@ def _evaluate_patch_satisfaction_packed(
         profiles['splicing'] = build_profile(splicing_profile_thresholds)
         if splicing_profile_thresholds['splice_satisfied_quads_only']:
             profiles['splicing'].splice_quads = profiles['splicing'].packed_satisfied_quads
+        if touched is not None:
+            profile = profiles['splicing']
+            touched &= target_set
+            whole = profile.satisfied_patches | profile.boundary_satisfied_patches
+
+            def per_patch(mask):
+                out = torch.zeros(patch_count, dtype=torch.int64, device=quad_device)
+                if count:
+                    out.scatter_add_(0, patch_indices, mask.to(torch.int64))
+                return out
+
+            touched_counts = per_patch(touched)
+            enough = touched_counts >= relevance.min_quads
+            within_radius = target_set & (
+                spiral_residual <= dr_quad * splicing_profile_thresholds['satisfaction_radius_tolerance'])
+
+            def accepted(distance, fraction):
+                good = per_patch(touched & within_radius & (scan_residual <= distance))
+                return enough & (good.to(torch.float64) >= fraction * touched_counts.to(torch.float64))
+
+            eligible = accepted(splicing_profile_thresholds['satisfaction_distance_tolerance'],
+                                splicing_profile_thresholds['satisfied_patch_quad_fraction']).cpu()
+            spliceable = (target_set & (spiral_residual <= dr_quad * relevance.residual_cap)).cpu()
+            if profile.splice_quads is not None:
+                spliceable &= profile.splice_quads.cpu()
+            profile.satisfied_patches = eligible
+            profile.boundary_satisfied_patches = torch.zeros_like(eligible)
+            profile.splice_quads = spliceable
+            quads_eligible = eligible[patch_indices_cpu]
+            relevance.stats.update({
+                'patches': patch_count, 'patches_touched': int(enough.sum()), 'eligible': int(eligible.sum()),
+                'eligible_whole_patch_rule': int(whole.sum()), 'eligible_both': int((whole & eligible).sum()),
+                'quads': count, 'quads_touched': int(touched.sum()), 'quads_eligible': int(quads_eligible.sum()),
+                'quads_spliceable': int((quads_eligible & spliceable).sum())})
+            for distance in (1.5, 2.0, 3.0, 4.0, 6.0, 12.0):
+                for fraction in (0.8, 0.9, 1.0):
+                    relevance.table[(distance, fraction)] += int(accepted(distance, fraction).sum())
 
     patch_extents = [(None, None)] * patch_count
     patch_min = patch_max = None
