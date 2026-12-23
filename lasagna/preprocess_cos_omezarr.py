@@ -2110,7 +2110,11 @@ def _make_fuse_tile_3axis():
 
 					# Weighted fusion
 					w_sum = w_z + w_y + w_x + eps
-					cos_fused = (w_z * z_cos + w_y * y_cos + w_x * x_cos) / w_sum
+					# A weighted mean of identical bytes must survive uint8 truncation.
+					if z_cos == y_cos == x_cos:
+						cos_fused = z_cos
+					else:
+						cos_fused = (w_z * z_cos + w_y * y_cos + w_x * x_cos) / w_sum
 					gm_fused = (z_gm + y_gm + x_gm) / w_sum
 
 					# Flip to +z hemisphere
@@ -2133,6 +2137,13 @@ def _make_fuse_tile_3axis():
 _fuse_tile_3axis = _make_fuse_tile_3axis()
 
 
+def _fuse_cos_numpy(z_cos, y_cos, x_cos, w_z, w_y, w_x, w_sum):
+	fused = (w_z * z_cos + w_y * y_cos + w_x * x_cos) / w_sum
+	# Epsilon and roundoff can put an exact integer just below the uint8 cutoff.
+	np.copyto(fused, z_cos, where=(z_cos == y_cos) & (z_cos == x_cos))
+	return fused
+
+
 def _fuse_tile_3axis_numpy(z, y, x, out, eps):
 	"""Numpy fallback for _fuse_tile_3axis when numba is unavailable."""
 	dir0_z = z[2] / 255.0
@@ -2146,7 +2157,7 @@ def _fuse_tile_3axis_numpy(z, y, x, out, eps):
 		dir0_z, dir1_z, dir0_y, dir1_y, dir0_x, dir1_x, eps=eps)
 
 	w_sum = w_z + w_y + w_x + eps
-	cos_fused = (w_z * z[0] + w_y * y[0] + w_x * x[0]) / w_sum
+	cos_fused = _fuse_cos_numpy(z[0], y[0], x[0], w_z, w_y, w_x, w_sum)
 	gm_fused = (z[1] + y[1] + x[1]) / w_sum
 
 	# Flip to +z hemisphere
@@ -2333,7 +2344,7 @@ def _run_integrate_slab(
 		w_z, w_y, w_x, nx_n, ny_n, nz_n = _estimate_normal(
 			dir0_z, dir1_z, dir0_y, dir1_y, dir0_x, dir1_x)
 		w_sum = w_z + w_y + w_x + eps
-		cos_fused = (w_z * z_batch[0] + w_y * y_batch[0] + w_x * x_batch[0]) / w_sum
+		cos_fused = _fuse_cos_numpy(z_batch[0], y_batch[0], x_batch[0], w_z, w_y, w_x, w_sum)
 		gm_fused = (z_batch[1] + y_batch[1] + x_batch[1]) / w_sum
 
 		flip = np.where(nz_n < 0, -1.0, 1.0)
