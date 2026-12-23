@@ -25,6 +25,8 @@ header select{font-size:14px;color:#edf2f6;text-transform:none;letter-spacing:0;
 #studyNav a[aria-current]{background:#1c3834;color:var(--accent)}
 #conclusions{max-width:1320px;margin:auto;padding:44px clamp(16px,3vw,36px)}
 #conclusions p{margin-top:12px;color:var(--muted)}
+#conclusions article{max-width:860px;margin-top:28px}
+#conclusions h2{font-size:21px;line-height:1.35}
 header:has(#comparisonField:not([hidden])){column-gap:16px}
 #comparisonField{flex:1;max-width:470px}
 #switch{align-self:flex-end;margin-left:auto}

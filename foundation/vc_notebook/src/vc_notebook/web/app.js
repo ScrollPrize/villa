@@ -742,11 +742,19 @@ async function start() {
     catalog = await request('catalog');
     notice(catalog.errors.join('\n'));
     const conclusions = route === '/notebook' && query.get('section') === 'conclusions';
-    $(conclusions ? 'conclusionsTab' : 'experimentsTab').setAttribute('aria-current', 'page');
+    const concluding = conclusions || catalog.conclusions?.some(c => route === '/read/' + c.page);
+    $(concluding ? 'conclusionsTab' : 'experimentsTab').setAttribute('aria-current', 'page');
     if (conclusions) {
         $('brand').textContent = catalog.title;
         $('experimentsTab').href = familyUrl(query.get('family'), query.get('q'), query.get('sort'));
         $('conclusions').hidden = false;
+        if (catalog.conclusions?.length) $('conclusionList').replaceChildren(...catalog.conclusions.map(c => {
+            const item = document.createElement('article');
+            const title = document.createElement('h2');
+            title.append(link(c.title, pageLink(c.page)));
+            item.append(title, element('p', c.text));
+            return item;
+        }));
         wireExport();
         document.title = 'Conclusions · ' + catalog.title;
         return;

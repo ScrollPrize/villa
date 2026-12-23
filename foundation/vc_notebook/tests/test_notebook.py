@@ -1139,6 +1139,30 @@ def shareable(root):
     return dict(ct=ct, small=small, labels=labels)
 
 
+def test_conclusions_are_listed_and_exported(tmp_path):
+    from vc_notebook.catalog import Library
+    from vc_notebook.export import export
+    study = tmp_path / "study"
+    shareable(study)
+    book(study / "NOTEBOOK.ipynb", metadata=dict(title="Study", require_summary=True), cells=[markdown(
+        "## Summary\n\n**Hypothesis.** a\n\n**Measurement.** b\n\n**Result.** c\n\n**Interpretation.** d")])
+    (study / "conclusions").mkdir()
+    (study / "conclusions/answer.md").write_text("# Is it better?\n\n**Yes.** See [the scan](../NOTEBOOK.ipynb),\nat every size.\n\n## Why\n\nMore.\n")
+    library = Library(study)
+    assert library.index["conclusions"] == [dict(page="conclusions/answer.md", title="Is it better?", text="Yes. See the scan, at every size.")]
+    assert "conclusions/answer.md" in library.pages
+    with pytest.raises(ValueError) as wrong:  # only the experiments lack the four-part summary
+        library.validate()
+    assert "experiments/" in str(wrong.value) and "conclusions" not in str(wrong.value)
+    export(study, tmp_path / "all")
+    (_, index), _ = exported_script(tmp_path / "all/content/data/catalog.js")
+    assert index["catalog"]["conclusions"] == library.index["conclusions"]
+    assert any("Is it better?" in p.read_text() for p in (tmp_path / "all/content/data").glob("page-*.js"))
+    export(study, tmp_path / "one", families=["one"])
+    (_, index), _ = exported_script(tmp_path / "one/content/data/catalog.js")
+    assert index["catalog"]["conclusions"] == []
+
+
 def test_export_of_a_family_is_self_contained_and_bounded(tmp_path):
     from vc_notebook.export import export
     study, out = tmp_path / "study", tmp_path / "share"

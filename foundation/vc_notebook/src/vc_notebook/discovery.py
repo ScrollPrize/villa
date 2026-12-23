@@ -34,6 +34,7 @@ class Experiment:
 class Catalog:
     page: str = ""  # optional top-level notebook
     notes: list[str] = field(default_factory=list)
+    conclusions: list[str] = field(default_factory=list)  # documents under conclusions/
     experiments: list[Experiment] = field(default_factory=list)
 
 
@@ -156,4 +157,6 @@ def discover(root) -> Catalog:
     else:
         out.page = top.page
         out.notes = top.notes
+        scan.collect(os.path.join(root, "conclusions"), DOCUMENTS, out.conclusions)
+        out.conclusions.sort()
     return out

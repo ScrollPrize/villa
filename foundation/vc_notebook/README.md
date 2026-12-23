@@ -103,6 +103,7 @@ study directory containing only files you intend to share with the browser.
 ```text
 study/
   NOTEBOOK.ipynb
+  conclusions/                   finished answers, listed on the Conclusions tab
   notes/                         supporting Markdown and notebooks
   scripts/                       shared source linked from cells
   experiments/
@@ -149,7 +150,8 @@ code and outputs. Heading links open the relevant groups. An open page keeps its
 sections when the notebook is saved. The same headings work within a Markdown file.
 
 Set `metadata.vc_tomography.require_summary` to `true` in the study's top notebook to require
-a four-part summary on every published page, including the index and Markdown notes.
+a four-part summary on every published page, including the index and Markdown notes, but not on
+pages under `conclusions/`.
 `--check` then requires the following opening in the first Markdown cell or file.
 The title is optional. Write each field on one source line and separate paragraphs with blank lines.
 

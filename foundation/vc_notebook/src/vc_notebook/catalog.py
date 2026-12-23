@@ -251,6 +251,24 @@ def _tags(meta):
     return result
 
 
+def _opening(path):
+    """The title and first paragraph of a document, without Markdown emphasis or links."""
+    if path.suffix.lower() == ".ipynb":
+        text = "\n\n".join(source_of(c) for c in read_notebook(path)["cells"] if c.get("cell_type") == "markdown")
+    else:
+        text = path.read_text(encoding="utf-8")
+    title, body = "", []
+    for line in text.splitlines():
+        if line.startswith("# ") and not title:
+            title = line[2:].strip()
+        elif line.strip() and not line.startswith("#"):
+            body.append(line.strip())
+        elif body:
+            break
+    plain = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", " ".join(body)).replace("**", "")
+    return title, plain
+
+
 def _summary_error(path):
     """Check the visible first Markdown cell, excluding later sections and code."""
     if path.suffix.lower() == ".ipynb":
@@ -277,9 +295,10 @@ class Library:
     def __init__(self, root):
         self.root = Path(root).resolve(strict=True)
         native = discover(self.root)
-        self.pages = set(native.notes)
+        self.pages = set(native.notes + native.conclusions)
         if native.page:
             self.pages.add(native.page)
+        self.conclusions = set(native.conclusions)
         self.errors = []
         self.runs = {}
         self.files = set()
@@ -348,7 +367,14 @@ class Library:
                     _emit_family(key, depth + 1)
 
             _emit_family(None, 0)
-        self.index = dict(title=top.get("title") or self.root.name, page=native.page, notes=native.notes,
+        conclusions = []
+        for name in native.conclusions:
+            try:
+                title, text = _opening(asset(self.root, name))
+                conclusions.append(dict(page=name, title=title or _name(name), text=text))
+            except (ValueError, TypeError, KeyError, OSError, AttributeError) as error:
+                self.errors.append(f"{name}: {error}")
+        self.index = dict(title=top.get("title") or self.root.name, conclusions=conclusions, page=native.page, notes=native.notes,
                           home=top.get("home"), start=top.get("start"), families=families,
                           experiments=items, errors=self.errors)
 
@@ -480,7 +506,7 @@ class Library:
             with os.scandir(textures) as entries:
                 available = {f.name for f in entries if not f.name.startswith(".") and f.is_file(follow_symlinks=False)}
         for page in sorted(self.pages):
-            if self.require_summary:
+            if self.require_summary and page not in self.conclusions:
                 error = _summary_error(asset(self.root, page))
                 if error:
                     errors.append(f"{page}: {error}")

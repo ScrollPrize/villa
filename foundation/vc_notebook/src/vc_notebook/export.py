@@ -169,7 +169,7 @@ class _Export:
         self.ids = {e["id"] for e in self.entries}
         self.pages = {p for e in self.entries for p in [e["page"], *e["notes"]] if p}
         if whole:
-            self.pages |= {p for p in [library.index["page"], *library.index["notes"]] if p}
+            self.pages |= {p for p in [library.index["page"], *library.index["notes"], *(c["page"] for c in library.index["conclusions"])] if p}
         counts = defaultdict(int)
         direct_counts = defaultdict(int)
         for e in self.entries:
@@ -184,7 +184,7 @@ class _Export:
         self.index = dict(library.index, experiments=self.entries, extensions=[], execEnabled=False, blindEnabled=False,
                           families=[dict(f, count=counts[f["id"]], directCount=direct_counts[f["id"]]) for f in library.index["families"] if counts[f["id"]]])
         if not whole:
-            self.index.update(page="", notes=[], home=None, start=None)
+            self.index.update(page="", notes=[], conclusions=[], home=None, start=None)
         self.files, self.tiffs, self.dropped, self.private = {}, {}, set(), defaultdict(set)
 
     def copy(self, name):
