@@ -4,6 +4,24 @@
 
 A label TIFF (ZYX, uint8): 0=background, 1=prediction, 2=ignore.
 
+## Before you start: two native tools
+
+Steps 1, 3 and 4 need only the Lasagna Python environment (see `lasagna/README.md`).
+Step 2 also calls two programs from volume-cartographer, `vc_gen_normalgrids` and
+`vc_ngrids`, and finds them on `PATH`. The Python environment does not build them.
+On Debian/Ubuntu, from the repository root:
+
+```bash
+(cd volume-cartographer && sudo ./scripts/install_build_deps.sh minimal-build)
+cmake -S volume-cartographer -B build-vc -G Ninja -DCMAKE_BUILD_TYPE=Release \
+    -DVC_BUILD_APPS=ON -DVC_BUILD_FLATBOI=OFF -DVC_BUILD_PYTHON=OFF -DVC_TESTING=OFF
+ninja -C build-vc vc_gen_normalgrids vc_ngrids
+export PATH="$PWD/build-vc/bin:$PATH"
+```
+
+Building only these two targets takes about 10 minutes on 8 cores. Without them, Step 2
+stops with `FileNotFoundError: ... 'vc_gen_normalgrids'`.
+
 ## Step 1 — Winding volume
 
 ```bash
