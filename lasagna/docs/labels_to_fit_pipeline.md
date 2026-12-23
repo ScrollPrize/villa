@@ -19,6 +19,8 @@ ninja -C build-vc vc_gen_normalgrids vc_ngrids
 export PATH="$PWD/build-vc/bin:$PATH"
 ```
 
+Run Step 2 in the same shell, or repeat the `export` line first.
+
 Building only these two targets takes about 10 minutes on 8 cores. Without them, Step 2
 stops with `FileNotFoundError: ... 'vc_gen_normalgrids'`.
 
@@ -237,15 +239,21 @@ in `work/fit_output/tifxyz/`.
 ```bash
 python lasagna/lasagna_analyze.py \
     --model work/fit_output/model.pt \
-    --input normals.zarr \
+    --input normals.lasagna.json \
     --output-dir work/vis \
-    --winding-volume winding.zarr
+    --winding-volume winding.zarr \
+    --losses normal step
 ```
+
+`--input` takes the manifest from Step 2. `--losses normal step` leaves out the `pred_dt` loss map,
+which the default list includes and which currently stops with
+`TypeError: pred_dt_loss() got an unexpected keyword argument 'sqrt'`.
 
 This writes to `work/vis/`:
 - `mesh.obj` — fitted surface mesh
-- `connections.obj` — inter-winding connection lines
-- `slice_xy_cos.obj` + `.png`, `slice_xz_cos.obj` + `.png` — volume cross-sections
+- `connections.obj` — inter-winding connection lines (only if the model has more than one winding)
+- `slice_xy_cos.obj` + `.png`, `slice_xz_cos.obj` + `.png` — volume cross-sections (not written
+  when the data is read through a manifest, as here: the log says `skipping slice xy/cos (not in data)`)
 - `loss_normal.obj` + `.png`, `loss_step.obj` + `.png` — loss heatmaps on mesh
 
 When `--winding-volume` is provided, additional diagnostic layers are generated:
@@ -256,7 +264,7 @@ When `--winding-volume` is provided, additional diagnostic layers are generated:
 
 Open all `.obj` files as layers in MeshLab. Textured slices and loss maps use accompanying `.mtl`/`.png` files (loaded automatically).
 
-Optional flags: `--slices` (default: xy xz yz), `--channels` (default: cos pred_dt), `--losses` (default: normal step), `--winding-volume` (path to winding zarr), `--no-mesh`, `--no-connections`, `--device` (default: cpu).
+Optional flags: `--slices` (default: xy xz yz), `--channels` (default: cos pred_dt), `--losses` (default: normal step pred_dt), `--winding-volume` (path to winding zarr), `--no-mesh`, `--no-connections`, `--device` (default: cpu).
 
 ## Arguments
 
