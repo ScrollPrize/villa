@@ -351,7 +351,7 @@ def assert_every_sample_is_painted(path, xyz, mask, shape, split):
     (patches, matrix, *samples), blocks, _ = voxelizer._load_patches(path, None)
     labels = np.zeros(shape, np.uint16)
     for low, brick in ((0, labels[:, :, :split]), (split, labels[:, :, split:])):
-        voxelizer._paint(brick, (0, 0, low), 1, patches, blocks, matrix, *samples)
+        voxelizer._paint(brick, (0, 0, low), 1, patches, blocks, False, matrix, *samples)
     ids = voxelizer.process_surface(path, False, False, None, shape)[0]
     np.testing.assert_array_equal(np.flatnonzero(labels), ids)
     return ids
@@ -411,3 +411,34 @@ def test_an_unreadable_surface_leaves_the_existing_output(tmp_path, monkeypatch)
     with pytest.raises(Exception):
         voxelizer.main()
     assert before == {path: path.read_bytes() for path in output.rglob('*') if path.is_file()}
+
+
+def test_fast_labels_miss_little_and_add_nothing(tmp_path, monkeypatch):
+    rng = np.random.default_rng(3)
+    row, col = np.mgrid[:21, :30].astype(np.float32)
+    xyz = np.stack((9.3 * col + 5, 7.7 * row + 6 * np.sin(col), 5 * np.cos(row / 3) + 4 * row), axis=-1)
+    xyz += rng.normal(0, 0.1, xyz.shape)
+    tifxyz.write(tmp_path / 'in' / 'a', tifxyz.Surface(xyz.astype(np.float32)), tile=16)
+    labels = []
+    for name, extra in (('exact', []), ('fast', ['--fast'])):
+        monkeypatch.setattr(sys, 'argv', ['voxelize', str(tmp_path / 'in'), '--spatial-shape', '100', '170', '290',
+                                          '--output_path', str(tmp_path / name), *extra])
+        voxelizer.main()
+        labels.append(np.asarray(open_zarr(tmp_path / name / '0')[:]) > 0)
+    exact, fast = labels
+    assert not (fast & ~exact).any()
+    assert 0 < (exact & ~fast).sum() < 0.04 * exact.sum()
+    monkeypatch.setattr(sys, 'argv', [*sys.argv, '--output_normals'])
+    with pytest.raises(SystemExit):
+        voxelizer.main()
+
+
+def test_fast_labels_keep_a_surface_folded_onto_a_line(tmp_path, monkeypatch):
+    sample_everywhere(monkeypatch)
+    xyz = np.zeros((4, 5, 3), np.float32) + np.arange(5, dtype=np.float32)[None, :, None] * 7 + 3
+    tifxyz.write(tmp_path / 'line', tifxyz.Surface(xyz), tile=16)
+    (patches, matrix, *samples), blocks, _ = voxelizer._load_patches(tmp_path / 'line', None)
+    labels = np.zeros((40, 40, 40), np.uint16)
+    voxelizer._paint(labels, (0, 0, 0), 1, patches, blocks, True, matrix, *samples)
+    ids = voxelizer.process_surface(tmp_path / 'line', False, False, None, labels.shape)[0]
+    assert np.count_nonzero(labels) > 0.9 * len(ids)

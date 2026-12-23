@@ -583,14 +583,16 @@ def _first_samples(steps, size):
 
 
 @njit(nogil=True, cache=True)
-def _cell_bounds(patches, row, col, matrix, bounds):
-    """For XYZ in the volume: low, high, most change along a row and a column, rounding; False if a vertex is missing.
+def _cell_bounds(patches, row, col, matrix, bounds, nets):
+    """For XYZ in the volume, one row each: low, high, most change along a row and a column, rounding, and most
+    bending along a row, along a column and across. False if a vertex is missing.
 
-    The Bezier points of a cell hold it in their hull, and three times their differences hold its slopes.
+    ``nets`` takes the Bezier points of the cell. They hold it in their hull, and their first and second
+    differences hold its slopes and bending.
     """
-    net, origin = np.empty((4, 4)), patches[row, col]
+    origin = patches[row, col]
     for axis in range(3):
-        m, size = matrix[axis], 0.0
+        m, net, size = matrix[axis], nets[axis], 0.0
         for i in range(4):
             for j in range(4):
                 v = patches[row + i // 2, col + j // 2]
@@ -611,6 +613,9 @@ def _cell_bounds(patches, row, col, matrix, bounds):
         bounds[2, axis] = 3 * np.abs(net[:, 1:] - net[:, :-1]).max()
         bounds[3, axis] = 3 * np.abs(net[1:] - net[:-1]).max()
         bounds[4, axis] = rounding
+        bounds[5, axis] = 6 * np.abs(net[:, 2:] - 2 * net[:, 1:-1] + net[:, :-2]).max()
+        bounds[6, axis] = 6 * np.abs(net[2:] - 2 * net[1:-1] + net[:-2]).max()
+        bounds[7, axis] = 9 * np.abs(net[1:, 1:] - net[1:, :-1] - net[:-1, 1:] + net[:-1, :-1]).max()
     return True
 
 
@@ -618,11 +623,12 @@ def _cell_bounds(patches, row, col, matrix, bounds):
 def _block_boxes(patches, matrix):
     """Bounds (low and high XYZ) of every block of 8 x 8 cells."""
     rows, cols = patches.shape[0] - 1, patches.shape[1] - 1
-    boxes, bounds = np.empty(((rows + 7) // 8, (cols + 7) // 8, 6)), np.empty((5, 3))
+    boxes = np.empty(((rows + 7) // 8, (cols + 7) // 8, 6))
+    bounds, nets = np.empty((8, 3)), np.empty((3, 4, 4))
     boxes[:, :, :3], boxes[:, :, 3:] = np.inf, -np.inf
     for row in range(rows):
         for col in range(cols):
-            if _cell_bounds(patches, row, col, matrix, bounds):
+            if _cell_bounds(patches, row, col, matrix, bounds, nets):
                 box = boxes[row // 8, col // 8]
                 box[:3], box[3:] = np.minimum(box[:3], bounds[0]), np.maximum(box[3:], bounds[1])
     return boxes
@@ -637,83 +643,170 @@ def _weights(t):
 
 
 @njit(nogil=True, cache=True)
-def _all_painted(brick, reach):
-    x0, y0, z0, x1, y1, z1 = reach
-    for z in range(z0, z1 + 1):
-        for y in range(y0, y1 + 1):
-            for x in range(x0, x1 + 1):
-                if brick[z, y, x] == 0:
-                    return False
-    return True
+def _frame(nets, u, w, frame):
+    """The plane of a cell at ``u`` along a row and ``w`` down a column.
 
-
-@njit(nogil=True, cache=True)
-def _paint_cell(brick, low, label, patches, row, col, matrix, bounds, steps, rects):
-    """Label every empty voxel of ``brick`` (from ZYX ``low``) that holds a sample of one cell.
-
-    Not every sample is visited: a rectangle of samples is done when all the voxels it can reach
-    are painted. The others are halved, down to single samples. The position of a sample is
-    that of ``Surface.points_at`` to the last bit.
+    Its centre, slopes along the row and the column, normal, and two axes in the plane, each across one slope.
     """
-    p, q, r, s = patches[row, col], patches[row, col + 1], patches[row + 1, col], patches[row + 1, col + 1]
-    point, voxel = np.empty(3, np.float32), np.empty(3, np.int64)
-    while len(rects):
-        reach, tall, count = np.empty((len(rects), 6), np.int64), np.empty(len(rects), np.bool_), 0
-        for top, bottom, left, right in rects:
-            down, across = _position((top + bottom) // 2, steps[0]), _position((left + right) // 2, steps[1])
-            high = max(_position(bottom, steps[0]) - down, down - _position(top, steps[0]))
-            wide = max(_position(right, steps[1]) - across, across - _position(left, steps[1]))
-            a, b, c, d = _weights(across - np.float32(col))
-            e, f, g, h = _weights(down - np.float32(row))
-            for k in range(3):
-                point[k] = ((p[k] * a + p[3 + k] * b + q[k] * c + q[3 + k] * d) * e
-                            + (p[6 + k] * a + p[9 + k] * b + q[6 + k] * c + q[9 + k] * d) * f
-                            + (r[k] * a + r[3 + k] * b + s[k] * c + s[3 + k] * d) * g
-                            + (r[6 + k] * a + r[9 + k] * b + s[6 + k] * c + s[9 + k] * d) * h)
-            inside = meets = True
-            for k in range(3):
-                m, start, size = matrix[k], low[2 - k], brick.shape[2 - k]
-                value = m[0] * point[0] + m[1] * point[1] + m[2] * point[2] + m[3]
-                at = np.floor(value + np.float32(0.5)) - start
-                # Samples below zero are outside, not on the first voxel.
-                inside &= value >= 0 and 0 <= at < size
-                if inside:
-                    voxel[k] = int(at)
-                far = bounds[2, k] * wide + bounds[3, k] * high + bounds[4, k]
-                first = max(0.0, np.floor(value - far + 0.5) - start)
-                last = min(size - 1.0, np.floor(value + far + 0.5) - start)
-                meets &= first <= last and value + far >= 0
-                if meets:
-                    reach[count, k], reach[count, 3 + k] = int(first), int(last)
-            if inside and brick[voxel[2], voxel[1], voxel[0]] == 0:
-                brick[voxel[2], voxel[1], voxel[0]] = label
-            if meets and (top < bottom or left < right):
-                rects[count] = top, bottom, left, right
-                tall[count] = left == right or (
-                    top < bottom and high * bounds[3].max() >= wide * bounds[2].max())
-                count += 1
-        halves, found = np.empty((2 * count, 4), np.int64), 0
-        for n in range(count):
-            if not _all_painted(brick, reach[n]):
-                first, last = (0, 1) if tall[n] else (2, 3)
-                middle = (rects[n, first] + rects[n, last]) // 2
-                halves[found], halves[found + 1] = rects[n], rects[n]
-                halves[found, last], halves[found + 1, first] = middle, middle + 1
-                found += 2
-        rects = halves[:found]
+    a, b = 1 - u, 1 - w
+    across = (a * a * a, 3 * a * a * u, 3 * a * u * u, u * u * u)
+    down = (b * b * b, 3 * b * b * w, 3 * b * w * w, w * w * w)
+    slope_across = (-3 * a * a, 3 * a * (a - 2 * u), 3 * u * (2 * a - u), 3 * u * u)
+    slope_down = (-3 * b * b, 3 * b * (b - 2 * w), 3 * w * (2 * b - w), 3 * w * w)
+    frame[:3] = 0
+    for k in range(3):
+        for i in range(4):
+            for j in range(4):
+                v = nets[k, i, j]
+                frame[0, k] += down[i] * across[j] * v
+                frame[1, k] += down[i] * slope_across[j] * v
+                frame[2, k] += slope_down[i] * across[j] * v
+    for n, p, q in ((3, 1, 2), (4, 2, 3), (5, 3, 1)):
+        for k in range(3):
+            x, y = (k + 1) % 3, (k + 2) % 3
+            frame[n, k] = frame[p, x] * frame[q, y] - frame[p, y] * frame[q, x]
 
 
 @njit(nogil=True, cache=True)
-def _paint(brick, low, label, patches, blocks, matrix, steps, first_rows, first_cols):
+def _paint_sample(brick, low, label, patches, row, col, matrix, steps, sample_row, sample_col):
+    """Label the voxel of ``brick`` (from ZYX ``low``) that holds one sample, if empty.
+
+    The position of the sample is that of ``Surface.points_at`` to the last bit.
+    """
+    a, b, c, d = _weights(_position(sample_col, steps[1]) - np.float32(col))
+    e, f, g, h = _weights(_position(sample_row, steps[0]) - np.float32(row))
+    x = y = z = np.float32(0)
+    for k in range(3):
+        v = ((patches[row, col, k] * a + patches[row, col, 3 + k] * b
+              + patches[row, col + 1, k] * c + patches[row, col + 1, 3 + k] * d) * e
+             + (patches[row, col, 6 + k] * a + patches[row, col, 9 + k] * b
+                + patches[row, col + 1, 6 + k] * c + patches[row, col + 1, 9 + k] * d) * f
+             + (patches[row + 1, col, k] * a + patches[row + 1, col, 3 + k] * b
+                + patches[row + 1, col + 1, k] * c + patches[row + 1, col + 1, 3 + k] * d) * g
+             + (patches[row + 1, col, 6 + k] * a + patches[row + 1, col, 9 + k] * b
+                + patches[row + 1, col + 1, 6 + k] * c + patches[row + 1, col + 1, 9 + k] * d) * h)
+        x, y, z = y, z, v
+    i = j = k = 0
+    for axis in range(3):
+        value = matrix[axis, 0] * x + matrix[axis, 1] * y + matrix[axis, 2] * z + matrix[axis, 3]
+        place = np.floor(value + np.float32(0.5)) - low[2 - axis]
+        # Samples below zero are outside, not on the first voxel.
+        if not (value >= 0 and 0 <= place < brick.shape[2 - axis]):
+            return
+        i, j, k = int(place), i, j
+    if brick[i, j, k] == 0:
+        brick[i, j, k] = label
+
+
+@njit(nogil=True, cache=True)
+def _paint_cell(brick, low, label, patches, row, col, matrix, bounds, nets, steps, rects, frame, finest):
+    """Label the empty voxels of ``brick`` (from ZYX ``low``) that hold a sample of one cell.
+
+    Not every sample is visited. A small rectangle of samples is a plane and some bending, which leaves few
+    voxels it can reach. Each empty one gets the sample that should fall deepest inside it. If some stay empty,
+    the rectangle is halved while it extends more than ``finest`` voxels, or down to single samples. Return whether some may be missing.
+    """
+    centre, slope_across, slope_down, normal, side, other = frame
+    slack, first, last = np.empty(3), np.empty(3, np.int64), np.empty(3, np.int64)
+    count, unknown = 1, False
+    while count:
+        count -= 1
+        top, bottom, left, right = rects[count]
+        if top == bottom and left == right:
+            _paint_sample(brick, low, label, patches, row, col, matrix, steps, top, left)
+            continue
+        middle, between = (top + bottom) // 2, (left + right) // 2
+        u, w = _position(between, steps[1]) - np.float64(col), _position(middle, steps[0]) - np.float64(row)
+        high = max(_position(bottom, steps[0]) - row - w, w - (_position(top, steps[0]) - row))
+        wide = max(_position(right, steps[1]) - col - u, u - (_position(left, steps[1]) - col))
+        _frame(nets, u, w, frame)
+        meets, extent = True, 0.0
+        for k in range(3):
+            # The most a sample leaves the plane, by bending and by rounding.
+            slack[k] = (bounds[5, k] * wide * wide / 2 + bounds[7, k] * wide * high + bounds[6, k] * high * high / 2
+                        + bounds[4, k] / 2)
+            far = min(abs(slope_across[k]) * wide + abs(slope_down[k]) * high + slack[k],
+                      bounds[2, k] * wide + bounds[3, k] * high + bounds[4, k])
+            start, size = low[2 - k], brick.shape[2 - k]
+            begin, end = np.floor(centre[k] - far + 0.5) - start, np.floor(centre[k] + far + 0.5) - start
+            meets &= begin < size and end >= 0 and centre[k] + far >= 0
+            if not meets:
+                break
+            first[k], last[k], extent = int(max(begin, 0)), int(min(end, size - 1)), max(extent, far)
+            centre[k] -= start
+        if not meets:
+            continue
+        small, flat, left_empty = extent <= 2, True, False
+        if small:
+            total = reach = reach_side = reach_other = along = beyond = 0.0
+            for k in range(3):
+                total += abs(normal[k])
+                reach += abs(normal[k]) * (0.5 + slack[k])
+                reach_side += abs(side[k]) * (0.5 + slack[k])
+                reach_other += abs(other[k]) * (0.5 + slack[k])
+                beyond += side[k] * slope_across[k]
+                along += other[k] * slope_down[k]
+            flat = beyond != 0 and along != 0
+            if not flat:  # folded onto a line, there is nothing to aim at
+                _paint_sample(brick, low, label, patches, row, col, matrix, steps, middle, between)
+            reach_side, reach_other = reach_side + abs(beyond) * wide, reach_other + abs(along) * high
+            nx, ny, nz = normal
+            for z in range(first[2], last[2] + 1):
+                for y in range(first[1], last[1] + 1):
+                    level = ny * (y - centre[1]) + nz * (z - centre[2])
+                    begin, end = first[0], last[0]
+                    if abs(nx) > 1e-9 * total:
+                        at, half = centre[0] - level / nx, reach / abs(nx) + 1e-6
+                        if at + half < begin or at - half > end:
+                            continue
+                        begin, end = int(np.ceil(max(at - half, begin))), int(np.floor(min(at + half, end)))
+                    for x in range(begin, end + 1):
+                        if brick[z, y, x]:
+                            continue
+                        dx, dy, dz = x - centre[0], y - centre[1], z - centre[2]
+                        if flat:
+                            if (abs(side[0] * dx + side[1] * dy + side[2] * dz) > reach_side * (1 + 1e-9)
+                                    or abs(other[0] * dx + other[1] * dy + other[2] * dz) > reach_other * (1 + 1e-9)):
+                                continue
+                            # The point of the plane deepest inside the voxel, and the sample nearest to it.
+                            deep = -(nx * dx + level) / total
+                            dx, dy, dz = dx + deep * np.sign(nx), dy + deep * np.sign(ny), dz + deep * np.sign(nz)
+                            s = u + (side[0] * dx + side[1] * dy + side[2] * dz) / beyond
+                            t = w + (other[0] * dx + other[1] * dy + other[2] * dz) / along
+                            i = int(np.rint(min(max((row + t) * steps[0], top), bottom)))
+                            j = int(np.rint(min(max((col + s) * steps[1], left), right)))
+                            _paint_sample(brick, low, label, patches, row, col, matrix, steps, i, j)
+                        left_empty |= brick[z, y, x] == 0
+        unknown |= left_empty
+        if not small or (left_empty and (extent > finest or (not flat and extent > 0.25))):
+            if left == right or (top < bottom and high * bounds[3].max() >= wide * bounds[2].max()):
+                rects[count], rects[count + 1] = (top, middle, left, right), (middle + 1, bottom, left, right)
+            else:
+                rects[count], rects[count + 1] = (top, bottom, left, between), (top, bottom, between + 1, right)
+            count += 2
+    return unknown
+
+
+@njit(nogil=True, cache=True)
+def _paint(brick, low, label, patches, blocks, fast, matrix, steps, first_rows, first_cols):
     """Paint the cells of ``blocks``, the first row and column of 8 x 8 cells."""
-    bounds = np.empty((5, 3))
-    for row0, col0 in blocks:
-        for row in range(row0, min(row0 + 8, len(patches) - 1)):
-            for col in range(col0, min(col0 + 8, patches.shape[1] - 1)):
-                if (_cell_bounds(patches, row, col, matrix, bounds)
-                        and first_rows[row] < first_rows[row + 1] and first_cols[col] < first_cols[col + 1]):
-                    rects = np.array([[first_rows[row], first_rows[row + 1] - 1, first_cols[col], first_cols[col + 1] - 1]])
-                    _paint_cell(brick, low, label, patches, row, col, matrix, bounds, steps, rects)
+    bounds, nets, frame = np.empty((8, 3)), np.empty((3, 4, 4)), np.empty((6, 3))
+    rects, unknown = np.empty((130, 4), np.int64), np.ones((len(blocks), 64), np.bool_)
+    # Cells next to each other fill most of what the first pass leaves. The fast mode stops there.
+    for finest in (np.inf, 0.0):
+        if fast and finest == 0:
+            break
+        for n in range(len(blocks)):
+            for cell in range(64):
+                row, col = blocks[n, 0] + cell // 8, blocks[n, 1] + cell % 8
+                if (unknown[n, cell] and row < len(patches) - 1 and col < patches.shape[1] - 1
+                        and first_rows[row] < first_rows[row + 1] and first_cols[col] < first_cols[col + 1]
+                        and _cell_bounds(patches, row, col, matrix, bounds, nets)):
+                    rects[0] = first_rows[row], first_rows[row + 1] - 1, first_cols[col], first_cols[col + 1] - 1
+                    unknown[n, cell] = _paint_cell(
+                        brick, low, label, patches, row, col, matrix, bounds, nets, steps, rects, frame, finest)
+                else:
+                    unknown[n, cell] = False
 
 
 def _load_patches(surface_path, transform_info):
@@ -739,7 +832,7 @@ def _load_patches(surface_path, transform_info):
     return (patches, matrix, steps, *firsts), 8 * blocks, boxes[tuple(blocks.T)]
 
 
-def _paint_labels(surfaces, spatial_shape, levels, workers):
+def _paint_labels(surfaces, spatial_shape, levels, workers, fast):
     """Write the label levels brick by brick: a brick is one chunk wide and as deep as the coarsest step."""
     depth, height, width = spatial_shape
     surfaces, blocks, boxes = zip(*surfaces)
@@ -765,7 +858,7 @@ def _paint_labels(surfaces, spatial_shape, levels, workers):
             inside = brick[:, :height - low[1], :width - low[2]]
             for label in np.unique(labels[near])[::-1]:  # later surfaces win: they go first
                 patches, matrix, *samples = surfaces[label - 1]
-                _paint(inside, low, label, patches, blocks[near[labels[near] == label]], matrix, *samples)
+                _paint(inside, low, label, patches, blocks[near[labels[near] == label]], fast, matrix, *samples)
         else:
             for r, c in product(range(2), repeat=2):
                 finer = paint(level - 1, z, 2 * row + r, 2 * col + c, near)
@@ -845,6 +938,8 @@ def main():
     )
     parser.add_argument("--output_path", default="mesh_labels.zarr",
                         help="Path to the label OME-Zarr store (default: mesh_labels.zarr)")
+    parser.add_argument("--fast", action="store_true",
+                        help="Leave out some voxels that a surface barely touches, to make drafts of Zarr labels sooner")
     parser.add_argument("--num_workers", type=int, default=default_workers,
                         help="Number of workers to use (default: half of CPU count)")
     parser.add_argument("--recursive", action="store_true",
@@ -1002,6 +1097,8 @@ def main():
     print(f"Found {len(surface_paths)} surfaces to process")
     # Labels alone are painted brick by brick, without a list of voxels per surface.
     painted = args.format == "zarr" and not (args.output_normals or args.output_surface_frame)
+    if args.fast and not painted:
+        parser.error("--fast is only for Zarr labels, without normals or frames")
     if painted:  # read before an existing output is replaced
         with ThreadPoolExecutor(max_workers=N_PROCESSES) as executor:
             surfaces = list(executor.map(_load_patches, surface_paths, repeat(transform_info)))
@@ -1239,7 +1336,7 @@ def main():
     }
 
     if painted:
-        _paint_labels(surfaces, args.spatial_shape, [labels for labels, _, _ in slice_state["levels"]], N_PROCESSES)
+        _paint_labels(surfaces, args.spatial_shape, [labels for labels, _, _ in slice_state["levels"]], N_PROCESSES, args.fast)
 
     written_slices = set()
     try:
