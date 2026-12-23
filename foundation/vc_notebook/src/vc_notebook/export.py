@@ -23,6 +23,11 @@ import os
 from pathlib import Path, PurePosixPath
 import re
 import shutil
+import signal
+import subprocess
+import sys
+from threading import Lock, Thread
+import time
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 import zlib
 
@@ -360,3 +365,56 @@ def export(root, out, *, families=(), experiments=(), step=STEP, workers=None, r
     if out.resolve().is_relative_to(Path(root).resolve()):
         raise ValueError("export to a folder outside the study")
     return _Export(root, out, set(families), set(experiments), step).run(workers or min(8, os.cpu_count() or 1), report)
+
+
+class Exports:
+    """Exports started from the viewer, one at a time: each is ``python -m vc_notebook ROOT --export`` in its own process."""
+
+    def __init__(self, root, folder=None):
+        self.root = Path(root).resolve()
+        self.folder = Path(folder).resolve() if folder else self.root.with_name(self.root.name + "_exports")
+        if self.folder.is_relative_to(self.root):
+            raise ValueError("export to a folder outside the study")
+        self.lock, self.process, self.out, self.lines, self.stopped = Lock(), None, None, [], False
+
+    def status(self):
+        with self.lock:
+            running = self.process is not None and self.process.poll() is None
+            state = "running" if running else None if self.process is None else "stopped" if self.stopped else "failed" if self.process.returncode else "done"
+            return dict(state=state, folder=str(self.out or self.folder), lines=self.lines[-200:])
+
+    def start(self, library, *, experiment=None, family=None):
+        """Export one experiment, one family or, with neither, the whole study to a new folder."""
+        if experiment is not None and experiment not in library.entries:
+            raise ValueError(f"no experiment {experiment!r}")
+        if family is not None and family not in {f["id"] for f in library.index["families"]}:
+            raise ValueError(f"no family {family!r}")
+        name = experiment if experiment is not None else family if family is not None else self.root.name
+        only = [f"--experiment={experiment}"] if experiment is not None else [f"--family={family}"] if family is not None else []
+        with self.lock:
+            if self.process is not None and self.process.poll() is None:
+                raise ValueError("Another export is running")
+            stem = time.strftime("%Y-%m-%d_%H%M%S_") + re.sub(r"[^\w-]+", "-", name).strip("-")[:80]
+            self.folder.mkdir(parents=True, exist_ok=True)
+            out = self.folder / stem
+            out.mkdir()      # fails if it exists: what is removed after a failure is then always this export's own
+            self.out, self.lines, self.stopped = out, [], False
+            self.process = subprocess.Popen([sys.executable, "-m", "vc_notebook", str(self.root), "--export", str(out), *only], text=True, encoding="utf-8",
+                                            errors="replace", stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
+            Thread(target=self._follow, args=(self.process, out, self.lines), daemon=True).start()
+        return self.status()
+
+    def _follow(self, process, out, lines):
+        with process.stdout:
+            for line in process.stdout:
+                lines.append(line.rstrip())
+        if process.wait():
+            shutil.rmtree(out, ignore_errors=True)      # an incomplete copy
+
+    def stop(self):
+        with self.lock:
+            if self.process is not None and self.process.poll() is None:
+                self.stopped = True
+                os.killpg(self.process.pid, signal.SIGTERM)      # with its encoders
+                self.process.wait()
+        return self.status()

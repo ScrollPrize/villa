@@ -230,6 +230,40 @@ async function initExec() {
     }
 }
 
+// The exporter runs on the server, so a page opened later shows the same export.
+function wireExport() {
+    if (!catalog.exportEnabled || !execToken || route === '/blind') return;
+    const box = $('exportBox'), scope = $('exportScope'), family = active ? active.family : query.get('family');
+    const choices = [];
+    if (active) choices.push([`This experiment: ${active.title}`, {experiment: active.id}]);
+    const group = catalog.families?.find(f => f.id === family);
+    if (group) choices.push([`Family: ${group.title} (${plural(group.count, 'experiment')})`, {family: group.id}]);
+    choices.push([`Whole study (${plural(catalog.experiments.length, 'experiment')})`, {}]);
+    scope.replaceChildren(...choices.map(([text], i) => new Option(text, i)));
+    let timer;
+    const show = ({state, folder, lines}) => {
+        const running = state === 'running';
+        scope.disabled = $('exportStart').disabled = running;
+        $('exportStop').hidden = !running;
+        $('exportStatus').textContent = running ? 'Exporting to ' + folder
+            : state === 'done' ? `Done. Open ${folder}/index.html` : state === 'failed' ? 'The export failed. Its incomplete folder was removed.'
+            : state === 'stopped' ? 'Stopped. The incomplete folder was removed.' : 'New exports go to ' + folder;
+        $('exportLog').textContent = lines.join('\n');
+        $('exportLog').hidden = !lines.length;
+        clearTimeout(timer);
+        if (running && box.open) timer = setTimeout(update, 700);
+    };
+    const attempt = async action => {
+        try { show(await action()); } catch (e) { $('exportStatus').textContent = e.message; }
+    };
+    const update = () => attempt(() => request('export'));
+    $('export').hidden = false;
+    $('export').onclick = () => { box.showModal(); update(); };
+    $('exportStart').onclick = () => attempt(() => postExec('export', choices[scope.value][1]));
+    $('exportStop').onclick = () => attempt(() => postExec('export/stop', {}));
+    $('exportClose').onclick = () => box.close();
+}
+
 function menu() {
     $('brand').textContent = catalog.title;
     const family = catalog.families?.find(f => f.id === active?.family);
@@ -710,6 +744,7 @@ async function start() {
         $('brand').textContent = catalog.title;
         $('experimentsTab').href = familyUrl(query.get('family'), query.get('q'), query.get('sort'));
         $('conclusions').hidden = false;
+        wireExport();
         document.title = 'Conclusions · ' + catalog.title;
         return;
     }
@@ -737,6 +772,7 @@ async function start() {
         return blind(query, active, chosen, {request, post:postExec, notice});
     }
     menu();
+    wireExport();
     if (showingViewer) {
         page = null;
         const data = await request('comparison', {experiment:active.id, run:currentRun.id});

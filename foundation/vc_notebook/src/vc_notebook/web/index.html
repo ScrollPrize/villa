@@ -21,7 +21,16 @@
   <label id="comparisonField" hidden>Comparison<select id="comparison"></select></label>
   <a id="switch" class="button primary" hidden></a>
   <a id="blind" class="button" title="Compare the images in random pairs without their names" hidden>Blind vote ↗</a>
+  <button id="export" title="Write a copy that opens in any browser" hidden>Export</button>
 </header>
+<dialog id="exportBox" aria-labelledby="exportTitle">
+  <h2 id="exportTitle">Export to share</h2>
+  <p>Writes a folder with the pages, code, saved outputs and images. It opens in a browser without this server.</p>
+  <label>What to export<select id="exportScope"></select></label>
+  <div id="exportStatus" role="status"></div>
+  <pre id="exportLog" hidden></pre>
+  <div class="actions"><button id="exportStart" class="primary">Export</button><button id="exportStop" hidden>■ Stop</button><button id="exportClose">Close</button></div>
+</dialog>
 <div id="notice" role="alert" hidden></div>
 <main id="conclusions" hidden>
   <h1>Conclusions</h1>

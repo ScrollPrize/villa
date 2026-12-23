@@ -21,6 +21,7 @@ import tifffile
 from vc_reader import images
 
 import vc_notebook as notebook
+import vc_notebook.catalog
 
 
 @pytest.fixture(autouse=True)
@@ -1164,6 +1165,52 @@ def test_export_of_a_family_is_self_contained_and_bounded(tmp_path):
 
 
 @pytest.mark.skipif(not shutil.which("node"), reason="needs node")
+def test_export_button_runs_the_exporter(tmp_path):
+    study = tmp_path / "study"
+    shareable(study)
+    with running(study) as get:
+        assert json.loads(get("/api/catalog")[1])["exportEnabled"] is False
+        get("/api/export", 404)
+        get("/api/export", 501, method="POST", body="{}")
+    with running(study, allow_exec=True) as get:
+        token = re.search(r'vc-exec-token" content="([^"]+)', get("/notebook")[1].decode())[1]
+
+        def post(path, status=200, **payload):
+            data = get(path, status, method="POST", body=json.dumps(payload), headers={"X-VC-Token": token})[1]
+            return json.loads(data) if status == 200 else data.decode()
+
+        def finished():
+            end = time.monotonic() + 60
+            while (state := json.loads(get("/api/export")[1]))["state"] == "running":
+                assert time.monotonic() < end, state
+                time.sleep(0.05)
+            return state
+
+        get("/api/export", 403, method="POST", body="{}")
+        assert json.loads(get("/api/export")[1]) == dict(state=None, folder=str(tmp_path / "study_exports"), lines=[])
+        assert "no experiment" in post("/api/export", 400, experiment="missing")
+        assert "no family" in post("/api/export", 400, family="missing")
+        assert not (tmp_path / "study_exports").exists()
+
+        assert post("/api/export", experiment="a")["state"] == "running"
+        assert "Another export" in post("/api/export", 400)
+        done = finished()
+        out = Path(done["folder"])
+        assert done["state"] == "done" and out.parent == tmp_path / "study_exports" and out.name.endswith("_a")
+        assert any("1 pages, 3 comparisons" in line for line in done["lines"]) and any("/home/someone" in line for line in done["lines"])
+        (_, index), _ = exported_script(out / "content/data/catalog.js")
+        assert [e["id"] for e in index["catalog"]["experiments"]] == ["a"] and not index["catalog"].get("exportEnabled")
+
+        partial = Path(post("/api/export")["folder"])
+        assert post("/api/export/stop")["state"] == "stopped"
+        end = time.monotonic() + 10
+        while partial.exists() and time.monotonic() < end:
+            time.sleep(0.05)
+        assert not partial.exists() and out.exists()
+    with pytest.raises(ValueError, match="outside the study"):
+        notebook.make_server(study, port=0, allow_exec=True, exports=study / "share")
+
+
 def test_exported_pixels_decode_in_the_page(tmp_path):
     from vc_notebook.export import export
     source = shareable(tmp_path / "study")

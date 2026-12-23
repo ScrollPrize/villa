@@ -136,6 +136,8 @@ class _Server(ThreadingHTTPServer):
     def server_close(self):
         if getattr(self, "executor", None) is not None:
             self.executor.shutdown_all()
+        if getattr(self, "exports", None) is not None:
+            self.exports.stop()
         super().server_close()
 
 
@@ -243,7 +245,8 @@ class _Request(BaseHTTPRequestHandler):
         library = self.server.snapshot(refresh=path == "/api/catalog")
         if path == "/api/catalog":
             return self.json(dict(library.index, extensions=list(self.server.extensions),
-                                  execEnabled=self.server.executor is not None, blindEnabled=ballots is not None))
+                                  execEnabled=self.server.executor is not None, blindEnabled=ballots is not None,
+                                  exportEnabled=self.server.exports is not None))
         if path in ("/api/blind", "/api/blind/results") and ballots:
             run = params["experiment"], params["run"]
             if path == "/api/blind":
@@ -259,6 +262,8 @@ class _Request(BaseHTTPRequestHandler):
             if self.server.executor is None:
                 return self.json({"enabled": False, "envs": []})
             return self.json({"enabled": True, "envs": self.server.executor.env_list(), "notice": self.server.executor.outdated()})
+        if path == "/api/export" and self.server.exports:
+            return self.json(self.server.exports.status())
         if path == "/api/exec/status":
             if self.server.executor is None:
                 return self.json({"running": False})
@@ -332,6 +337,10 @@ class _Request(BaseHTTPRequestHandler):
             if self.server.executor is None:
                 raise FileNotFoundError
             library = self.server.snapshot(refresh=True)
+            if path == "/api/export":
+                return self.json(self.server.exports.start(library, experiment=payload.get("experiment"), family=payload.get("family")))
+            if path == "/api/export/stop":
+                return self.json(self.server.exports.stop())
             if path == "/api/state":
                 entry = library.entries[payload["experiment"]]
                 if not entry["page"]:
@@ -375,7 +384,7 @@ class _Request(BaseHTTPRequestHandler):
             self.body(str(exc), status=400)
 
 
-def create_server(root, port, textures, extensions, *, allow_exec=False, pythons=(), votes=None):
+def create_server(root, port, textures, extensions, *, allow_exec=False, pythons=(), votes=None, exports=None):
     try:
         import markdown_it  # noqa: F401
         import pygments  # noqa: F401
@@ -398,10 +407,12 @@ def create_server(root, port, textures, extensions, *, allow_exec=False, pythons
     server.ballots = Ballots(votes) if votes else None
     server.updated = monotonic()
     if allow_exec:
+        from .export import Exports
         from .runner import RunnerClient
+        server.exports = Exports(library.root, exports)
         server.executor = RunnerClient(library.root, pythons)
     else:
-        server.executor = None
+        server.executor = server.exports = None
     server.exec_token = secrets.token_urlsafe(32) if allow_exec or votes else ""
     return server
 
@@ -427,6 +438,8 @@ def main():
                         help="enable blind voting and append the votes to CSV files in this directory")
     parser.add_argument("--export", metavar="DIR", type=Path,
                         help="write the study to a new folder whose index.html opens in a browser without a server, then exit")
+    parser.add_argument("--exports", metavar="DIR", type=Path,
+                        help="with --allow-exec: where the viewer's Export button writes (default: STUDY_exports next to the study)")
     parser.add_argument("--family", action="append", default=[], help="with --export: only this family (repeatable)")
     parser.add_argument("--experiment", action="append", default=[], help="with --export: only this experiment ID (repeatable)")
     parser.add_argument("--step", type=float, default=0.0005, help="with --export: rounding of TIFF values (default 0.0005)")
@@ -473,7 +486,7 @@ def main():
             for kernel in stop_kernels(args.root):
                 print("Ended the kernel of", kernel["page"], "while a cell was running" if kernel["running"] else "")
         with create_server(args.root, args.port, args.textures, dict(x.split("=", 1) for x in args.extension),
-                           allow_exec=args.allow_exec, pythons=args.python, votes=args.votes) as server:
+                           allow_exec=args.allow_exec, pythons=args.python, votes=args.votes, exports=args.exports) as server:
             mode = " (execution enabled)" if args.allow_exec else ""
             print(f"Notebook at http://127.0.0.1:{server.server_port}/notebook{mode}", flush=True)
             server.serve_forever()

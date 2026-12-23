@@ -381,6 +381,10 @@ python -m vc_notebook ./study --export ./share --family sparse-2p4um    # one fa
 python -m vc_notebook ./study --export ./share --experiment my-id       # one experiment; repeatable
 ```
 
+On a server started with `--allow-exec`, the **Export** button at the top of each page does the same for the open experiment, its
+family or the whole study. It writes to a new folder in `STUDY_exports` next to the study, or in `--exports DIR`, and shows the
+command's output. An export that is stopped or fails leaves no folder.
+
 The study is only read. TIFF values are rounded to steps of 0.0005 in their physical unit (`--step`),
 or to 1/500 of the narrowest display window of an image where that is finer; unscaled integers stay
 exact. Each error is at most half a step, and the viewer's text states the steps. PNGs are copied
