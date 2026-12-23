@@ -35,6 +35,7 @@ _NULL_TYPES = {
     "track_max_tortuosity": "number",
     "loss_start_track_dt": "integer",
     "loss_start_unattached_pcl_dt": "integer",
+    "dt_warmup_start_step": "integer",
     "object_store_location": "string",
     "object_store_author": "string",
     "object_store_link_timeout_s": "integer",
@@ -662,6 +663,10 @@ class Config:
         # synchronized when either setting is changed.
         self.dt_target_update_interval = 100
         self.dt_target_max_stride = 128
+        self.dt_component_snap_enabled = True
+        self.dt_component_edge_max_residual = 0.45
+        self.dt_component_min_edge_agreement = 0.67
+        self.dt_warmup_start_step = None
         self.output_first_winding = 10
         self.output_winding_margin = 4
         self.output_step_size = 20
@@ -786,6 +791,14 @@ class Config:
             if values[key] is not None and not (
                     math.isfinite(values[key]) and values[key] > 0):
                 raise ValueError(f"{key} must be finite and positive")
+        if not (math.isfinite(values["dt_component_edge_max_residual"])
+                and values["dt_component_edge_max_residual"] > 0.0):
+            raise ValueError(
+                "dt_component_edge_max_residual must be finite and positive")
+        if not (math.isfinite(values["dt_component_min_edge_agreement"])
+                and 0.0 < values["dt_component_min_edge_agreement"] <= 1.0):
+            raise ValueError(
+                "dt_component_min_edge_agreement must lie in (0, 1]")
         if values["model_gap_expander_capacity_windings"] < 3:
             raise ValueError(
                 "model_gap_expander_capacity_windings must be at least 3")

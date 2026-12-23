@@ -21,6 +21,9 @@ from vc_reader.reader import MemoryCache, open_zarr
 from vesuvius.neural_tracing.winding_models.atlas_surface._exact_quad_sdf import (
     compute_exact_quad_sdf_native,
 )
+from vesuvius.neural_tracing.winding_models.atlas_surface.hfiber_cache import (
+    HFiberCache,
+)
 from vesuvius.neural_tracing.winding_models.atlas_surface.certify_wrap_ids import (
     DEFAULT_JITTER_VX,
     JUMP,
@@ -33,6 +36,7 @@ from vesuvius.neural_tracing.winding_models.atlas_surface.certify_wrap_ids impor
     extract_valid_quads_zyx,
     rasterize_sheet_slice_masks,
     sample_area_weighted_quad_points,
+    split_window_tile,
 )
 
 SUB_COARSE = 3
@@ -494,6 +498,7 @@ def build_v9_crop_targets(
     points_per_sheet: int = 256,
     rng: np.random.Generator | None = None,
     enable_code3: bool = True,
+    enable_pseudo_code3: bool = True,
 ) -> dict[str, np.ndarray | list]:
     """Build exact v9 targets in 100% `(z, y, x)` order.
 
@@ -582,6 +587,8 @@ def build_v9_crop_targets(
         radii = np.sqrt(
             np.max(((quads - centroids[:, None, :]) ** 2).sum(axis=-1), axis=-1)
         ).astype(np.float32)
+        all_pseudo = all(bool(m.get("is_pseudo", False)) for m in members)
+        has_human_wid = any((not bool(m.get("is_pseudo", False))) and int(m["wrap_id"]) >= 0 for m in members)
         sheets.append({
             "quads": quads,
             "normals": nrms,
@@ -595,10 +602,10 @@ def build_v9_crop_targets(
             "tree": None,
             "wrap_id": wid,
             "group": next(iter(labels)) if len(labels) == 1 else None,
-            "is_pseudo": all(bool(m.get("is_pseudo", False)) for m in members),
+            "is_pseudo": all_pseudo or (wid >= 0 and not has_human_wid),
         })
 
-    # 1 & 2) Exact native-quad analytical float32 d1 & d2 + facing + int8 normals
+    # 1 & 2) Exact native-quad analytical float32 d1 & d2 + facing + int8 normals + nearest sheet nid1
     native_res = compute_exact_quad_sdf_native(
         side,
         sheets,
@@ -609,7 +616,7 @@ def build_v9_crop_targets(
     )
     d1_coarse: np.ndarray | None = None
     if native_res is not None:
-        d1_vol, d2_vol, facing_vol, normal_int8 = native_res
+        d1_vol, d2_vol, facing_vol, normal_int8, nid1_vol, nid2_vol = native_res
         active_mask = np.isfinite(d1_vol)
     else:
         mask_coarse = np.zeros((size, size, size), dtype=bool)
@@ -648,6 +655,8 @@ def build_v9_crop_targets(
         d2_vol = np.full((side, side, side), np.inf, dtype=np.float32)
         facing_vol = np.zeros((side, side, side), dtype=bool)
         normal_int8 = np.zeros((3, side, side, side), dtype=np.int8)
+        nid1_vol = np.full((side, side, side), -1, dtype=np.int16)
+        nid2_vol = np.full((side, side, side), -1, dtype=np.int16)
 
         for sid, sh in enumerate(sheets):
             where = (nid_coarse == sid) & active_mask
@@ -669,6 +678,8 @@ def build_v9_crop_targets(
             )
             d_other = np.full((pts_a.shape[0],), np.inf, dtype=np.float32)
             d_other2 = np.full((pts_a.shape[0],), np.inf, dtype=np.float32)
+            nid_other = np.full((pts_a.shape[0],), -1, dtype=np.int16)
+            nid_other2 = np.full((pts_a.shape[0],), -1, dtype=np.int16)
             q_other = q_self.copy()
             n_other = n_self.copy()
             if n_sheets > 1:
@@ -694,12 +705,18 @@ def build_v9_crop_targets(
                     better1 = do_t < d_other
                     better2 = (~better1) & (do_t < d_other2)
                     if better1.any():
-                        d_other2[better1] = np.minimum(d_other2[better1], d_other[better1])
+                        b1_idx = np.flatnonzero(better1)
+                        upd2 = b1_idx[d_other[b1_idx] < d_other2[b1_idx]]
+                        if upd2.size:
+                            d_other2[upd2] = d_other[upd2]
+                            nid_other2[upd2] = nid_other[upd2]
                         d_other[better1] = do_t[better1]
+                        nid_other[better1] = np.int16(t)
                         q_other[better1] = qo_t[better1]
                         n_other[better1] = no_t[better1]
                     if better2.any():
                         d_other2[better2] = do_t[better2]
+                        nid_other2[better2] = np.int16(t)
             swap = d_other < d_self
             d1 = np.where(swap, d_other, d_self)
             d2 = np.where(swap, np.minimum(d_self, d_other2), d_other)
@@ -712,6 +729,18 @@ def build_v9_crop_targets(
             d1_vol[zz, yy, xx] = d1
             d2_vol[zz, yy, xx] = d2
             facing_vol[zz, yy, xx] = fac
+            in_shell = np.isfinite(d1) & (d1 <= SHELL + 1e-4)
+            if in_shell.any():
+                nid1_cand = np.where(swap, nid_other, np.int16(sid))
+                nid2_cand = np.where(
+                    swap,
+                    np.where(d_self <= d_other2, np.int16(sid), nid_other2),
+                    nid_other,
+                )
+                nid1_vol[zz[in_shell], yy[in_shell], xx[in_shell]] = nid1_cand[in_shell]
+                has_d2 = in_shell & np.isfinite(d2)
+                if has_d2.any():
+                    nid2_vol[zz[has_d2], yy[has_d2], xx[has_d2]] = nid2_cand[has_d2]
             near_n = (d1 <= NEAR_NORMAL) & fac
             if near_n.any():
                 n_q = np.clip(np.rint(127.0 * n1[near_n]), -127, 127).astype(np.int8)
@@ -749,7 +778,10 @@ def build_v9_crop_targets(
         for i, (sa, ka) in enumerate(cert_sheets)
         for sb, kb in cert_sheets[i + 1 :]
         if abs(kb - ka) == 1
+        and (enable_pseudo_code3 or (not sheets[sa]["is_pseudo"] and not sheets[sb]["is_pseudo"]))
     ]
+    cav_neg_human = np.zeros((side, side, side), dtype=bool)
+    cav_neg_pseudo = np.zeros((side, side, side), dtype=bool)
     if enable_code3 and adj_pairs and side % 4 == 0:
         g4 = side // 4
         coords_1d = np.arange(g4, dtype=np.float32) * 4.0 + 1.5
@@ -827,7 +859,8 @@ def build_v9_crop_targets(
                 int_arr[h_idx] = ints
             cache_48[sid] = (d_arr, q_arr, n_arr, int_arr)
 
-        corridor_48 = np.zeros((g4, g4, g4), dtype=bool)
+        corridor_48_human = np.zeros((g4, g4, g4), dtype=bool)
+        corridor_48_pseudo = np.zeros((g4, g4, g4), dtype=bool)
         for sa, sb in adj_pairs:
             da, qa, na, int_a = cache_48[sa]
             db, qb, nb, int_b = cache_48[sb]
@@ -853,22 +886,25 @@ def build_v9_crop_targets(
             if ok_pair.any():
                 mask_p = np.zeros((pts_48.shape[0],), dtype=bool)
                 mask_p[np.flatnonzero(cand)[ok_pair]] = True
-                corridor_48 |= mask_p.reshape(g4, g4, g4)
+                if sheets[sa]["is_pseudo"] or sheets[sb]["is_pseudo"]:
+                    corridor_48_pseudo |= mask_p.reshape(g4, g4, g4)
+                else:
+                    corridor_48_human |= mask_p.reshape(g4, g4, g4)
 
-        if corridor_48.any():
-            # Erode by 1 coarse voxel (6-connected) and smoothly trilinear-upsample in pure NumPy
-            # (exact align_corners=False math, zero PyTorch OpenMP thread contention inside workers!).
-            corridor_eroded = nd.binary_erosion(corridor_48, structure=nd.generate_binary_structure(3, 1))
-            if corridor_eroded.any():
-                corridor_192 = _trilinear_upsample_4x_np(corridor_eroded) >= 0.55
-                cav_neg = (
-                    corridor_192
-                    & (d1_full > CAVITY_MIN_DIST)
-                    & (d1_full <= CAVITY_MAX_DIST)
-                    & (~sheet_sup_mask)
-                )
-                code[cav_neg] = 3
-                target_band[cav_neg] = 0
+        struct6 = nd.generate_binary_structure(3, 1)
+        cav_range = (d1_full > CAVITY_MIN_DIST) & (d1_full <= CAVITY_MAX_DIST) & (~sheet_sup_mask)
+        if corridor_48_human.any():
+            corridor_eroded_h = nd.binary_erosion(corridor_48_human, structure=struct6)
+            if corridor_eroded_h.any():
+                cav_neg_human = (_trilinear_upsample_4x_np(corridor_eroded_h) >= 0.55) & cav_range
+                code[cav_neg_human] = 3
+                target_band[cav_neg_human] = 0
+        if corridor_48_pseudo.any():
+            corridor_eroded_p = nd.binary_erosion(corridor_48_pseudo, structure=struct6)
+            if corridor_eroded_p.any():
+                cav_neg_pseudo = (_trilinear_upsample_4x_np(corridor_eroded_p) >= 0.55) & cav_range
+                code[cav_neg_pseudo] = 3
+                target_band[cav_neg_pseudo] = 0
 
     # Apply code = 1 (in_band) and code = 2 (in_sep) AFTER code = 3, then exclude ambiguous
     # unmerged overlap regions (< 1.8 vx combined distance) from supervision.
@@ -878,33 +914,26 @@ def build_v9_crop_targets(
         code[ambiguous_overlap] = 0
         normal_int8[:, ambiguous_overlap] = 0
 
-    # Per-voxel pseudo mask for voxel-weighted losses (band BCE + orientation Q).
-    # Zero overhead on pure human or pure pseudo crops; fast 48^3 EDT on mixed densified crops.
+    # Exact per-voxel pseudo mask using nearest-sheet ownership `nid1_vol` and cavity provenance.
     n_pseudo_sheets = sum(1 for sh in sheets if sh["is_pseudo"])
     if n_pseudo_sheets == 0:
         pseudo_voxel = np.zeros((side, side, side), dtype=bool)
     elif n_pseudo_sheets == len(sheets):
         pseudo_voxel = np.ones((side, side, side), dtype=bool)
     else:
-        g4 = max(1, side // 4)
-        m4 = MARGIN // 4
-        s4 = g4 + 2 * m4
-        core4 = (slice(m4, m4 + g4),) * 3
-        hmask4 = np.zeros((s4, s4, s4), dtype=bool)
-        for sh in sheets:
-            if sh["is_pseudo"]:
-                continue
-            c4 = np.floor((sh["centroids"] + float(m4 * 4)) * 0.25).astype(np.int32)
-            ok4 = ((c4 >= 0) & (c4 < s4)).all(axis=-1)
-            if ok4.any():
-                c4 = c4[ok4]
-                hmask4[c4[:, 0], c4[:, 1], c4[:, 2]] = True
-        if hmask4.any() and side % 4 == 0:
-            hdist4 = (4.0 * nd.distance_transform_edt(~hmask4)[core4]).astype(np.float32)
-            hdist_full = hdist4.repeat(4, axis=0).repeat(4, axis=1).repeat(4, axis=2)
-            pseudo_voxel = hdist_full > (SHELL + 4.0)
-        else:
-            pseudo_voxel = np.ones((side, side, side), dtype=bool)
+        pseudo_voxel = np.zeros((side, side, side), dtype=bool)
+        sheet_is_p = np.array([bool(sh["is_pseudo"]) for sh in sheets], dtype=bool)
+        # Gate strictly on sheet_sup_mask so pad_neg (ct==0), code==0, and cav_neg_human stay human-owned.
+        has_nid = sheet_sup_mask & (nid1_vol >= 0)
+        if has_nid.any():
+            pseudo_voxel[has_nid] = sheet_is_p[nid1_vol[has_nid]]
+        # Any code==2 separation valley induced by a pseudo neighbor sheet (d2) is pseudo-owned.
+        sep_pseudo_d2 = in_sep & (nid2_vol >= 0)
+        if sep_pseudo_d2.any():
+            pseudo_voxel[sep_pseudo_d2] |= sheet_is_p[nid2_vol[sep_pseudo_d2]]
+        p_cav_only = cav_neg_pseudo & (~cav_neg_human) & (~sheet_sup_mask)
+        if p_cav_only.any():
+            pseudo_voxel[p_cav_only] = True
 
     pts_list: list[np.ndarray] = []
     nrm_list: list[np.ndarray] = []
@@ -962,17 +991,36 @@ def build_v9_crop_targets(
 # ---------------------------------------------------------------------------
 
 
+def _coerce_raw_ct(arr: np.ndarray) -> np.ndarray:
+    """Preserve raw `uint8` / `uint16` CT without bit truncation; convert other dtypes to `float32`."""
+    raw = np.asarray(arr)
+    if raw.dtype in (np.uint8, np.uint16, np.float32):
+        return np.ascontiguousarray(raw)
+    return np.ascontiguousarray(raw, dtype=np.float32)
+
+
 def apply_nonlinear_ct_aug(ct: np.ndarray, rng: np.random.Generator) -> np.ndarray:
     """Apply nonlinear contrast/noise/blur augmentation strictly on foreground `ct > 0`.
 
     Guarantees:
       - Exact zero-padding voxels (`ct == 0`) remain strictly `0`.
-      - Foreground voxels (`ct > 0`) remain strictly in `[1, 255]`.
+      - Foreground voxels (`ct > 0`) remain strictly positive in the native range (`[1, 255]` for uint8,
+        `[1, 65535]` for uint16).
     """
     fg = ct > 0
     if not fg.any():
         return ct.copy()
-    x = ct.astype(np.float32) / 255.0
+    if ct.dtype == np.uint8:
+        scale_val = 255.0
+        max_out = 255.0
+    elif ct.dtype == np.uint16:
+        # Scale by observed foreground dynamic range so 12-bit scans in uint16 containers get ~3% noise, not ~50%.
+        scale_val = max(float(np.percentile(ct[fg], 99)), 255.0)
+        max_out = 65535.0
+    else:
+        scale_val = max(float(ct[fg].max()), 1.0)
+        max_out = scale_val
+    x = ct.astype(np.float32) / scale_val
 
     # Optional mild 3D blur (p = 0.2, sigma in [0.3, 0.7]) with normalized foreground convolution
     if float(rng.random()) < 0.20:
@@ -984,7 +1032,7 @@ def apply_nonlinear_ct_aug(ct: np.ndarray, rng: np.random.Generator) -> np.ndarr
 
     # Random gamma in [0.75, 1.35]
     gamma = float(rng.uniform(0.75, 1.35))
-    x = np.where(fg, np.power(np.clip(x, 1e-4, 1.0), gamma), 0.0)
+    x = np.where(fg, np.power(np.clip(x, 1e-4, 2.0), gamma), 0.0)
 
     # Light Gaussian noise sigma in [0, 0.03]
     noise_sigma = float(rng.uniform(0.0, 0.03))
@@ -992,8 +1040,12 @@ def apply_nonlinear_ct_aug(ct: np.ndarray, rng: np.random.Generator) -> np.ndarr
         noise = rng.normal(0.0, noise_sigma, size=x.shape).astype(np.float32)
         x = np.where(fg, x + noise, 0.0)
 
-    out = np.zeros_like(ct, dtype=np.uint8)
-    out[fg] = np.clip(np.rint(x[fg] * 255.0), 1.0, 255.0).astype(np.uint8)
+    if ct.dtype in (np.uint8, np.uint16):
+        out = np.zeros_like(ct)
+        out[fg] = np.clip(np.rint(x[fg] * scale_val), 1.0, max_out).astype(ct.dtype)
+        return out
+    out = np.zeros_like(ct, dtype=np.float32)
+    out[fg] = np.clip(x[fg] * scale_val, 1e-4, max_out).astype(np.float32)
     return out
 
 
@@ -1178,6 +1230,10 @@ class AtlasV9Dataset(Dataset):
         pseudo_scroll_balance_min_count: int = 0,
         pseudo_unseen_boost: float = 1.0,
         pseudo_enable_code3: bool = True,
+        hfiber_cache_dirs: list[str] | tuple[str, ...] | None = None,
+        hfiber_max_fibers: int = 48,
+        hfiber_points_per_fiber: int = 48,
+        hfiber_min_pts: int = 12,
     ):
         assert split in ("train", "val"), f"Unsupported split={split!r}"
         self.side = int(side if side is not None else index_data.get("side", SIDE))
@@ -1268,7 +1324,12 @@ class AtlasV9Dataset(Dataset):
                         self._densified_by_win[key] = sp
 
             if pseudo_manifests:
-                seen_pseudo: set[tuple[str, tuple[int, int, int]]] = set()
+                seen_pseudo: set[tuple[str, str, int, tuple[int, int, int]]] = set()
+                scroll_z_cut_by_name = {
+                    str(s["scroll"]): int(self.z_cuts[i])
+                    for i, s in enumerate(self.scrolls)
+                    if self.z_cuts[i] is not None
+                }
                 for mp_str in pseudo_manifests:
                     mp = Path(mp_str)
                     if not mp.is_file():
@@ -1286,7 +1347,20 @@ class AtlasV9Dataset(Dataset):
                             continue
                         sc = str(it.get("scroll", "unknown"))
                         zyx_t = tuple(int(v) for v in it.get("zyx", (0, 0, 0)))
-                        dedup_key = (sc, zyx_t)
+                        bz, by, bx = zyx_t
+                        # Enforce identical spatial tile-holdout & high-Z train guards as human windows!
+                        if split_window_tile(sc, (bx, by, bz), side=block_sz) != "train":
+                            continue
+                        zc = (
+                            self.z_cuts[s_idx]
+                            if (0 <= s_idx < len(self.scrolls) and self.z_cuts[s_idx] is not None)
+                            else scroll_z_cut_by_name.get(sc)
+                        )
+                        if zc is not None and (bz + block_sz > int(zc)):
+                            continue
+                        vol_tag = str(it.get("vol", ""))
+                        lvl_tag = int(it.get("lvl", -1)) if "lvl" in it else -1
+                        dedup_key = (sc, vol_tag, lvl_tag, zyx_t)
                         if dedup_key in seen_pseudo:
                             continue
                         seen_pseudo.add(dedup_key)
@@ -1325,6 +1399,49 @@ class AtlasV9Dataset(Dataset):
         self._surf_cache_limit = max(0, int(surface_cache_mb)) << 20
         self._surf_cache_bytes = 0
         self._surf_cache: OrderedDict[str, tuple[np.ndarray, np.ndarray]] = OrderedDict()
+        self._hfiber_cache_dirs: tuple[str, ...] = tuple(str(d) for d in (hfiber_cache_dirs or []) if d)
+        self.hfiber_max_fibers = int(hfiber_max_fibers)
+        self.hfiber_points_per_fiber = int(hfiber_points_per_fiber)
+        self.hfiber_min_pts = int(hfiber_min_pts)
+        self._hfiber_cache: HFiberCache | None = None
+
+    def _get_hfiber_cache(self) -> HFiberCache | None:
+        if not self._hfiber_cache_dirs:
+            return None
+        if self._hfiber_cache is None:
+            self._hfiber_cache = HFiberCache(self._hfiber_cache_dirs)
+        return self._hfiber_cache
+
+    def _sample_hfibers(
+        self,
+        scroll: str,
+        orig_zyx: tuple[int, int, int] | np.ndarray,
+        crop_offset_zyx: tuple[int, int, int] | np.ndarray,
+        flips: tuple[bool, bool, bool],
+        perm: tuple[int, int, int],
+        rng: np.random.Generator | None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        p_cap = self.hfiber_points_per_fiber
+        cache = self._get_hfiber_cache()
+        if cache is None:
+            return (
+                torch.zeros((0, p_cap, 3), dtype=torch.float32),
+                torch.zeros((0, p_cap, 3), dtype=torch.float32),
+                torch.zeros((0, p_cap), dtype=torch.bool),
+            )
+        hf_pts, hf_tan, hf_val = cache.sample_crop(
+            scroll,
+            orig_zyx,
+            crop_offset_zyx,
+            self.side,
+            max_fibers=self.hfiber_max_fibers,
+            points_per_fiber=p_cap,
+            min_pts_in_crop=self.hfiber_min_pts,
+            rng=rng if self.split == "train" else None,
+        )
+        if hf_pts.shape[0] > 0 and (any(flips) or perm != (0, 1, 2)):
+            hf_pts, hf_tan = _transform_sheet_points(hf_pts, hf_tan, hf_val, self.side, flips, perm)
+        return torch.from_numpy(hf_pts), torch.from_numpy(hf_tan), torch.from_numpy(hf_val)
 
     @staticmethod
     def _compute_pool_probs(pool: list[dict], alpha: float, min_count: int = 0) -> np.ndarray | None:
@@ -1396,7 +1513,7 @@ class AtlasV9Dataset(Dataset):
                     f"High-Z leakage guard triggered in train split! scroll={self.scrolls[scroll_idx]['scroll']} "
                     f"z0={z0} + side={s} = {z0 + s} > z_cut={z_cut}"
                 )
-        ct = np.asarray(vol[z0 : z0 + s, y0 : y0 + s, x0 : x0 + s], dtype=np.uint8)
+        ct = _coerce_raw_ct(vol[z0 : z0 + s, y0 : y0 + s, x0 : x0 + s])
         if ct.shape != (s, s, s) or float((ct == 0).mean()) > 0.65:
             return None
         return ct
@@ -1462,15 +1579,19 @@ class AtlasV9Dataset(Dataset):
                 if item["ct_path"]:
                     ct_full = np.load(item["ct_path"], allow_pickle=False)
                 else:
-                    vol = self._get_volume(int(item["scroll_idx"]))
+                    s_idx_p = int(item["scroll_idx"])
+                    vol = self._get_volume(s_idx_p)
                     bz, by, bx = item["zyx"]
                     bs = int(item["block_size"])
-                    ct_full = np.asarray(vol[bz : bz + bs, by : by + bs, bx : bx + bs], dtype=np.uint8)
+                    zc_p = self.z_cuts[s_idx_p]
+                    if zc_p is not None and (bz + bs > int(zc_p)):
+                        continue
+                    ct_full = _coerce_raw_ct(vol[bz : bz + bs, by : by + bs, bx : bx + bs])
             except Exception:
                 continue
             if ct_full.ndim != 3 or min(ct_full.shape) < self.side:
                 continue
-            ct_full = np.asarray(ct_full, dtype=np.uint8)
+            ct_full = _coerce_raw_ct(ct_full)
             slack = [int(ct_full.shape[a]) - self.side for a in range(3)]
             off = np.array([int(rng.integers(0, slack[a] + 1)) if slack[a] > 0 else 0 for a in range(3)], dtype=np.int64)
             z0, y0, x0 = int(off[0]), int(off[1]), int(off[2])
@@ -1551,6 +1672,9 @@ class AtlasV9Dataset(Dataset):
                     ct_pair_aug = apply_nonlinear_ct_aug(ct_pair_aug, rng)
 
             bz, by, bx = item["zyx"]
+            hf_pts, hf_tan, hf_val = self._sample_hfibers(
+                str(item["scroll"]), (bz, by, bx), off, flips1, perm1, rng
+            )
             return {
                 "ct": torch.from_numpy(ct),
                 "target_band": torch.from_numpy(t_band),
@@ -1563,6 +1687,9 @@ class AtlasV9Dataset(Dataset):
                 "sheet_valid": torch.from_numpy(s_val),
                 "sheet_wrap_id": torch.from_numpy(s_wid),
                 "sheet_is_pseudo": torch.from_numpy(s_pseudo),
+                "hfiber_pts_zyx": hf_pts,
+                "hfiber_tangents": hf_tan,
+                "hfiber_valid": hf_val,
                 "mv_has_pair": bool(has_pair and ct_pair_aug is not None),
                 "mv_ct_pair": torch.from_numpy(ct_pair_aug) if (has_pair and ct_pair_aug is not None) else None,
                 "mv_shift_zyx": torch.tensor(shift_zyx, dtype=torch.long),
@@ -1594,6 +1721,7 @@ class AtlasV9Dataset(Dataset):
             lx, ly, lz = int(win["low_xyz"][0]), int(win["low_xyz"][1]), int(win["low_xyz"][2])
             orig_low_zyx = np.array([lz, ly, lx], dtype=np.int64)
             low_zyx = orig_low_zyx.copy()
+            vol = self._get_volume(s_idx)
             if self.jitter_vx > 0:
                 jit = rng.integers(-self.jitter_vx, self.jitter_vx + 1, size=3)
                 z_cut = self.z_cuts[s_idx]
@@ -1601,7 +1729,6 @@ class AtlasV9Dataset(Dataset):
                     jit[0] = min(int(jit[0]), int(z_cut) - self.side - int(low_zyx[0]))
                 low_zyx = low_zyx + jit
 
-            vol = self._get_volume(s_idx)
             ct = self._read_ct(vol, s_idx, low_zyx)
             if ct is None:
                 continue
@@ -1661,7 +1788,11 @@ class AtlasV9Dataset(Dataset):
                         pass
 
             built = build_v9_crop_targets(
-                ct, patch_records, points_per_sheet=self.points_per_sheet, rng=rng
+                ct,
+                patch_records,
+                points_per_sheet=self.points_per_sheet,
+                rng=rng,
+                enable_pseudo_code3=self.pseudo_enable_code3,
             )
             if built["sheet_pts_zyx"].shape[0] == 0:
                 continue
@@ -1700,6 +1831,8 @@ class AtlasV9Dataset(Dataset):
             s_wid = built["sheet_wrap_id"]
             s_pseudo = built["sheet_is_pseudo"]
 
+            flips1 = (False, False, False)
+            perm1 = (0, 1, 2)
             flips2 = (False, False, False)
             perm2 = (0, 1, 2)
             if self.split == "train":
@@ -1726,6 +1859,14 @@ class AtlasV9Dataset(Dataset):
             else:
                 ct_pair_aug = None
 
+            hf_pts, hf_tan, hf_val = self._sample_hfibers(
+                str(self.scrolls[s_idx]["scroll"]),
+                orig_low_zyx,
+                low_zyx - orig_low_zyx,
+                flips1,
+                perm1,
+                rng,
+            )
             return {
                 "ct": torch.from_numpy(ct),
                 "target_band": torch.from_numpy(t_band),
@@ -1738,6 +1879,9 @@ class AtlasV9Dataset(Dataset):
                 "sheet_valid": torch.from_numpy(s_val),
                 "sheet_wrap_id": torch.from_numpy(s_wid),
                 "sheet_is_pseudo": torch.from_numpy(s_pseudo),
+                "hfiber_pts_zyx": hf_pts,
+                "hfiber_tangents": hf_tan,
+                "hfiber_valid": hf_val,
                 "mv_has_pair": bool(has_pair and ct_pair_aug is not None),
                 "mv_ct_pair": torch.from_numpy(ct_pair_aug) if (has_pair and ct_pair_aug is not None) else None,
                 "mv_shift_zyx": torch.tensor(shift_zyx, dtype=torch.long),
@@ -1753,7 +1897,12 @@ class AtlasV9Dataset(Dataset):
 
 def collate_v9_batch(items: list[dict]) -> dict:
     """Collate uncapped exact float32 sheet clouds by `sheet_cube_idx` and synchronized 1-pair multiview."""
-    ct = torch.stack([it["ct"] for it in items], dim=0)
+    # Promote torch.uint16 -> float32 (lossless) so `ct > 0` works on CPU & CUDA without UInt16 compare errors.
+    ct_list = [it["ct"].float() if it["ct"].dtype == torch.uint16 else it["ct"] for it in items]
+    if len({t.dtype for t in ct_list}) > 1:
+        ct = torch.stack([t.float() for t in ct_list], dim=0)
+    else:
+        ct = torch.stack(ct_list, dim=0)
     target_band = torch.stack([it["target_band"] for it in items], dim=0)
     code = torch.stack([it["code"] for it in items], dim=0)
     target_normal = torch.stack([it["target_normal"] for it in items], dim=0)
@@ -1801,7 +1950,8 @@ def collate_v9_batch(items: list[dict]) -> dict:
     if mv_idx >= 0:
         mv_has_pair = torch.tensor(True, dtype=torch.bool)
         mv_cube_idx = torch.tensor(mv_idx, dtype=torch.long)
-        mv_ct_pair = items[mv_idx]["mv_ct_pair"].unsqueeze(0)  # (1, S, S, S)
+        mv_t = items[mv_idx]["mv_ct_pair"]
+        mv_ct_pair = (mv_t.float() if mv_t.dtype == torch.uint16 else mv_t).unsqueeze(0)  # (1, S, S, S)
         mv_shift_zyx = items[mv_idx]["mv_shift_zyx"]
         mv_flips2 = items[mv_idx]["mv_flips2"]
         mv_perm2 = items[mv_idx]["mv_perm2"]
@@ -1809,10 +1959,32 @@ def collate_v9_batch(items: list[dict]) -> dict:
         s = int(ct.shape[1])
         mv_has_pair = torch.tensor(False, dtype=torch.bool)
         mv_cube_idx = torch.tensor(0, dtype=torch.long)
-        mv_ct_pair = torch.zeros((0, s, s, s), dtype=torch.uint8)
+        mv_ct_pair = torch.zeros((0, s, s, s), dtype=ct.dtype)
         mv_shift_zyx = torch.zeros((3,), dtype=torch.long)
         mv_flips2 = torch.zeros((3,), dtype=torch.bool)
         mv_perm2 = torch.tensor((0, 1, 2), dtype=torch.long)
+
+    hf_pts_list, hf_tan_list, hf_val_list, hf_cidx_list = [], [], [], []
+    hf_n_pts = 48
+    for ci, it in enumerate(items):
+        hp = it.get("hfiber_pts_zyx")
+        if hp is not None:
+            hf_n_pts = int(hp.shape[1])
+            if int(hp.shape[0]) > 0:
+                hf_pts_list.append(hp)
+                hf_tan_list.append(it["hfiber_tangents"])
+                hf_val_list.append(it["hfiber_valid"])
+                hf_cidx_list.append(torch.full((int(hp.shape[0]),), ci, dtype=torch.long))
+    if hf_pts_list:
+        hfiber_pts = torch.cat(hf_pts_list, dim=0)
+        hfiber_tan = torch.cat(hf_tan_list, dim=0)
+        hfiber_val = torch.cat(hf_val_list, dim=0)
+        hfiber_cidx = torch.cat(hf_cidx_list, dim=0)
+    else:
+        hfiber_pts = torch.zeros((0, hf_n_pts, 3), dtype=torch.float32)
+        hfiber_tan = torch.zeros((0, hf_n_pts, 3), dtype=torch.float32)
+        hfiber_val = torch.zeros((0, hf_n_pts), dtype=torch.bool)
+        hfiber_cidx = torch.zeros((0,), dtype=torch.long)
 
     return {
         "ct": ct,
@@ -1827,6 +1999,10 @@ def collate_v9_batch(items: list[dict]) -> dict:
         "sheet_wrap_id": sheet_wid,
         "sheet_cube_idx": sheet_cidx,
         "sheet_is_pseudo": sheet_is_pseudo,
+        "hfiber_pts_zyx": hfiber_pts,
+        "hfiber_tangents": hfiber_tan,
+        "hfiber_valid": hfiber_val,
+        "hfiber_cube_idx": hfiber_cidx,
         "mv_has_pair": mv_has_pair,
         "mv_cube_idx": mv_cube_idx,
         "mv_ct_pair": mv_ct_pair,

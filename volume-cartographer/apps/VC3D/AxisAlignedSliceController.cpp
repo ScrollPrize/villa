@@ -15,6 +15,7 @@
 #include <QLoggingCategory>
 #include <cmath>
 #include <optional>
+#include <utility>
 #include <opencv2/core.hpp>
 
 Q_LOGGING_CATEGORY(lcAxisSlices2, "vc.axis_aligned");
@@ -101,7 +102,7 @@ std::optional<SegmentSliceFrame> segmentSliceFrameAtFocus(
     if (!std::isfinite(grid[0]) || !std::isfinite(grid[1])) {
         return std::nullopt;
     }
-    const cv::Mat_<cv::Vec3f>* points = segment.rawPointsPtr();
+    const cv::Mat_<cv::Vec3f>* points = std::as_const(segment).rawPointsPtr();
     if (!points || points->cols < 2 || points->rows < 2) {
         return std::nullopt;
     }

@@ -1385,3 +1385,30 @@ def test_surface_cache_byte_limit_and_lru(monkeypatch):
     assert ds._get_surface("large")[0].shape == (400, 400, 3)
     assert list(ds._surf_cache) == ["first", "third"]
     assert ds._surf_cache_bytes == 2 * 192 * 192 * 13
+
+
+def test_integer_crossing_slope_loss_targets_flat_integer_crossings():
+    import torch
+
+    from vesuvius.neural_tracing.winding_models.atlas_surface.losses import integer_crossing_slope_loss
+
+    ct = torch.ones((1, 24, 24, 24))
+    x = torch.arange(24, dtype=torch.float32)[None, None, None, None, :].expand(1, 1, 24, 24, 24)
+    # A healthy ramp (0.07 wraps/vx) in either direction costs nothing: no reference direction is used.
+    for sign in (1.0, -1.0):
+        loss, flat = integer_crossing_slope_loss(sign * 0.07 * x, ct)
+        assert float(loss) == 0.0 and float(flat) == 0.0
+    # A plateau on an integer level is penalized; the same plateau on a half-integer level is not.
+    ramp = 0.07 * x
+    on_integer = torch.where((x > 8) & (x < 16), torch.full_like(ramp, 1.0), ramp).clone().requires_grad_(True)
+    loss, flat = integer_crossing_slope_loss(on_integer, ct)
+    assert float(loss) > 0.5 and float(flat) > 0.0
+    loss.backward()
+    assert torch.isfinite(on_integer.grad).all() and float(on_integer.grad.abs().sum()) > 0.0
+    on_half = torch.where((x > 8) & (x < 16), torch.full_like(ramp, 1.5), ramp)
+    assert float(integer_crossing_slope_loss(on_half, ct)[0]) == 0.0
+    # CT background is excluded, and a half-resolution phase uses input-voxel slope units.
+    assert float(integer_crossing_slope_loss(torch.ones((1, 1, 24, 24, 24)), torch.zeros((1, 24, 24, 24)))[0]) == 0.0
+    x12 = torch.arange(12, dtype=torch.float32)[None, None, None, None, :].expand(1, 1, 12, 12, 12)
+    assert float(integer_crossing_slope_loss(0.14 * x12, ct)[0]) == 0.0
+    assert float(integer_crossing_slope_loss(0.014 * x12, ct)[0]) > 0.0

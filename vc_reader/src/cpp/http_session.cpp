@@ -28,4 +28,9 @@ long Session::get_stream(const std::string& url, std::function<void()> reset,
     return impl_->client.get_stream(url, std::move(reset), std::move(write), headers, bodyStatus).status;
 }
 
+void Session::sign(const S3Keys& keys)
+{
+    impl_->client.set_auth(keys.accessKeyId.empty() ? Auth{} : Auth{"s3", keys.accessKeyId, keys.secretAccessKey, keys.sessionToken, keys.region});
+}
+
 } // namespace vcr::http

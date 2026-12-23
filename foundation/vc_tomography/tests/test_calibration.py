@@ -418,6 +418,36 @@ def test_a_fraction_of_a_frame_on_deep_content():
     assert 0.04 < off_axis[2] - moved[1] < 0.16, off_axis                          # (a frame is 4.4 columns there)
 
 
+def test_a_helix_stopped_early_is_its_frames(tmp_path, monkeypatch):
+    """An entry stopped before its end records the angle and height of every exposure planned and writes fewer
+    frames, its timers empty (PHerc1482 D_TA, ESRF 2026-12-01: 102 000 positions, 101 998 frames). The record keeps
+    the first positions, one per frame, as the scan's reader does: a geometry calibrated from it is of the frames
+    the reconstruction finds ("the record holds 101998 frames of a scan, the geometry more")."""
+    import sys
+    module = sys.modules[__name__]
+    monkeypatch.setattr(module, "ROWS", 48)
+    monkeypatch.setattr(module, "COLS", 80)
+    monkeypatch.setattr(module, "PER_TURN", 40)
+    (tmp_path / "whole").mkdir()
+    (tmp_path / "stopped").mkdir()
+    whole = _write_record(tmp_path / "whole", np.random.default_rng(11))
+    stopped = _write_record(tmp_path / "stopped", np.random.default_rng(11))
+    with h5py.File(stopped, "r+") as f:
+        i = f["5.1/instrument"]
+        for name in ("mrsrot_trig", "mrsrot_delta", "mrsrot_cen360", "mrsz_trig", "mrsz_delta", "mrsz_center"):
+            v = i[name + "/data"][()]
+            del i[name + "/data"]
+            i[name + "/data"] = np.concatenate([v, v[-1] + 2 * (v[-1] - v[-2]) * np.arange(1, 3) / 2])
+        for name in ("timer_trig", "timer_delta", "timer_period", "epoch_trig"):
+            del i[name + "/data"]
+            i[name + "/data"] = np.zeros(0)
+    a, b = _core.CalibrationSession([str(stopped)]), _core.CalibrationSession([str(whole)])
+    assert [x["n_frames"] for x in a.stretches(0)] == [x["n_frames"] for x in b.stretches(0)]
+    helix = next(x["index"] for x in a.stretches(0) if x["helical"])
+    for name in ("angle_deg", "height_mm", "z_center"):
+        np.testing.assert_array_equal(a.series(0, helix, name), b.series(0, helix, name))
+
+
 def test_session_reads_and_measures(tmp_path, monkeypatch):
     """CalibrationSession: the record's series, the raw frames, and a comparison placed by the caller, cut and
     registered as the view checks do it (here a block against itself: no displacement, correlation 1)."""

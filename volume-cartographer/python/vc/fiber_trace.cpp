@@ -1126,6 +1126,13 @@ NB_MODULE(fiber_trace, m)
         .def("add_owned",[](ft::FiberVolumeCoverage& c,const PointsIn& p,int64_t id,double width){
             auto points=toPoints(p,"points");nb::gil_scoped_release release;c.addOwned(points,id,width);
         },"points"_a,"id"_a,"width"_a)
+        .def("add_owned_bulk",[](ft::FiberVolumeCoverage& c,const std::vector<PointsIn>& paths,
+                const std::vector<int64_t>& ids,const std::vector<double>& widths,size_t threads){
+            if(paths.size()!=ids.size()||paths.size()!=widths.size())throw std::invalid_argument("paths, ids and widths differ in length");
+            std::vector<ft::FiberVolumeCoverage::OwnedFiber> fibers;
+            for(size_t i=0;i<paths.size();++i)fibers.push_back({toPoints(paths[i],"points"),ids[i],widths[i]});
+            nb::gil_scoped_release release;c.addOwnedBulk(fibers,threads);
+        },"paths"_a,"ids"_a,"widths"_a,"threads"_a=4)
         .def("flush_owned",&ft::FiberVolumeCoverage::flushOwned,nb::call_guard<nb::gil_scoped_release>())
         .def("owner",[](const ft::FiberVolumeCoverage& c,Vec3 p,Vec3 d,double r,double w,double t,int64_t exclude){
             nb::gil_scoped_release release;return c.owner(toVec(p),toVec(d),r,w,t,exclude);

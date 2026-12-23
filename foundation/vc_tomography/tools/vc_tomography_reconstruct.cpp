@@ -17,6 +17,20 @@
 //   (float32 OME-Zarr, raw chunks), volume_uint8.zarr with --uint8 (window --u8_window, lossless vc-delta3d chunks,
 //   0 outside the reconstruction disk); empty chunks are not written; or float32/ (and uint8/) TIFF stacks with
 //   --format tiff; manifest.json. --uint8_only writes the uint8 version alone.
+//   --part_of_z A B: the run is one part of a volume of slices [A, B) that several runs write (on machines of their
+//   own, say): its stores are laid out as that volume's, hold its own slices (--z, on z-chunks: multiples of the
+//   zarr chunk from A) and the coarser levels' chunks wholly inside them, and a record of the part. Copied over each
+//   other, the parts' stores make one; vc_tomography_assemble then completes it (the levels' chunks across parts, the
+//   group's attributes). The parts must share calibration, options and window (assemble checks).
+//   Store layout: --zarr_version 3 writes Zarr v3 with OME-NGFF 0.5 attributes (default 2: v2, NGFF 0.4);
+//   --zarr_shards S0 S1 ... shards level l in cubes of S_l voxels (levels past the list: the last one), chunks are then
+//   kept at --zarr_chunks on every level, and parts start on level 0's shards; --zarr_name NAME names the multiscale
+//   image; --ngff_translation pooling leaves the origin out of the translations (only the pooling offset; default
+//   origin); --metadata_json writes metadata.json last, the reconstruction's record (by assemble for parts).
+//   The vesuvius-atlas compressed layout: --uint8_only --u8_compression vc-delta3d --u8_delta3d_preset fast (the
+//   defaults; vc-delta3d is always lossless, quant 1) --zarr_version 3 --zarr_chunks 64 64 64 --levels 8
+//   --zarr_shards 1024 1024 512 256 128 64 1024 1024 --zarr_name / --ngff_translation pooling --metadata_json, parts
+//   on multiples of 2048 slices (so levels 1-5 have one writer per shard too).
 //
 // Units: attenuation in cm^-1 by default; --set mode=legacy_reference gives the reference workflow's units (half of
 // it) and conventions. The default uint8 window is the reference one in the run's units.
@@ -27,6 +41,9 @@
 // byte ranges, and the frame files a range of slices comes back to chunk after chunk are held in --stream_dir
 // (default OUT/stream) only while later chunks of the run still read them. While a chunk waits for its frames, a
 // line every --fetch_report SECONDS (default 30; 0: none) says what has been fetched.
+// --scans NAME ...: the scans are taken from these folders below PROJECTIONS alone (each searched for the scans it
+// holds), so that PROJECTIONS may hold more than this acquisition: a session's RAW_DATA, each scan in a folder of
+// its own (--scans <base>_HA <base>_TA). Without it, all scans below PROJECTIONS make one acquisition.
 // --projection_store STORE.zarr --reduce R: the frames, darks and flats are read from a projection store at its
 // level R (1, 2, 3: a half, a quarter, an eighth of the detector), PROJECTIONS then holding the scans' master files
 // alone; the slices are of those frames (pixels 2^R times the stored ones), and of each scan the frames the
@@ -99,7 +116,9 @@ const Spec& option_spec() {
                                {"device", 1, 's'},         {"cache_dir", 1, 's'},      {"projections", 1, 's'},
                                {"projection_store", 1, 's'}, {"reduce", 1, 'i'},          {"stream_dir", 1, 's'},          {"keep_tiles", 0, 'b'},
                                {"bin", 1, 'i'},            {"mosaic", 1, 's'},
-                               {"fetch_report", 1, 'f'},
+                               {"fetch_report", 1, 'f'},   {"part_of_z", 2, 'i'},      {"scans", -1, 's'},
+                               {"zarr_version", 1, 'i'},   {"zarr_shards", -1, 'i'},   {"zarr_name", 1, 's'},       {"ngff_translation", 1, 's'},
+                               {"metadata_json", 0, 'b'},
                            },
                            {{"-n", "n_slices"}},
                            "projections",
@@ -116,15 +135,35 @@ int usage() {
                  "                           [--u8_compression vc-delta3d|none|zlib] [--u8_delta3d_preset fast|medium|slow|slower|delta]\n"
                  "                           [--tag TAG] [--out_root DIR] [--previews] [--overwrite] [--set KEY=VALUE ...] [--device cuda|cpu]\n"
                  "                           [--cache_dir DIR] [--projection_store STORE.zarr] [--reduce 0|1|2|3] [--bin B] [--keep_tiles]\n"
-                 "                           [--stream_dir DIR] [--fetch_report SECONDS] [--mosaic NAME]\n"
+                 "                           [--stream_dir DIR] [--fetch_report SECONDS] [--part_of_z A B]\n"
+                 "                           [--scans NAME ...] [--mosaic NAME]\n"
+                 "                           [--zarr_version 2|3] [--zarr_shards S0 S1 ...] [--zarr_name NAME] [--ngff_translation origin|pooling]\n"
+                 "                           [--metadata_json]\n"
                  "  --mosaic NAME  Calibrate and merge the NAME_T<ring>-<position> tile folders under PROJECTIONS.\n"
                  "(see the head of tools/vc_tomography_reconstruct.cpp and docs/reconstruction.md)\n");
     return 2;
 }
 
-std::string now_iso() { return command_line::now(command_line::kIso); }
+std::string now_iso() { return command_line::now_utc_iso(); }
 std::string now_tag() { return command_line::now(command_line::kTag); }
 double since(std::chrono::steady_clock::time_point t0) { return command_line::seconds_since(t0); }
+
+// The store layout options every OME-Zarr output takes (--zarr_version, --zarr_shards, --zarr_name, --ngff_translation,
+// --metadata_json); the NGFF version follows the Zarr version (0.4 with v2, 0.5 with v3).
+void store_layout(const Args& a, OmeZarrOptions& o) {
+    o.zarr_version = static_cast<int>(a.number("zarr_version"));
+    if (o.zarr_version != 2 && o.zarr_version != 3) fail("--zarr_version is 2 or 3");
+    o.ngff = o.zarr_version == 3 ? "0.5" : "0.4";
+    if (a.get("zarr_shards")) {
+        if (o.zarr_version != 3) fail("--zarr_shards needs --zarr_version 3");
+        for (const int edge : a.ints("zarr_shards")) o.shards.push_back({edge, edge, edge});
+    }
+    if (a.get("zarr_name")) o.name = a.text("zarr_name");
+    const std::string translation = a.text("ngff_translation");
+    if (translation != "origin" && translation != "pooling") fail("--ngff_translation is origin or pooling");
+    o.origin_in_translation = translation == "origin";
+    o.metadata_json = a.flag("metadata_json");
+}
 
 std::string fmt(const char* f, double v) {
     char b[64];
@@ -340,6 +379,18 @@ struct Run {
             fail("range outside the doable view heights [" + std::to_string(lo) + ", " + std::to_string(hi) + ") (z [0, " + std::to_string(hi - lo) + "))");
         const SliceRoi area = roi ? *roi : SliceRoi{0, N, 0, N};
         const int n = h1 - h0, ny = area.y1 - area.y0, nx = area.x1 - area.x0, z0 = h0 - lo;
+        // one part of a volume of slices [vol0, vol1) (--part_of_z); else the volume is this run's slices
+        int vol0 = z0, vol1 = z0 + n;
+        const bool in_parts = a.get("part_of_z") != nullptr;
+        if (in_parts) {
+            const auto pz = a.ints("part_of_z");
+            vol0 = pz[0], vol1 = pz[1];
+            if (a.text("format") != "zarr") fail("--part_of_z writes Zarr stores (--format zarr)");
+            if (!(0 <= vol0 && vol0 <= z0 && z0 + n <= vol1 && vol1 <= hi - lo))
+                fail("--part_of_z " + std::to_string(vol0) + " " + std::to_string(vol1) + ": the volume must hold this run's slices [" + std::to_string(z0) + ", " +
+                     std::to_string(z0 + n) + ") and lie in [0, " + std::to_string(hi - lo) + ")");
+            manifest.put("part_of_z", ints_json({vol0, vol1}));
+        }
         const int chunk = static_cast<int>(a.number("chunk"));
         const std::string format = a.text("format");
         const bool uint8 = a.flag("uint8"), uint8_only = a.flag("uint8_only");
@@ -357,46 +408,8 @@ struct Run {
         Json u8_attrs = provenance;
         u8_attrs.set("vc_tomography_uint8_window", Json::list().add(Json::of(window[0])).add(Json::of(window[1])));
         if (reference) u8_attrs.set("vc_tomography_reference_volume", reference_description(*reference));
-        std::vector<std::pair<std::string, std::unique_ptr<OmeZarrWriter>>> writers;
-        Json outputs = Json::dict();
-        const double vox = r->main().pixel_size_m * 1e6;
-        const std::string tag = a.text("tag");
-        if (format == "zarr") {
-            ZarrIndex chunks{128, 128, 128};  // 32-aligned for vc-delta3d presets
-            if (a.get("zarr_chunks")) {
-                const auto c = a.ints("zarr_chunks");
-                chunks = {c[0], c[1], c[2]};
-            }
-            const auto options = [&](const char* dtype, const std::string& compression, const std::string& name, const Json& attrs) {
-                OmeZarrOptions o;
-                o.shape = {n, ny, nx};
-                o.dtype = dtype;
-                o.chunks = chunks;
-                o.voxel_size_um = vox;
-                o.origin = {z0, area.y0, area.x0};
-                o.levels = static_cast<int>(a.number("levels"));
-                o.compression = compression;
-                o.name = name;
-                o.attrs_json = attrs.text();
-                o.overwrite = a.flag("overwrite");
-                return o;
-            };
-            if (!uint8_only)
-                writers.emplace_back("float32", std::make_unique<OmeZarrWriter>(out + "/volume.zarr", options("<f4", a.text("compression"), tag + " float32", provenance)));
-            if (uint8) {
-                OmeZarrOptions o = options("|u1", a.text("u8_compression"), tag + " uint8", u8_attrs);
-                o.delta3d_preset = a.text("u8_delta3d_preset");
-                writers.emplace_back("uint8", std::make_unique<OmeZarrWriter>(out + "/volume_uint8.zarr", o));
-            }
-            for (const auto& [k, w] : writers) outputs.set(k, Json::of(w->path()));
-        } else {
-            if (!uint8_only) outputs.set("float32", Json::of(out + "/float32"));
-            if (uint8) outputs.set("uint8", Json::of(out + "/uint8"));
-            for (const auto& kv : outputs.object) fs::create_directories(kv.second.string);
-        }
-        manifest.put("outputs", outputs);
-        save_manifest();
         const auto t_all = std::chrono::steady_clock::now();
+        // (before the outputs are opened: --overwrite clears an existing store, and a refused run must leave it whole)
         auto rec = r->reconstructor();
         std::vector<std::pair<int, int>> chunks;
         for (int c0 = h0; c0 < h1; c0 += chunk) chunks.emplace_back(c0, std::min(h1, c0 + chunk));
@@ -421,6 +434,47 @@ struct Run {
                 say("streaming: every frame is read by byte ranges; nothing is held on disk");
             }
         }
+        std::vector<std::pair<std::string, std::unique_ptr<OmeZarrWriter>>> writers;
+        Json outputs = Json::dict();
+        const double vox = r->main().pixel_size_m * 1e6;
+        const std::string tag = a.text("tag");
+        if (format == "zarr") {
+            ZarrIndex chunks{128, 128, 128};  // 32-aligned for vc-delta3d presets
+            if (a.get("zarr_chunks")) {
+                const auto c = a.ints("zarr_chunks");
+                chunks = {c[0], c[1], c[2]};
+            }
+            const auto options = [&](const char* dtype, const std::string& compression, const std::string& name, const Json& attrs) {
+                OmeZarrOptions o;
+                o.shape = {vol1 - vol0, ny, nx};
+                o.dtype = dtype;
+                o.chunks = chunks;
+                o.voxel_size_um = vox;
+                o.origin = {vol0, area.y0, area.x0};
+                o.levels = static_cast<int>(a.number("levels"));
+                o.compression = compression;
+                o.name = in_parts ? std::string() : name;  // (a part's: the store's, alike in every part)
+                if (in_parts) o.part = {z0 - vol0, z0 + n - vol0};
+                o.attrs_json = attrs.text();
+                o.overwrite = a.flag("overwrite");
+                store_layout(a, o);
+                return o;
+            };
+            if (!uint8_only)
+                writers.emplace_back("float32", std::make_unique<OmeZarrWriter>(out + "/volume.zarr", options("<f4", a.text("compression"), tag + " float32", provenance)));
+            if (uint8) {
+                OmeZarrOptions o = options("|u1", a.text("u8_compression"), tag + " uint8", u8_attrs);
+                o.delta3d_preset = a.text("u8_delta3d_preset");
+                writers.emplace_back("uint8", std::make_unique<OmeZarrWriter>(out + "/volume_uint8.zarr", o));
+            }
+            for (const auto& [k, w] : writers) outputs.set(k, Json::of(w->path()));
+        } else {
+            if (!uint8_only) outputs.set("float32", Json::of(out + "/float32"));
+            if (uint8) outputs.set("uint8", Json::of(out + "/uint8"));
+            for (const auto& kv : outputs.object) fs::create_directories(kv.second.string);
+        }
+        manifest.put("outputs", outputs);
+        save_manifest();
         // the reference volume's mask of a chunk is read while the chunk before it reconstructs (two buffers in turn)
         const auto read_mask = [&](std::size_t i) {
             return std::async(std::launch::async, [&, i] { return reference->read(chunks[i].first - lo, chunks[i].second - lo, area, static_cast<int>(i % 2)); });
@@ -455,7 +509,7 @@ struct Run {
                     o.u8_lo = window[0], o.u8_hi = window[1];
                     o.u8_zero_outside = rec->config().clip_outer_circle;
                 }
-                o.sink_z = c0 - h0;
+                o.sink_z = c0 - h0 + (z0 - vol0);
                 o.region = bbox;
                 const int next_lo = i + 1 < chunks.size() ? chunks[i + 1].first : 0, next_hi = i + 1 < chunks.size() ? chunks[i + 1].second : 0;
                 rec->reconstruct(c0, c1, o, nullptr, &area, next_lo, next_hi, &bar);
@@ -496,7 +550,7 @@ struct Run {
         }
         if (!writers.empty()) manifest.put("chunks_written", written);
         if (!writers.empty() && a.flag("previews")) {  // the middle slice, as stored
-            const int k = h_mid - h0;
+            const int k = h_mid - h0 + (z0 - vol0);
             mid.ny = ny, mid.nx = nx;
             OmeZarrWriter* w = u8_to ? u8_to : f32_to;
             if (u8_to) {
@@ -575,6 +629,8 @@ int run_mosaic(const Args& a, const std::vector<std::string>& sets, const std::s
                bool /*format_given*/) {
     const auto t0 = std::chrono::steady_clock::now();
     if (a.get("reference_volume") || a.get("bbox")) fail("a mosaic takes no --reference_volume or --bbox");
+    // (its store is written whole by one run: not yet in parts)
+    if (a.get("part_of_z") || a.get("scans")) fail("a mosaic takes no --part_of_z or --scans");
     const std::string format = a.text("format");
     MosaicOptions o = mosaic_settings(sets);
     o.tile_family = a.text("mosaic");
@@ -647,6 +703,7 @@ int run_mosaic(const Args& a, const std::vector<std::string>& sets, const std::s
             zo.name = name;
             zo.attrs_json = attrs.text();
             zo.overwrite = a.flag("overwrite");
+            store_layout(a, zo);
             return zo;
         };
         std::vector<std::pair<std::string, std::unique_ptr<OmeZarrWriter>>> writers;
@@ -815,6 +872,8 @@ int run(int argc, char** argv) {
                              .set("fetch_report", Json::of(30.0))
                              .set("chunk", Json::whole_number(32))
                              .set("levels", Json::whole_number(1))
+                             .set("zarr_version", Json::whole_number(2))
+                             .set("ngff_translation", Json::of("origin"))
                              .set("compression", Json::of("none"))
                              .set("u8_compression", Json::of("vc-delta3d"))
                              .set("u8_delta3d_preset", Json::of("fast"))
@@ -885,6 +944,8 @@ int run(int argc, char** argv) {
     if (a.get("projection_store")) opt.projection_store = fs::absolute(a.text("projection_store")).lexically_normal().string();
     if (a.get("reduce")) opt.reduce = static_cast<int>(a.number("reduce"));
     if (a.get("bin")) opt.bin = static_cast<int>(a.number("bin"));
+    if (const Json* scans = a.get("scans"))
+        for (const Json& s : scans->array) opt.scans.push_back(s.string);
     Reconstruction r(a.text("projections"), parse_settings(sets), opt);
     Run run;
     run.a = a;
@@ -922,15 +983,21 @@ int run(int argc, char** argv) {
     };
     box("roi", run.roi);
     box("bbox", run.bbox);
+    Json scan_names = Json::list();  // the acquisition's scans, the main scan first (with --scans: of those folders)
+    for (const calibration::Scan& sc : r.scans()) scan_names.add(Json::of(sc.name));
     run.manifest = Json::dict()
                        .set("created", Json::of(now_iso()))
                        .set("projections", Json::of(a.text("projections")))
+                       .set("scans", scan_names)
                        .set("device", Json::of(device))
                        .set("mode", Json::of(r.mode()))
                        .set("params", Json::parse(r.parameters()))
                        .set("provenance", Json::parse(r.provenance()))
                        .set("calibration", Json::parse(r.intensity().json()))
                        .set("uint8_window", Json::list().add(Json::of(run.window[0])).add(Json::of(run.window[1])))
+                       // what can be reconstructed: view heights [lo, hi), slices (z) [0, hi - lo)
+                       .set("doable_view_heights", Json::list().add(Json::whole_number(run.lo)).add(Json::whole_number(run.hi)))
+                       .set("doable_z", Json::list().add(Json::whole_number(0)).add(Json::whole_number(run.hi - run.lo)))
                        .set("slices", Json::list());
     if (range_mode) run.range_mode();
     else run.fractions_mode();

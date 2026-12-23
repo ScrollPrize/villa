@@ -35,8 +35,9 @@ ENTRIES = [
 ANGLES = np.array([340.0, 350.5, 1.25, 12.0, 23.5, 34.0, 45.0, 56.0, 67.5, 78.0])  # wraps after the second frame
 
 
-def _write_scan(root, name, yrot_mm=1.5, angles_recorded=None, heights_mm=None):
+def _write_scan(root, name, yrot_mm=1.5, angles_recorded=None, heights_mm=None, angles=ANGLES):
     """root/name/name_0001/name_0001.h5 with its detector files in scan000N/; returns the master's path.
+    angles: the projections' angles, one projection each (default: ANGLES, the 10 of ENTRIES).
     angles_recorded: how many of the projections' angles the record holds (default: all).
     heights_mm: the height recorded at each projection (measurement/mrsz; default: none, the stage stood still)"""
     d = root / name / f"{name}_0001"
@@ -62,6 +63,7 @@ def _write_scan(root, name, yrot_mm=1.5, angles_recorded=None, heights_mm=None):
         g["technique/optic/sample_pixel_size"] = 8.64
         g["technique/optic/sample_pixel_size"].attrs["units"] = "um"
         for k, (entry, title, key, n, st, en, cur, machine) in enumerate(ENTRIES):
+            n = len(angles) if key == 0 and n else n
             e = f.create_group(entry)
             e["title"], e["start_time"], e["end_time"] = title, st, en
             e["technique/image_key"] = key
@@ -89,7 +91,7 @@ def _write_scan(root, name, yrot_mm=1.5, angles_recorded=None, heights_mm=None):
                                                  shape=(b - a + 1, ROWS, COLS))[1:]
             e.create_virtual_dataset(f"instrument/det3/image", layout)
             if key == 0:
-                e["measurement/mrsrot"] = ANGLES[:angles_recorded]
+                e["measurement/mrsrot"] = np.asarray(angles, np.float64)[:angles_recorded]
                 e["measurement/mrsrot"].attrs["units"] = "deg"
                 if heights_mm is not None:
                     e["measurement/mrsz"] = np.asarray(heights_mm, np.float64)
@@ -203,6 +205,47 @@ def test_a_record_one_exposure_short_leaves_out_the_frame_it_does_not_describe(t
     np.testing.assert_array_equal(s_extra.z_translation_m, whole.z_translation_m)
 
 
+def test_an_entry_stopped_early_keeps_the_frames_it_wrote(tmp_path):
+    """An entry stopped before its end records the positions of every exposure planned but writes fewer frames
+    (PHerc1482 D_TA, ESRF 2026-12-01: 102 000 angles and heights for 101 998 frames; its timer arrays empty): the
+    frames are the first ones, at the first positions."""
+    whole = bliss.open_scan(str(_write_scan(tmp_path / "whole", "sample_HA", heights_mm=np.arange(10) * 0.5)))
+    master = _write_scan(tmp_path / "stopped", "sample_HA", heights_mm=np.arange(10) * 0.5)
+    with h5py.File(master, "r+") as f:
+        e = f["4.1/measurement"]
+        for name, values in (("mrsrot", np.concatenate([ANGLES, ANGLES[-1] + [0.9, 1.8]])), ("mrsz", np.arange(12) * 0.5),
+                             ("mrsrot_delta", np.zeros(0)), ("mrsrot_period", np.zeros(0))):
+            units = e[name].attrs.get("units")
+            del e[name]
+            e[name] = values
+            if units is not None:
+                e[name].attrs["units"] = units
+    s = bliss.open_scan(str(master))
+    assert s.n_proj == 10 and s.entries["4.1"]["n_frames"] == 10
+    np.testing.assert_array_equal(s.angles_deg, whole.angles_deg)
+    np.testing.assert_array_equal(s.z_translation_m, whole.z_translation_m)
+    np.testing.assert_array_equal(s.projections.frame_index, whole.projections.frame_index)
+
+
+def test_a_companion_stopped_a_few_frames_early_is_one(tmp_path):
+    """A TA stopped two frames before its end (PHerc1482 D_TA, ESRF 2026-12-01: 101 998 frames of 102 000) is still
+    the HA's companion, at the HA's step; one of as few frames over the same range (another step) is not, nor one
+    that stopped degrees and more than a hundredth of its frames early. (Stopped early by a hundredth of its frames
+    or less, whatever the degrees: tests/test_reconstruct_tool.py.)"""
+    step = 0.05
+    ha = bliss.open_scan(str(_write_scan(tmp_path / "a", "sample_HA", angles=300 + step * np.arange(10))))
+    short = bliss.open_scan(str(_write_scan(tmp_path / "a", "sample_TA", yrot_mm=10.9, angles=300 + step * np.arange(8))))
+    pair = bliss.pair_companions([ha, short])
+    assert pair["main"].name == "sample_HA_0001" and pair["companion"].name == "sample_TA_0001"
+    coarse = bliss.open_scan(str(_write_scan(tmp_path / "b", "sample_TA", yrot_mm=10.9, angles=np.linspace(300, 300 + 9 * step, 8))))
+    with pytest.raises(ValueError, match="not compatible companions"):
+        bliss.pair_companions([ha, coarse])
+    wide = bliss.open_scan(str(_write_scan(tmp_path / "c", "sample_HA", angles=300 + 10.0 * np.arange(10))))
+    stopped = bliss.open_scan(str(_write_scan(tmp_path / "c", "sample_TA", yrot_mm=10.9, angles=300 + 10.0 * np.arange(8))))
+    with pytest.raises(ValueError, match="not compatible companions"):                 # 20 deg and 2 of 10 frames short
+        bliss.pair_companions([wide, stopped])
+
+
 def _unfinish(master, whole_files, angles):
     """Turn the scan of _write_scan into one whose projections are still being recorded, as BLISS leaves its master
     until the entry ends: no end time on the sequence and on 4.1, no frame dataset (measurement/det3 links to an
@@ -281,8 +324,10 @@ def test_discover_and_pair(tmp_path):
     pair = bliss.pair_companions(scans)
     assert pair["main"].name == "sample_HA_0001" and pair["companion"].name == "sample_TA_0001"
     assert [s.name for s in pair["companions"]] == ["sample_TA_0001"]
-    with pytest.raises(ValueError, match="expected one HA/TA family"):
-        bliss.pair_companions(scans[:1])
+    alone = bliss.pair_companions(scans[:1])                     # a scan alone: itself, without companions
+    assert alone["main"].name == "sample_HA_0001" and alone["companion"] is None and alone["companions"] == []
+    with pytest.raises(ValueError, match="expected one HA/TA family, found 0"):
+        bliss.pair_companions([])
 
 
 def test_discover_masters_copied_without_their_scan_folders_and_a_column_under_another_name(tmp_path):

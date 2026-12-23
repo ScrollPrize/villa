@@ -70,6 +70,7 @@ from vesuvius.neural_tracing.winding_models._robust_graph_solver import (
     solve_robust_graph_offsets,
 )
 from vesuvius.neural_tracing.winding_models.atlas_surface.model import (
+    CT_NORM_MODES,
     AtlasV9Model,
     align_phase_circular_3d,
 )
@@ -110,6 +111,7 @@ def load_atlas_checkpoint(
     use_ema: bool = True,
     compile_model: bool = False,
     vit_attention_mode_override: str | None = None,
+    ct_norm_override: str | None = None,
 ) -> tuple[AtlasV9Model, dict[str, Any]]:
     """Load any Atlas v9–v14 checkpoint (full or plane_axial_g2/g3) onto `device`."""
     ck = torch.load(str(ckpt_path), map_location="cpu", weights_only=False)
@@ -119,12 +121,19 @@ def load_atlas_checkpoint(
         if vit_attention_mode_override is not None
         else str(cfg.get("vit_attention_mode", "full"))
     )
+    # Legacy checkpoints saved before `ct_norm` existed were trained with all-voxel z-score.
+    ct_norm = (
+        str(ct_norm_override)
+        if ct_norm_override is not None
+        else str(cfg.get("ct_norm", "zscore"))
+    )
     model = AtlasV9Model(
         init_backbone="none",
         pooled_phasor_grid=int(cfg.get("pooled_phasor_grid", 0)),
         pooled_phasor_max_turns=float(cfg.get("pooled_phasor_max_turns", 0.55)),
         vit_attention_mode=attn_mode,
         decoder_96_only=bool(cfg.get("decoder_96_only", False)),
+        ct_norm=ct_norm,
     ).to(device)
 
     raw_sd = ck.get("ema_model") if (use_ema and ck.get("ema_model")) else ck.get("model", ck)
@@ -140,6 +149,7 @@ def load_atlas_checkpoint(
         "vit_attention_mode": attn_mode,
         "pooled_phasor_grid": int(cfg.get("pooled_phasor_grid", 0)),
         "side": int(cfg.get("side", 192)),
+        "ct_norm": ct_norm,
     }
     return model, meta
 
@@ -147,24 +157,24 @@ def load_atlas_checkpoint(
 @torch.no_grad()
 def predict_tile_batch(
     model: torch.nn.Module,
-    ct_u8_batch: np.ndarray,
+    ct_batch: np.ndarray,
     device: torch.device,
     *,
     use_bf16: bool = True,
     q_half_res: bool = False,
     emit_tifxyz: bool = True,
 ) -> dict[str, np.ndarray | None]:
-    """Run Atlas model on `(B, S, S, S)` uint8 CT batch with GPU-side downsampling/quantization.
+    """Run Atlas model on `(B, S, S, S)` raw CT batch (`uint8`/`uint16`/`float32`) with GPU-side downsampling.
 
-    Doing 2x fg-weighted Q downsampling, uint8 band conversion, and fp16 phi_192 cast on GPU
-    cuts PCIe D2H traffic by ~5x (from ~200 MB/tile to ~39 MB/tile) and eliminates CPU bottlenecks.
+    Normalization is performed identically to training inside `AtlasV9Model.forward` via
+    `vc_reader.transforms.Normalize` (no `/255` prescaling or `>> 8` bit truncation).
     """
-    side = int(ct_u8_batch.shape[-1])
-    x_u8 = torch.from_numpy(ct_u8_batch).to(device=device, non_blocking=True)
-    fg = (x_u8 > 0).float()  # (B, S, S, S)
-    x = (x_u8.float() / 255.0).unsqueeze(1)
-    if device.type == "cuda" and hasattr(model, "_channels_last_3d") and getattr(model, "_channels_last_3d", False):
-        x = x.contiguous(memory_format=torch.channels_last_3d)
+    side = int(ct_batch.shape[-1])
+    x_raw = torch.from_numpy(np.ascontiguousarray(ct_batch)).to(device=device, non_blocking=True)
+    if x_raw.dtype not in (torch.uint8, torch.float32):
+        x_raw = x_raw.float()
+    fg = (x_raw > 0).float()  # (B, S, S, S)
+    x = x_raw.unsqueeze(1)
 
     amp_enabled = bool(use_bf16 and device.type == "cuda")
     with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=amp_enabled):
@@ -783,6 +793,7 @@ def _stage1_worker(
             use_ema=not bool(cfg["use_raw_model"]),
             compile_model=bool(cfg["compile_model"]),
             vit_attention_mode_override=cfg.get("vit_attention_mode"),
+            ct_norm_override=cfg.get("ct_norm"),
         )
 
     z_band = ZarrWriter.open(cfg["band_zarr"], skip_empty=True)
@@ -875,14 +886,14 @@ def _stage1_worker(
         oz, oy, ox = sp.origin_zyx
         vd, vh, vw = sp.valid_shape_zyx
         raw_in = np.asarray(reader[oz : oz + vd, oy : oy + vh, ox : ox + vw])
-        if raw_in.dtype == np.uint16:
-            raw = (raw_in >> 8).astype(np.uint8)
+        if raw_in.dtype in (np.uint8, np.uint16, np.float32):
+            raw = np.ascontiguousarray(raw_in)
         else:
-            raw = raw_in.astype(np.uint8, copy=False)
+            raw = np.ascontiguousarray(raw_in, dtype=np.float32)
         if not (raw > 0).any():
             return sp, None
         if (vd, vh, vw) != (side, side, side):
-            ct_pad = np.zeros((side, side, side), dtype=np.uint8)
+            ct_pad = np.zeros((side, side, side), dtype=raw.dtype)
             ct_pad[:vd, :vh, :vw] = raw
             return sp, ct_pad
         return sp, raw
@@ -2140,6 +2151,7 @@ def run_volume_inference(
     fp32: bool = False,
     use_raw_model: bool = False,
     vit_attention_mode: str | None = None,
+    ct_norm: str | None = None,
     emit_tifxyz: bool = True,
     tifxyz_step: int = 2,
     tifxyz_min_band: float = 0.25,
@@ -2171,6 +2183,8 @@ def run_volume_inference(
         raise ValueError(f"Unsupported q_dtype={q_dtype!r}")
     if phase_dtype not in ("float32", "float16"):
         raise ValueError(f"Unsupported phase_dtype={phase_dtype!r}")
+    if ct_norm is not None and str(ct_norm) not in CT_NORM_MODES:
+        raise ValueError(f"Unsupported ct_norm={ct_norm!r}; expected one of {CT_NORM_MODES}")
 
     t_all = time.time()
     out_p = Path(out_dir)
@@ -2331,6 +2345,7 @@ def run_volume_inference(
         "use_raw_model": bool(use_raw_model),
         "compile_model": bool(compile_model),
         "vit_attention_mode": vit_attention_mode,
+        "ct_norm": ct_norm,
         "fp32": bool(fp32),
         "side": int(side),
         "overlap": int(overlap),
@@ -2523,6 +2538,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--fp32", action="store_true", help="Disable bf16 autocast")
     p.add_argument("--use-raw-model", action="store_true", help="Use raw model weights instead of EMA")
     p.add_argument("--vit-attention-mode", default=None, help="Override vit_attention_mode from checkpoint cfg")
+    p.add_argument("--ct-norm", default=None, choices=CT_NORM_MODES, help="Override vc_reader CT normalization mode from checkpoint cfg")
     p.add_argument("--no-tifxyz", action="store_true", help="Skip per-cube tifxyz extraction")
     p.add_argument("--tifxyz-step", type=int, default=2, help="Voxel spacing for tifxyz contour grids (scale=1/step)")
     p.add_argument("--tifxyz-min-band", type=float, default=0.25, help="Minimum mean band prob to emit a tifxyz surface")
@@ -2570,6 +2586,7 @@ def main(argv: list[str] | None = None) -> None:
         fp32=args.fp32,
         use_raw_model=args.use_raw_model,
         vit_attention_mode=args.vit_attention_mode,
+        ct_norm=args.ct_norm,
         emit_tifxyz=not args.no_tifxyz,
         tifxyz_step=args.tifxyz_step,
         tifxyz_min_band=args.tifxyz_min_band,

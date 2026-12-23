@@ -57,6 +57,41 @@ def ddp_weighted_means(sums: torch.Tensor, counts: torch.Tensor) -> torch.Tensor
     return (stats[0] + (sums - sums.detach()) * dist.get_world_size()) / torch.where(stats[1] > 0, stats[1], 1)
 
 
+def _source_balanced_item_weights(raw_ws: list[float]) -> tuple[list[float], float]:
+    """Return `(within_cube_norm_ws, cube_weight)` separating human (`>= 0.9999`) and pseudo (`< 0.9999`) items.
+
+    - Pure-human (`N_p == 0`): uniform `1 / N_h`, `cube_weight = 1.0`.
+    - Pure-pseudo (`N_h == 0`): normalized within-cube weights, `cube_weight = mean(raw_ws)` (`w_p`).
+    - Mixed densified (`N_h > 0, N_p > 0`): total human budget `1 / (1 + w_p)` (> 0.5 for all `w_p < 1`),
+      total pseudo budget `w_p / (1 + w_p)` (< `w_p`), `cube_weight = 1.0` — independent of `N_p`!
+    """
+    n = len(raw_ws)
+    if n == 0:
+        return [], 0.0
+    h_idx = [i for i, w in enumerate(raw_ws) if w >= 0.9999]
+    p_idx = [i for i, w in enumerate(raw_ws) if w < 0.9999]
+    if not p_idx:
+        return [1.0 / float(n)] * n, 1.0
+    if not h_idx:
+        s_p = sum(raw_ws)
+        wp_mean = s_p / float(n)
+        if s_p <= 1e-12:
+            return [1.0 / float(n)] * n, 0.0
+        return [w / s_p for w in raw_ws], wp_mean
+    s_p = sum(raw_ws[i] for i in p_idx)
+    wp_mean = s_p / float(len(p_idx))
+    denom = 1.0 + wp_mean
+    out = [0.0] * n
+    h_each = (1.0 / float(len(h_idx))) / denom
+    for i in h_idx:
+        out[i] = h_each
+    if s_p > 1e-12:
+        p_scale = wp_mean / (denom * s_p)
+        for i in p_idx:
+            out[i] = raw_ws[i] * p_scale
+    return out, 1.0
+
+
 def band_and_orient_sums(
     band_logits: torch.Tensor,
     Q_pred: torch.Tensor,
@@ -70,11 +105,11 @@ def band_and_orient_sums(
     pseudo_voxel: torch.Tensor | None = None,
     pseudo_weight: float = 1.0,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Local numerators and weights. Compile only the dense voxel operations."""
+    """Local per-cube source-balanced numerators and active-cube counts. Compile only dense voxel ops."""
     target = target_band.float() / 255.0
     # Code 2 includes positive centers on compressed sheets. Emphasize the valley.
     # Pure scalar torch.where avoids synchronous H2D lookup-table allocation on CUDA.
-    w = torch.where(
+    w_base = torch.where(
         code == 2,
         1.0 + (float(separation_weight) - 1.0) * (1.0 - target).square(),
         torch.where(
@@ -83,11 +118,6 @@ def band_and_orient_sums(
             torch.where(code == 3, float(background_weight), 0.0),
         ),
     )
-    if pseudo_voxel is not None and float(pseudo_weight) != 1.0:
-        v_scale = torch.where(pseudo_voxel, float(pseudo_weight), 1.0).to(torch.float32)
-        w = w * v_scale
-    else:
-        v_scale = None
     pw = (
         torch.full((), float(band_pos_weight), device=band_logits.device, dtype=torch.float32)
         if float(band_pos_weight) != 1.0
@@ -99,23 +129,49 @@ def band_and_orient_sums(
         reduction="none",
         pos_weight=pw,
     )
-    band_sum = (bce * w).sum()
+    use_pseudo = pseudo_voxel is not None and float(pseudo_weight) != 1.0
+    if use_pseudo:
+        wp = float(pseudo_weight)
+        m_p = pseudo_voxel.to(torch.bool)
+        w_h = torch.where(m_p, 0.0, w_base)
+        w_p = torch.where(m_p, w_base, 0.0)
+        d_h = w_h.sum(dim=(1, 2, 3))
+        d_p = w_p.sum(dim=(1, 2, 3))
+        has_h = (d_h > 0).to(torch.float32)
+        has_p = (d_p > 0).to(torch.float32)
+        l_h = (bce * w_h).sum(dim=(1, 2, 3)) / d_h.clamp_min(1.0)
+        l_p = (bce * w_p).sum(dim=(1, 2, 3)) / d_p.clamp_min(1.0)
+        cube_mean = (has_h * l_h + has_p * wp * l_p) / (has_h + has_p * wp).clamp_min(1e-8)
+        crop_w = torch.where(d_h > 0, has_h, has_p * wp)
+        active = ((d_h > 0) | (d_p > 0)).to(torch.float32)
+        band_sum = (cube_mean * crop_w).sum()
+        band_cnt = active.sum()
+    else:
+        d_all = w_base.sum(dim=(1, 2, 3))
+        has_any = (d_all > 0).to(torch.float32)
+        cube_band = (bce * w_base).sum(dim=(1, 2, 3)) / d_all.clamp_min(1.0)
+        band_sum = (cube_band * has_any).sum()
+        band_cnt = has_any.sum()
 
-    orient_sum, known = orientation_sums(Q_pred, target_normal_zyx, voxel_scale=v_scale)
-    return torch.stack([band_sum, orient_sum]), torch.stack([w.sum(), known])
+    orient_sum, orient_cnt = orientation_sums(
+        Q_pred,
+        target_normal_zyx,
+        pseudo_voxel=pseudo_voxel if use_pseudo else None,
+        pseudo_weight=float(pseudo_weight) if use_pseudo else 1.0,
+    )
+    return torch.stack([band_sum, orient_sum]), torch.stack([band_cnt, orient_cnt])
 
 
 def orientation_sums(
     Q_pred: torch.Tensor,
     target_normal_zyx: torch.Tensor,
     *,
-    voxel_scale: torch.Tensor | None = None,
+    pseudo_voxel: torch.Tensor | None = None,
+    pseudo_weight: float = 1.0,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Frobenius error and count at annotated normals, independent of band prediction."""
+    """Per-cube source-balanced Frobenius error and active-cube count at annotated normals."""
     tgt_n = target_normal_zyx.float() * (1.0 / 127.0)
-    known_f = (tgt_n.square().sum(dim=1) > 0.25).to(torch.float32)
-    if voxel_scale is not None:
-        known_f = known_f * voxel_scale
+    known_base = (tgt_n.square().sum(dim=1) > 0.25).to(torch.float32)
     Q_gt = normal_to_Q(tgt_n, channel_dim=1)
     dq = Q_pred.float() - Q_gt
     dq_zz, dq_yy, dq_zy, dq_zx, dq_yx = dq.unbind(dim=1)
@@ -126,7 +182,25 @@ def orientation_sums(
         + (dq_zz + dq_yy).square()
         + 2.0 * (dq_zy.square() + dq_zx.square() + dq_yx.square())
     )
-    return (frob_sq * known_f).sum(), known_f.sum()
+    if pseudo_voxel is not None and float(pseudo_weight) != 1.0:
+        wp = float(pseudo_weight)
+        m_p = pseudo_voxel.to(torch.bool)
+        k_h = torch.where(m_p, 0.0, known_base)
+        k_p = torch.where(m_p, known_base, 0.0)
+        d_h = k_h.sum(dim=(1, 2, 3))
+        d_p = k_p.sum(dim=(1, 2, 3))
+        has_h = (d_h > 0).to(torch.float32)
+        has_p = (d_p > 0).to(torch.float32)
+        l_h = (frob_sq * k_h).sum(dim=(1, 2, 3)) / d_h.clamp_min(1.0)
+        l_p = (frob_sq * k_p).sum(dim=(1, 2, 3)) / d_p.clamp_min(1.0)
+        cube_mean = (has_h * l_h + has_p * wp * l_p) / (has_h + has_p * wp).clamp_min(1e-8)
+        crop_w = torch.where(d_h > 0, has_h, has_p * wp)
+        active = ((d_h > 0) | (d_p > 0)).to(torch.float32)
+        return (cube_mean * crop_w).sum(), active.sum()
+    d_all = known_base.sum(dim=(1, 2, 3))
+    has_any = (d_all > 0).to(torch.float32)
+    cube_orient = (frob_sq * known_base).sum(dim=(1, 2, 3)) / d_all.clamp_min(1.0)
+    return (cube_orient * has_any).sum(), has_any.sum()
 
 
 def band_and_orient_loss(
@@ -354,12 +428,23 @@ def midpoint_normal_a3_test(
     max_dist_vx: float = 50.0,
     min_parallel_cos: float = 0.75,
     k_pairs: int = 8,
+    max_pts: int = 256,
 ) -> tuple[bool, float]:
     """Heuristic for unknown pairs. Require parallel, spatially supported contact.
 
     A closest pair confined to the tips of a fold is ambiguous, even if the
     unoriented normals are parallel. Never use this test to override known IDs.
+    Subsamples each sheet to at most `max_pts` points to bound O(P^2) cdist cost.
     """
+    if max_pts > 0:
+        if pts_a.shape[0] > max_pts:
+            idx_a = torch.linspace(0, pts_a.shape[0] - 1, max_pts, device=pts_a.device).long()
+            pts_a = pts_a[idx_a]
+            nrm_a = nrm_a[idx_a]
+        if pts_b.shape[0] > max_pts:
+            idx_b = torch.linspace(0, pts_b.shape[0] - 1, max_pts, device=pts_b.device).long()
+            pts_b = pts_b[idx_b]
+            nrm_b = nrm_b[idx_b]
     d_mat = torch.cdist(pts_a, pts_b)
     flat = d_mat.reshape(-1)
     k_eff = min(int(k_pairs), int(flat.numel()))
@@ -519,13 +604,18 @@ def phase_gt_loss(
             c_p24 = p24_all.index_select(0, c_idx_t)
             c_mask = sheet_valid.index_select(0, c_idx_t)
             c_ks = _h2d_async([float(wid_list[si]) for si in cert_ids], p_final.device, torch.float32)
-            use_ws_t = _h2d_async(cert_ws, p_final.device, torch.float32) if cert_ws is not None else None
-            c_weight_a = max(cert_ws) if cert_ws is not None else 1.0
+            if cert_ws is not None:
+                sb_ws, c_weight_a = _source_balanced_item_weights(cert_ws)
+                use_ws_t = _h2d_async(sb_ws, p_final.device, torch.float32)
+            else:
+                use_ws_t = None
+                c_weight_a = 1.0
             l_a, c_a, sigma = _fit_certified_masked(
                 c_p_final, c_mask, c_ks, beta=beta, integer_offset=direct, sheet_weights=use_ws_t
             )
             case_a_losses.append(c_weight_a * l_a)
-            case_a_w.append(c_weight_a)
+            # Unweighted active-cube count in denominator so pure-pseudo cubes scale by exact c_weight_a (no w/w=1 cancellation).
+            case_a_w.append(1.0)
             with torch.no_grad():
                 c_mf = c_mask.to(torch.float32)
                 c_inv = c_mf.sum(dim=1).clamp_min(1.0).reciprocal()
@@ -541,7 +631,7 @@ def phase_gt_loss(
                     c_p24, c_mask, c_ks, sigma, beta=beta, sheet_weights=use_ws_t
                 )
                 p24_losses.append(c_weight_a * l_24)
-                p24_w.append(c_weight_a)
+                p24_w.append(1.0)
 
         with torch.no_grad():
             if direct:
@@ -580,20 +670,22 @@ def phase_gt_loss(
                 target = offset + (sheet_medians_all[si] - offset).round()
                 f_cost = F.smooth_l1_loss(p_final[si], target.expand_as(p_final[si]), beta=beta, reduction="none")
                 frac.append(confidence * (f_cost * vm_f).sum() * inv_c)
-                frac_w.append(w_s)
+                frac_w.append((confidence, w_s))
             if fine is not None:
                 values, slope, reliable = fine
                 vm = sheet_valid[si] & reliable[si]
+                vm_cnt = vm.sum()
+                has_vm = (vm_cnt > 0).to(values.dtype)
                 if si in cert_set:
                     target = sigma * (c_a + wid_list[si])
                 elif direct:
                     target = sheet_medians_all[si].round()
                 else:
-                    target = (values[si] * vm).sum() / vm.sum().clamp_min(1)
+                    target = (values[si] * vm).sum() / vm_cnt.clamp_min(1)
                 err = (values[si] - target) / slope[si]
                 costs = F.smooth_l1_loss(err, torch.zeros_like(err), beta=1.0, reduction="none")
-                loc.append((costs * vm).sum() / vm.sum().clamp_min(1))
-                loc_w.append(w_s)
+                loc.append((costs * vm).sum() / vm_cnt.clamp_min(1))
+                loc_w.append((has_vm, w_s))
 
         # Uncertified pairwise physical bounds: only evaluate when at least one sheet is not in cert_set!
         if len(cert_set) < n_sh:
@@ -629,14 +721,39 @@ def phase_gt_loss(
             (loc, loc_w, localization_losses, localization_w),
         ):
             if terms:
-                if sw_list is not None:
-                    t_stack = torch.stack(terms)
-                    w_vec = _h2d_async(tws, t_stack.device, t_stack.dtype)
-                    cw = max(tws)
-                    cubes.append(cw * (t_stack * w_vec).sum() / w_vec.sum().clamp_min(1e-8))
-                    cws.append(cw)
+                t_stack = torch.stack(terms)
+                if isinstance(tws[0], tuple):
+                    # Tensor-gated `(active_t, raw_w)` tuples (zero-sync source-balanced per cube!)
+                    act_vec = torch.stack([a for a, _ in tws]).to(device=t_stack.device, dtype=t_stack.dtype)
+                    if sw_list is not None:
+                        rw_vec = _h2d_async([float(w) for _, w in tws], t_stack.device, t_stack.dtype)
+                        is_h = rw_vec >= 0.9999
+                        ah = act_vec * is_h.to(t_stack.dtype)
+                        ap = act_vec * (~is_h).to(t_stack.dtype)
+                        nh = ah.sum()
+                        np_ = ap.sum()
+                        has_h = (nh > 0).to(t_stack.dtype)
+                        has_p = (np_ > 0).to(t_stack.dtype)
+                        l_h = (t_stack * ah).sum() / nh.clamp_min(1.0)
+                        wp_c = (rw_vec * ap).sum() / np_.clamp_min(1.0)
+                        l_p = (t_stack * ap).sum() / np_.clamp_min(1.0)
+                        c_mean = (has_h * l_h + has_p * wp_c * l_p) / (has_h + has_p * wp_c).clamp_min(1e-8)
+                        cw = torch.where(nh > 0, has_h, has_p * wp_c)
+                        active_c = ((nh > 0) | (np_ > 0)).to(t_stack.dtype)
+                        cubes.append(cw * c_mean)
+                        cws.append(active_c)
+                    else:
+                        a_sum = act_vec.sum()
+                        active_c = (a_sum > 0).to(t_stack.dtype)
+                        cubes.append((t_stack * act_vec).sum() / a_sum.clamp_min(1.0))
+                        cws.append(active_c)
+                elif sw_list is not None:
+                    sb_ws, cw = _source_balanced_item_weights(tws)
+                    w_vec = _h2d_async(sb_ws, t_stack.device, t_stack.dtype)
+                    cubes.append(cw * (t_stack * w_vec).sum())
+                    cws.append(1.0)
                 else:
-                    cubes.append(torch.stack(terms).mean())
+                    cubes.append(t_stack.mean())
                     cws.append(1.0)
 
     # Always participate, including ranks with no certified examples.
@@ -645,7 +762,15 @@ def phase_gt_loss(
     group_ws = (case_a_w, p24_w, case_b_iso_w, case_b_bound_w,
                 fractional_w, localization_w, case_a_mae_w)
     sums = torch.stack([torch.stack(g).sum() if g else zero_g for g in groups])
-    counts = _h2d_async([float(sum(w)) for w in group_ws], sums.device, sums.dtype)
+    cnt_list = []
+    for w in group_ws:
+        if not w:
+            cnt_list.append(zero_g.detach())
+        elif isinstance(w[0], torch.Tensor):
+            cnt_list.append(torch.stack(w).sum().to(device=sums.device, dtype=sums.dtype))
+        else:
+            cnt_list.append(sums.new_tensor(float(sum(w))))
+    counts = torch.stack(cnt_list)
     means = ddp_weighted_means(sums, counts)
     l_case_a, l_p24, l_b_iso, l_b_bnd, l_frac, l_loc, mae = means.unbind()
     total = (l_case_a + deep_sup_weight * l_p24 + l_b_iso + l_b_bnd
@@ -724,7 +849,57 @@ def phase_monotonicity_sums(
     return sums, valid.sum(dtype=torch.float32).expand_as(sums)
 
 
-def phase_geom_reg_loss(
+def _macro_mono_terms(
+    g_field: torch.Tensor,
+    g_ref: torch.Tensor,
+    fg_96: torch.Tensor,
+    *,
+    rel_margin: float = 0.05,
+    local_weight: float = 0.005,
+    macro_k24: int = 3,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Macro-smoothed relative monotonicity penalty and reversal fraction on 96^3 foreground.
+
+    Projects `g_field` onto a locally smoothed macro reference gradient `n_macro` (~24 vx
+    neighborhood from 4x-pooled `g_ref`) so bubbles/saddles inside `ref` itself are detected
+    and flattened instead of preserved, while tight scroll curvature (R > 12 vx) pays exact 0.
+    Returns pure-local `(mono_sum, rev_sum, active_cube_count)` for static `torch.compile`.
+    """
+    with torch.no_grad():
+        g_det = g_ref.detach().float()
+        d, h, w = g_det.shape[-3:]
+        k = int(macro_k24)
+        pad = k // 2
+        if min(d, h, w) >= 12:
+            g_c = F.avg_pool3d(g_det, 4, 4)
+            gm_c = F.avg_pool3d(F.pad(g_c, (pad, pad, pad, pad, pad, pad), mode="replicate"), k, 1)
+            g_macro = F.interpolate(gm_c, size=(d, h, w), mode="trilinear", align_corners=False)
+        else:
+            g_macro = F.avg_pool3d(F.pad(g_det, (pad, pad, pad, pad, pad, pad), mode="replicate"), k, 1)
+        g_macro_norm = g_macro.norm(dim=1, keepdim=True)
+        n_macro = g_macro / g_macro_norm.clamp_min(1e-6)
+        mono_mask = fg_96 & (g_macro_norm > 0.003)
+        rel_target = float(rel_margin) * g_macro_norm
+        rel_denom = g_macro_norm.clamp_min(0.01)
+
+    proj_slope = (g_field.float() * n_macro).sum(dim=1, keepdim=True)
+    rel_viol = F.relu(rel_target - proj_slope) / rel_denom
+    vox_pen = F.smooth_l1_loss(rel_viol, torch.zeros_like(rel_viol), beta=0.10, reduction="none") * mono_mask
+
+    fg_cnt_cube = mono_mask.sum(dim=(1, 2, 3, 4), dtype=torch.float32)
+    n_viol_cube = (mono_mask & (rel_viol > 0.0)).sum(dim=(1, 2, 3, 4), dtype=torch.float32)
+    n_rev_cube = (mono_mask & (proj_slope < 0.0)).sum(dim=(1, 2, 3, 4), dtype=torch.float32)
+    pocket_floor = (0.0003 * fg_cnt_cube).clamp_min(16.0)
+    vox_sum_cube = vox_pen.sum(dim=(1, 2, 3, 4))
+    global_mono = vox_sum_cube / fg_cnt_cube.clamp_min(1.0)
+    local_mono = vox_sum_cube / torch.maximum(n_viol_cube, pocket_floor)
+    has_fg_cube = (fg_cnt_cube > 0).to(torch.float32)
+    mono_sum = ((global_mono + float(local_weight) * local_mono) * has_fg_cube).sum()
+    rev_sum = ((n_rev_cube / fg_cnt_cube.clamp_min(1.0)) * has_fg_cube).sum()
+    return mono_sum, rev_sum, has_fg_cube.sum()
+
+
+def phase_geom_reg_sums(
     phi_96: torch.Tensor,
     delta_phi_48: torch.Tensor | None,
     delta_phi_96: torch.Tensor | None,
@@ -732,48 +907,34 @@ def phase_geom_reg_loss(
     band_p: torch.Tensor,
     ct: torch.Tensor,
     *,
-    d2_weight: float = 0.15,
-    pyr_res_weight: float = 0.02,
-    tan_weight: float = 0.50,
-    gfloor_weight: float = 0.30,
-    band_guided_scale: float = 1.0,
+    compute_tan: bool = True,
+    compute_gfloor: bool = True,
+    compute_airgap_lap: bool = False,
+    compute_macro_mono: bool = False,
+    macro_mono_rel_margin: float = 0.05,
+    macro_mono_local_weight: float = 0.005,
     h_vx: float = 2.0,
     gfloor_thresh_vx: float = 0.035,
-) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
-    """Compute geometric regularizers in input voxel units.
-
-    The legacy argument name `phi_96` accepts either resolution.
-    Single-head phase uses the native grid (h=1). Pyramid models use
-    half resolution (h=2) with pooled CT support, band and orientation.
-
-    - `l_d2`: Huber (`beta=0.01`) on second differences divided by h² inside eroded `ct > 0`
-    - `l_pyr`: `delta_phi_48^2 + delta_phi_96^2` forcing global ramp + sign into `phi_24`
-    - `l_tan`: sign-invariant eigenvector tangential alignment (`beta=0.025`) weighted by `lam1 - lam2`
-    - `l_gfloor`: normalized anti-stall floor `mean(relu(1 - |grad_vx phi| / 0.035)^2)` on `band > 0.45`
-    """
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Pure-local geometric regularizer sums (no dist.all_reduce, no ramp floats -> static torch.compile!)."""
     phi = phi_96[:, 0].float()
     b, d, h, w = phi.shape
     h_f = float(h_vx)
     inv_h2 = 1.0 / (h_f * h_f)
     inv_2h = 1.0 / (2.0 * h_f)
 
-    # Pyramid residual-energy discipline (active from step 0)
     if delta_phi_48 is None and delta_phi_96 is None:
-        if pyr_res_weight:
-            raise ValueError("Residual regularization requires a phase pyramid")
         l_pyr = phi.new_zeros(())
     else:
         l_pyr = delta_phi_48.float().square().mean() + delta_phi_96.float().square().mean()
 
     if min(d, h, w) < 3:
         zero_g = phi.sum() * 0.0
-        tot = float(pyr_res_weight) * l_pyr
-        return tot, {
-            "phase_d2_loss": zero_g.detach(),
-            "phase_pyr_loss": l_pyr.detach(),
-            "phase_tan_loss": zero_g.detach(),
-            "phase_gfloor_loss": zero_g.detach(),
-        }
+        return (
+            torch.stack([zero_g, zero_g, zero_g, zero_g, zero_g, zero_g]),
+            phi.new_zeros((6,)),
+            l_pyr,
+        )
 
     with torch.no_grad():
         ct_fg = (ct[:, 0] > 0) if ct.ndim == 5 else (ct > 0)
@@ -799,19 +960,32 @@ def phase_geom_reg_loss(
         + (F.smooth_l1_loss(d2x, torch.zeros_like(d2x), beta=0.01, reduction="none") * fg_f).sum()
     )
 
-    # 2) Band-guided eigenvector tangential alignment + normalized anti-stall floor
-    eff_tan_w = float(tan_weight) * float(band_guided_scale)
-    eff_gf_w = float(gfloor_weight) * float(band_guided_scale)
-    tan_count = floor_count = phi.new_zeros(())
-    tan_sum = floor_sum = phi.sum() * 0.0
-    if eff_tan_w > 0.0 or eff_gf_w > 0.0:
+    bp_in = None
+    if compute_airgap_lap or compute_tan or compute_gfloor:
         with torch.no_grad():
             bp_det = band_p.detach().float()
-            Q_det = Q_pred.detach().float()
             if bp_det.shape[2:] != (d, h, w):
                 bp_det = F.avg_pool3d(bp_det, kernel_size=2, stride=2)
-                Q_det = F.avg_pool3d(Q_det, kernel_size=2, stride=2)
             bp_in = bp_det[:, 0, 1:-1, 1:-1, 1:-1]
+
+    # 1b) Harmonic Laplacian in dark air gaps ((1 - band_p)^2 * |Delta phi|) -> maximum principle forbids void loops
+    lap_gap_sum = phi.sum() * 0.0
+    lap_gap_count = phi.new_zeros(())
+    if compute_airgap_lap and bp_in is not None:
+        gap_w = (1.0 - bp_in).clamp(0.0, 1.0).square() * fg_f
+        lap = d2z + d2y + d2x
+        lap_gap_sum = (F.smooth_l1_loss(lap, torch.zeros_like(lap), beta=0.01, reduction="none") * gap_w).sum()
+        lap_gap_count = gap_w.sum()
+
+    # 2) Band-guided eigenvector tangential alignment + normalized anti-stall floor
+    tan_count = floor_count = phi.new_zeros(())
+    tan_sum = floor_sum = phi.sum() * 0.0
+    if compute_tan or compute_gfloor:
+        assert bp_in is not None
+        with torch.no_grad():
+            Q_det = Q_pred.detach().float()
+            if Q_det.shape[2:] != (d, h, w):
+                Q_det = F.avg_pool3d(Q_det, kernel_size=2, stride=2)
             tan_mask = fg_in & (bp_in > 0.35)
             stall_mask = fg_in & (bp_in > 0.45)
 
@@ -820,7 +994,7 @@ def phase_geom_reg_loss(
         gy = (phi[:, 1:-1, 2:, 1:-1] - phi[:, 1:-1, :-2, 1:-1]) * inv_2h
         gx = (phi[:, 1:-1, 1:-1, 2:] - phi[:, 1:-1, 1:-1, :-2]) * inv_2h
 
-        if eff_tan_w > 0.0:
+        if compute_tan:
             with torch.no_grad():
                 Q_in = Q_det[:, :, 1:-1, 1:-1, 1:-1]  # (B, 5, D-2, H-2, W-2)
                 n_hat, c_aniso, _, _ = eigendecomp_Q_3x3(Q_in, channel_dim=1)
@@ -834,28 +1008,148 @@ def phase_geom_reg_loss(
             tan_sum = (c_w * tan_cost).sum()
             tan_count = tan_f.sum()
 
-        if eff_gf_w > 0.0:
+        if compute_gfloor:
             st_f = stall_mask.to(phi.dtype)
             g_mag = (gz.square() + gy.square() + gx.square() + 1e-8).sqrt()
             floor_sum = (F.relu(1.0 - g_mag / float(gfloor_thresh_vx)).square() * st_f).sum()
             floor_count = st_f.sum()
 
-    l_d2, l_tan, l_gfloor = ddp_weighted_means(
-        torch.stack([d2_sum, tan_sum, floor_sum]),
-        torch.stack([3.0 * fg_f.sum(), tan_count, floor_count]),
-    ).unbind()
+    # 3) Self macro-gradient monotonicity on base phi_96 (flattens phi_24_c / d48 / d96 air-gap bubbles)
+    bmono_sum = phi.sum() * 0.0
+    brev_sum = phi.new_zeros(())
+    bmono_count = phi.new_zeros(())
+    if compute_macro_mono:
+        g_phi = torch.cat(torch.gradient(phi[:, None], dim=(2, 3, 4)), dim=1) * (1.0 / h_f)
+        fg_full = torch.zeros((b, 1, d, h, w), dtype=torch.bool, device=phi.device)
+        fg_full[:, 0, 1:-1, 1:-1, 1:-1] = fg_in
+        bmono_sum, brev_sum, bmono_count = _macro_mono_terms(
+            g_phi,
+            g_phi,
+            fg_full,
+            rel_margin=float(macro_mono_rel_margin),
+            local_weight=float(macro_mono_local_weight),
+        )
+
+    return (
+        torch.stack([d2_sum, tan_sum, floor_sum, lap_gap_sum, bmono_sum, brev_sum]),
+        torch.stack([3.0 * fg_f.sum(), tan_count, floor_count, lap_gap_count, bmono_count, bmono_count]),
+        l_pyr,
+    )
+
+
+def phase_geom_reg_loss(
+    phi_96: torch.Tensor,
+    delta_phi_48: torch.Tensor | None,
+    delta_phi_96: torch.Tensor | None,
+    Q_pred: torch.Tensor,
+    band_p: torch.Tensor,
+    ct: torch.Tensor,
+    *,
+    d2_weight: float = 0.15,
+    pyr_res_weight: float = 0.02,
+    tan_weight: float = 0.50,
+    gfloor_weight: float = 0.30,
+    airgap_laplacian_weight: float = 0.0,
+    macro_mono_weight: float = 0.0,
+    macro_mono_rel_margin: float = 0.05,
+    macro_mono_local_weight: float = 0.005,
+    band_guided_scale: float = 1.0,
+    h_vx: float = 2.0,
+    gfloor_thresh_vx: float = 0.035,
+    sums_fn=phase_geom_reg_sums,
+) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+    """Compute geometric regularizers in input voxel units (with DDP reduction outside compiled sums)."""
+    if delta_phi_48 is None and delta_phi_96 is None and pyr_res_weight:
+        raise ValueError("Residual regularization requires a phase pyramid")
+    eff_tan_w = float(tan_weight) * float(band_guided_scale)
+    eff_gf_w = float(gfloor_weight) * float(band_guided_scale)
+    eff_lap_w = float(airgap_laplacian_weight) * float(band_guided_scale)
+    eff_bmono_w = float(macro_mono_weight)
+    sums, counts, l_pyr = sums_fn(
+        phi_96,
+        delta_phi_48,
+        delta_phi_96,
+        Q_pred,
+        band_p,
+        ct,
+        compute_tan=(eff_tan_w > 0.0),
+        compute_gfloor=(eff_gf_w > 0.0),
+        compute_airgap_lap=(eff_lap_w > 0.0),
+        compute_macro_mono=(eff_bmono_w > 0.0),
+        macro_mono_rel_margin=float(macro_mono_rel_margin),
+        macro_mono_local_weight=float(macro_mono_local_weight),
+        h_vx=float(h_vx),
+        gfloor_thresh_vx=float(gfloor_thresh_vx),
+    )
+    l_d2, l_tan, l_gfloor, l_lap_gap, l_bmono, l_brev = ddp_weighted_means(sums, counts).unbind()
     total = (
         float(d2_weight) * l_d2
         + float(pyr_res_weight) * l_pyr
         + eff_tan_w * l_tan
         + eff_gf_w * l_gfloor
+        + eff_lap_w * l_lap_gap
+        + eff_bmono_w * l_bmono
     )
-    return total, {
+    metrics = {
         "phase_d2_loss": l_d2.detach(),
         "phase_pyr_loss": l_pyr.detach(),
         "phase_tan_loss": l_tan.detach(),
         "phase_gfloor_loss": l_gfloor.detach(),
     }
+    if eff_lap_w > 0.0:
+        metrics["phase_airgap_lap"] = l_lap_gap.detach()
+    if eff_bmono_w > 0.0:
+        metrics["base_macro_mono"] = l_bmono.detach()
+        metrics["base_macro_rev"] = l_brev.detach()
+    return total, metrics
+
+
+def integer_crossing_slope_loss(
+    phi: torch.Tensor,
+    ct: torch.Tensor,
+    *,
+    floor_vx: float = 0.012,
+    min_offender_frac: float = 2.0e-4,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Slope floor on the phase where an integer level passes: `(loss, flat_fraction)`.
+
+    Closed bubbles and small doubled-back patches on extracted integer level sets come from integer
+    crossings through near-flat phase, where a ripple of a few hundredths of a wrap moves the surface
+    by voxels. Penalize `relu(1 - |grad phi| / floor_vx)^2`, weighted by `relu(cos(2 pi phi))`
+    (1 on an integer level, 0 beyond a quarter wrap from it), on interior CT foreground.
+
+    The loss uses no reference direction or neighbourhood, so a hairpin turn costs nothing as long as
+    integer levels cross it with a slope. Each cube's loss is the mean penalty of its offending voxels
+    (at least `min_offender_frac` of its foreground), not a volume mean, so a small defect is not
+    diluted by the rest of the crop. `phi` is `(B, 1, d, h, w)` in wraps on a grid whose spacing is
+    `ct.shape[-1] / w` input voxels; `floor_vx` is in wraps per input voxel. `flat_fraction` is the
+    detached share of near-integer foreground voxels below the floor.
+    """
+    phi = phi.float()
+    ct_f = ((ct[:, 0] if ct.ndim == 5 else ct) > 0).float()[:, None]
+    pool = int(ct_f.shape[-1]) // int(phi.shape[-1])
+    with torch.no_grad():
+        # A coarse voxel is foreground iff its whole block and its 6 neighbours are foreground.
+        raw = ((-F.max_pool3d(-ct_f, pool, pool)) > 0.5) if pool > 1 else (ct_f > 0.5)
+        fg = torch.zeros_like(raw)
+        fg[:, :, 1:-1, 1:-1, 1:-1] = (
+            raw[:, :, 1:-1, 1:-1, 1:-1]
+            & raw[:, :, :-2, 1:-1, 1:-1] & raw[:, :, 2:, 1:-1, 1:-1]
+            & raw[:, :, 1:-1, :-2, 1:-1] & raw[:, :, 1:-1, 2:, 1:-1]
+            & raw[:, :, 1:-1, 1:-1, :-2] & raw[:, :, 1:-1, 1:-1, 2:]
+        )
+    grad = torch.cat(torch.gradient(phi, dim=(2, 3, 4)), dim=1) / float(pool)
+    slope = (grad.square().sum(dim=1, keepdim=True) + 1e-10).sqrt()
+    near_integer = F.relu(torch.cos(2.0 * math.pi * phi)) * fg
+    penalty = F.relu(1.0 - slope / float(floor_vx)).square()
+    dims = (1, 2, 3, 4)
+    with torch.no_grad():
+        offenders = (near_integer * (penalty > 0)).sum(dim=dims)
+        denom = torch.maximum(offenders, float(min_offender_frac) * fg.sum(dim=dims).float()).clamp_min(1.0)
+        near = near_integer > 0
+        flat_fraction = (near & (slope < float(floor_vx))).sum().float() / near.sum().clamp_min(1).float()
+    loss = ((near_integer * penalty).sum(dim=dims) / denom).mean()
+    return loss, flat_fraction
 
 
 # ---------------------------------------------------------------------------
@@ -1070,17 +1364,25 @@ def _trace_gt_normal_ray_dists(
 
 
 @torch.no_grad()
-def _sheet_integer_levels(phase, valid, cube_idx, wrap_ids, batch_size, *, sheet_meta=None):
+def _sheet_integer_levels(
+    phase, valid, cube_idx, wrap_ids, batch_size, *, sheet_weights=None, sheet_meta=None
+):
     """Assign one integer per sheet, sharing sign and shift across certified sheets (zero nonzero sync)."""
     groups = []
     if sheet_meta is not None:
-        indices, ids, counts, _ = sheet_meta
+        indices, ids, counts, sw_cpu = sheet_meta
     else:
         ids = wrap_ids.tolist()
         indices = cube_idx.tolist()
         counts = valid.sum(1).tolist()
+        sw_cpu = None
     if phase.shape[0] == 0:
         return groups
+    sw_t = (
+        sheet_weights.to(device=phase.device, dtype=torch.float32)
+        if sheet_weights is not None
+        else None
+    )
     medians_all = torch.nanmedian(
         torch.where(valid, phase.detach(), float("nan")), dim=1
     ).values
@@ -1094,12 +1396,32 @@ def _sheet_integer_levels(phase, valid, cube_idx, wrap_ids, batch_size, *, sheet
         if len(cert) >= 2:
             c_idx_t = _h2d_async(cert, phase.device, torch.long)
             c_ks = _h2d_async([float(ids[s]) for s in cert], phase.device, torch.float32)
+            if sw_cpu is not None:
+                sb_ws, _ = _source_balanced_item_weights([float(sw_cpu[s]) for s in cert])
+                c_ws = _h2d_async(sb_ws, phase.device, torch.float32)
+            elif sw_t is not None:
+                raw_c = sw_t.index_select(0, c_idx_t)
+                is_h = raw_c >= 0.9999
+                nh = is_h.sum().to(raw_c.dtype)
+                np_ = (~is_h).sum().to(raw_c.dtype)
+                wp_c = torch.where(is_h, 0.0, raw_c).sum() / np_.clamp_min(1.0)
+                has_h = (nh > 0).to(raw_c.dtype)
+                has_p = (np_ > 0).to(raw_c.dtype)
+                denom_c = (has_h + has_p * wp_c).clamp_min(1e-8)
+                c_ws = torch.where(
+                    is_h,
+                    (1.0 / nh.clamp_min(1.0)) / denom_c,
+                    (wp_c / np_.clamp_min(1.0)) / denom_c,
+                )
+            else:
+                c_ws = None
             _, shift, sign = _fit_certified_masked(
                 phase.index_select(0, c_idx_t),
                 valid.index_select(0, c_idx_t),
                 c_ks,
                 beta=0.10,
                 integer_offset=True,
+                sheet_weights=c_ws,
             )
             wid = wrap_ids.index_select(0, s_idx_t)
             levels = torch.where(wid >= 0, sign * (wid + shift), levels)
@@ -1116,31 +1438,52 @@ def phase_crossing_loss(aligned, coarse, pts, normals, valid, cube_idx, wrap_ids
 
 
 @torch.no_grad()
-def _integer_targets(sampled_centers, valid, cube_idx, wrap_ids, batch_size, *, sheet_meta=None):
+def _integer_targets(
+    sampled_centers, valid, cube_idx, wrap_ids, batch_size, *, sheet_weights=None, sheet_meta=None
+):
     centers = valid & (valid.sum(1, keepdim=True) >= 8)
     level = sampled_centers.new_zeros(len(valid))
     for _, sheets, levels in _sheet_integer_levels(
-        sampled_centers, centers, cube_idx, wrap_ids, batch_size, sheet_meta=sheet_meta,
+        sampled_centers,
+        centers,
+        cube_idx,
+        wrap_ids,
+        batch_size,
+        sheet_weights=sheet_weights,
+        sheet_meta=sheet_meta,
     ):
         s_idx_t = _h2d_async(sheets, level.device, torch.long)
         level.index_copy_(0, s_idx_t, levels)
     return level[:, None], centers
 
 
-def _sheet_balanced_sums(values, mask, membership, sheet_weights=None):
-    """One vote per sheet (weighted by sheet_weights if given) within a crop, then weighted crop vote."""
+def _sheet_balanced_sums(values, mask, membership, sheet_weights=None, *, unweighted_denom: bool = True):
+    """One vote per sheet (weighted by sheet_weights if given) within a crop, then weighted crop vote.
+
+    When `unweighted_denom=True` (default for training losses), the crop denominator is the unweighted
+    active-crop count so pure-pseudo microbatches scale strictly by `pseudo_loss_weight` without cancelling.
+    """
     n = mask.sum(1)
     sheets = (values * mask).sum(1) / n.clamp_min(1)
     keep = membership & (n > 0)
+    active_crops = keep.any(1).to(values.dtype)
     if sheet_weights is None:
         crops = (sheets[None] * keep).sum(1) / keep.sum(1).clamp_min(1)
-        return crops.sum(), keep.any(1).sum(dtype=values.dtype)
+        return crops.sum(), active_crops.sum()
     sw = sheet_weights.to(device=values.device, dtype=values.dtype)
-    kw = keep.to(values.dtype) * sw[None]
-    denom = kw.sum(1)
-    crops = (sheets[None] * kw).sum(1) / denom.clamp_min(1e-8)
-    crop_w = kw.amax(dim=1) * keep.any(1).to(values.dtype)
-    return (crops * crop_w).sum(), crop_w.sum()
+    is_h = sw >= 0.9999
+    kh = (keep & is_h[None]).to(values.dtype)
+    kp = (keep & (~is_h)[None]).to(values.dtype)
+    nh = kh.sum(1)
+    np_ = kp.sum(1)
+    has_h = (nh > 0).to(values.dtype)
+    has_p = (np_ > 0).to(values.dtype)
+    mean_h = (sheets[None] * kh).sum(1) / nh.clamp_min(1.0)
+    wp_cube = (sw[None] * kp).sum(1) / np_.clamp_min(1.0)
+    mean_p = (sheets[None] * kp).sum(1) / np_.clamp_min(1.0)
+    cube_mean = (has_h * mean_h + has_p * wp_cube * mean_p) / (has_h + has_p * wp_cube).clamp_min(1e-8)
+    crop_w = torch.where(nh > 0, has_h, has_p * wp_cube)
+    return (cube_mean * crop_w).sum(), (active_crops.sum() if unweighted_denom else crop_w.sum())
 
 
 def _crossing_terms(aligned, coarse, pts, normals, valid, cube_idx, wrap_ids, *, sheet_weights=None, sheet_meta=None):
@@ -1157,7 +1500,13 @@ def _crossing_terms(aligned, coarse, pts, normals, valid, cube_idx, wrap_ids, *,
     inside = _points_inside(probes, shape)
     values = sample_grouped_3d(aligned, cube_idx, probes.flatten(1, 2))[..., 0].reshape(inside.shape)
     target, centers = _integer_targets(
-        values[..., 2], valid & inside[..., 2], cube_idx, wrap_ids, len(aligned), sheet_meta=sheet_meta
+        values[..., 2],
+        valid & inside[..., 2],
+        cube_idx,
+        wrap_ids,
+        len(aligned),
+        sheet_weights=sheet_weights,
+        sheet_meta=sheet_meta,
     )
     error = values - target[..., None]
     with torch.no_grad():
@@ -1172,17 +1521,14 @@ def _crossing_terms(aligned, coarse, pts, normals, valid, cube_idx, wrap_ids, *,
     # The center contributes zero to the hinge. Four side probes per oriented point.
     side = F.relu(.02 * offsets.abs() - signed).sum(-1) / 4
     bracket = (signed[..., 1] > 0) & (signed[..., 3] > 0)
-    if sheet_weights is None:
-        sums = torch.stack(((center * centers).sum(), (side * oriented).sum(),
-                            (bracket & oriented).sum().float()))
-        counts = torch.stack((centers.sum(), oriented.sum(), oriented.sum())).float()
-    else:
-        sw = sheet_weights.to(device=center.device, dtype=center.dtype)[:, None]
-        w_c = centers.to(center.dtype) * sw
-        w_o = oriented.to(center.dtype) * sw
-        sums = torch.stack(((center * w_c).sum(), (side * w_o).sum(),
-                            (bracket.to(center.dtype) * w_o).sum()))
-        counts = torch.stack((w_c.sum(), w_o.sum(), w_o.sum()))
+    membership = cube_idx[None] == torch.arange(len(aligned), device=pts.device)[:, None]
+    c_sum, c_cnt = _sheet_balanced_sums(center, centers, membership, sheet_weights, unweighted_denom=True)
+    s_sum, s_cnt = _sheet_balanced_sums(side, oriented, membership, sheet_weights, unweighted_denom=True)
+    b_sum, b_cnt = _sheet_balanced_sums(
+        bracket.to(center.dtype), oriented, membership, sheet_weights, unweighted_denom=False
+    )
+    sums = torch.stack((c_sum, s_sum, b_sum))
+    counts = torch.stack((c_cnt, s_cnt, b_cnt))
     center_loss, side_loss, bracket_rate = ddp_weighted_means(sums, counts).unbind()
     # Keep the backward graph connected even on a rank with no annotated sheets.
     loss = center_loss + side_loss + aligned[0, 0, 0, 0, 0] * 0.
@@ -1205,17 +1551,26 @@ def phasor_refinement_loss(
     wrap_ids: torch.Tensor,
     ct: torch.Tensor,
     *,
-    d2_weight: float = 20.0,
-    mono_weight: float = 20.0,
-    mono_margin: float = 0.015,
+    Q_pred: torch.Tensor | None = None,
+    band_p: torch.Tensor | None = None,
+    phasor_grid: int = 16,
+    d2_weight: float = 1.5,
+    airgap_d2_boost: float = 3.0,
+    tan_weight: float = 0.0,
+    mono_weight: float = 8.0,
+    mono_rel_margin: float = 0.05,
+    mono_local_weight: float = 0.005,
     sheet_weights: torch.Tensor | None = None,
     sheet_meta: tuple[list[int], list[int], list[int], list[float] | None] | None = None,
 ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
     """Supervise low-frequency PooledPhasorHead delta on top of detached aligned base_96.
 
     - Sheet placement: voxel-normalized Smooth L1 against detached shared integer targets.
-    - Smoothness: full-grid 2nd differences on delta_96 (keeps voids/cracks flat).
-    - Monotonicity: hinge on projected slope along the detached base gradient direction.
+    - Smoothness: native coarse-grid (`phasor_grid³`) 2nd differences on delta, boosted in
+      empty dark air gaps (`1 + airgap_d2_boost * (1 - band_p)^2`) so voids cannot form blobs.
+    - Tangential alignment: optional Q-guided `|grad_tan(base + delta)|` along papyrus sheets
+      (orthogonal to sheet normal, eliminates scalloped S-wiggles without hurting placement).
+    - Monotonicity: macro-smoothed relative-margin + localized pocket penalty via `_macro_mono_terms`.
     """
     base = base_96.detach().float()
     delta = delta_96.float()
@@ -1225,47 +1580,135 @@ def phasor_refinement_loss(
 
     vals = sample_grouped_3d(locked, cube_idx, pts, coord_shape=c_shape)[..., 0]
     target, centers = _integer_targets(
-        vals.detach(), valid & inside, cube_idx, wrap_ids, len(locked), sheet_meta=sheet_meta
+        vals.detach(),
+        valid & inside,
+        cube_idx,
+        wrap_ids,
+        len(locked),
+        sheet_weights=sheet_weights,
+        sheet_meta=sheet_meta,
     )
     error = vals - target
 
-    # Compute 96³ finite differences ONCE and reuse for both slope scaling and monotonicity!
+    # Compute 96³ finite differences ONCE and reuse for slope scaling, tangential alignment, and monotonicity!
     g_locked = torch.cat(torch.gradient(locked, dim=(2, 3, 4)), dim=1) * 0.5
     with torch.no_grad():
         slope = sample_grouped_3d(g_locked.detach(), cube_idx, pts, coord_shape=c_shape).norm(dim=-1).clamp(0.03, 0.20)
     per_point = _placement_huber(error, slope)
     membership = cube_idx[None, :] == torch.arange(len(locked), device=pts.device)[:, None]
-    place_sum, place_cnt = _sheet_balanced_sums(per_point, centers, membership, sheet_weights=sheet_weights)
-    mae_sum, mae_cnt = _sheet_balanced_sums(error.detach().abs(), centers, membership, sheet_weights=sheet_weights)
+    place_sum, place_cnt = _sheet_balanced_sums(
+        per_point, centers, membership, sheet_weights=sheet_weights, unweighted_denom=True
+    )
+    mae_sum, mae_cnt = _sheet_balanced_sums(
+        error.detach().abs(), centers, membership, sheet_weights=sheet_weights, unweighted_denom=False
+    )
 
-    # Full-grid 2nd differences on delta_96 prevent bubbles in empty cracks/voids.
-    d2_z = delta[:, :, 2:, :, :] - 2.0 * delta[:, :, 1:-1, :, :] + delta[:, :, :-2, :, :]
-    d2_y = delta[:, :, :, 2:, :] - 2.0 * delta[:, :, :, 1:-1, :] + delta[:, :, :, :-2, :]
-    d2_x = delta[:, :, :, :, 2:] - 2.0 * delta[:, :, :, :, 1:-1] + delta[:, :, :, :, :-2]
-    d2 = d2_z.square().mean() + d2_y.square().mean() + d2_x.square().mean()
+    # Native coarse-grid (`phasor_grid³`) 2nd differences on delta, air-gap boosted when band_p is given.
+    # Avoids the 1/36 trilinear upsampling dilution of raw 96³ differences (0 on 5/6 voxels at stride 6).
+    d96, h96, w96 = delta.shape[-3:]
+    g = int(phasor_grid)
+    if g >= 4 and d96 == h96 == w96 and d96 >= 2 * g and d96 % g == 0:
+        stride = d96 // g
+        d_g = F.avg_pool3d(delta, stride, stride)
+        # Rotationally-invariant 3D Frobenius Hessian on native G³ cells (exact 0 on any linear ramp
+        # at any angle, and eliminates 45° diagonal staircase ripples missed by axis-only d2).
+        c = d_g[:, :, 1:-1, 1:-1, 1:-1]
+        d2_z = d_g[:, :, 2:, 1:-1, 1:-1] - 2.0 * c + d_g[:, :, :-2, 1:-1, 1:-1]
+        d2_y = d_g[:, :, 1:-1, 2:, 1:-1] - 2.0 * c + d_g[:, :, 1:-1, :-2, 1:-1]
+        d2_x = d_g[:, :, 1:-1, 1:-1, 2:] - 2.0 * c + d_g[:, :, 1:-1, 1:-1, :-2]
+        d2_zy = 0.25 * (
+            d_g[:, :, 2:, 2:, 1:-1] - d_g[:, :, 2:, :-2, 1:-1]
+            - d_g[:, :, :-2, 2:, 1:-1] + d_g[:, :, :-2, :-2, 1:-1]
+        )
+        d2_zx = 0.25 * (
+            d_g[:, :, 2:, 1:-1, 2:] - d_g[:, :, 2:, 1:-1, :-2]
+            - d_g[:, :, :-2, 1:-1, 2:] + d_g[:, :, :-2, 1:-1, :-2]
+        )
+        d2_yx = 0.25 * (
+            d_g[:, :, 1:-1, 2:, 2:] - d_g[:, :, 1:-1, 2:, :-2]
+            - d_g[:, :, 1:-1, :-2, 2:] + d_g[:, :, 1:-1, :-2, :-2]
+        )
+        d2_cell = (
+            d2_z.square() + d2_y.square() + d2_x.square()
+            + 2.0 * (d2_zy.square() + d2_zx.square() + d2_yx.square())
+        )
+        if band_p is not None and float(airgap_d2_boost) > 0.0 and band_p.shape[-1] % g == 0:
+            with torch.no_grad():
+                b_stride = band_p.shape[-1] // g
+                b_g = F.avg_pool3d(band_p.detach().float(), b_stride, b_stride)
+                gap_g = (1.0 - b_g[:, :, 1:-1, 1:-1, 1:-1]).clamp(0.0, 1.0).square()
+                w_g = 1.0 + float(airgap_d2_boost) * gap_g
+            d2 = (d2_cell * w_g).mean()
+        else:
+            d2 = d2_cell.mean()
+    else:
+        d2_z = delta[:, :, 2:, :, :] - 2.0 * delta[:, :, 1:-1, :, :] + delta[:, :, :-2, :, :]
+        d2_y = delta[:, :, :, 2:, :] - 2.0 * delta[:, :, :, 1:-1, :] + delta[:, :, :, :-2, :]
+        d2_x = delta[:, :, :, :, 2:] - 2.0 * delta[:, :, :, :, 1:-1] + delta[:, :, :, :, :-2]
+        d2 = d2_z.square().mean() + d2_y.square().mean() + d2_x.square().mean()
 
-    # Projected slope monotonicity on foreground 96³ voxels where base gradient is active.
+    # Projected slope monotonicity on strictly interior foreground 96³ voxels (min-pooled & 6-neighbor eroded
+    # so central differences never read unconstrained ct == 0 padding across silhouette boundaries).
     ct_f = (ct[:, 0] if ct.ndim == 5 else ct) > 0
-    fg_96 = F.avg_pool3d(ct_f.float()[:, None], 2, 2) > 0.5
+    fg_raw = (-F.max_pool3d(-(ct_f.float()[:, None]), 2, 2)) > 0.5
+    fg_96 = torch.zeros_like(fg_raw)
+    fg_96[:, :, 1:-1, 1:-1, 1:-1] = (
+        fg_raw[:, :, 1:-1, 1:-1, 1:-1]
+        & fg_raw[:, :, :-2, 1:-1, 1:-1]
+        & fg_raw[:, :, 2:, 1:-1, 1:-1]
+        & fg_raw[:, :, 1:-1, :-2, 1:-1]
+        & fg_raw[:, :, 1:-1, 2:, 1:-1]
+        & fg_raw[:, :, 1:-1, 1:-1, :-2]
+        & fg_raw[:, :, 1:-1, 1:-1, 2:]
+    )
+
+    # Optional Q-guided tangential alignment along papyrus sheets (orthogonal to sheet normal -> kills
+    # scalloped S-wiggles in delta without resisting normal-direction integer wrap corrections).
+    tan_sum = delta.sum() * 0.0
+    tan_cnt = delta.new_zeros(())
+    if float(tan_weight) > 0.0 and Q_pred is not None and band_p is not None:
+        with torch.no_grad():
+            bp_96 = band_p.detach().float()
+            Q_96 = Q_pred.detach().float()
+            if bp_96.shape[-3:] != (d96, h96, w96):
+                bp_96 = F.avg_pool3d(bp_96, 2, 2)
+                Q_96 = F.avg_pool3d(Q_96, 2, 2)
+            tan_mask = fg_96[:, 0] & (bp_96[:, 0] > 0.35)
+            n_hat, c_aniso, _, _ = eigendecomp_Q_3x3(Q_96, channel_dim=1)
+            n_z, n_y, n_x = n_hat.unbind(dim=1)
+            tan_f = tan_mask.to(delta.dtype)
+            c_w = c_aniso * tan_f
+        gz, gy, gx = g_locked.unbind(dim=1)
+        g_sq = gz.square() + gy.square() + gx.square()
+        g_dot_n = gz * n_z + gy * n_y + gx * n_x
+        g_tan_mag = ((g_sq - g_dot_n.square()).clamp_min(0.0) + 1e-8).sqrt()
+        tan_cost = F.smooth_l1_loss(g_tan_mag, torch.zeros_like(g_tan_mag), beta=0.025, reduction="none")
+        tan_sum = (c_w * tan_cost).sum()
+        tan_cnt = tan_f.sum()
+
+    # Macro-smoothed monotonicity on interior foreground 96³ voxels using the same `_macro_mono_terms`
+    # helper as base `phi_96`: projecting onto smoothed `n_macro` (~24 vx) lets `delta` erase small
+    # bubbles in `base_96` instead of preserving them while keeping curved wraps penalty-free.
     with torch.no_grad():
-        g_base = torch.cat(torch.gradient(base, dim=(2, 3, 4)), dim=1)
-        g_base_norm = g_base.norm(dim=1, keepdim=True)
-        n_base = g_base / g_base_norm.clamp_min(0.04)
-        mono_mask = fg_96 & (g_base_norm > 0.04)
-    proj_slope = (g_locked * n_base).sum(dim=1, keepdim=True)
-    mono_pen = F.relu(float(mono_margin) - proj_slope).square()
-    mono_sum = (mono_pen * mono_mask).sum()
-    mono_cnt = mono_mask.sum(dtype=torch.float32)
+        g_base = torch.cat(torch.gradient(base, dim=(2, 3, 4)), dim=1) * 0.5
+    mono_sum, rev_sum, mono_cnt = _macro_mono_terms(
+        g_locked,
+        g_base,
+        fg_96,
+        rel_margin=float(mono_rel_margin),
+        local_weight=float(mono_local_weight),
+    )
 
     one = locked.new_ones(())
-    sums = torch.stack((place_sum, mae_sum, d2, mono_sum))
-    counts = torch.stack((place_cnt, mae_cnt, one, mono_cnt))
-    place_loss, int_mae, d2_loss, mono_loss = ddp_weighted_means(sums, counts).unbind()
+    sums = torch.stack((place_sum, mae_sum, d2, mono_sum, rev_sum, tan_sum))
+    counts = torch.stack((place_cnt, mae_cnt, one, mono_cnt, mono_cnt, tan_cnt))
+    place_loss, int_mae, d2_loss, mono_loss, rev_frac, tan_loss = ddp_weighted_means(sums, counts).unbind()
 
     # Keep the backward graph connected even on a rank with no annotated sheets.
     total = (
         place_loss
         + float(d2_weight) * d2_loss
+        + float(tan_weight) * tan_loss
         + float(mono_weight) * mono_loss
         + 0.0 * delta.sum()
     )
@@ -1273,7 +1716,9 @@ def phasor_refinement_loss(
         "phasor_place": place_loss.detach(),
         "phasor_int_mae": int_mae.detach(),
         "phasor_d2": d2_loss.detach(),
+        "phasor_tan": tan_loss.detach(),
         "phasor_mono": mono_loss.detach(),
+        "phasor_rev": rev_frac.detach(),
         "phasor_rms": delta.detach().square().mean().sqrt(),
         "phasor_max": delta.detach().abs().amax(),
     }
@@ -1631,3 +2076,248 @@ def evaluate_implicit_cube(
         "gt_order_viol": gt_order_viol,
         **orientation_metrics,
     }
+
+
+# ---------------------------------------------------------------------------
+# 8) Pure-H (Recto) Fiber Supervision & Validation Diagnostics
+# ---------------------------------------------------------------------------
+
+
+@torch.no_grad()
+def _solve_per_fiber_huber_center(
+    vals: torch.Tensor,
+    valid: torch.Tensor,
+    *,
+    beta: float = 0.10,
+    n_steps: int = 20,
+) -> torch.Tensor:
+    """Vectorized exact per-fiber Huber center `c_f*` via bracketed bisection.
+
+    By the Envelope Theorem (`dL/dc = 0` at `c_f*`), detaching `c_f*` gives exact
+    zero-DC-bias gradients for `Huber(vals - c_f*, beta)`.
+    """
+    vf = valid.to(torch.float32)
+    v_f = vals.detach().float()
+    big = torch.full_like(v_f, 1e9)
+    lo = torch.where(valid, v_f, big).amin(dim=1, keepdim=True)
+    hi = torch.where(valid, v_f, -big).amax(dim=1, keepdim=True)
+    has_any = valid.any(dim=1, keepdim=True)
+    lo = torch.where(has_any, lo, torch.zeros_like(lo))
+    hi = torch.where(has_any, hi, torch.zeros_like(hi))
+    denom = vf.sum(dim=1, keepdim=True).clamp_min(1.0)
+    inv_beta = 1.0 / max(float(beta), 1e-8)
+    for _ in range(int(n_steps)):
+        mid = 0.5 * (lo + hi)
+        g = (((v_f - mid) * inv_beta).clamp(-1.0, 1.0) * vf).sum(dim=1, keepdim=True) / denom
+        lo = torch.where(g > 0.0, mid, lo)
+        hi = torch.where(g > 0.0, hi, mid)
+    return 0.5 * (lo + hi)
+
+
+def hfiber_supervision_loss(
+    phi_96: torch.Tensor,
+    band_logits: torch.Tensor,
+    Q_pred: torch.Tensor,
+    hf_pts_zyx: torch.Tensor,
+    hf_tangents_zyx: torch.Tensor,
+    hf_valid: torch.Tensor,
+    hf_cube_idx: torch.Tensor,
+    *,
+    coord_shape: tuple[int, int, int],
+    phi_192: torch.Tensor | None = None,
+    const_weight: float = 1.0,
+    int_weight: float = 0.5,
+    int_on_phi96: bool = False,
+    band_weight: float = 0.25,
+    tan_weight: float = 0.25,
+    beta: float = 0.10,
+) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+    """Pure-H (recto) fiber supervision across phase constancy, integer-step lock, positive band, and Q tangency.
+
+    - `l_const`: per-fiber wrap constancy `Huber(phi(p) - c_f*, beta)` on `phi_96` (and `phi_192` if provided).
+    - `l_int`: periodic integer-step lock `0.5 * (1 - cos(2*pi*x)) = sin^2(pi*x)`:
+        * By default (`int_on_phi96=False`) when `phi_192` is provided, applied ONLY to `phi_192`
+          so `phi_96` stays smooth without staircase corrugation while extracted `phi_192 = k`
+          isosurfaces still snap onto every H-fiber.
+        * When `phi_192 is None` or `int_on_phi96=True`, also applied to `phi_96` relative to a
+          detached per-cube circular offset `c_hf_cube`.
+    - `l_band`: positive-only BCE (`target = 1.0`) along H-fiber points (no negative penalty elsewhere).
+    - `l_tan`: sign-invariant O(3)-equivariant tangency `Huber(t_H^T (Q + I/3) t_H, 0, beta=0.05)`.
+
+    Always reduces via `ddp_weighted_means` across ranks even when a local rank has 0 fibers.
+    """
+    dev = phi_96.device
+    zero_g = (
+        phi_96.sum() * 0.0
+        + band_logits.sum() * 0.0
+        + Q_pred.sum() * 0.0
+        + (phi_192.sum() * 0.0 if phi_192 is not None else 0.0)
+    )
+    sums = torch.stack([zero_g, zero_g, zero_g, zero_g, zero_g])
+    counts = torch.zeros((5,), device=dev, dtype=torch.float32)
+    use_int96 = bool(int_on_phi96) or (phi_192 is None)
+    use_int192 = phi_192 is not None
+
+    f_cnt = int(hf_pts_zyx.shape[0])
+    if f_cnt > 0 and bool(hf_valid.any()):
+        pts = hf_pts_zyx.to(dev, non_blocking=True)
+        tans = hf_tangents_zyx.to(dev, non_blocking=True)
+        val = hf_valid.to(dev, non_blocking=True)
+        cidx = hf_cube_idx.to(dev, non_blocking=True)
+        b_size = int(phi_96.shape[0])
+        vf = val.to(torch.float32)
+        f_pts = vf.sum(dim=1)  # (F,)
+        f_ok = f_pts >= 2.0
+        f_ok_f = f_ok.to(torch.float32)
+        # Per-cube fiber balancing so a 48-fiber cube never outweighs a 1-fiber cube by 48x!
+        cube_f_cnt = torch.zeros((b_size,), device=dev, dtype=torch.float32)
+        cube_f_cnt.index_add_(0, cidx, f_ok_f)
+        fw = f_ok_f / cube_f_cnt[cidx].clamp_min(1.0)
+        n_cubes_hf = (cube_f_cnt > 0).to(torch.float32).sum()
+
+        # 1) Phase constancy + 2) Integer-step lock
+        phi96_s = sample_grouped_3d(phi_96.float(), cidx, pts, coord_shape=coord_shape)[:, :, 0]  # (F, P)
+        c96 = _solve_per_fiber_huber_center(phi96_s, val, beta=beta)
+        const_per_f = (
+            F.smooth_l1_loss(phi96_s - c96, torch.zeros_like(phi96_s), beta=float(beta), reduction="none") * vf
+        ).sum(dim=1) / f_pts.clamp_min(1.0)
+        const_sum = (const_per_f * fw).sum()
+
+        int96_sum = zero_g
+        n_cubes_int96 = phi_96.new_zeros(())
+        if use_int96:
+            with torch.no_grad():
+                ang96 = (2.0 * math.pi) * phi96_s.detach()
+                cos_c = torch.zeros((b_size,), device=dev, dtype=torch.float32)
+                sin_c = torch.zeros((b_size,), device=dev, dtype=torch.float32)
+                cnt_c = torch.zeros((b_size,), device=dev, dtype=torch.float32)
+                cos_c.index_add_(0, cidx, (torch.cos(ang96) * vf).sum(dim=1))
+                sin_c.index_add_(0, cidx, (torch.sin(ang96) * vf).sum(dim=1))
+                cnt_c.index_add_(0, cidx, f_pts)
+                r_c = torch.hypot(cos_c, sin_c) / cnt_c.clamp_min(1.0)
+                conf_c = (r_c >= 0.1).to(torch.float32)
+                c_cube = torch.atan2(sin_c, cos_c) / (2.0 * math.pi)  # (B,)
+                c_per_f = c_cube[cidx][:, None]  # (F, 1)
+                conf_per_f = conf_c[cidx]  # (F,)
+            int96_per_f = (
+                0.5 * (1.0 - torch.cos((2.0 * math.pi) * (phi96_s - c_per_f))) * vf
+            ).sum(dim=1) / f_pts.clamp_min(1.0)
+            int96_sum = (int96_per_f * fw * conf_per_f).sum()
+            n_cubes_int96 = ((cube_f_cnt > 0) & (conf_c > 0.5)).to(torch.float32).sum()
+
+        int192_sum = zero_g
+        n_cubes_int192 = phi_96.new_zeros(())
+        if use_int192:
+            phi192_s = sample_grouped_3d(phi_192.float(), cidx, pts, coord_shape=coord_shape)[:, :, 0]
+            c192 = _solve_per_fiber_huber_center(phi192_s, val, beta=beta)
+            const192_per_f = (
+                F.smooth_l1_loss(phi192_s - c192, torch.zeros_like(phi192_s), beta=float(beta), reduction="none") * vf
+            ).sum(dim=1) / f_pts.clamp_min(1.0)
+            const_sum = 0.5 * (const_sum + (const192_per_f * fw).sum())
+            # Exact integer-step lock on aligned phi_192 (sin^2(pi * phi_192))
+            int192_per_f = (
+                0.5 * (1.0 - torch.cos((2.0 * math.pi) * phi192_s)) * vf
+            ).sum(dim=1) / f_pts.clamp_min(1.0)
+            int192_sum = (int192_per_f * fw).sum()
+            n_cubes_int192 = n_cubes_hf
+
+        # 3) Positive-only band supervision along H-fibers (per-fiber & per-cube balanced)
+        b_log = sample_grouped_3d(band_logits.float(), cidx, pts, coord_shape=coord_shape)[:, :, 0]
+        band_per_f = (F.softplus(-b_log) * vf).sum(dim=1) / f_pts.clamp_min(1.0)
+        band_sum = (band_per_f * fw).sum()
+
+        # 4) Sign-invariant tangency: t_H^T (Q + I/3) t_H = (t_H . n)^2 -> 0
+        q_s = sample_grouped_3d(Q_pred.float(), cidx, pts, coord_shape=coord_shape)  # (F, P, 5)
+        q_zz, q_yy, q_zy, q_zx, q_yx = q_s.unbind(dim=-1)
+        q_xx = -(q_zz + q_yy)
+        t_u = F.normalize(tans.float(), dim=-1, eps=1e-6)
+        tz, ty, tx = t_u.unbind(dim=-1)
+        third = 1.0 / 3.0
+        q_tt = (
+            (q_zz + third) * (tz * tz)
+            + (q_yy + third) * (ty * ty)
+            + (q_xx + third) * (tx * tx)
+            + 2.0 * (q_zy * tz * ty + q_zx * tz * tx + q_yx * ty * tx)
+        )
+        tan_per_f = (
+            F.smooth_l1_loss(q_tt, torch.zeros_like(q_tt), beta=0.05, reduction="none") * vf
+        ).sum(dim=1) / f_pts.clamp_min(1.0)
+        tan_sum = (tan_per_f * fw).sum()
+
+        sums = torch.stack([const_sum, int96_sum, int192_sum, band_sum, tan_sum])
+        counts = torch.stack([n_cubes_hf, n_cubes_int96, n_cubes_int192, n_cubes_hf, n_cubes_hf])
+
+    l_const, l_int96, l_int192, l_band, l_tan = ddp_weighted_means(sums, counts).unbind()
+    if use_int96 and use_int192:
+        l_int = 0.5 * (l_int96 + l_int192)
+    elif use_int192:
+        l_int = l_int192
+    else:
+        l_int = l_int96
+    total = (
+        float(const_weight) * l_const
+        + float(int_weight) * l_int
+        + float(band_weight) * l_band
+        + float(tan_weight) * l_tan
+    )
+    return total, {
+        "hfiber_const_loss": l_const.detach(),
+        "hfiber_int_loss": l_int.detach(),
+        "hfiber_band_loss": l_band.detach(),
+        "hfiber_tan_loss": l_tan.detach(),
+    }
+
+
+@torch.no_grad()
+def evaluate_hfiber_cube(
+    phi_al_single: torch.Tensor,
+    band_p_single: torch.Tensor | None,
+    hf_pts_zyx: torch.Tensor,
+    hf_valid: torch.Tensor,
+    *,
+    coord_shape: tuple[int, int, int],
+) -> dict[str, float]:
+    """Evaluate aligned phase + band adherence on Pure-H fibers for one validation cube."""
+    f_cnt = int(hf_pts_zyx.shape[0])
+    if f_cnt == 0 or not bool(hf_valid.any()):
+        return {}
+    dev = phi_al_single.device
+    pts = hf_pts_zyx.to(dev)
+    val = hf_valid.to(dev)
+    cidx = torch.zeros((f_cnt,), device=dev, dtype=torch.long)
+
+    phi_b = phi_al_single[None] if phi_al_single.ndim == 4 else phi_al_single[None, None]
+    phi_s = sample_grouped_3d(phi_b.float(), cidx, pts, coord_shape=coord_shape)[:, :, 0]
+
+    spans = []
+    k0_hits = 0
+    all_frac = []
+    for fi in range(f_cnt):
+        m = val[fi]
+        if int(m.sum().item()) < 4:
+            continue
+        pv = phi_s[fi, m]
+        span = float((pv.max() - pv.min()).item())
+        spans.append(span)
+        ks = torch.round(pv)
+        if float((ks.max() - ks.min()).item()) == 0.0:
+            k0_hits += 1
+        frac = torch.abs(((pv + 0.5) % 1.0) - 0.5)
+        all_frac.append(frac)
+
+    if not spans:
+        return {}
+    all_f = torch.cat(all_frac)
+    res: dict[str, float] = {
+        "hfiber_count": float(len(spans)),
+        "hfiber_k0_pct": float(k0_hits / len(spans)),
+        "hfiber_span_p50": float(torch.tensor(spans, dtype=torch.float32).median().item()),
+        "hfiber_jump_ge09": float(sum(s >= 0.90 for s in spans) / len(spans)),
+        "hfiber_abs_frac_p50": float(torch.median(all_f).item()),
+        "hfiber_within_025": float((all_f <= 0.25).float().mean().item()),
+    }
+    if band_p_single is not None:
+        bp_b = band_p_single[None] if band_p_single.ndim == 4 else band_p_single[None, None]
+        bp_s = sample_grouped_3d(bp_b.float(), cidx, pts, coord_shape=coord_shape)[:, :, 0]
+        res["hfiber_band_mean"] = float(bp_s[val].mean().item())
+    return res

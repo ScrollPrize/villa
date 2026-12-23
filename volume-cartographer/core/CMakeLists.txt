@@ -25,6 +25,7 @@ add_library(vc_core
         src/ProjectCreation.cpp
         src/SurfaceQuerySet.cpp
         src/InterpolatedSurfaceIndex.cpp
+        src/SurfaceLocator.cpp
         src/Logging.cpp
         src/CrashHandler.cpp
         src/AnonymousPages.cpp

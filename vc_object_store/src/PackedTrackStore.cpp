@@ -90,7 +90,12 @@ std::filesystem::path resolvePackedTrackStore(const std::filesystem::path& input
     for (const auto* suffix : {"", ".db", ".dat", ".dir", ".bak", ".pag"}) {
         const fs::path backing(logical.string() + suffix);
         if (!fs::is_regular_file(backing) || !seen.insert(fs::canonical(backing)).second) continue;
+#if defined(_MSC_VER)
+        // MSVC's file_clock has no to_sys (it is optional in C++20); clock_cast is the portable form there.
+        const auto modified = std::chrono::clock_cast<std::chrono::system_clock>(fs::last_write_time(backing));
+#else
         const auto modified = std::chrono::file_clock::to_sys(fs::last_write_time(backing));
+#endif
         const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(modified.time_since_epoch()).count();
         actual.push_back({backing.filename().string(), fs::file_size(backing), ns});
     }

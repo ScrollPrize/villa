@@ -14,18 +14,28 @@
 #include "vc/core/util/PlaneSurface.hpp"
 #include "ViewerHud.hpp"
 
+class QContextMenuEvent;
+
 class CVolumeViewerView : public QGraphicsView
 {
     Q_OBJECT
     
 public:
     CVolumeViewerView(QWidget* parent = 0);
+    // Whether the topmost scene item at `viewportPos` belongs to an embedded widget.
+    bool pointInSceneWidget(const QPointF& viewportPos) const;
+    // Bounds checks (no shape tests) for a visible embedded widget, an item with a
+    // tooltip, and an item Qt gives clicks to; always true in a scaled view.
+    bool nearSceneWidget(const QPointF& viewportPos) const;
+    bool tooltipItemNear(const QPoint& viewportPos) const;
+    bool clickableItemNear(const QPoint& viewportPos) const;
     void mouseReleaseEvent(QMouseEvent *event) override;
     void mousePressEvent(QMouseEvent *event) override;
     void mouseDoubleClickEvent(QMouseEvent *event) override;
     void mouseMoveEvent(QMouseEvent *event) override;
     void leaveEvent(QEvent *event) override;
     bool viewportEvent(QEvent* event) override;
+    void contextMenuEvent(QContextMenuEvent* event) override;
     void wheelEvent(QWheelEvent *event) override;
     void paintEvent(QPaintEvent* event) override;
     void keyPressEvent(QKeyEvent *event) override;
@@ -209,7 +219,6 @@ private:
         return _profileArmed || _profileDragging || _profileDragCancelled || _profileOwnsEscape;
     }
     QObject* _gestureFilter = nullptr;  // on the application while profileGestureActive()
-    bool pointInSceneWidget(const QPointF& viewportPos) const;
 
     // µm (or voxels, when !m_physicalUnits) per scene-unit (pixel)
     double m_vx = 32.0;

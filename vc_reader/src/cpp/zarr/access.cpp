@@ -11,6 +11,9 @@
 #include <curl/curl.h>
 
 #include <cctype>
+#include <cstdint>
+#include <cstdio>
+#include <ctime>
 #include <cerrno>
 #include <cstdlib>
 #include <fstream>
@@ -188,6 +191,140 @@ std::string Access::cacheUrl(const std::string& location) const
     return location.starts_with("s3://") || kind == Kind::S3 ? location : httpUrl(location);
 }
 
+namespace {
+// Temporary keys of the process's AWS identity when it has no static ones: a Kubernetes service account's role
+// (IRSA: AWS_ROLE_ARN + AWS_WEB_IDENTITY_TOKEN_FILE, exchanged at STS) or the container credentials endpoint (EKS
+// Pod Identity, ECS: AWS_CONTAINER_CREDENTIALS_FULL_URI / _RELATIVE_URI). Kept until ten minutes before they expire.
+constexpr std::int64_t kRefreshBefore = 600;
+
+std::string readToken(const std::string& path)
+{
+    std::ifstream in(path, std::ios::binary);
+    std::ostringstream text;
+    text << in.rdbuf();
+    auto token = trim(text.str());
+    if (!in || token.empty())
+        throw HttpDenied("cannot read the AWS token file " + path);
+    return token;
+}
+
+std::string formEncode(const std::string& value)
+{
+    static constexpr char digits[] = "0123456789ABCDEF";
+    std::string out;
+    for (const char c : value) {
+        const auto u = static_cast<unsigned char>(c);
+        if (std::isalnum(u) || c == '-' || c == '_' || c == '.' || c == '~') {
+            out += c;
+        } else {
+            out += '%';
+            out += digits[u >> 4];
+            out += digits[u & 15];
+        }
+    }
+    return out;
+}
+
+// 2026-12-02T15:04:05Z (fractions of a second and a numeric offset of 0 allowed) -> seconds since 1970; 0 if not that
+std::int64_t parseUtc(const std::string& text)
+{
+    std::tm tm{};
+    if (std::sscanf(text.c_str(), "%d-%d-%dT%d:%d:%d", &tm.tm_year, &tm.tm_mon, &tm.tm_mday, &tm.tm_hour, &tm.tm_min, &tm.tm_sec) != 6)
+        return 0;
+    tm.tm_year -= 1900;
+    tm.tm_mon -= 1;
+#ifdef _WIN32
+    return static_cast<std::int64_t>(_mkgmtime(&tm));
+#else
+    return static_cast<std::int64_t>(timegm(&tm));
+#endif
+}
+
+std::string xmlText(const std::string& xml, const std::string& tag)
+{
+    const auto open = xml.find("<" + tag + ">");
+    if (open == std::string::npos)
+        return {};
+    const auto from = open + tag.size() + 2;
+    const auto close = xml.find("</" + tag + ">", from);
+    return close == std::string::npos ? std::string() : trim(xml.substr(from, close - from));
+}
+
+Auth webIdentityKeys(const std::string& role, const std::string& tokenFile)
+{
+    auto sessionName = env("AWS_ROLE_SESSION_NAME");
+    if (sessionName.empty())
+        sessionName = "vc-reader-" + std::to_string(std::time(nullptr));
+    const auto region = !env("AWS_REGION").empty() ? env("AWS_REGION") : env("AWS_DEFAULT_REGION");
+    auto endpoint = env("AWS_ENDPOINT_URL_STS");
+    if (endpoint.empty())
+        endpoint = region.empty() ? "https://sts.amazonaws.com" : "https://sts." + region + ".amazonaws.com";
+    while (!endpoint.empty() && endpoint.back() == '/')
+        endpoint.pop_back();
+    const auto form = "Action=AssumeRoleWithWebIdentity&RoleArn=" + formEncode(role) + "&RoleSessionName=" + formEncode(sessionName) +
+                      "&Version=2011-06-15&WebIdentityToken=" + formEncode(readToken(tokenFile));
+    HttpOptions options;
+    options.connections = 1;
+    HttpClient http(options);
+    std::string answer;
+    const auto response = http.exchange("POST", endpoint + "/", form.data(), form.size(),
+                                        {{"Content-Type", "application/x-www-form-urlencoded"}, {"Accept", "application/xml"}}, answer);
+    if (response.status != 200)
+        throw HttpDenied("STS AssumeRoleWithWebIdentity for " + role + ": HTTP " + std::to_string(response.status) + ": " +
+                         answer.substr(0, 300));
+    Auth keys{"s3", xmlText(answer, "AccessKeyId"), xmlText(answer, "SecretAccessKey"), xmlText(answer, "SessionToken"), region};
+    keys.expires = parseUtc(xmlText(answer, "Expiration"));
+    if (keys.user.empty() || keys.secret.empty())
+        throw HttpDenied("STS AssumeRoleWithWebIdentity for " + role + ": no credentials in the answer");
+    return keys;
+}
+
+Auth containerKeys(const std::string& url)
+{
+    std::vector<std::pair<std::string, std::string>> headers;
+    auto token = env("AWS_CONTAINER_AUTHORIZATION_TOKEN");
+    if (const auto file = env("AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE"); !file.empty())
+        token = readToken(file);
+    if (!token.empty())
+        headers.emplace_back("Authorization", token);
+    HttpOptions options;
+    options.connections = 1;
+    options.bypass_proxy = true;  // a link-local or loopback address
+    HttpClient http(options);
+    std::string answer;
+    const auto response = http.exchange("GET", url, nullptr, 0, headers, answer);
+    if (response.status != 200)
+        throw HttpDenied("AWS container credentials " + url + ": HTTP " + std::to_string(response.status));
+    const auto data = nlohmann::json::parse(answer);
+    const auto field = [&](const char* name) { return data.contains(name) && data[name].is_string() ? data[name].get<std::string>() : std::string(); };
+    Auth keys{"s3", field("AccessKeyId"), field("SecretAccessKey"), field("Token"), !env("AWS_REGION").empty() ? env("AWS_REGION") : env("AWS_DEFAULT_REGION")};
+    keys.expires = parseUtc(field("Expiration"));
+    if (keys.user.empty() || keys.secret.empty())
+        throw HttpDenied("AWS container credentials " + url + ": no credentials in the answer");
+    return keys;
+}
+
+std::optional<Auth> identityCredentials()
+{
+    const auto role = env("AWS_ROLE_ARN"), tokenFile = env("AWS_WEB_IDENTITY_TOKEN_FILE");
+    const auto fullUri = env("AWS_CONTAINER_CREDENTIALS_FULL_URI"), relativeUri = env("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI");
+    const bool web = !role.empty() && !tokenFile.empty();
+    if (!web && fullUri.empty() && relativeUri.empty())
+        return std::nullopt;
+    // one source of keys at a time; refreshed by whoever asks first once they near their end
+    static std::mutex mutex;
+    static std::optional<Auth> kept;
+    static std::string keptFor;
+    const auto source = web ? role + "|" + tokenFile : !fullUri.empty() ? fullUri : relativeUri;
+    std::lock_guard lock(mutex);
+    if (kept && keptFor == source && (kept->expires == 0 || kept->expires - kRefreshBefore > static_cast<std::int64_t>(std::time(nullptr))))
+        return kept;
+    kept = web ? webIdentityKeys(role, tokenFile) : containerKeys(!fullUri.empty() ? fullUri : "http://169.254.170.2" + relativeUri);
+    keptFor = source;
+    return kept;
+}
+}  // namespace
+
 std::optional<Auth> awsCredentials(const std::string& profileName)
 {
     const auto key = env("AWS_ACCESS_KEY_ID"), secret = env("AWS_SECRET_ACCESS_KEY");
@@ -213,7 +350,9 @@ std::optional<Auth> awsCredentials(const std::string& profileName)
     secretKey = lookup(config, configSection, "aws_secret_access_key");
     if (!id.empty() && !secretKey.empty())
         return Auth{"s3", id, secretKey, lookup(config, configSection, "aws_session_token"), region};
-    return std::nullopt;
+    if (!profileName.empty())
+        return std::nullopt;
+    return identityCredentials();
 }
 
 std::optional<std::string> bucketRegion(const std::string& bucket)
@@ -302,6 +441,7 @@ void reloadEnvironmentKeys(Access& access)
     access.auth.user = keys->user;
     access.auth.secret = keys->secret;
     access.auth.token = keys->token;
+    access.auth.expires = keys->expires;
 }
 
 std::pair<std::string, std::string> loadBasicAuth(const std::filesystem::path& path)

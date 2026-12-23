@@ -159,7 +159,9 @@ extern "C" void compute_exact_quad_sdf_v9(
     float* d1_vol,               // (side^3,) initialized to +inf
     float* d2_vol,               // (side^3,) initialized to +inf
     uint8_t* facing_vol,         // (side^3,) initialized to 0
-    int8_t* normal_int8          // (3, side^3) initialized to 0
+    int8_t* normal_int8,         // (3, side^3) initialized to 0
+    int16_t* nid1_out,           // (side^3,) initialized to -1
+    int16_t* nid2_out            // (side^3,) initialized to -1
 ) {
     const int64_t s = static_cast<int64_t>(side);
     const int64_t s2 = s * s;
@@ -168,7 +170,8 @@ extern "C" void compute_exact_quad_sdf_v9(
     const float lat_sq_max = lateral * lateral;
     const float inf_f = std::numeric_limits<float>::infinity();
 
-    std::vector<int16_t> nid1(static_cast<size_t>(n_vox), static_cast<int16_t>(-1));
+    int16_t* nid1 = nid1_out;
+    int16_t* nid2 = nid2_out;
     // Precompute per-quad out-of-plane half-thickness h_q relative to tri1 normal n1 for exact 3-flop plane pruning
     std::vector<float> quad_hq(static_cast<size_t>(n_quads), 0.0f);
     for (int32_t qi = 0; qi < n_quads; ++qi) {
@@ -254,6 +257,7 @@ extern "C" void compute_exact_quad_sdf_v9(
                     const int16_t cur_nid = nid1[idx];
                     if (cur_nid >= 0 && cur_nid != sid && cur_d1 < d2_vol[idx]) {
                         d2_vol[idx] = cur_d1;
+                        nid2[idx] = cur_nid;
                     }
                     d1_vol[idx] = d_q;
                     nid1[idx] = sid;
@@ -411,6 +415,7 @@ extern "C" void compute_exact_quad_sdf_v9(
                                     const float d_q = std::sqrt(std::max(d2_q, 0.0f));
                                     if (d_q < cur_d2) {
                                         d2_vol[idx] = d_q;
+                                        nid2[idx] = sid;
                                     }
                                 }
                             }
@@ -491,6 +496,8 @@ def _load_native_lib() -> ctypes.CDLL | None:
             ctypes.POINTER(ctypes.c_float),   # d2_vol
             ctypes.POINTER(ctypes.c_uint8),   # facing_vol
             ctypes.POINTER(ctypes.c_int8),    # normal_int8
+            ctypes.POINTER(ctypes.c_int16),   # nid1_out
+            ctypes.POINTER(ctypes.c_int16),   # nid2_out
         ]
         lib.compute_exact_quad_sdf_v9.restype = None
         _LIB_CACHE = lib
@@ -507,8 +514,8 @@ def compute_exact_quad_sdf_native(
     half: float,
     lateral: float,
     near_normal: float,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None:
-    """Compute exact `(d1_vol, d2_vol, facing_vol, normal_int8)` using C++17 native kernel if available."""
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None:
+    """Compute exact `(d1_vol, d2_vol, facing_vol, normal_int8, nid1_vol, nid2_vol)` using C++17 native kernel."""
     lib = _load_native_lib()
     if lib is None:
         return None
@@ -527,6 +534,8 @@ def compute_exact_quad_sdf_native(
     d2_vol = np.full((side, side, side), np.inf, dtype=np.float32)
     facing_u8 = np.zeros((side, side, side), dtype=np.uint8)
     normal_int8 = np.zeros((3, side, side, side), dtype=np.int8)
+    nid1_vol = np.full((side, side, side), -1, dtype=np.int16)
+    nid2_vol = np.full((side, side, side), -1, dtype=np.int16)
 
     lib.compute_exact_quad_sdf_v9(
         int(side),
@@ -546,5 +555,7 @@ def compute_exact_quad_sdf_native(
         d2_vol.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
         facing_u8.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
         normal_int8.ctypes.data_as(ctypes.POINTER(ctypes.c_int8)),
+        nid1_vol.ctypes.data_as(ctypes.POINTER(ctypes.c_int16)),
+        nid2_vol.ctypes.data_as(ctypes.POINTER(ctypes.c_int16)),
     )
-    return d1_vol, d2_vol, facing_u8.astype(bool), normal_int8
+    return d1_vol, d2_vol, facing_u8.astype(bool), normal_int8, nid1_vol, nid2_vol

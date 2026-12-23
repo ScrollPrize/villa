@@ -15,6 +15,7 @@
 #include "vc_tomography/calibration/intensity.hpp"
 #include "vc_tomography/calibration/refill.hpp"
 #include "vc_tomography/calibration/solve.hpp"
+#include "vc_tomography/remote.hpp"
 #include "vc_tomography/helical.hpp"
 #include "io/json.hpp"
 #include "io/text_file.hpp"
@@ -1200,7 +1201,7 @@ std::vector<Planned> plan_tiles(const Acquisition& acq, const Parameters& places
     return out;
 }
 
-std::vector<Comparison> measure(Session& session, const Acquisition& acq, const std::vector<Planned>& planned, Device device, int patch, std::vector<int>* kept) {
+std::vector<Comparison> measure(Session& session, const Acquisition& acq, const std::vector<Planned>& planned, Device device, int patch, std::vector<int>* kept, const Log* progress) {
     session.set_detector_map(DetectorMap{});  // the frames as stored: the map is the model's
     // the blocks in the order of their frames (neighbours read the same part of the files), those whose patches
     // start from the block apart
@@ -1217,6 +1218,22 @@ std::vector<Comparison> measure(Session& session, const Acquisition& acq, const 
     std::vector<Comparison> out;
     if (kept) kept->clear();
     const auto stretch = [&](int scan, int a) -> const StretchLayout& { return acq.scans.at(static_cast<std::size_t>(scan)).stretches.at(static_cast<std::size_t>(a)); };
+    // a line about once a minute (progress given): how far the blocks are, and what the reading has cost
+    const auto started = std::chrono::steady_clock::now();
+    auto last_said = started;
+    const RemoteCounts read_before = remote_counts();
+    const auto tell = [&](std::size_t done) {
+        if (!progress || !*progress) return;
+        const auto now = std::chrono::steady_clock::now();
+        if (done < order.size() && now - last_said < std::chrono::seconds(60)) return;
+        last_said = now;
+        const RemoteCounts c = remote_counts();
+        std::string read;
+        if (c.requests > read_before.requests)
+            read = fmt(", %.1f GB read in %llu requests", static_cast<double>(c.bytes - read_before.bytes) * 1e-9, static_cast<unsigned long long>(c.requests - read_before.requests));
+        (*progress)(fmt("    ... %zu of %zu blocks measured, %zu patches accepted%s, %.0f s", done, order.size(), out.size(), read.c_str(),
+                        std::chrono::duration<double>(now - started).count()));
+    };
     for (std::size_t i0 = 0; i0 < order.size();) {
         std::size_t i1 = i0;
         while (i1 < order.size() && i1 - i0 < 400 && planned[order[i1]].from_block == planned[order[i0]].from_block) ++i1;
@@ -1246,6 +1263,7 @@ std::vector<Comparison> measure(Session& session, const Acquisition& acq, const 
             if (kept) kept->push_back(static_cast<int>(index));
         }
         i0 = i1;
+        if (i0 < order.size()) tell(i0);
     }
     return out;
 }
@@ -1408,7 +1426,7 @@ TilesFound place_tiles(Session& session, const Acquisition& acq, const std::vect
     found.blocks = planned.size();
     measure_timing(true);
     const auto t = std::chrono::steady_clock::now();
-    const std::vector<Comparison> between = measure(session, acq, planned, options.device, patch);
+    const std::vector<Comparison> between = measure(session, acq, planned, options.device, patch, nullptr, &log);
     const MeasureTiming spent = measure_timing();
     std::size_t equal = 0;
     for (const Comparison& c : between) equal += c.kind == "tiles";
@@ -1660,8 +1678,15 @@ std::string calibrate_geometry(const std::vector<std::string>& scans, const Opti
         say(log, fmt("frames %s%s%s; the lines below up to the solve are in those frames' pixels, what is found and written in stored pixels",
                      options.bin > 1 ? "read in bins of " : "at ", options.bin > 1 ? fmt("%d x %d stored pixels", options.bin, options.bin).c_str() : fmt("1/%d of the stored ones", reduced_by).c_str(),
                      options.projections.empty() ? "" : (", from " + options.projections).c_str()));
+    // what the frames read from a remote location have cost so far (nothing for frames on disk)
+    const auto read_so_far = [&log] {
+        const RemoteCounts c = remote_counts();
+        if (c.requests)
+            say(log, fmt("  read from the remote location so far: %.1f GB in %llu requests", static_cast<double>(c.bytes) * 1e-9, static_cast<unsigned long long>(c.requests)));
+    };
     say(log, "layout");
     Acquisition acq = read_acquisition(session, options.device, log, options.fast, options.check_blocked);
+    read_so_far();
     if (!(acq.period_s > 0)) throw Error("geometry calibration: the record does not hold the frames' period");
     acq.rows_from_middle = options.rows_from_middle;
     double row_time = options.row_time;
@@ -1680,6 +1705,7 @@ std::string calibrate_geometry(const std::vector<std::string>& scans, const Opti
         row_time *= reduced_by;  // given per stored row: a row of the frames read holds that many
     }
     acq.row_time = row_time / acq.period_s;
+    if (std::isnan(options.row_time)) read_so_far();
     say(log, "comparisons");
     auto t = std::chrono::steady_clock::now();
     PlanCounts how_many = options.fast ? PlanCounts::fast() : PlanCounts{};
@@ -1697,7 +1723,7 @@ std::string calibrate_geometry(const std::vector<std::string>& scans, const Opti
     if (options.patch < 32) throw Error("geometry calibration: patches of at least 32 x 32");
     const int patch = std::max(32, options.patch / reduced_by);
     measure_timing(true);
-    std::vector<Comparison> comparisons = measure(session, acq, planned, options.device, patch);
+    std::vector<Comparison> comparisons = measure(session, acq, planned, options.device, patch, nullptr, &log);
     const MeasureTiming spent = measure_timing();
     std::map<std::string, long long> accepted;
     for (const Comparison& c : comparisons) ++accepted[c.kind];
@@ -1705,6 +1731,7 @@ std::string calibrate_geometry(const std::vector<std::string>& scans, const Opti
     for (const auto& [kind, n] : accepted) said += fmt("%s%s %lld", said.empty() ? "" : ", ", kind.c_str(), n);
     say(log, fmt("  %zu blocks planned, %zu patches of %d accepted (%s) in %.0f s (reading %.0f, converting %.0f, registering %.0f)", planned.size(), comparisons.size(), patch, said.c_str(),
                  seconds_since(t), spent.read, spent.integrals, spent.registration));
+    read_so_far();
     const Stretch& first = session.record(0).stretches.at(static_cast<std::size_t>(acq.scans.front().stretches.front().index));
     if (from_views && !acq.rows_from_middle) {
         timing = row_time_from_helix(acq, comparisons, reduced_by, first.rows, log);

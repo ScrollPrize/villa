@@ -69,21 +69,29 @@ def test_sample_grouped_3d_fast_equivalence():
 
 
 def test_solve_huber_offset_masked_equivalence():
-    torch.manual_seed(2)
-    ph = torch.randn((8, 128), dtype=torch.float32) * 3.0
-    mk = torch.rand((8, 128)) > 0.2
-    mk[:, :4] = True
-    ids = torch.arange(8, dtype=torch.float32)
-    sw = torch.rand(8, dtype=torch.float32) + 0.1
+    for k_sh, n_pts, use_w in (
+        (1, 128, False),
+        (1, 1024, False),
+        (8, 128, True),
+        (16, 1024, True),
+        (8, 2048, True),
+    ):
+        torch.manual_seed(2 + n_pts + k_sh)
+        ph = torch.randn((k_sh, n_pts), dtype=torch.float32) * 3.0
+        mk = torch.rand((k_sh, n_pts)) > 0.2
+        mk[:, :4] = True
+        ids = torch.arange(k_sh, dtype=torch.float32)
+        sw = (torch.rand(k_sh, dtype=torch.float32) + 0.1) if use_w else None
 
-    ref = L._solve_huber_offset_masked(ph, mk, ids, +1.0, beta=0.10, n_steps=24, sheet_weights=sw)
-    assert solve_huber_offset_masked_fast(ph, mk, ids, +1.0, sheet_weights=sw) is None
-    if torch.cuda.is_available() and HAS_TRITON:
-        tri = solve_huber_offset_masked_fast(
-            ph.cuda(), mk.cuda(), ids.cuda(), +1.0, beta=0.10, n_steps=24, sheet_weights=sw.cuda()
-        )
-        assert tri is not None
-        assert abs(float(ref) - float(tri.cpu())) < 1e-5
+        ref = L._solve_huber_offset_masked(ph, mk, ids, +1.0, beta=0.10, n_steps=24, sheet_weights=sw)
+        assert solve_huber_offset_masked_fast(ph, mk, ids, +1.0, sheet_weights=sw) is None
+        if torch.cuda.is_available() and HAS_TRITON:
+            tri = solve_huber_offset_masked_fast(
+                ph.cuda(), mk.cuda(), ids.cuda(), +1.0, beta=0.10, n_steps=24,
+                sheet_weights=sw.cuda() if sw is not None else None,
+            )
+            assert tri is not None, f"Expected Triton path (not fallback) for K={k_sh}, N={n_pts}"
+            assert abs(float(ref) - float(tri.cpu())) < 1e-5
 
 
 def test_group_norm_3d_fwd_bwd():

@@ -413,8 +413,10 @@ def sample_area_weighted_quad_points(
     a2 = 0.5 * np.linalg.norm(c2, axis=-1)
 
     if box_lo is not None and box_hi is not None:
-        ctr = 0.25 * (qa + qb + qc + qd)
-        keep = ((ctr >= float(box_lo)) & (ctr <= float(box_hi))).all(axis=-1)
+        # Keep any quad whose AABB intersects [box_lo, box_hi], then reject out-of-box sampled points below.
+        q_min = np.minimum(np.minimum(qa, qb), np.minimum(qc, qd))
+        q_max = np.maximum(np.maximum(qa, qb), np.maximum(qc, qd))
+        keep = ((q_max >= float(box_lo)) & (q_min <= float(box_hi))).all(axis=-1)
         if not keep.any():
             return np.zeros((0, 3), dtype=np.float32), np.zeros((0, 3), dtype=np.float32)
         qa, qb, qc, qd = qa[keep], qb[keep], qc[keep], qd[keep]
@@ -431,19 +433,43 @@ def sample_area_weighted_quad_points(
     if tot <= 1e-6:
         return np.zeros((0, 3), dtype=np.float32), np.zeros((0, 3), dtype=np.float32)
     probs = t_area / tot
-    tri_idx = rng.choice(len(t_area), size=int(n_pts), replace=True, p=probs)
 
-    # Exact uniform barycentric sampling on triangles
-    r1 = np.sqrt(rng.random(int(n_pts), dtype=np.float32))
-    r2 = rng.random(int(n_pts), dtype=np.float32)
-    w0 = (1.0 - r1)[:, None]
-    w1 = (r1 * (1.0 - r2))[:, None]
-    w2 = (r1 * r2)[:, None]
-    pts = w0 * t_a[tri_idx] + w1 * t_b[tri_idx] + w2 * t_c[tri_idx]
+    def _draw(k_draw: int) -> tuple[np.ndarray, np.ndarray]:
+        tri_idx = rng.choice(len(t_area), size=k_draw, replace=True, p=probs)
+        r1 = np.sqrt(rng.random(k_draw, dtype=np.float32))
+        r2 = rng.random(k_draw, dtype=np.float32)
+        w0 = (1.0 - r1)[:, None]
+        w1 = (r1 * (1.0 - r2))[:, None]
+        w2 = (r1 * r2)[:, None]
+        p_d = w0 * t_a[tri_idx] + w1 * t_b[tri_idx] + w2 * t_c[tri_idx]
+        n_d = t_n[tri_idx]
+        n_d = n_d / np.maximum(np.linalg.norm(n_d, axis=-1, keepdims=True), 1e-6)
+        return p_d.astype(np.float32), n_d.astype(np.float32)
 
-    nrm = t_n[tri_idx]
-    nrm = nrm / np.maximum(np.linalg.norm(nrm, axis=-1, keepdims=True), 1e-6)
-    return pts.astype(np.float32), nrm.astype(np.float32)
+    if box_lo is None or box_hi is None:
+        return _draw(int(n_pts))
+
+    lo_f, hi_f = float(box_lo), float(box_hi)
+    pts_acc: list[np.ndarray] = []
+    nrm_acc: list[np.ndarray] = []
+    got = 0
+    target_n = int(n_pts)
+    for attempt in range(3):
+        need = target_n - got
+        draw_n = max(need, int(math.ceil(need * (1.25 if attempt == 0 else 2.0))))
+        p_d, n_d = _draw(draw_n)
+        ok = ((p_d >= lo_f) & (p_d <= hi_f)).all(axis=-1)
+        if ok.any():
+            p_ok, n_ok = p_d[ok], n_d[ok]
+            take = min(need, p_ok.shape[0])
+            pts_acc.append(p_ok[:take])
+            nrm_acc.append(n_ok[:take])
+            got += take
+            if got >= target_n:
+                break
+    if not pts_acc:
+        return np.zeros((0, 3), dtype=np.float32), np.zeros((0, 3), dtype=np.float32)
+    return np.concatenate(pts_acc, axis=0), np.concatenate(nrm_acc, axis=0)
 
 
 # ---------------------------------------------------------------------------
