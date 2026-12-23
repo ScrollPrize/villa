@@ -343,3 +343,27 @@ def test_extract_sparse_ome_zarr_streaming_e2e(tmp_path, monkeypatch):
     got_l0 = {tuple(c) for c in manifest["chunks_by_level"]["0"]}
     assert got_l0 == ref_l0
     assert manifest["total_copied"] > 0
+
+
+def test_copy_sparse_chunks_parallel_sharded_keeps_every_chunk(tmp_path):
+    reader = pytest.importorskip("vc_reader.reader")
+    # Pool workers must be able to import the module by name.
+    from vesuvius.scripts import extract_sparse_ome_zarr as mod
+
+    src, dst = tmp_path / "src.zarr", tmp_path / "dst.zarr"
+    reader.create_group(src, version=3, overwrite=True, auth=None)
+    reader.create_group(dst, version=3, overwrite=True, auth=None)
+    data = np.random.default_rng(0).integers(1, 255, size=(96, 128, 128), dtype=np.uint8)
+    reader.ZarrWriter.create(
+        src / "0", shape=data.shape, chunks=(32, 32, 32), dtype=np.uint8, version=3, auth=None
+    )[:] = data
+    # Source chunks cross destination shards along z and nest inside them along y and x.
+    reader.ZarrWriter.create(
+        dst / "0", shape=data.shape, chunks=(16, 16, 16), dtype=np.uint8, version=3,
+        shards=(48, 64, 64), fill_value=0, auth=None,
+    )
+
+    chunks = {(z, y, x) for z in range(3) for y in range(4) for x in range(4)}
+    counts = mod.copy_sparse_chunks(str(src), str(dst), {0: chunks}, num_workers=4)
+    assert counts[0] == len(chunks)
+    assert np.array_equal(np.asarray(reader.open_node(str(dst / "0"))[...]), data)

@@ -373,6 +373,27 @@ def _copy_chunk_cached_worker(
     return _copy_single_chunk(chunk_idx, src_arr, dest_arr, level, chunk_size, level_shape)
 
 
+def _copy_chunks_cached_worker(
+    args: Tuple[List[Tuple[int, int, int]], int, Tuple[int, int, int], Tuple[int, int, int]],
+) -> int:
+    chunk_idxs, level, chunk_size, level_shape = args
+    return sum(
+        _copy_chunk_cached_worker((chunk_idx, level, chunk_size, level_shape))[1]
+        for chunk_idx in chunk_idxs
+    )
+
+
+def _shard_shape(dest_path: str, level: int) -> Optional[Tuple[int, ...]]:
+    """Outer shard shape of a local Zarr v3 destination level, or None when unsharded."""
+    metadata_path = Path(dest_path) / str(level) / "zarr.json"
+    if not metadata_path.is_file():
+        return None
+    metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+    if any(codec["name"] == "sharding_indexed" for codec in metadata["codecs"]):
+        return tuple(metadata["chunk_grid"]["configuration"]["chunk_shape"])
+    return None
+
+
 def copy_chunk_worker(args: Tuple) -> Tuple[Tuple[int, int, int], bool]:
     """Copy a single chunk from source to destination.
 
@@ -442,21 +463,30 @@ def copy_sparse_chunks(
                 level_shape = src_arr.shape
                 chunk_size = src_arr.chunks
 
-                tasks = [
-                    (chunk_idx, level, chunk_size, level_shape)
-                    for chunk_idx in sorted(chunks_to_copy)
-                ]
-                logger.info(f"Level {level}: copying {len(tasks)} chunks")
+                # Destination shards and chunks are read-modify-written without a
+                # cross-process lock, so chunks that may share one go to one process.
+                unit = _shard_shape(dest_path, level) or ZarrWriter.open(
+                    f"{dest_path}/{level}", skip_empty=True, auth=None
+                ).chunks
+                groups: Dict[Tuple[int, ...], List[Tuple[int, int, int]]] = {}
+                for chunk_idx in sorted(chunks_to_copy):
+                    key = tuple(
+                        c * s // n if n % s == 0 else (c if s % n == 0 else 0)
+                        for c, s, n in zip(chunk_idx, chunk_size, unit)
+                    )
+                    groups.setdefault(key, []).append(chunk_idx)
+                tasks = [(group, level, chunk_size, level_shape) for group in groups.values()]
+                logger.info(f"Level {level}: copying {len(chunks_to_copy)} chunks")
 
                 copied = 0
                 map_chunksize = max(1, min(64, len(tasks) // max(1, num_workers * 4)))
-                for _, success in tqdm(
-                    executor.map(_copy_chunk_cached_worker, tasks, chunksize=map_chunksize),
-                    total=len(tasks),
-                    desc=f"Level {level}",
-                ):
-                    if success:
-                        copied += 1
+                with tqdm(total=len(chunks_to_copy), desc=f"Level {level}") as progress:
+                    for task, n_copied in zip(
+                        tasks,
+                        executor.map(_copy_chunks_cached_worker, tasks, chunksize=map_chunksize),
+                    ):
+                        copied += n_copied
+                        progress.update(len(task[0]))
 
                 copied_counts[level] = copied
                 logger.info(f"  Copied {copied} non-empty chunks")
