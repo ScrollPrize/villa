@@ -884,6 +884,8 @@ class InkModelConfig:
             "unet_2p5d",
             "vesuvius_unet_3d_stem_2d",
             "unet_3d_stem_2d",
+            "vesuvius_swin_3d_stem_2d",
+            "swin_3d_stem_2d",
         }
         if model_type == "resnet3d" or model_type.startswith("resnet3d-"):
             raise ValueError(f"Unsupported model_type {model_type!r}: resnet3d")

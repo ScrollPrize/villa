@@ -668,6 +668,9 @@ def _run_training(request: TrainingRequest) -> int:
             load_weights_only=weights_only,
             ema_model=ema_model,
         )
+        # A checkpoint saved mid-accumulation lacks the pending gradients, so
+        # redo that window to keep optimizer updates on their boundaries.
+        start_step -= start_step % config.grad_acc_steps
         suffix = (
             f" and resuming from step {start_step}"
             if not weights_only
