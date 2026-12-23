@@ -2429,6 +2429,16 @@ def run_integrate_directions(
 
 	y_vol = open_zarr(y_volume_path)
 	x_vol = open_zarr(x_volume_path)
+	# Both fusion paths read the same crop in all three arrays.
+	crop_end_zyx = (zi_hi, yi_hi, xi_hi)
+	for axis, volume in (("y", y_vol), ("x", x_vol)):
+		shape = tuple(int(size) for size in volume.shape)
+		if len(shape) != 4 or shape[0] < 4:
+			raise ValueError(f"{axis}-volume must have shape (C, Z, Y, X) with at least 4 channels, got {shape}")
+		if any(size < end for size, end in zip(shape[1:], crop_end_zyx)):
+			raise ValueError(
+				f"{axis}-volume spatial shape {shape[1:]} does not cover crop end {crop_end_zyx} (Z, Y, X)"
+			)
 
 	channel_names: list[str] = ["cos", "grad_mag", "nx", "ny"]
 

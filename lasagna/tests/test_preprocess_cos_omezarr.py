@@ -2409,6 +2409,49 @@ class PreprocessCosOmezarrTests(unittest.TestCase):
 				server.server_close()
 
 
+@mock.patch.object(preprocess_wrapper, "_fuse_tile_3axis", None)
+class IntegrateDirectionsTests(unittest.TestCase):
+	def test_rejects_short_axis_before_writing(self):
+		with tempfile.TemporaryDirectory() as tmp:
+			root = Path(tmp)
+			axis = root / "axis.zarr"
+			ref = ZarrWriter.create(axis, shape=(5, 4, 4, 4), chunks=(1, 4, 4, 4), dtype="uint8")
+			ref.attrs["preprocess_params"] = {"crop_xyzwhd": [1, 1, 1, 3, 3, 3]}
+			for name in ("y", "x"):
+				for shape in ((4, 4, 4), (2, 4, 4, 4), (4, 2, 4, 4), (4, 4, 2, 4), (4, 4, 4, 3)):
+					with self.subTest(axis=name, shape=shape):
+						folder = root / f"{name}-{shape}"
+						short = folder / "short.zarr"
+						ZarrWriter.create(short, shape=shape, chunks=shape, dtype="uint8")
+						y, x = (short, axis) if name == "y" else (axis, short)
+						out = folder / "output.zarr"
+						out.mkdir()
+						previous = out / "previous.txt"
+						previous.write_bytes(b"previous export")
+						with self.assertRaisesRegex(ValueError, f"{name}-volume"):
+							preprocess_wrapper.run_integrate_directions(
+								z_volume_path=str(axis), y_volume_path=str(y), x_volume_path=str(x),
+								output_path=str(out),
+							)
+						self.assertEqual(list(out.iterdir()), [previous])
+						self.assertEqual(previous.read_bytes(), b"previous export")
+
+	def test_only_requires_four_channels_and_coverage_of_the_crop(self):
+		with tempfile.TemporaryDirectory() as tmp:
+			root = Path(tmp)
+			z = root / "z.zarr"
+			ref = ZarrWriter.create(z, shape=(5, 4, 4, 4), chunks=(1, 4, 4, 4), dtype="uint8")
+			ref[:] = 128
+			ref.attrs["preprocess_params"] = {"scaledown": 2, "crop_xyzwhd": [2, 2, 2, 6, 4, 2]}
+			axis = root / "axis.zarr"
+			ZarrWriter.create(axis, shape=(4, 2, 3, 4), chunks=(1, 2, 3, 4), dtype="uint8")[:] = 128
+			out = root / "output.zarr"
+			preprocess_wrapper.run_integrate_directions(
+				z_volume_path=str(z), y_volume_path=str(axis), x_volume_path=str(axis), output_path=str(out),
+			)
+			self.assertEqual(np.count_nonzero(open_zarr(out)[0]), 1 * 2 * 3)
+
+
 class ValidateLocalOutputTests(unittest.TestCase):
 	def test_rejects_output_that_would_replace_an_input(self):
 		from preprocess_cos_omezarr import _validate_local_output
