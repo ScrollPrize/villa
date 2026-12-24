@@ -9,7 +9,7 @@ import torch
 from torch.utils.data import DataLoader, Dataset
 
 from vesuvius.ink_detection.inference import infer_full3d_tifxyz
-from vesuvius.ink_detection.inference.infer import keep_worker_descriptors_private
+from vesuvius.utils.dataloader_workers import keep_worker_descriptors_private
 
 
 class _Items(Dataset):
