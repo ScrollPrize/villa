@@ -99,7 +99,8 @@ version 4:
 - A link declared from both ends imports once. Reciprocal declarations that
   disagree roll back the whole batch.
 - A level-0 open-data coordinate space becomes the volume binding
-  (`meta.coordinates`), checked against `coordinate_context` when given.
+  (`meta.coordinates`), checked against `coordinate_context` when given. This
+  holds for versions 1 and 3, and for a version-4 file without `coordinates`.
 - Version 1 control points are bare XYZ arrays; a missing `optimization_mode`
   reads as `lasagna`.
 - A fiber without a `uuid` gets a name-based (version 5) UUID derived from

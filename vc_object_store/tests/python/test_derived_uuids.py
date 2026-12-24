@@ -137,6 +137,44 @@ def test_version4_branch_without_uuid_or_file_is_refused(tmp_path):
     assert ids == set() and "target_uuid" in " ".join(report["problems"])
 
 
+def test_version4_level0_frame_binds_like_version3(tmp_path):
+    """Pre-store version-4 files name their frame as version 3 does; only level 0 is exactly a store frame."""
+    directory = tmp_path / "fibers"
+    write_v3_fibers(directory, kept_uuid=str(uuid.uuid4()))
+    bound = dict(volume_uuid="20260102150214", scale_factor=1)
+    unbound = dict(volume_uuid=None, scale_factor=None)
+
+    def coordinates(**options):
+        with ObjectStore.create(str(tmp_path / (uuid.uuid4().hex + ".vcobj")), author="test") as store:
+            report = store.ingest_geometry_source("fiber", directory, **options)
+            assert report["problems"] == [] and report["ingested"] == 2 and report["edges_imported"] == 1
+            metas = [store.object(uid)["meta"] for uid in report["uuids"]]
+            return [meta["coordinates"] for meta in metas], [meta["source"] for meta in metas]
+
+    level0 = "PHerc0139/20260102150214@L0"
+    rewrite_fibers(directory, version=3, vc_open_data_coordinate_space=level0)
+    assert coordinates()[0] == [bound, bound]
+    rewrite_fibers(directory, version=4)
+    frames, sources = coordinates()
+    assert frames == [bound, bound]
+    # The file's own fields stay with a version-4 fiber.
+    assert all(source["vc_open_data_coordinate_space"] == level0 for source in sources)
+    # Anything but level 0 at scale 1 imports as it did before: unbound, or in the frame the import names.
+    context = dict(volume_uuid="20260102150214", scale_factor=0.5)
+    for fields in (dict(vc_open_data_coordinate_space="PHerc0139/20260102150214@L1"),
+                   dict(vc_open_data_source_coordinate_scale_factor=2),
+                   dict(vc_open_data_coordinate_space="no frame"), dict(vc_open_data_coordinate_space=7),
+                   dict(vc_open_data_coordinate_space=None)):
+        rewrite_fibers(directory, **fields)
+        assert coordinates()[0] == [unbound, unbound], fields
+        assert coordinates(coordinate_context=context)[0] == [context, context], fields
+        rewrite_fibers(directory, vc_open_data_coordinate_space=level0,
+                       vc_open_data_source_coordinate_scale_factor=None)
+    # A file that states its coordinates keeps them.
+    rewrite_fibers(directory, coordinates=dict(volume_uuid="other", scale_factor=2))
+    assert coordinates()[0] == [dict(volume_uuid="other", scale_factor=2)] * 2
+
+
 @pytest.fixture()
 def folds_case(tmp_path):
     (tmp_path / "Probe").touch()
