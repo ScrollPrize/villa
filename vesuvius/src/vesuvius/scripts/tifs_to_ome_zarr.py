@@ -1,13 +1,8 @@
 #!/usr/bin/env python3
-"""Convert a folder of 2D TIFFs to a 6-level OME-Zarr pyramid.
+"""Convert a folder of 2D TIFFs to an OME-Zarr pyramid (6 levels by default).
 
-Uses XY-tile-major processing for efficiency: opens all TIFF files once at the
-start, then iterates over XY tile positions, reading each position from all
-z-slices and writing complete 3D chunks to zarr.
-
-This avoids the massive overhead of opening/closing files per tile read
-(e.g., 3.4M file opens reduced to 65 opens for a typical 65-slice volume),
-providing 10-50x speedup for large volumes.
+Stream one chunk-deep slab and one chunk-high band per task. Full-width bands
+avoid decoding the same compressed TIFF strips for adjacent x chunks.
 
 Usage:
     python tifs_to_ome_zarr.py /path/to/tiff/folder /path/to/output.zarr
@@ -17,10 +12,10 @@ Usage:
 from __future__ import annotations
 
 import argparse
-import json
 import logging
 import re
-from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
+import shutil
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, as_completed, wait
 from pathlib import Path
 from typing import List, Optional, Tuple
 
@@ -31,6 +26,7 @@ from tqdm import tqdm
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
 logger = logging.getLogger(__name__)
+DEFAULT_MEMORY_BUDGET = 2 * 1024**3
 
 
 def parse_chunk_size(value: str) -> Tuple[int, int, int]:
@@ -101,49 +97,75 @@ def rescale_to_uint8(data: np.ndarray, global_min: float, global_max: float) -> 
     return np.clip(scaled, 0, 255).astype(np.uint8)
 
 
-# Global reference for worker functions (set before parallel execution)
-_global_readers: Optional[list] = None
-_global_zarr_arr = None
-_global_rescale: bool = False
-_global_min: float = 0.0
-_global_max: float = 0.0
+def _plan_bands(shape, chunks, dtype, output_dtype, workers, budget):
+    """Return the in-flight limit and a lazy stream of disjoint write regions."""
+    depth, height, width = shape
+    cz, cy, cx = chunks
+    if min(cz, cy, cx, workers, budget) < 1:
+        raise ValueError("chunk dimensions, num_workers and memory_budget_bytes must be positive")
+
+    # Reserve the output slab plus four scratch bands at the widest working
+    # dtype (uint16 rescaling has float32 intermediates).
+    scratch = 4 * (np.dtype(np.float32).itemsize if dtype == np.uint16 else dtype.itemsize)
+
+    def column_bytes(nz, ny):
+        return ny * (nz * output_dtype.itemsize + scratch)
+
+    largest_column = column_bytes(min(depth, cz), min(height, cy))
+    minimum = largest_column * min(cx, width)
+    if budget < minimum:
+        raise ValueError(f"memory_budget_bytes must be at least {minimum} for one x chunk")
+    slots = min(workers, max(1, budget // (largest_column * width)))
+
+    def units():
+        for z0 in range(0, depth, cz):
+            z1 = min(z0 + cz, depth)
+            for y0 in range(0, height, cy):
+                y1 = min(y0 + cy, height)
+                max_width = budget // column_bytes(z1 - z0, y1 - y0)
+                step = width if width <= max_width else (max_width // cx) * cx
+                for x0 in range(0, width, step):
+                    yield z0, z1, y0, y1, x0, min(x0 + step, width)
+
+    return slots, units()
 
 
-def process_xy_tile(args: Tuple) -> Tuple[int, int, int, int]:
-    """Process one XY tile position across all z-slices.
+def _write_bands(arr, paths, shape, dtype, output_dtype, scale_range, units, slots):
+    def write_band(unit):
+        z0, z1, y0, y1, x0, x1 = unit
+        band_shape = (y1 - y0, x1 - x0)
+        buf = np.empty((z1 - z0, *band_shape), dtype=output_dtype)
+        for z in range(z0, z1):
+            with images.open(paths[z], decoded_cache_bytes=0) as reader:
+                # A larger slice would otherwise appear to have the right shape
+                # after cropping to the window from the first TIFF.
+                if tuple(reader.shape) != shape:
+                    raise ValueError(f"{paths[z]}: expected TIFF shape {shape}, got {reader.shape}")
+                band = reader[y0:y1, x0:x1]
+            if band.shape != band_shape:
+                raise ValueError(f"{paths[z]}: expected band shape {band_shape}, got {band.shape}")
+            if band.dtype != dtype:
+                raise ValueError(f"{paths[z]}: expected band dtype {dtype}, got {band.dtype}")
+            buf[z - z0] = band if scale_range is None else rescale_to_uint8(band, *scale_range)
+            del band
+        arr[z0:z1, y0:y1, x0:x1] = buf
+        return buf.size
 
-    Reads the tile from all z-slices, stacks into a 3D chunk, and writes
-    to zarr. Uses the global pool and zarr array references.
-
-    Parameters
-    ----------
-    args : Tuple
-        (tile_idx, y_start, x_start, y_end, x_end, num_z)
-
-    Returns
-    -------
-    Tuple[int, int, int, int]
-        (y_start, x_start, actual_height, actual_width) for verification.
-    """
-    tile_idx, y_start, x_start, y_end, x_end, num_z = args
-
-    # Read tile from each z-slice
-    slices = []
-    for z in range(num_z):
-        tile_2d = _global_readers[z][y_start:y_end, x_start:x_end]
-        slices.append(tile_2d)
-
-    # Stack into 3D chunk (z, y, x)
-    chunk_3d = np.stack(slices, axis=0)
-
-    # Apply uint16→uint8 rescaling if needed
-    if _global_rescale:
-        chunk_3d = rescale_to_uint8(chunk_3d, _global_min, _global_max)
-
-    # Write to zarr (complete chunk in one operation)
-    _global_zarr_arr[:, y_start:y_start + chunk_3d.shape[1], x_start:x_start + chunk_3d.shape[2]] = chunk_3d
-
-    return (y_start, x_start, chunk_3d.shape[1], chunk_3d.shape[2])
+    with tqdm(total=len(paths) * shape[0] * shape[1], desc="Level 0", unit="vox", unit_scale=True) as progress:
+        if slots == 1:
+            for unit in units:
+                progress.update(write_band(unit))
+            return
+        with ThreadPoolExecutor(max_workers=slots) as executor:
+            pending = set()
+            for unit in units:
+                if len(pending) == slots:
+                    done, pending = wait(pending, return_when=FIRST_COMPLETED)
+                    for future in done:
+                        progress.update(future.result())
+                pending.add(executor.submit(write_band, unit))
+            for future in as_completed(pending):
+                progress.update(future.result())
 
 
 def convert_tifs_to_ome_zarr(
@@ -153,15 +175,9 @@ def convert_tifs_to_ome_zarr(
     chunk_shape: Tuple[int, int, int] = (64, 256, 256),
     num_workers: int = 8,
     compressor_level: int = 3,
+    memory_budget_bytes: Optional[int] = None,
 ) -> None:
     """Convert folder of 2D TIFFs to OME-Zarr pyramid.
-
-    Uses XY-tile-major processing for efficiency: opens all TIFF files once at
-    the start, then iterates over XY tile positions, reading each position from
-    all z-slices and writing complete 3D chunks to zarr.
-
-    This avoids the massive overhead of opening/closing files per tile read
-    (3.4M file opens reduced to 65 opens for a typical 65-slice volume).
 
     Parameters
     ----------
@@ -174,9 +190,12 @@ def convert_tifs_to_ome_zarr(
     chunk_shape : Tuple[int, int, int]
         Chunk shape for zarr (z, y, x). Default (64, 256, 256).
     num_workers : int
-        Number of threads for parallel tile reading within each z-slice.
+        Maximum number of worker threads.
     compressor_level : int
         Blosc compression level (1-9).
+    memory_budget_bytes : Optional[int]
+        Combined level-0 slab and band buffer budget (default 2 GiB). Excludes
+        native TIFF/codec scratch, the min/max scan, and the pyramid.
     """
     # Discover TIFFs
     logger.info(f"Discovering TIFFs in {input_folder}")
@@ -193,39 +212,26 @@ def convert_tifs_to_ome_zarr(
     logger.info(f"TIFF shape: {shape_2d}, dtype: {dtype}")
 
     # Detect if we need uint16→uint8 conversion
-    global _global_rescale, _global_min, _global_max
     output_dtype = dtype
+    scale_range = None
     if dtype == np.uint16:
         logger.info("Detected uint16 input, will convert to uint8 with full-range rescaling")
         logger.info("Scanning all TIFFs to find global min/max...")
         global_min, global_max = scan_global_minmax(tiff_path_strs, num_workers)
         logger.info(f"Global range: [{global_min}, {global_max}]")
         output_dtype = np.dtype(np.uint8)
-        _global_rescale = True
-        _global_min = global_min
-        _global_max = global_max
-    else:
-        _global_rescale = False
+        scale_range = (global_min, global_max)
 
     # Volume shape (z, y, x)
     volume_shape = (num_z, height, width)
     logger.info(f"Volume shape: {volume_shape}")
 
-    # Calculate number of XY tiles
-    _, chunk_y, chunk_x = chunk_shape
-    num_y_tiles = (height + chunk_y - 1) // chunk_y
-    num_x_tiles = (width + chunk_x - 1) // chunk_x
-    total_xy_tiles = num_y_tiles * num_x_tiles
-
-    # Memory per tile
-    bytes_per_tile = num_z * chunk_y * chunk_x * output_dtype.itemsize
-    logger.info(f"XY tiles: {num_y_tiles} x {num_x_tiles} = {total_xy_tiles} tiles")
-    logger.info(f"Memory per tile: {bytes_per_tile / 1024**2:.1f} MB")
+    budget = DEFAULT_MEMORY_BUDGET if memory_budget_bytes is None else memory_budget_bytes
+    slots, units = _plan_bands(volume_shape, chunk_shape, dtype, output_dtype, num_workers, budget)
 
     # Create output zarr
     logger.info(f"Creating OME-Zarr at {output_path}")
     if output_path.exists():
-        import shutil
         logger.warning(f"Removing existing {output_path}")
         shutil.rmtree(output_path)
 
@@ -249,52 +255,8 @@ def convert_tifs_to_ome_zarr(
     ]
     logger.info("Wrote OME-Zarr metadata")
 
-    # Process level 0 using XY-tile-major order (much faster!)
-    # Instead of iterating z-slices and reading each XY tile (opens same file many times),
-    # we iterate XY tiles and read from all z-slices (opens each file once).
-    logger.info(f"Processing level 0: {total_xy_tiles} XY tiles, {num_z} z-slices each, {num_workers} workers")
-    logger.info("Using XY-tile-major processing (files opened once, not per-tile)")
-
-    # Pre-generate tile coordinates
-    tile_coords = []
-    for y_start in range(0, height, chunk_y):
-        y_end = min(y_start + chunk_y, height)
-        for x_start in range(0, width, chunk_x):
-            x_end = min(x_start + chunk_x, width)
-            tile_coords.append((y_start, x_start, y_end, x_end))
-
-    # Set up global references for worker function
-    global _global_readers, _global_zarr_arr
-
-    # Open all TIFF files once (not once per tile!)
-    logger.info(f"Opening {num_z} TIFF files...")
-    readers = [images.open(path, decoded_cache_bytes=0) for path in tiff_path_strs]
-    try:
-        _global_readers = readers
-        _global_zarr_arr = arr_0
-
-        # Generate tasks: one per XY tile position
-        tasks = [
-            (i, y_start, x_start, y_end, x_end, num_z)
-            for i, (y_start, x_start, y_end, x_end) in enumerate(tile_coords)
-        ]
-
-        if num_workers > 1:
-            # Process XY tiles in parallel
-            with ThreadPoolExecutor(max_workers=num_workers) as executor:
-                futures = {executor.submit(process_xy_tile, task): task for task in tasks}
-                for future in tqdm(as_completed(futures), total=len(tasks), desc="XY tiles"):
-                    future.result()  # Raises exception if worker failed
-        else:
-            for task in tqdm(tasks, desc="XY tiles"):
-                process_xy_tile(task)
-
-        _global_readers = None
-        _global_zarr_arr = None
-    finally:
-        for reader in readers:
-            reader.close()
-
+    logger.info(f"Processing level 0 with at most {slots} band(s) in flight")
+    _write_bands(arr_0, tiff_path_strs, shape_2d, dtype, output_dtype, scale_range, units, slots)
     logger.info("Level 0 complete")
 
     # Generate pyramid levels
@@ -336,7 +298,13 @@ def main():
         "--workers",
         type=int,
         default=8,
-        help="Number of worker processes for parallel tile processing",
+        help="Maximum number of worker threads",
+    )
+    parser.add_argument(
+        "--memory-budget-bytes",
+        type=int,
+        default=DEFAULT_MEMORY_BUDGET,
+        help="Combined level-0 slab and band buffer budget in bytes",
     )
     parser.add_argument(
         "--compression-level",
@@ -355,6 +323,7 @@ def main():
         chunk_shape=args.chunk_size,
         num_workers=args.workers,
         compressor_level=args.compression_level,
+        memory_budget_bytes=args.memory_budget_bytes,
     )
 
 
