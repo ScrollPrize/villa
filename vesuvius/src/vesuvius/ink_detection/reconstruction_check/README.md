@@ -88,8 +88,9 @@ background ≤ 0.3, only pixels > 0 in all four maps, mean over segments. This i
 reading quality.)
 The table reproduces our earlier per-segment analysis exactly (separation and AUC per segment).
 
-**Only tested on PHerc0172.** Public vctomo reconstructions currently exist for PHerc0125, PHerc0172 and PHerc0306B;
-PHerc0125 has no public segments yet, so the ink part could not be tested on a second scroll.
+**Only tested on PHerc0172.** As of 16 December 2026, public vctomo reconstructions existed only for PHerc0125, PHerc0172
+and PHerc0306B, and PHerc0125 had no public segments, so the ink part could not be tested on a second scroll. The
+vctomo volumes published on 23/24 December 2026 (PHerc0139 and others) are not tested.
 
 ## 2. `leakage`: 3D overlap between train and test segments
 
