@@ -332,9 +332,15 @@ PID reconciliation, and durable status machinery as inference. Its layout is:
     <run-name>.fiberlets.zarr/  # final self-contained format-3 dataset
 ```
 
-`fiberlet resume` revalidates both upstream manifests and their hashes, then
-reuses the recorded native command, final Zarr, and both local caches. The
-manager owns the input, output, normal-manifest, remote-cache, anchor-cache,
+`fiberlet resume` revalidates both upstream manifests and their hashes.
+New jobs also record a private hash of the declared local `.zarray` paths and
+JSON contents. If the levels change, start a new job. Regenerating the input
+inventory does not reset this check. JSON formatting and inventory
+order do not affect this additional check. Jobs created before this check
+still use the original manifest checks.
+
+Resume reuses the recorded native command, final Zarr, and both local caches.
+The manager owns the input, output, normal-manifest, remote-cache, anchor-cache,
 fiberlet-cache, and source-context
 arguments; configured or passthrough arguments cannot replace them.
 

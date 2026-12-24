@@ -196,9 +196,10 @@ def _check_sha256(bundle: Path, path: Path, expected: object, label: str) -> Non
         raise ValueError(f"{label} SHA-256 mismatch: {path.relative_to(bundle).as_posix()}")
 
 
-def validate_zarr_levels(bundle: Path, artifacts: list[dict[str, Any]]) -> None:
-    """Check only declared array metadata, including for local Fiberlet inputs."""
+def validate_zarr_levels(bundle: Path, artifacts: list[dict[str, Any]]) -> dict[str, Path]:
+    """Return each declared .zarray's relative name and validated local path."""
     bundle = bundle.resolve()
+    files = {}
     digests: list[tuple[Path, object]] = []
     for artifact in artifacts:
         if not isinstance(artifact, dict):
@@ -224,11 +225,13 @@ def validate_zarr_levels(bundle: Path, artifacts: list[dict[str, Any]]) -> None:
                 raise ValueError(f"level metadata escapes bundle: {relative}")
             if not metadata.is_file():
                 raise ValueError(f"level metadata must be a file: {relative}")
+            files[relative.as_posix()] = metadata
             if "metadata_sha256" in level:
                 digests.append((metadata, level["metadata_sha256"]))
 
     for metadata, expected in digests:
         _check_sha256(bundle, metadata, expected, "level metadata")
+    return files
 
 
 def base_document(*, artifact_kind: str, context: Mapping[str, Any] | None = None) -> dict[str, Any]:

@@ -262,7 +262,7 @@ def _completed_dependency(
     if inference.get("crop_xyzwhd_base") is not None:
         raise ValueError("whole-volume Fiberlet preprocessing does not accept cropped prediction bundles")
     try:
-        validate_zarr_levels(bundle, provenance["artifacts"])
+        levels = validate_zarr_levels(bundle, provenance["artifacts"])
     except ValueError as error:
         raise ValueError(f"input run {record.get('run_name', selector)!r}: {error}") from error
     source = provenance.get("source") if isinstance(provenance.get("source"), dict) else {}
@@ -283,6 +283,7 @@ def _completed_dependency(
         "manifest_path": manifest_path,
         "manifest_sha256": _sha256(manifest_path),
         "manifest": manifest,
+        "level_files": levels,
         "source": source,
         "model": model,
         "source_scale": source_scale,
@@ -875,6 +876,19 @@ def _dependency_identity(value: dict[str, Any]) -> dict[str, Any]:
     return identity
 
 
+def _input_levels_sha256(fiber: dict[str, Any], normal: dict[str, Any]) -> str:
+    # Ignore inventory order and JSON formatting, but bind each level to its input and path.
+    levels = {
+        name: {
+            key: _load_json(path, "Zarr level metadata")
+            for key, path in source.get("level_files", {}).items()
+        }
+        for name, source in (("fiber", fiber), ("normal", normal))
+    }
+    canonical = json.dumps(levels, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode()).hexdigest()
+
+
 def launch_fiberlet(
     config: ManagerConfig,
     fiber_selector: str,
@@ -891,6 +905,7 @@ def launch_fiberlet(
     _validate_native_options(config.fiberlet_params, source="fiberlet_params")
     _validate_native_options(extra_args, source="explicit arguments")
     binary = _resolve_binary(config)
+    input_levels_sha256 = _input_levels_sha256(fiber, normal)
     client = tmux or Tmux()
     sample_id = str(fiber["source"]["sample_id"])
     volume_id = str(fiber["source"]["volume_id"])
@@ -951,7 +966,10 @@ def launch_fiberlet(
         "process_start_time": None,
         "tmux_session": session,
         "tmux_window_id": None,
-        "private": {"hostname": socket.gethostname(), "user": getpass.getuser()},
+        "private": {
+            "hostname": socket.gethostname(), "user": getpass.getuser(),
+            "input_levels_sha256": input_levels_sha256,
+        },
         "manager": {"version": "0.1", **_git_revision(Path(__file__).resolve().parents[2])},
         "runtime": _runtime_info(python),
         "source": {
@@ -1098,6 +1116,10 @@ def resume_fiberlet(
         raise ValueError("Fiber prediction dependency changed since the original run")
     if _dependency_identity(resolved_normal) != {key: normal.get(key) for key in _dependency_identity(resolved_normal)}:
         raise ValueError("normal prediction dependency changed since the original run")
+    private = record.get("private", {})
+    if "input_levels_sha256" in private:
+        if _input_levels_sha256(resolved_fiber, resolved_normal) != private["input_levels_sha256"]:
+            raise ValueError("input level metadata changed since the original run. Start a new Fiberlet job.")
     client = tmux or Tmux()
     session = str(record.get("tmux_session") or "")
     if session and client.has_session(session):

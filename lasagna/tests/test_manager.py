@@ -1049,6 +1049,66 @@ def test_published_fiberlet_inventory_rejects_incomplete_output(tmp_path, broken
         manager_fiberlets.validate_published_fiberlet_dataset(dataset)
 
 
+@pytest.mark.parametrize("source,compact", [("fiber", False), ("normal", True)])
+@pytest.mark.parametrize("refresh", ["regenerate", "omit", "unhashed"])
+def test_fiberlet_resume_checks_original_level_metadata(tmp_path, source, compact, refresh):
+    python = tmp_path / "venv" / "bin" / "python"
+    python.parent.mkdir(parents=True)
+    python.touch()
+    binary = tmp_path / "vc_fiberlets"
+    binary.touch(mode=0o755)
+    config = replace(configured(tmp_path), fiberlet_binary=str(binary))
+    fiber = _completed_prediction_run(
+        config, name="fiber", kind="fiber3d-prediction", channels=["presence", "nx", "ny"], compact=compact,
+    )
+    normal = _completed_prediction_run(
+        config, name="normal", kind="lasagna", channels=["grad_mag", "nx", "ny"], compact=compact,
+    )
+    path = (fiber if source == "fiber" else normal) / "artifacts" / "inference.json"
+    provenance = json.loads(path.read_text())
+    group = f"{source}.zarr/sd2" if compact else "nx.ome.zarr"
+    metadata = path.parent / group / "2" / ".zarray"
+    metadata.parent.mkdir(parents=True)
+    level = {"level": 2}
+    provenance["artifacts"].append({
+        "kind": "ome-zarr-resolution-group" if compact else "ome-zarr-channel",
+        "path": group, "levels": [level],
+    })
+
+    def write_level(width):
+        shape = [50, 40, width]
+        metadata.write_text(json.dumps({"shape": [3, *shape] if compact else shape, "dtype": "|u1"}))
+        if refresh != "unhashed":
+            level["metadata_sha256"] = hashlib.sha256(metadata.read_bytes()).hexdigest()
+        atomic_json(path, provenance)
+
+    write_level(30)
+    run = launch_fiberlet(
+        config, "fiber", "normal", original_argv=["fiberlet", "run", "fiber", "normal"],
+        extra_args=(), tmux=FakeTmux(),
+    )
+    assert "input_levels_sha256" not in (run / "source_context.json").read_text()
+    state = run / "metadata.json"
+    record = json.loads(state.read_text())
+    record["status"] = record["lifecycle"]["fiberlet_preprocess"] = "interrupted"
+    atomic_json(state, record)
+    before = state.read_bytes()
+    write_level(29)
+    if refresh == "omit":
+        provenance["artifacts"][-1].pop("levels")
+        atomic_json(path, provenance)
+    tmux = FakeTmux()
+    with pytest.raises(ValueError, match="level metadata changed"):
+        resume_fiberlet(config, record["run_name"], tmux=tmux)
+    assert not tmux.created
+    assert state.read_bytes() == before
+
+    # Earlier jobs still use the original manifest checks.
+    record["private"].pop("input_levels_sha256")
+    atomic_json(state, record)
+    assert resume_fiberlet(config, record["run_name"], tmux=tmux) == run
+
+
 def test_fiberlet_launch_uses_shared_runner_and_portable_source_identity(tmp_path):
     python = tmp_path / "venv" / "bin" / "python"
     python.parent.mkdir(parents=True)
