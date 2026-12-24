@@ -2801,6 +2801,11 @@ def main_predict3d(argv: list[str] | None = None) -> int:
 	output_manifest, args.output_format = resolve_output(args.output, args.output_format)
 	args.output = str(output_manifest)
 	provenance_path = output_manifest.parent / "inference.json"
+	# Even a failed input open writes inference.json beside the output.
+	_validate_local_output(
+		str(provenance_path), args.input, args.base_ref, args.pred_dt,
+		args.unet_checkpoint, args.provenance_context,
+	)
 	context = load_context(args.provenance_context)
 	provenance = base_document(artifact_kind="lasagna", context=context)
 	checkpoint_payload = torch.load(args.unet_checkpoint, map_location="cpu", weights_only=True)

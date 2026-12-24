@@ -2523,6 +2523,35 @@ class ValidateLocalOutputTests(unittest.TestCase):
 				self.assertFalse((root / "run.zarr").exists())
 				self.assertFalse((root / "run_cos.ome.zarr" / ".zgroup").exists())
 
+	def test_predict3d_failure_preserves_provenance_context(self):
+		with tempfile.TemporaryDirectory() as td:
+			root = Path(td)
+			checkpoint = root / "model.pt"
+			torch.save({"patch_size": 8}, checkpoint)
+			provenance = root / "inference.json"
+			context = root / "context.json"
+			context.symlink_to(provenance.name)
+			original = '{"run_uuid": "previous"}'
+			provenance.write_text(original)
+			args = [
+				"predict3d", "--input", str(root / "missing.zarr"),
+				"--output", str(root / "run.zarr"), "--unet-checkpoint", str(checkpoint),
+				"--provenance-context", str(context),
+			]
+			with mock.patch.object(preprocess_wrapper, "InputLevel", side_effect=OSError("unreadable scan")) as reader:
+				with self.assertRaisesRegex(ValueError, "would overwrite the input"):
+					cli_main(args)
+				reader.assert_not_called()
+				self.assertEqual(context.read_text(), original)
+
+				# A separate context still allows the failed run to be recorded.
+				context.unlink()
+				context.write_text(original)
+				with self.assertRaisesRegex(OSError, "unreadable scan"):
+					cli_main(args)
+				self.assertEqual(context.read_text(), original)
+				self.assertEqual(json.loads(provenance.read_text())["status"], "failed")
+
 	def test_allows_separate_or_missing_outputs(self):
 		from preprocess_cos_omezarr import _validate_local_output
 
