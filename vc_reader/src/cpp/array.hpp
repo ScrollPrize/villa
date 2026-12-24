@@ -285,6 +285,7 @@ struct LayerSpec {
     std::string root;
     std::string codec;       // how this layer stores chunks: "" (raw), "blosc", "vc-delta3d"
     bool allow_lossy = false;
+    std::string channel_axis;  // vc-delta3d 4-D chunks: "first" (CZYX) or "last" (ZYXC); "" for 3-D ones
 };
 
 // Fills `out` (one decoded chunk, C order, padding included at the array edge)
@@ -369,8 +370,9 @@ public:
             throw std::invalid_argument("a computed array has no remote or stored source");
         if (spec_.caller_thread_only && spec_.threads != 0)
             throw std::invalid_argument("a caller-thread-only array has no workers");
-        if (spec_.write_layer >= 0 && codecs_.at(spec_.write_layer) == Codec::Delta3d && nd != 3)
-            throw std::invalid_argument("Delta3D caches hold 3-D chunks only");
+        if (spec_.write_layer >= 0 && codecs_.at(spec_.write_layer) == Codec::Delta3d &&
+            !delta3d_layout_supported(nd, spec_.layers.at(spec_.write_layer).channel_axis))
+            throw std::invalid_argument("Delta3D caches hold 3-D chunks, or 4-D chunks with a channel_axis");
         if (spec_.write_layer >= 0)
             writes_ = std::make_unique<WriteBehind>(spec_.writer_threads, spec_.max_pending_write_bytes);
     }
@@ -2298,9 +2300,9 @@ private:
         try {
             const std::string path = l.root + "/" + k;
             if (codecs_[spec_.write_layer] == Codec::Delta3d) {  // compressed decoded cache
-                const std::array<int, 3> shape{static_cast<int>(spec_.chunks[0]), static_cast<int>(spec_.chunks[1]),
-                                               static_cast<int>(spec_.chunks[2])};
-                auto enc = encode_delta3d(decoded.data(), decoded.size(), shape, spec_.itemsize);
+                EncodeOptions options;
+                options.channel_axis = l.channel_axis;
+                auto enc = encode(Codec::Delta3d, options, decoded.data(), decoded.size(), spec_.itemsize, spec_.chunks);
                 store_bytes(path, enc.data(), enc.size());
             } else if (codecs_[spec_.write_layer] == Codec::Raw) {
                 store_bytes(path, decoded.data(), decoded.size());

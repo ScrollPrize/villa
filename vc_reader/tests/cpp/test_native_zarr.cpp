@@ -7,8 +7,12 @@
 #include "sftp_fixture.hpp"
 #include "../support/LoopbackHttpServer.hpp"
 
+#include <vc_delta3d/codec.hpp>
+
 #include <algorithm>
+#include <iterator>
 #include <limits>
+#include <span>
 #include <array>
 #include <chrono>
 #include <cmath>
@@ -127,6 +131,17 @@ void metadata()
     auto m = vcr::zarr::parseArrayMeta(Json::parse(kZarray));
     require(m.dtype == "<u2" && m.itemsize() == 2 && !m.type.swap && m.chunkBytes() == 16, "v2 dtype");
     require(m.fill == std::vector<uint8_t>{7, 0} && m.codec().empty() && !m.v3, "v2 fill and codec");
+    const auto delta3dAxis = [](const std::string& shape, const std::string& axis) {
+        return vcr::zarr::parseArrayMeta(Json::parse(
+                   R"({"zarr_format":2,"shape":)" + shape + R"(,"chunks":)" + shape +
+                   R"(,"dtype":"|u1","compressor":{"id":"vc-delta3d","quant":1,"channel_axis":)" + axis +
+                   R"(},"filters":null,"fill_value":0,"order":"C"})"))
+            .delta3dChannelAxis();
+    };
+    require(delta3dAxis("[2,4,4,4]", "\"first\"") == "first" && delta3dAxis("[4,4,4,2]", "\"last\"") == "last",
+            "a 4-D vc-delta3d channel axis");
+    require(delta3dAxis("[4,4,4]", "\"first\"").empty() && delta3dAxis("[2,4,4,4]", "null").empty(),
+            "no channel axis for 3-D chunks or a null axis");
     require(m.decodedZarray()["compressor"].is_null(), "decoded layout");
     require(m.delta3dZarray()["compressor"]["id"] == "vc-delta3d", "delta3d layout");
 
@@ -466,6 +481,203 @@ void remote(const fs::path& root, const std::vector<uint16_t>& v)
         fs::remove_all(folder);
     must_fail([&] { vcr::zarr::Group::open(groupUrl, options).array("0"); }, "a foreign decoded cache refused");
 }
+
+// Runs `f`, which must throw std::invalid_argument saying `expected`.
+template <class F>
+void must_refuse(F&& f, const std::string& expected, const std::string& message)
+{
+    try {
+        f();
+    } catch (const std::invalid_argument& e) {
+        require(std::string(e.what()).find(expected) != std::string::npos,
+                message + ": refused for another reason: " + e.what());
+        return;
+    }
+    throw std::runtime_error(message);
+}
+
+// A vc-delta3d source served over HTTP, behind decoded caches that store vc-delta3d.
+struct Delta3dCase {
+    std::string name;
+    vcr::Index shape, chunks;
+    std::string dtype, channelAxis;  // channelAxis: "first", "last", or "" for 3-D chunks
+};
+
+std::vector<uint8_t> case_bytes(const Delta3dCase& c)
+{
+    std::size_t n = std::stoul(c.dtype.substr(2));
+    for (const auto extent : c.shape)
+        n *= std::size_t(extent);
+    std::vector<uint8_t> data(n);
+    for (size_t i = 0; i < n; ++i)
+        data[i] = uint8_t((i * 37 + i / 97 * 11) % 251);
+    return data;
+}
+
+// The bytes of `data` (C order over `shape`, `itemsize`-byte elements) in the box [start, start + extent).
+std::vector<uint8_t> box_bytes(const std::vector<uint8_t>& data, const vcr::Index& shape, std::size_t itemsize,
+                               const vcr::Index& start, const vcr::Index& extent)
+{
+    std::vector<uint8_t> out;
+    for (std::int64_t a = 0; a < extent[0]; ++a)
+        for (std::int64_t b = 0; b < extent[1]; ++b)
+            for (std::int64_t c = 0; c < extent[2]; ++c)
+                for (std::int64_t d = 0; d < extent[3]; ++d) {
+                    const auto i = (((start[0] + a) * shape[1] + start[1] + b) * shape[2] + start[2] + c) * shape[3] +
+                                   start[3] + d;
+                    out.insert(out.end(), data.begin() + i * itemsize, data.begin() + (i + 1) * itemsize);
+                }
+    return out;
+}
+
+// A raw copy of a 4-D source's .zarray and one of its chunks (a download into the cache folder):
+// the reader keeps the cache's vc-delta3d with its channel axis, appends what it fetches in that
+// format, and reads it back offline. Then compressCache on an empty folder makes such a cache.
+void channelDelta3dCase(const fs::path& root, vcr::test::LoopbackHttpServer& server, const Delta3dCase& c)
+{
+    const auto source = root / "channel-served" / (c.name + ".zarr");
+    vcr::zarr::CreateOptions create;
+    create.shape = c.shape;
+    create.chunks = c.chunks;
+    create.dtype = c.dtype;
+    create.compressor = "vc-delta3d";
+    create.channelAxis = c.channelAxis;
+    create.separator = "/";
+    const auto itemsize = std::size_t(std::stoul(c.dtype.substr(2)));
+    const auto data = case_bytes(c);
+    vcr::zarr::Writer::create(source, create).writeRegion({0, 0, 0, 0}, c.shape, data.data());
+    const auto url = server.url() + "/" + c.name + ".zarr";
+    std::int64_t chunks = 1;
+    for (size_t i = 0; i < 4; ++i)
+        chunks *= (c.shape[i] + c.chunks[i] - 1) / c.chunks[i];
+    // One channel, the second, of the whole array.
+    const size_t channelDim = c.channelAxis == "last" ? 3 : 0;
+    vcr::Index oneStart(4, 0), oneExtent = c.shape;
+    oneStart[channelDim] = 1;
+    oneExtent[channelDim] = 1;
+    const auto oneChannel = box_bytes(data, c.shape, itemsize, oneStart, oneExtent);
+    const auto check = [&](vcr::Array& array, const std::string& what) {
+        std::vector<uint8_t> all(data.size()), one(oneChannel.size());
+        array.read_many({vcr::Index(4, 0), oneStart}, {c.shape, oneExtent}, {all.data(), one.data()});
+        require(all == data, c.name + ": " + what + " reads the source");
+        require(one == oneChannel, c.name + ": " + what + " reads one channel");
+    };
+
+    const auto seeded = root / ("channel-seeded-" + c.name);
+    const auto seededArray = vcr::zarr::decodedCachePath(seeded, url);
+    fs::create_directories(seededArray / "0/0/0");
+    fs::copy_file(source / ".zarray", seededArray / ".zarray");
+    fs::copy_file(source / "0/0/0/0", seededArray / "0/0/0/0");
+    vcr::zarr::OpenOptions options;
+    options.cacheDirs = {seeded.string()};
+    {
+        auto a = vcr::zarr::openArray(url, options);
+        require(a.writer == 0 && a.layers.size() == 1, c.name + ": the seeded cache is the writer");
+        require(a.layers[0].stored.delta3dChannelAxis() == c.channelAxis, c.name + ": the seeded cache keeps its axis");
+        check(*a.array, "a seeded cache");
+        a.array->flush();
+        require(a.array->last_write_error().empty(), c.name + ": chunks are written to the seeded cache");
+        require(a.array->stats().remote_fetches.load() == std::uint64_t(chunks - 1),
+                c.name + ": every chunk but the seeded one is fetched once");
+    }
+    // The last chunk was fetched and written: a frame of the array's channels, in its layout.
+    {
+        std::string key;
+        for (size_t i = 0; i < 4; ++i)
+            key += (i ? "/" : "") + std::to_string((c.shape[i] + c.chunks[i] - 1) / c.chunks[i] - 1);
+        std::ifstream in(seededArray / key, std::ios::binary);
+        const std::vector<uint8_t> frame{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+        require(vc_delta3d::channelCount(std::as_bytes(std::span(frame))) == std::size_t(c.chunks[channelDim]),
+                c.name + ": a written chunk holds the array's channels");
+    }
+    auto offline = options;
+    offline.offline = true;
+    {
+        auto a = vcr::zarr::openArray(url, offline);
+        check(*a.array, "the seeded cache offline");
+    }
+
+    vcr::zarr::OpenOptions compressed;
+    compressed.cacheDirs = {(root / ("channel-compressed-" + c.name)).string()};
+    compressed.compressCache = true;
+    {
+        auto a = vcr::zarr::openArray(url, compressed);
+        require(a.writer == 0, c.name + ": a compressed cache is created");
+        const auto& stored = a.layers[0].stored;
+        require(stored.codec() == "vc-delta3d" && stored.delta3dChannelAxis() == c.channelAxis &&
+                    stored.dtype == a.meta.dtype,
+                c.name + ": the compressed cache stores the source's axis and dtype");
+        check(*a.array, "a compressed cache");
+        a.array->flush();
+        require(a.array->last_write_error().empty(), c.name + ": chunks are written to the compressed cache");
+    }
+    offline = compressed;
+    offline.offline = true;
+    {
+        auto a = vcr::zarr::openArray(url, offline);
+        check(*a.array, "the compressed cache offline");
+    }
+}
+
+// Compact Lasagna stores [C,Z,Y,X] uint8 chunks with channel_axis "first".
+void channelDelta3dCaches(const fs::path& root)
+{
+    vcr::test::LoopbackHttpServer server;
+    server.serveDirectory(root / "channel-served");
+    channelDelta3dCase(root, server, {"first-u1", {2, 5, 6, 7}, {2, 4, 4, 4}, "|u1", "first"});
+    channelDelta3dCase(root, server, {"last-u2", {5, 6, 7, 3}, {4, 4, 4, 3}, "<u2", "last"});
+    channelDelta3dCase(root, server, {"first-be-u2", {3, 5, 4, 6}, {3, 4, 4, 4}, ">u2", "first"});
+
+    // A 4-D vc-delta3d cache stating another byte order than the source is another array.
+    const auto flipped = root / "channel-flipped";
+    const auto beUrl = server.url() + "/first-be-u2.zarr";
+    auto beZarray = Json::parse(std::ifstream(root / "channel-served" / "first-be-u2.zarr" / ".zarray"));
+    beZarray["dtype"] = "<u2";
+    write_text(vcr::zarr::decodedCachePath(flipped, beUrl) / ".zarray", beZarray.dump());
+    vcr::zarr::OpenOptions flippedOptions;
+    flippedOptions.cacheDirs = {flipped.string()};
+    must_refuse([&] { vcr::zarr::openArray(beUrl, flippedOptions); }, "holds a different array",
+                "a 4-D vc-delta3d cache in another byte order is refused");
+
+    // A 3-D vc-delta3d cache whose .zarray states "channel_axis": null still serves as one.
+    const auto source3 = root / "channel-served" / "plain3.zarr";
+    vcr::zarr::CreateOptions create3;
+    create3.shape = {4, 4, 4};
+    create3.chunks = {2, 2, 2};
+    create3.compressor = "vc-delta3d";
+    std::vector<uint8_t> data3(64);
+    for (size_t i = 0; i < data3.size(); ++i)
+        data3[i] = uint8_t(i * 7);
+    vcr::zarr::Writer::create(source3, create3).writeRegion({0, 0, 0}, create3.shape, data3.data());
+    const auto url3 = server.url() + "/plain3.zarr";
+    const auto nullAxis = root / "channel-null-axis";
+    auto zarray = Json::parse(std::ifstream(source3 / ".zarray"));
+    zarray["compressor"]["channel_axis"] = nullptr;
+    write_text(vcr::zarr::decodedCachePath(nullAxis, url3) / ".zarray", zarray.dump());
+    vcr::zarr::OpenOptions nullOptions;
+    nullOptions.cacheDirs = {nullAxis.string()};
+    {
+        auto a = vcr::zarr::openArray(url3, nullOptions);
+        require(a.writer == 0, "a 3-D cache with a null channel_axis is the writer");
+        std::vector<uint8_t> out(64);
+        a.array->read_many({{0, 0, 0}}, {create3.shape}, {out.data()});
+        require(out == data3, "a 3-D cache with a null channel_axis reads the source");
+        a.array->flush();
+        require(a.array->last_write_error().empty(), "3-D chunks are written beside a null channel_axis");
+    }
+
+    // A 4-D source without a vc-delta3d channel axis has none to keep: compressCache refuses it.
+    vcr::zarr::CreateOptions plain;
+    plain.shape = {2, 4, 4, 4};
+    plain.chunks = {2, 2, 2, 2};
+    plain.compressor = "";
+    vcr::zarr::Writer::create(root / "channel-served" / "plain4.zarr", plain);
+    vcr::zarr::OpenOptions plainOptions;
+    plainOptions.cacheDirs = {(root / "channel-plain").string()};
+    plainOptions.compressCache = true;
+    must_refuse([&] { vcr::zarr::openArray(server.url() + "/plain4.zarr", plainOptions); }, "compress_cache needs",
+                "compressCache refuses 4-D chunks without a channel axis");
+}
 }  // namespace
 
 // vc3dCacheRoot resolves as VC3D does: cache.json first, then the INI, then what exists.
@@ -551,6 +763,7 @@ int main(int argc, char** argv)
         declaredOmePlacement();
         sparseLevels(root);
         levelPlacement(root);
+        channelDelta3dCaches(root);
         if (!sftp_fixture::install(root)) {
             std::cout << "metadata and local groups passed; no OpenSSH sftp-server for remote cases\n";
             return 0;

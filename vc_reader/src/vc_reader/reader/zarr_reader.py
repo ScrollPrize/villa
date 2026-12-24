@@ -205,7 +205,8 @@ class ZarrReader:
         decoded cache under the first directory. Cache files are written in the
         background after the read returns (see :meth:`flush`).
         ``compress_cache=True`` stores that new cache's chunks with lossless
-        Delta3D (3-D uint8/uint16 arrays). ``cache_writes=False`` only reads. A
+        Delta3D (3-D uint8/uint16 arrays, and 4-D ones of a vc-delta3d source
+        with a channel axis, which the cache keeps). ``cache_writes=False`` only reads. A
         cache whose chunks are quantized (lossy relative to the source) is
         skipped unless ``allow_lossy_cache``.
 
