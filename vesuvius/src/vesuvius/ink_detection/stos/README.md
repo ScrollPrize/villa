@@ -124,4 +124,4 @@ uv run --extra models python -m vesuvius.ink_detection.stos.infer \
 	--out /path/to/ink.zarr
 ```
 
-Opened as an overlay volume in VC3D, the ink follows the surface while it is edited, as long as it stays within the margin. Voxels hold logits, not probabilities: `128` is probability 0.5, `12.7` levels are one logit, `0` is no CT. Voxel `j` lies on CT voxel `4j`, the model's own lattice.
+Opened as an overlay volume in VC3D, the ink follows the surface while it is edited, as long as it stays within the margin. The CT must declare OME transforms, as the open data does, and the overlay sampling should be trilinear. With `--resolution` above 0, `--scale` and `--margin` are in voxels of that level. Voxels hold logits, not probabilities: `128` is probability 0.5, `12.7` levels are one logit, `0` is no CT. Voxel `j` lies on CT voxel `4j`, the model's own lattice.

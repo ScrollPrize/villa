@@ -278,7 +278,7 @@ def test_infer_near_surface_equals_the_surface_on_the_lattice(tmp_path: Path, st
     options = dict(batch_size=3, step=step, device=torch.device("cpu"), use_autocast=False)
     prob_HW = infer_surface(model, vol, surf_dir, scale=1.0, **options)
     pts_P3 = xyz_HW3[..., ::-1].reshape(-1, 3)
-    cells_C3, logits_CDHW = infer_near_surface(model, vol, pts_P3, margin=0.0, **options)
+    cells_C3, logits_CDHW = map(np.concatenate, zip(*infer_near_surface(model, vol, pts_P3, margin=0.0, **options)))
 
     slot = {tuple(c): i for i, c in enumerate(cells_C3.tolist())}
     node_P3, n = (pts_P3 // 4).astype(int), step // 4
@@ -287,7 +287,7 @@ def test_infer_near_surface_equals_the_surface_on_the_lattice(tmp_path: Path, st
     np.testing.assert_array_equal(np.isnan(got_P), np.isnan(prob_HW.ravel()))
     np.testing.assert_allclose(1 / (1 + np.exp(-got_P)), prob_HW.ravel(), atol=1e-5, rtol=1e-5)
 
-    wide_C3, wide_CDHW = infer_near_surface(model, vol, pts_P3, margin=30.0, **options)
+    wide_C3, wide_CDHW = map(np.concatenate, zip(*infer_near_surface(model, vol, pts_P3, margin=30.0, **options)))
     wide = {tuple(c): i for i, c in enumerate(wide_C3.tolist())}
     assert len(wide) > len(slot)
     for cell, i in slot.items():
@@ -338,3 +338,23 @@ def test_write_cells_places_a_sparse_volume_over_the_ct(tmp_path: Path, n: int) 
     np.testing.assert_allclose(level_0[1]["translation"], [10.0, 0.0, 0.0])
     np.testing.assert_allclose(level_1[0]["scale"], [19.2] * 3)
     np.testing.assert_allclose(level_1[1]["translation"], [14.8, 4.8, 4.8])
+
+
+def test_write_cells_at_the_volume_edge_with_series_transforms(tmp_path: Path) -> None:
+    from vc_reader.reader import open_node
+
+    # 127 nodes and cells of 12: the last cell reaches past the only chunk.
+    cells_C3 = np.array([[10, 10, 10]])
+    ct = {
+        "datasets": [{"path": "0", "coordinateTransformations": [{"type": "scale", "scale": [1.0, 1.0, 1.0]}]}],
+        "coordinateTransformations": [{"type": "scale", "scale": [2.4, 2.4, 2.4]}],
+    }
+    write_cells(
+        tmp_path / "ink.zarr", cells_C3, np.full((1, 12, 12, 12), 200, np.uint8), volume_shape=(508, 508, 508), stride=4,
+        ct_multiscales=ct, resolution=0, overwrite=False,
+    )
+    root = open_node(str(tmp_path / "ink.zarr"))
+    assert (root["0"][120:, 120:, 120:] == 200).all() and int((root["0"][:] > 0).sum()) == 7**3
+    np.testing.assert_allclose(
+        root.attrs["multiscales"][0]["datasets"][0]["coordinateTransformations"][0]["scale"], [9.6] * 3
+    )
