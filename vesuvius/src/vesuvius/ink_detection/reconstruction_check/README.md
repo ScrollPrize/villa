@@ -81,7 +81,11 @@ Read with the table above: neither comparison shows a clear difference, so these
 or retrain for this scroll and model, but they do not show that both volumes work equally well. (The two team models
 lose ~35 % separation on vctomo without retraining. That is Cohen's d on blocks that every compared map already calls
 clear ink or clear background, so it shows less uniform maps, not 35 % worse detection. As pixel AUC, each model scored
-against the other model's map and averaged over labels from both volumes, the loss is 0.035 and 0.021 over 53 segments.)
+against the other model's map and averaged over labels from both volumes, the loss is 0.032 (`july_retreat`) and 0.026
+(`november19`) over 53 segments. It depends on the label source: with labels from the old volume only, vctomo is 0.080
+and 0.069 worse; with labels from vctomo only, it is 0.017 better for both. Recipe: whole published maps, ink ≥ 0.5,
+background ≤ 0.3, only pixels > 0 in all four maps, mean over segments. This is agreement between two models, not
+reading quality.)
 The table reproduces our earlier per-segment analysis exactly (separation and AUC per segment).
 
 **Only tested on PHerc0172.** Public vctomo reconstructions currently exist for PHerc0125, PHerc0172 and PHerc0306B;
