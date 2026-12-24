@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="920" height="376" viewBox="0 0 920 376" role="img" aria-labelledby="title description">
+  <title id="title">Ink tutorial on a Radeon RX 7900 XTX</title>
+  <desc id="description">Median time for 30 training steps and for one 512 by 512 prediction region. Each pair starts at zero and uses its own scale. Shorter is faster.</desc>
+  <rect width="920" height="376" fill="#faf9f5"/>
+  <g font-family="system-ui, sans-serif" fill="#192d36">
+    <text x="32" y="42" font-size="28" font-weight="700">Full-size ink tutorial</text>
+    <text x="888" y="40" font-size="16" font-weight="540" fill="#425964" text-anchor="end">Radeon RX 7900 XTX   /   ROCm 7.2   /   FP16</text>
+    <rect x="32" y="62" width="856" height="1" rx="2" fill="#d1d8d5"/>
+    <text x="32" y="98" font-size="20" font-weight="680">Training   ·   30 timed steps, batch 2</text>
+    <text x="888" y="98" font-size="23" font-weight="720" fill="#006d5c" text-anchor="end">4.55×</text>
+    <text x="32" y="132" font-size="17" font-weight="520">Depth slabs</text>
+    <rect x="168" y="116" width="578" height="19" rx="2" fill="#607788"/>
+    <text x="888" y="132" font-size="18" font-weight="600" text-anchor="end">89.34 s</text>
+    <text x="32" y="164" font-size="17" font-weight="520">Triton</text>
+    <rect x="168" y="148" width="127" height="19" rx="2" fill="#00836c"/>
+    <text x="888" y="164" font-size="18" font-weight="600" text-anchor="end">19.63 s</text>
+    <text x="32" y="219" font-size="20" font-weight="680">Prediction   ·   512 × 512 pixels, batch 4</text>
+    <text x="888" y="219" font-size="23" font-weight="720" fill="#006d5c" text-anchor="end">4.18×</text>
+    <text x="32" y="253" font-size="17" font-weight="520">Depth slabs</text>
+    <rect x="168" y="237" width="578" height="19" rx="2" fill="#607788"/>
+    <text x="888" y="253" font-size="18" font-weight="600" text-anchor="end">12.91 s</text>
+    <text x="32" y="285" font-size="17" font-weight="520">Triton</text>
+    <rect x="168" y="269" width="138.3" height="19" rx="2" fill="#00836c"/>
+    <text x="888" y="285" font-size="18" font-weight="600" text-anchor="end">3.09 s</text>
+    <rect x="32" y="312" width="856" height="1" rx="2" fill="#d1d8d5"/>
+    <text x="32" y="339" font-size="15" font-weight="450" fill="#425964">Median of three runs per training mode and nine regions per inference mode. Separate time scales.</text>
+    <text x="32" y="360" font-size="15" font-weight="450" fill="#425964">Prediction includes patch loading and accumulation. Full CLI times also include checkpoint loading and TIFF output.</text>
+  </g>
+</svg>
