@@ -9,7 +9,7 @@ from tempfile import TemporaryDirectory
 import time
 
 import numpy as np
-from vc_reader.reader import ZarrWriter, create_group, open_zarr
+from vc_reader.reader import ZarrReader, ZarrWriter, create_group, open_zarr
 
 try:
 	from omezarr_pyramid import (
@@ -79,6 +79,15 @@ def _upsample_level(*, src: ZarrWriter, dst: ZarrWriter, chunk: int, workers: in
 	_run_with_progress(starts, upsample, workers=workers, prefix=prefix)
 
 
+def _open_fit(input_path: str) -> ZarrReader:
+	a = open_zarr(input_path, threads=1)
+	if len(a.shape) != 4:
+		raise ValueError(f"input must be (C,Z,Y,X), got shape={tuple(a.shape)}")
+	if str(a.dtype) != "uint8":
+		raise ValueError(f"input dtype must be uint8, got {a.dtype}")
+	return a
+
+
 def run(
 	*,
 	input_path: str,
@@ -93,11 +102,7 @@ def run(
 	if workers <= 0:
 		workers = max(1, multiprocessing.cpu_count())
 
-	a = open_zarr(input_path, threads=1)
-	if len(tuple(int(v) for v in a.shape)) != 4:
-		raise ValueError(f"input must be (C,Z,Y,X), got shape={tuple(a.shape)}")
-	if str(a.dtype) != "uint8":
-		raise ValueError(f"input dtype must be uint8, got {a.dtype}")
+	a = _open_fit(input_path)
 
 	params = preprocess_params if preprocess_params is not None else dict(a.attrs.get("preprocess_params") or {})
 	scaledown = int(params.get("scaledown", 1) or 1)
@@ -339,13 +344,16 @@ def run_from_manifest(
 			if _overlaps_input(path, source):
 				raise ValueError(f"output {path} overlaps manifest input {source}")
 
+	# Validate every selected array before the first overwrite. Keep only
+	# conversion metadata here so we don't hold all the readers open.
+	plans = []
 	for name, group in vol.groups.items():
 		paths = {idx: outputs[ch] for ch, (g, idx) in selected.items() if g is group}
 		if not paths:
 			continue
 		zarr_path = str(vol.zarr_abs_path(name))
-		a = open_zarr(zarr_path)
-		if len(a.shape) != 4 or a.shape[0] != len(group.channels):
+		a = _open_fit(zarr_path)
+		if a.shape[0] != len(group.channels):
 			raise ValueError(f"expected CZYX with {len(group.channels)} channels in {name}, got {a.shape}")
 		# Supply missing metadata in memory, including for read-only arrays.
 		params = dict(a.attrs.get("preprocess_params", {}) or {})
@@ -353,7 +361,9 @@ def run_from_manifest(
 		if vol.crops:
 			params.setdefault("crop_xyzwhd", list(vol.crops[0]))
 		params["channels"] = group.channels
+		plans.append((zarr_path, group, paths, params))
 
+	for zarr_path, group, paths, params in plans:
 		with ExitStack() as stack:
 			# Coarser normal levels need both components. A lone selection
 			# must not replace the other component's published pyramid.

@@ -136,3 +136,32 @@ def test_direct_checks_all_outputs_before_replacing_any(fit, tmp_path, channel):
     assert sentinel.exists()
     assert set(tmp_path.glob("*.ome.zarr")) == {first, source}
     np.testing.assert_array_equal(open_zarr(source)[...], data)
+
+
+@pytest.mark.parametrize("shape, dtype, error", [
+    ((4, 8, 8, 8), np.uint8, "expected CZYX with 2 channels"),
+    ((8, 8, 8), np.uint8, "input must be"),
+    ((2, 8, 8, 8), np.uint16, "input dtype must be uint8"),
+])
+def test_invalid_later_group_preserves_first_output(fit, tmp_path, shape, dtype, error):
+    manifest, _ = fit
+    manifest.groups["pred"] = ChannelGroup("pred.zarr", 1, ["other", "pred_dt"])
+    manifest.save()
+    ZarrWriter.create(tmp_path / "pred.zarr", shape=shape, chunks=shape, dtype=dtype)
+    first = tmp_path / "out_cos.ome.zarr"
+    first.mkdir()
+    marker = first / "keep"
+    marker.touch()
+
+    with pytest.raises(ValueError, match=error):
+        _convert(manifest, ["cos", "pred_dt"])
+    assert marker.exists()
+    assert set(tmp_path.glob("*.ome.zarr")) == {first}
+
+
+def test_unselected_group_does_not_need_to_exist(fit, tmp_path):
+    manifest, data = fit
+    manifest.groups["pred"] = ChannelGroup("missing.zarr", 1, ["pred_dt"])
+    manifest.save()
+    _convert(manifest, ["cos"])
+    np.testing.assert_array_equal(open_zarr(tmp_path / "out_cos.ome.zarr" / "1")[...], data[0])
