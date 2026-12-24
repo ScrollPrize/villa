@@ -617,3 +617,25 @@ test("(m) REGRESSION (PHerc0814 46527_2um_try2): a um tag in the segment FOLDER 
     [1.129, 2.399] // NOT [2, 2]
   );
 });
+
+test("(n) ctVolumes lists a volume published only as ome-zarr-vcd3d, and prefers the plain ome-zarr when both exist", () => {
+  const vol = (types) => ({
+    data: types.map((type) => mkEntry({ type, path: `S/volumes/${type}.zarr/` })),
+  });
+  const samples = mkSamples("S", {
+    volumes: {
+      v1: vol(["ome-zarr-vcd3d", "ome-zarr"]),
+      v2: vol(["ome-zarr-vcd3d"]),
+      v3: vol(["surface-prediction-zarr-vcd3d"]),
+    },
+  });
+  const scroll = buildIndex(samples, OPTS).scrolls.find((s) => s.id === "S");
+  const root = "s3://vesuvius-challenge-open-data/S/volumes";
+  assert.deepEqual(
+    scroll.ctVolumes.map((v) => [v.id, v.zarr]),
+    [
+      ["v1", `${root}/ome-zarr.zarr/`],
+      ["v2", `${root}/ome-zarr-vcd3d.zarr/`],
+    ]
+  );
+});
