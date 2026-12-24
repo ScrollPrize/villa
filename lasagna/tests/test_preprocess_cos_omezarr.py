@@ -2491,8 +2491,10 @@ class ValidateLocalOutputTests(unittest.TestCase):
 			("--unet-checkpoint", "run_ny.ome.zarr"),
 			("--pred-dt", "run_pred_dt.ome.zarr"),
 			("--pred-dt", ".run_pred_dt.staging.zarr"),
+			("--provenance-context", "run_nx.ome.zarr"),
+			("--provenance-context", ".run_pred_dt.staging.zarr"),
 		):
-			with self.subTest(store=store), tempfile.TemporaryDirectory() as td:
+			with self.subTest(option=option, store=store), tempfile.TemporaryDirectory() as td:
 				root = Path(td)
 				compact = store.startswith(".")
 				destination = root / store
@@ -2504,6 +2506,11 @@ class ValidateLocalOutputTests(unittest.TestCase):
 				provenance.write_text("{}")
 				inputs = {"--input": scan, "--base-ref": scan, "--unet-checkpoint": checkpoint}
 				source = checkpoint if option == "--unet-checkpoint" else scan
+				if option == "--provenance-context":
+					source = root / "context.json"
+					source.write_text('{"run_uuid": "previous"}')
+					if compact:
+						inputs["--pred-dt"] = scan
 				link = destination / source.name
 				link.symlink_to(source, target_is_directory=source.is_dir())
 				inputs[option] = link

@@ -1417,6 +1417,7 @@ def run_preprocess_3d(
 	product_accumulator_dtype: str = "float16",
 	output_format: str = "compact",
 	on_output_start: Callable[[], None] | None = None,
+	provenance_context: str | None = None,
 ) -> None:
 	"""Run 3D UNet inference and write .lasagna.json with OME-Zarr pyramids.
 
@@ -1477,7 +1478,7 @@ def run_preprocess_3d(
 
 	# Legacy channel stores can be recreated on a shape mismatch. Compact
 	# inference removes the temporary pred_dt store when it finishes.
-	inputs = (input_path, base_ref, pred_dt_path, unet3d_checkpoint)
+	inputs = (input_path, base_ref, pred_dt_path, unet3d_checkpoint, provenance_context)
 	if output_format == "legacy":
 		for store in (cos_omezarr_path, gm_omezarr_path, nx_omezarr_path, ny_omezarr_path):
 			_validate_local_output(store, *inputs)
@@ -2922,6 +2923,7 @@ def main_predict3d(argv: list[str] | None = None) -> int:
 		read_ahead_tiles=int(args.read_ahead_tiles),
 		input_level=input_level,
 		on_output_start=lambda: write_provenance(provenance_path, provenance),
+		provenance_context=args.provenance_context,
 		)
 		input_level.close()
 		provenance["inference"]["input"]["final_stats"] = input_level.snapshot()
