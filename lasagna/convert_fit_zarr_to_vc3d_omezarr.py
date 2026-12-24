@@ -279,6 +279,21 @@ def _overlaps_input(output: Path, source: Path) -> bool:
 	return _contains_path(output.resolve(), source) or _contains_path(source.resolve(), output.absolute())
 
 
+def _manifest_params(a: ZarrReader, name: str, factor: int) -> dict:
+	# The manifest stores a pyramid level, but preprocessing records a factor.
+	# Both grid inference and slab placement must use the same scale.
+	params = dict(a.attrs.get("preprocess_params") or {})
+	stored = params.setdefault("scaledown", factor)
+	if isinstance(stored, str):
+		stored = int(stored)
+	if isinstance(stored, bool) or stored != factor:
+		raise ValueError(
+			f"group {name!r}: preprocess_params.scaledown={stored!r} "
+			f"does not match manifest factor {factor}"
+		)
+	return params
+
+
 def run_from_manifest(
 	*,
 	manifest_path: str,
@@ -315,6 +330,7 @@ def run_from_manifest(
 				a = open_zarr(zarr_path)
 				sh = tuple(int(v) for v in a.shape)
 				if len(sh) == 4:
+					_manifest_params(a, name, min_sd)
 					sh = sh[1:]
 				base_shape = (sh[0] * min_sd, sh[1] * min_sd, sh[2] * min_sd)
 				print(f"{TAG} derived base_shape={base_shape} from {g.zarr_path} "
@@ -360,8 +376,7 @@ def run_from_manifest(
 		if a.shape[0] != len(group.channels):
 			raise ValueError(f"expected CZYX with {len(group.channels)} channels in {name}, got {a.shape}")
 		# Supply missing metadata in memory, including for read-only arrays.
-		params = dict(a.attrs.get("preprocess_params", {}) or {})
-		params.setdefault("scaledown", group.sd_fac)
+		params = _manifest_params(a, name, group.sd_fac)
 		if vol.crops:
 			params.setdefault("crop_xyzwhd", list(vol.crops[0]))
 		params["channels"] = group.channels

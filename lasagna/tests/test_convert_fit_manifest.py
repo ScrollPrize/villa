@@ -187,3 +187,41 @@ def test_inference_requires_the_finest_grid_even_when_unselected(fit, tmp_path):
     _convert(manifest, ["cos"])
     assert open_zarr(out / "0").shape == shape
     np.testing.assert_array_equal(open_zarr(out / "1")[...], data[0])
+
+
+@pytest.mark.parametrize("base_shape", [None, (16, 16, 16)])
+def test_conflicting_scale_in_later_selection_preserves_outputs(fit, tmp_path, base_shape):
+    manifest, _ = fit
+    manifest.base_shape_zyx = base_shape
+    manifest.groups["pred"] = ChannelGroup("pred.zarr", 2, ["pred_dt"])
+    manifest.save()
+    shape = (1, 4, 4, 4)
+    array = ZarrWriter.create(tmp_path / "pred.zarr", shape=shape, chunks=shape, dtype=np.uint8)
+    array.attrs["preprocess_params"] = {"scaledown": 2}
+
+    # An unused coarser group need not agree. Once selected it would
+    # write to level 1 even though the manifest places it at level 2.
+    _convert(manifest, ["cos"])
+    marker = tmp_path / "out_cos.ome.zarr" / "keep"
+    marker.touch()
+    with pytest.raises(ValueError, match="pred.*scaledown=2.*manifest factor 4"):
+        _convert(manifest, ["cos", "pred_dt"])
+    assert marker.exists()
+    assert not (tmp_path / "out_pred_dt.ome.zarr").exists()
+
+
+def test_conflicting_scale_in_grid_source(fit, tmp_path):
+    manifest, data = fit
+    manifest.base_shape_zyx = None
+    manifest.groups = {"fine": ChannelGroup("fine.zarr", 0, ["pred_dt"]), **manifest.groups}
+    manifest.save()
+    shape = (1, 16, 16, 16)
+    array = ZarrWriter.create(tmp_path / "fine.zarr", shape=shape, chunks=shape, dtype=np.uint8)
+    array.attrs["preprocess_params"] = {"scaledown": 2}
+    with pytest.raises(ValueError, match="fine.*scaledown=2.*manifest factor 1"):
+        _convert(manifest, ["cos"])
+    assert not (tmp_path / "out_cos.ome.zarr").exists()
+
+    array.attrs["preprocess_params"] = {"scaledown": 1}
+    _convert(manifest, ["cos"])
+    np.testing.assert_array_equal(open_zarr(tmp_path / "out_cos.ome.zarr" / "1")[...], data[0])
