@@ -143,6 +143,22 @@ def structural_inventory(manifest_path: str | Path) -> list[dict[str, Any]]:
     return inventory
 
 
+def portable_artifact_paths(artifacts: object, *, provenance_name: str | Path) -> list[Path]:
+    """Check the inventory without touching the referenced files."""
+    if not isinstance(artifacts, list) or not artifacts:
+        raise ValueError(f"{provenance_name} must contain a non-empty artifact inventory")
+    paths = []
+    for artifact in artifacts:
+        path = artifact.get("path") if isinstance(artifact, dict) else None
+        if not isinstance(path, str) or not path or "\x00" in path:
+            raise ValueError("each artifact must contain a relative path")
+        relative = Path(path)
+        if relative.is_absolute() or ".." in relative.parts:
+            raise ValueError(f"artifact path is not portable: {relative}")
+        paths.append(relative)
+    return paths
+
+
 def validate_portable_bundle(
     bundle_path: str | Path, *, provenance_name: str = "inference.json",
 ) -> dict[str, Any]:
@@ -156,15 +172,7 @@ def validate_portable_bundle(
         raise ValueError(f"{provenance_path} must contain a JSON object")
     if value.get("status") != "completed":
         raise ValueError(f"inference status must be 'completed', got {value.get('status')!r}")
-    artifacts = value.get("artifacts")
-    if not isinstance(artifacts, list) or not artifacts:
-        raise ValueError(f"{provenance_path} must contain a non-empty artifact inventory")
-    for artifact in artifacts:
-        if not isinstance(artifact, dict) or not isinstance(artifact.get("path"), str):
-            raise ValueError("each artifact must contain a relative path")
-        relative = Path(artifact["path"])
-        if relative.is_absolute() or ".." in relative.parts:
-            raise ValueError(f"artifact path is not portable: {relative}")
+    for relative in portable_artifact_paths(value.get("artifacts"), provenance_name=provenance_path):
         target = (bundle / relative).resolve()
         try:
             target.relative_to(bundle)

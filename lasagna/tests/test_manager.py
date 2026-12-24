@@ -1698,7 +1698,7 @@ def test_runner_prefetches_before_inference_and_preserves_options(tmp_path, monk
         "from pathlib import Path; import json; "
         f"assert Path({str(marker)!r}).is_file(); "
         f"p=Path({str(provenance)!r}); p.parent.mkdir(parents=True, exist_ok=True); "
-        "p.write_text(json.dumps({'status':'completed','artifacts':[]}))"
+        "p.write_text(json.dumps({'status':'completed','artifacts':[{'path':'x.json'}]}))"
     )
     atomic_json(run_dir / "command.json", {
         "resolved_argv": [sys.executable, "-c", script], "prefetch": request,
@@ -1767,6 +1767,61 @@ def test_runner_copies_direct_inference_inventory(tmp_path):
     assert metadata["status"] == "completed"
     assert metadata["artifacts"]["inventory"] == [{"kind": "manifest", "path": "x.json"}]
     assert metadata["input"]["final_stats"]["fetched_chunks"] == 12
+
+
+@pytest.mark.parametrize("artifacts", [
+    [], [None], [{"path": "x.json"}, {}], [{"path": 1}], [{"path": ""}],
+    [{"path": "/absolute"}], [{"path": "../parent"}],
+])
+@pytest.mark.parametrize("exit_code", [0, 37])
+def test_runner_rejects_invalid_inventory(tmp_path, artifacts, exit_code):
+    atomic_json(tmp_path / "metadata.json", {
+        "status": "created", "lifecycle": {"inference": "created"},
+    })
+    atomic_json(tmp_path / "command.json", {
+        "resolved_argv": [sys.executable, "-c", f"raise SystemExit({exit_code})"],
+    })
+    atomic_json(tmp_path / "artifacts" / "inference.json", {
+        "status": "completed", "artifacts": artifacts,
+        "inference": {"input": {"final_stats": {"fetched_chunks": 12}}},
+    })
+
+    assert runner_main([str(tmp_path)]) == (exit_code or 1)
+    metadata = json.loads((tmp_path / "metadata.json").read_text())
+    assert metadata["status"] == metadata["lifecycle"]["inference"] == "failed"
+    assert metadata["exit_code"] == (exit_code or 1)
+    assert "artifact" in metadata["provenance_error" if exit_code else "completion_error"]
+    assert metadata["artifacts"]["inventory"] == []
+    assert metadata["input"]["final_stats"]["fetched_chunks"] == 12
+
+
+@pytest.mark.parametrize("run_uuid", ["current", "previous", None])
+def test_runner_checks_managed_run_identity(tmp_path, run_uuid):
+    atomic_json(tmp_path / "metadata.json", {
+        "status": "created", "lifecycle": {"inference": "created"}, "run_uuid": "current",
+    })
+    atomic_json(tmp_path / "command.json", {
+        "resolved_argv": [sys.executable, "-c", "raise SystemExit(0)"],
+    })
+    provenance = {
+        "status": "completed", "artifacts": [{"path": "x.json"}],
+        "inference": {"input": {"remote": True}},
+    }
+    if run_uuid is not None:
+        provenance["run_uuid"] = run_uuid
+    atomic_json(tmp_path / "artifacts" / "inference.json", provenance)
+
+    matched = run_uuid == "current"
+    assert runner_main([str(tmp_path)]) == (0 if matched else 1)
+    metadata = json.loads((tmp_path / "metadata.json").read_text())
+    if matched:
+        assert metadata["status"] == "completed"
+        assert metadata["artifacts"]["inventory"] == provenance["artifacts"]
+    else:
+        assert metadata["status"] == "failed"
+        assert "run UUID" in metadata["completion_error"]
+        assert metadata["artifacts"]["inventory"] == []
+        assert "input" not in metadata
 
 
 def test_runner_rejects_zero_exit_without_completed_provenance(tmp_path):
