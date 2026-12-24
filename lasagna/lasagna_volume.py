@@ -111,6 +111,16 @@ class LasagnaVolume:
 
 	# --- persistence ---
 
+	@staticmethod
+	def manifest_exists(path: Path) -> bool:
+		# Path.exists() can hide I/O errors on Python 3.14. A dangling
+		# symlink also occupies a name, especially when choosing a backup.
+		try:
+			os.stat(path, follow_symlinks=False)
+		except FileNotFoundError:
+			return False
+		return True
+
 	def _backup_path(self, backup_suffix: str | None) -> Path:
 		suffix = backup_suffix or datetime.now().strftime("%Y%m%d_%H%M%S")
 		stem = self.path.name
@@ -120,7 +130,7 @@ class LasagnaVolume:
 			stem = self.path.stem
 		candidate = self.path.with_name(f"{stem}_old.{suffix}.lasagna.json")
 		i = 1
-		while candidate.exists():
+		while self.manifest_exists(candidate):
 			candidate = self.path.with_name(f"{stem}_old.{suffix}.{i}.lasagna.json")
 			i += 1
 		return candidate
@@ -170,13 +180,13 @@ class LasagnaVolume:
 				f.write(payload)
 				f.flush()
 				os.fsync(f.fileno())
-			if self.path.exists():
+			if self.manifest_exists(self.path):
 				try:
 					shutil.copymode(self.path, tmp_path)
 				except OSError:
 					pass
-			if backup_existing and self.path.exists():
-				shutil.copy2(self.path, self._backup_path(backup_suffix))
+				if backup_existing:
+					shutil.copy2(self.path, self._backup_path(backup_suffix))
 			tmp_path.replace(self.path)
 		finally:
 			if tmp_path is not None:

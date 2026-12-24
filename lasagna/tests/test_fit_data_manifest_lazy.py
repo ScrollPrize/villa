@@ -1,4 +1,5 @@
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -173,6 +174,39 @@ class FitDataManifestLazyTests(unittest.TestCase):
 
 			self.assertTrue((root / "saved_old.fixed.1.lasagna.json").exists())
 			self.assertEqual((root / "saved_old.fixed.lasagna.json").read_text(encoding="utf-8"), "occupied\n")
+
+	def test_lasagna_volume_save_aborts_on_backup_stat_error(self) -> None:
+		for name in ("vol.lasagna.json", "vol_old.fixed.lasagna.json"):
+			with self.subTest(name=name), tempfile.TemporaryDirectory() as td:
+				root = Path(td)
+				manifest = root / "vol.lasagna.json"
+				manifest.write_bytes(b'{"version": 1, "groups": {}}')
+				(root / "vol_old.fixed.lasagna.json").write_bytes(b"previous backup")
+				original = {p: p.read_bytes() for p in root.iterdir()}
+				target = root / name
+				real_stat = os.stat
+
+				def fail_stat(p, *args, **kwargs):
+					if p in (target, str(target)):
+						raise PermissionError("cannot inspect path")
+					return real_stat(p, *args, **kwargs)
+
+				with mock.patch("os.stat", side_effect=fail_stat), self.assertRaises(PermissionError):
+					LasagnaVolume(path=manifest).save(backup_existing=True, backup_suffix="fixed")
+				self.assertEqual({p: p.read_bytes() for p in root.iterdir()}, original)
+
+	def test_lasagna_volume_backup_skips_dangling_link(self) -> None:
+		with tempfile.TemporaryDirectory() as td:
+			root = Path(td)
+			manifest = root / "vol.lasagna.json"
+			manifest.write_bytes(b'{"version": 1, "groups": {}}')
+			target = root / "missing"
+			(root / "vol_old.fixed.lasagna.json").symlink_to(target)
+
+			LasagnaVolume(path=manifest).save(backup_existing=True, backup_suffix="fixed")
+
+			self.assertFalse(target.exists())
+			self.assertEqual((root / "vol_old.fixed.1.lasagna.json").read_bytes(), b'{"version": 1, "groups": {}}')
 
 	def test_lasagna_volume_save_skips_backup_for_new_manifest(self) -> None:
 		with tempfile.TemporaryDirectory() as td:
