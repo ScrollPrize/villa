@@ -38,6 +38,7 @@ def plan_optimizer_target(
         param_groups.append(
             {
                 "params": encoder_params,
+                "ink_lr_multiplier": encoder_lr_mult,
                 "lr": (
                     config.optimizer.learning_rate
                     * encoder_lr_mult

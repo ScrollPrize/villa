@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import dataclass
 import json
@@ -248,6 +249,31 @@ def append_validation_metrics(path: str | Path, record: Mapping) -> None:
         stream.write(json.dumps(dict(record), sort_keys=True) + "\n")
 
 
+@contextmanager
+def _accumulate_iteration(accelerator, model, *, index, count):
+    """Average over the actual microsteps in a short terminal update.
+
+    Accelerator.backward divides by the configured accumulation length.
+    For the last partial group, compensate for its true size. Force only
+    the final microstep to synchronize, even across a loader boundary.
+    """
+    length = accelerator.gradient_accumulation_steps
+    tail = count % length
+    if index < count - tail:
+        with accelerator.accumulate(model):
+            yield 1.0
+        return
+    final = index + 1 == count
+    try:
+        if final:
+            accelerator.gradient_accumulation_steps = 1
+        with accelerator.accumulate(model):
+            yield accelerator.gradient_accumulation_steps / tail
+    finally:
+        if final:
+            accelerator.gradient_accumulation_steps = length
+
+
 def benchmark_summary(
     *,
     elapsed_seconds: float,
@@ -282,6 +308,24 @@ def benchmark_summary(
     }
 
 
+@torch.no_grad()
+def _update_ema_once(ema_model, model, decay):
+    """Update each registered tensor once, even under several module paths."""
+    # A normal state_dict detaches every occurrence independently. Keeping
+    # variables here preserves object identity for shared parameters/buffers.
+    ema_state = ema_model.state_dict(keep_vars=True)
+    seen = set()
+    for name, value in model.state_dict().items():
+        shadow = ema_state[name]
+        if id(shadow) in seen:
+            continue
+        seen.add(id(shadow))
+        if torch.is_floating_point(shadow):
+            shadow.lerp_(value.to(dtype=shadow.dtype), 1.0 - decay)
+        else:
+            shadow.copy_(value)
+
+
 def create_training_scheduler(optimizer, config: TrainingConfig):
     """Build one of the three active schedulers without Accelerate wrapping."""
 
@@ -293,7 +337,11 @@ def create_training_scheduler(optimizer, config: TrainingConfig):
     if scheduler.name == "one_cycle":
         return torch.optim.lr_scheduler.OneCycleLR(
             optimizer,
-            max_lr=scheduler.max_lr,
+            # A scalar max_lr overwrites the explicit backbone LR group.
+            max_lr=[
+                scheduler.max_lr * group.get("ink_lr_multiplier", 1.0)
+                for group in optimizer.param_groups
+            ],
             total_steps=scheduler.total_steps,
             pct_start=scheduler.pct_start,
             final_div_factor=scheduler.final_div_factor,
@@ -790,7 +838,11 @@ def _run_training(request: TrainingRequest) -> int:
                 batch, label_distance, supervision_distance
             )
 
-        with accelerator.accumulate(model):
+        with _accumulate_iteration(
+            accelerator, model,
+            index=step - start_step,
+            count=config.num_iterations - start_step,
+        ) as loss_scale:
             with accelerator.autocast():
                 predictions = run_model_forward(
                     model,
@@ -829,7 +881,9 @@ def _run_training(request: TrainingRequest) -> int:
             )
             if not torch.isfinite(scalar_loss):
                 raise RuntimeError(f"Non-finite loss at step {step}")
-            accelerator.backward(scalar_loss)
+            accelerator.backward(
+                scalar_loss if loss_scale == 1.0 else scalar_loss * loss_scale
+            )
             if (
                 config.grad_clip is not None
                 and config.grad_clip > 0
@@ -892,17 +946,7 @@ def _run_training(request: TrainingRequest) -> int:
                         % ema.update_every_steps
                     )
                 ):
-                    ema_state = ema_model.state_dict()
-                    for name, model_value in unwrapped_model.state_dict().items():
-                        ema_value = ema_state[name]
-                        model_value = model_value.detach()
-                        if torch.is_floating_point(ema_value):
-                            ema_value.lerp_(
-                                model_value.to(dtype=ema_value.dtype),
-                                1.0 - ema.decay,
-                            )
-                        else:
-                            ema_value.copy_(model_value)
+                    _update_ema_once(ema_model, unwrapped_model, ema.decay)
 
         if config.benchmark.enabled:
             if step >= config.benchmark.warmup_steps:
