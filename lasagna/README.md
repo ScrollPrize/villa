@@ -422,6 +422,11 @@ check cannot detect that. Older stores without these markers rely on the
 matching `inference.json` when available. If neither record exists, verify
 the inputs yourself before resuming.
 
+Keep the original base dimensions when resuming. If you change
+`--base-ref` or `--base-scale`, the resulting base shape and the shapes
+of existing pyramid levels must still match. To change dimensions, use
+a new output path.
+
 Keep the original `--ome-chunk` when resuming. A different value is safe
 only if it gives the same spatial chunk sizes at every existing level
 after clipping to the array dimensions. To change the grid, write to a

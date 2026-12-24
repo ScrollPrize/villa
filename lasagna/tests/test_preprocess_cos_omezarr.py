@@ -1233,11 +1233,20 @@ class PreprocessCosOmezarrTests(unittest.TestCase):
 			self._run_predict3d_until_model_build(input_path=scan, output_path=output)
 			# Leave every native grid intact, changing only the last level of ny.
 			level = root / "volume_ny.ome.zarr" / "2"
+			metadata = level / ".zarray"
+			original = metadata.read_text()
+			changed = json.loads(original)
+			changed["shape"][0] += 1
+			metadata.write_text(json.dumps(changed))
+			with self.assertRaisesRegex(ValueError, r"volume_ny.*different array shape"):
+				self._run_predict3d_until_model_build(input_path=scan, output_path=output)
+
+			metadata.write_text(original)
 			ZarrWriter.create_like(level, ZarrWriter.open(level), chunks=(1, 1, 1), overwrite=True)
 			with self.assertRaisesRegex(ValueError, r"volume_ny.*--ome-chunk"):
 				self._run_predict3d_until_model_build(input_path=scan, output_path=output)
 
-	def test_predict3d_rejected_device_resume_preserves_completed_bundle(self):
+	def test_predict3d_rejected_resume_preserves_completed_bundle(self):
 		from lasagna.inference_provenance import validate_portable_bundle
 
 		for layout, name in (("compact", "volume.zarr"), ("legacy", "volume.lasagna.json")):
@@ -1267,6 +1276,17 @@ class PreprocessCosOmezarrTests(unittest.TestCase):
 					_train_module(), "build_model", return_value=(model, None, None, False),
 				):
 					self.assertEqual(cli_main(args + first_crop), 0)
+					# Both bases have the same chunk sizes at every level.
+					other_base = _write_zarr_array(root / "other_base.zarr", (18, 8, 8))
+					changed = args.copy()
+					changed[changed.index("--base-ref") + 1] = str(other_base)
+					before = {p.relative_to(bundle): p.read_bytes() for p in bundle.rglob("*") if p.is_file()}
+					with self.assertRaisesRegex(ValueError, "different base shape"):
+						cli_main(changed + second_crop)
+					self.assertEqual(
+						{p.relative_to(bundle): p.read_bytes() for p in bundle.rglob("*") if p.is_file()}, before,
+					)
+
 					stores = [output] if layout == "compact" else list(bundle.glob("*.ome.zarr"))
 					for store in stores:
 						create_group(store).attrs[preprocess_wrapper.CONV3D_2D_KERNELS_MARKER] = True

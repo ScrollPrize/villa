@@ -1463,6 +1463,7 @@ def run_preprocess_3d(
 		raise ValueError("prefetch_tiles_per_gpu and input_io_threads must be > 0")
 
 	from lasagna.compact_zarr import CompactOutputAdapter, resolve_output
+	from lasagna.lasagna_volume import LasagnaVolume
 	output_location, output_format = resolve_output(output_path, output_format)
 	output_path = str(output_location)
 
@@ -1713,6 +1714,11 @@ def run_preprocess_3d(
 		mismatch = "checkpoint"
 	elif any(d not in (None, input_location_sha256) for d in stored_inputs):
 		mismatch = "input location"
+	elif stored_kernels and output_location.exists():
+		# Distinct base shapes can round up to identical downsampled arrays.
+		previous_shape = LasagnaVolume.load(output_location).base_shape_zyx
+		if previous_shape is not None and previous_shape != base_shape_zyx:
+			mismatch = "base shape"
 	if mismatch:
 		if owned_input_level:
 			input_level.close()
@@ -1756,8 +1762,18 @@ def run_preprocess_3d(
 			metadata = array / ".zarray"
 			if not metadata.is_file():
 				continue
-			stored = ArrayMeta.from_zarray(json.loads(metadata.read_text())).chunks[-3:]
-			expected = tuple(min(size, oc) for size in _omezarr_level_shape(base_shape_zyx, level))
+			meta = ArrayMeta.from_zarray(json.loads(metadata.read_text()))
+			shape = _omezarr_level_shape(base_shape_zyx, level)
+			# A shape mismatch can recreate a legacy store even when its chunks fit.
+			if meta.shape[-3:] != shape:
+				if owned_input_level:
+					input_level.close()
+				raise _ResumeMismatch(
+					f"{array}: different array shape (stored {meta.shape[-3:]}, requested {shape}). "
+					"Check --base-ref and --base-scale or choose a new output path."
+				)
+			stored = meta.chunks[-3:]
+			expected = tuple(min(size, oc) for size in shape)
 			if stored != expected:
 				if owned_input_level:
 					input_level.close()
