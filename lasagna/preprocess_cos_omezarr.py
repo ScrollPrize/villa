@@ -5,7 +5,7 @@ _os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 del _os
 
 import argparse
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
 import math
@@ -359,6 +359,22 @@ class _InputOverwriteError(ValueError):
 	"""Refuse an output before publishing any files, including failure provenance."""
 
 
+def _input_prefixes(source: Path) -> Iterator[Path]:
+	# Resolving current -> staging/level -> scan skips the link in staging.
+	# Removing staging would still break current, even though scan survives.
+	pending = [source]
+	seen = set()
+	while pending:
+		path = pending.pop()
+		for prefix in (path, *path.parents):
+			if prefix in seen:
+				break
+			seen.add(prefix)
+			yield prefix
+			if prefix.is_symlink():
+				pending.append(prefix.parent.resolve() / prefix.readlink())
+
+
 def _validate_local_output(output_path: str, *input_paths: str | None) -> None:
 	if is_remote(os.fspath(output_path)):
 		return
@@ -373,7 +389,7 @@ def _validate_local_output(output_path: str, *input_paths: str | None) -> None:
 		source = Path(input_path).absolute()
 		# Overwrite can remove an ancestor, a symlink on the way, or the group whose consolidated
 		# metadata states the input. Compare filesystem identity for case aliases.
-		for prefix in (source, *source.parents):
+		for prefix in _input_prefixes(source):
 			resolved = prefix.resolve()
 			if any(
 				path.exists() and os.path.samestat(path.stat(), destination_stat)

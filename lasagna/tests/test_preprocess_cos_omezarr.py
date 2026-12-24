@@ -2467,6 +2467,22 @@ class ValidateLocalOutputTests(unittest.TestCase):
 					with self.assertRaisesRegex(ValueError, "would overwrite the input"):
 						_validate_local_output(str(run), str(input_path))
 
+	def test_rejects_output_containing_an_intermediate_link(self):
+		from preprocess_cos_omezarr import _validate_local_output
+
+		with tempfile.TemporaryDirectory() as tmp:
+			root = Path(tmp)
+			volume = root / "scan.zarr"
+			volume.mkdir()
+			staging = root / ".run_pred_dt.staging.zarr"
+			staging.mkdir()
+			(staging / "level").symlink_to(volume, target_is_directory=True)
+			current = root / "current"
+			current.symlink_to(staging.name + "/level", target_is_directory=True)
+			with self.assertRaisesRegex(ValueError, "would overwrite the input"):
+				_validate_local_output(str(staging), str(current))
+			_validate_local_output(str(staging), str(volume))
+
 	@mock.patch("preprocess_cos_omezarr._HAS_CUPY", True)
 	def test_predict3d_protects_inputs_in_generated_stores(self):
 		for option, store in (
