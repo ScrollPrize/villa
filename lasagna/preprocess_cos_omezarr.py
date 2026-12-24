@@ -7,6 +7,7 @@ del _os
 import argparse
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import contextmanager
 import hashlib
 import json
 import math
@@ -85,6 +86,7 @@ try:
 		_resolve_base_shape,
 		build_product_omezarr_pyramids,
 		create_product_omezarr_groups,
+		omezarr_compressor_config,
 		resolve_inference_devices,
 		run_tiled_inference_3d,
 		write_lasagna_product_manifest,
@@ -116,6 +118,7 @@ except ImportError:
 		_resolve_base_shape,
 		build_product_omezarr_pyramids,
 		create_product_omezarr_groups,
+		omezarr_compressor_config,
 		resolve_inference_devices,
 		run_tiled_inference_3d,
 		write_lasagna_product_manifest,
@@ -185,10 +188,44 @@ class _ResumeMismatch(ValueError):
 	"""Reject a resume without replacing the previous inference provenance."""
 
 
+def _store_has_chunks(store: Path) -> bool:
+	# rglob hides scan errors. Only a missing root is a new store.
+	def scan(directory):
+		with os.scandir(directory) as entries:
+			for entry in entries:
+				if entry.is_dir(follow_symlinks=False):
+					if scan(entry.path):
+						return True
+				elif not entry.name.startswith(".") and entry.is_file():
+					return True
+		return False
+
+	try:
+		return scan(store)
+	except FileNotFoundError as error:
+		if error.filename != os.fspath(store):
+			raise
+		return False
+
+
 def _compatible_pyramid_depth(store: Path, first_level: int, n_levels: int, *, packed: bool) -> bool:
 	# Writes only invalidate ancestors below n_levels. Shortening the pyramid
 	# would leave stale chunks behind. Only packed groups can add levels.
-	levels = sorted(int(p.parent.name) for p in store.glob("*/.zarray") if p.parent.name.isdecimal())
+	# A failed glob can hide the highest stored level.
+	try:
+		entries = list(store.iterdir())
+	except FileNotFoundError:
+		return True
+	levels = []
+	for entry in entries:
+		if not entry.name.isdecimal():
+			continue
+		try:
+			(entry / ".zarray").stat()
+		except FileNotFoundError:
+			continue
+		levels.append(int(entry.name))
+	levels.sort()
 	if not levels:
 		return True
 	if levels != list(range(first_level, first_level + len(levels))):
@@ -214,18 +251,32 @@ def _sidecar_identities(output: Path) -> tuple[str | None, str | None]:
 	# Older outputs have no store markers. Sibling outputs share inference.json.
 	try:
 		previous = json.loads((output.parent / "inference.json").read_text(encoding="utf-8"))
-	except (FileNotFoundError, ValueError):
+	except FileNotFoundError:
 		return None, None
-	if not isinstance(previous, dict) or previous.get("manifest") != output.name:
+	if not isinstance(previous, dict):
+		raise ValueError("expected a provenance object")
+
+	# Older records can lack either identity. Do not treat a broken record as
+	# missing and overwrite the only evidence of which run produced the chunks.
+	def optional_string(record, key):
+		if key not in record:
+			return None
+		value = record[key]
+		if not isinstance(value, str) or not value:
+			raise ValueError(f"expected a non-empty string for {key}")
+		return value
+
+	if optional_string(previous, "manifest") != output.name:
 		return None, None
-	checkpoint = previous.get("checkpoint")
-	inference = previous.get("inference")
-	source = inference.get("input") if isinstance(inference, dict) else None
-	location = source.get("location") if isinstance(source, dict) else None
-	return (
-		checkpoint.get("sha256") if isinstance(checkpoint, dict) else None,
-		_input_location_sha256(location) if isinstance(location, str) and location else None,
-	)
+	checkpoint = previous.get("checkpoint", {})
+	inference = previous.get("inference", {})
+	if not isinstance(checkpoint, dict) or not isinstance(inference, dict):
+		raise ValueError("expected checkpoint and inference objects")
+	source = inference.get("input", {})
+	if not isinstance(source, dict):
+		raise ValueError("expected an input object")
+	location = optional_string(source, "location")
+	return optional_string(checkpoint, "sha256"), _input_location_sha256(location) if location else None
 
 
 class _MPSResumeRequired(ValueError):
@@ -1481,9 +1532,13 @@ def run_preprocess_3d(
 	if int(prefetch_tiles_per_gpu) <= 0 or int(input_io_threads) <= 0:
 		raise ValueError("prefetch_tiles_per_gpu and input_io_threads must be > 0")
 
-	from lasagna.compact_zarr import CompactOutputAdapter, resolve_output
+	from lasagna.compact_zarr import CompactOutputAdapter, output_path_exists, resolve_output, validate_packed_array
 	from lasagna.lasagna_volume import LasagnaVolume
-	output_location, output_format = resolve_output(output_path, output_format)
+	try:
+		output_location, output_format = resolve_output(output_path, output_format)
+	except (OSError, ValueError) as error:
+		# The CLI has already opened the input. Preserve its previous provenance.
+		raise _ResumeMismatch(f"{output_path}: cannot resolve prediction output ({error})") from error
 	output_path = str(output_location)
 
 	# The caller may hand over an already opened level (the CLI does); otherwise open one here.
@@ -1711,31 +1766,57 @@ def run_preprocess_3d(
 	# Keep the resume markers with their chunks, even when a store is copied on its own.
 	kernel_stores = [Path(output_path)] if output_format == "compact" else [
 		Path(path) for path in (cos_omezarr_path, gm_omezarr_path, nx_omezarr_path, ny_omezarr_path)]
+
+	@contextmanager
+	def read_resume_metadata(path):
+		# A metadata error must not overwrite inference.json or try to inventory
+		# a broken store. The native array reader reports parse errors as RuntimeError.
+		try:
+			yield
+		except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError, RuntimeError) as error:
+			if owned_input_level:
+				input_level.close()
+			raise _ResumeMismatch(
+				f"{path}: cannot resume from existing metadata ({error}). "
+				"Check the metadata and original settings or use a new output path."
+			) from error
+
 	stored_kernels = set()
 	input_location_sha256 = _input_location_sha256(input_level.location)
 	stored_inputs = []
 	stored_checkpoints = []
 	for store in kernel_stores:
-		if any(path.is_file() and not path.name.startswith(".") for path in store.rglob("*")):
+		with read_resume_metadata(store):
+			has_chunks = _store_has_chunks(store)
+		if has_chunks:
 			attrs_path = store / ".zattrs"
-			attrs = json.loads(attrs_path.read_text()) if attrs_path.is_file() else {}
-			stored_kernels.add(attrs.get(CONV3D_2D_KERNELS_MARKER, False))
-			stored_checkpoints.append(attrs.get("checkpoint_sha256"))
-			stored_inputs.append(attrs.get("input_location_sha256"))
+			with read_resume_metadata(attrs_path):
+				attrs = json.loads(attrs_path.read_text()) if output_path_exists(attrs_path, require_file=True) else {}
+				kernels = attrs.get(CONV3D_2D_KERNELS_MARKER, False)
+				if not isinstance(kernels, bool):
+					raise ValueError(f"{CONV3D_2D_KERNELS_MARKER} must be boolean")
+				stored_kernels.add(kernels)
+				stored_checkpoints.append(attrs.get("checkpoint_sha256"))
+				stored_inputs.append(attrs.get("input_location_sha256"))
 	if None in stored_inputs or (checkpoint_sha256 is not None and None in stored_checkpoints):
-		old_checkpoint, old_input = _sidecar_identities(output_location)
+		with read_resume_metadata(output_location.parent / "inference.json"):
+			old_checkpoint, old_input = _sidecar_identities(output_location)
 		if None in stored_checkpoints:
 			stored_checkpoints.append(old_checkpoint)
 		if None in stored_inputs:
 			stored_inputs.append(old_input)
 	mismatch = None
+	previous = None
 	if checkpoint_sha256 is not None and any(d not in (None, checkpoint_sha256) for d in stored_checkpoints):
 		mismatch = "checkpoint"
 	elif any(d not in (None, input_location_sha256) for d in stored_inputs):
 		mismatch = "input location"
-	elif stored_kernels and output_location.exists():
+	elif stored_kernels:
+		with read_resume_metadata(output_location):
+			if output_path_exists(output_location):
+				previous = LasagnaVolume.load(output_location)
+	if previous is not None:
 		# Distinct base shapes can round up to identical downsampled arrays.
-		previous = LasagnaVolume.load(output_location)
 		if previous.base_shape_zyx is not None and previous.base_shape_zyx != base_shape_zyx:
 			mismatch = "base shape"
 		# A coarser array may already exist as a pooled pyramid level. It is
@@ -1754,8 +1835,12 @@ def run_preprocess_3d(
 			f"Resume with the original {mismatch} or choose a new output path."
 		)
 	if len(stored_kernels) > 1:
-		raise ValueError(f"{output_path}: stores hold chunks from both 3-D convolution kernel paths; "
-			"delete them and rerun")
+		if owned_input_level:
+			input_level.close()
+		raise _ResumeMismatch(
+			f"{output_path}: stores hold chunks from both 3-D convolution kernel paths. "
+			"Use stores from the same run or choose a new output path."
+		)
 	predict_adapter.conv3d_2d_kernels = _conv3d_2d_kernels_for_run(
 		device=torch_device,
 		output_exists=bool(stored_kernels),
@@ -1771,6 +1856,9 @@ def run_preprocess_3d(
 	if output_format == "compact":
 		output_adapter = CompactOutputAdapter(root=output_path, products=predict_adapter.output_products,
 			n_levels=n_levels, validity_channel="grad_mag")
+		with read_resume_metadata(output_location):
+			output_adapter.validate_resume(base_shape_zyx=base_shape_zyx,
+				source_to_base=source_to_base, grad_mag_factor=1.0/input_sd)
 	else:
 		output_adapter = OmeZarrOutputAdapter(
 			products=predict_adapter.output_products, n_levels=n_levels,
@@ -1786,37 +1874,46 @@ def run_preprocess_3d(
 	for store, first_level in output_stores.items():
 		# The separate pred_dt staging store uses the legacy writer.
 		packed = output_format == "compact" and store.parent == output_location
-		if not _compatible_pyramid_depth(store, first_level, n_levels, packed=packed):
-			if owned_input_level:
-				input_level.close()
-			raise _ResumeMismatch(
-				f"{store}: different pyramid depth or inconsistent level metadata. "
-				"Resume with the original --levels or choose a new output path."
-			)
+		with read_resume_metadata(store):
+			if not _compatible_pyramid_depth(store, first_level, n_levels, packed=packed):
+				raise ValueError("different pyramid depth or inconsistent level metadata. Check --levels")
+		if packed:
+			channels, dtype = output_adapter.group_layout(first_level)
+			packed_codec = None
 		for level in range(first_level, n_levels):
 			array = store / str(level)
 			metadata = array / ".zarray"
-			if not metadata.is_file():
-				continue
-			meta = ArrayMeta.from_zarray(json.loads(metadata.read_text()))
-			shape = _omezarr_level_shape(base_shape_zyx, level)
-			# A shape mismatch can recreate a legacy store even when its chunks fit.
-			if meta.shape[-3:] != shape:
-				if owned_input_level:
-					input_level.close()
-				raise _ResumeMismatch(
-					f"{array}: different array shape (stored {meta.shape[-3:]}, requested {shape}). "
-					"Check --base-ref and --base-scale or choose a new output path."
-				)
-			stored = meta.chunks[-3:]
-			expected = tuple(min(size, oc) for size in shape)
-			if stored != expected:
-				if owned_input_level:
-					input_level.close()
-				raise _ResumeMismatch(
-					f"{array}: different chunk grid (stored {stored}, requested {expected}). "
-					"Resume with the original --ome-chunk or choose a new output path."
-				)
+			with read_resume_metadata(metadata):
+				try:
+					header = metadata.read_text()
+				except FileNotFoundError:
+					continue  # New store or an additional packed pyramid level.
+				meta = ArrayMeta.from_zarray(json.loads(header))
+				if meta.compressor is not None and (
+					not isinstance(meta.compressor, dict) or not isinstance(meta.compressor.get("id"), str)
+				):
+					raise ValueError("invalid array compressor")
+				shape = _omezarr_level_shape(base_shape_zyx, level)
+				# A shape mismatch can recreate a legacy store even when its chunks fit.
+				if meta.shape[-3:] != shape:
+					raise ValueError(
+						f"{array}: different array shape (stored {meta.shape[-3:]}, requested {shape}). "
+						"Check --base-ref and --base-scale"
+					)
+				stored = meta.chunks[-3:]
+				expected = tuple(min(size, oc) for size in shape)
+				if stored != expected:
+					raise ValueError(
+						f"{array}: different chunk grid (stored {stored}, requested {expected}). "
+						"Resume with the original --ome-chunk"
+					)
+				if packed:
+					# As in prepare(), inherit the native codec separately for each group.
+					if level == first_level:
+						packed_codec = (meta.compressor if ome_compressor is None
+							else omezarr_compressor_config(ome_compressor, ndim=4))
+					validate_packed_array(array, meta, (len(channels), *shape),
+						(len(channels), *expected), dtype, packed_codec)
 	cos_product = predict_adapter.cos_product
 	normal_product = predict_adapter.normal_product
 	output_regions = {

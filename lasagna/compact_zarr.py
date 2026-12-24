@@ -5,6 +5,7 @@ from functools import lru_cache, partial
 import json
 import multiprocessing
 from pathlib import Path
+import stat
 
 import numpy as np
 from vc_reader.reader import ZarrWriter, create_group, open_zarr
@@ -12,18 +13,32 @@ from vc_reader.reader import ZarrWriter, create_group, open_zarr
 from lasagna.lasagna_volume import VALIDITY_BY_CHUNKS, ChannelGroup, LasagnaVolume
 
 
+def output_path_exists(path: Path, *, require_file=False) -> bool:
+    # Path.exists() and is_file() can hide I/O errors as of Python 3.14.
+    # Only a missing path should select a new output or discard stored metadata.
+    try:
+        mode = path.stat().st_mode
+    except FileNotFoundError:
+        return False
+    if require_file and not stat.S_ISREG(mode):
+        raise ValueError(f"expected a regular file: {path}")
+    return True
+
+
 def resolve_output(path, output_format="compact"):
     """Existing sidecars retain their layout; new outputs default to one store."""
     path = Path(path)
     if output_format not in ("compact", "legacy"):
         raise ValueError("output_format must be compact or legacy")
-    if path.is_file() and path.name.endswith(".lasagna.json"):
+    if path.name.endswith(".lasagna.json") and output_path_exists(path, require_file=True):
         return path, "legacy"
     if path.name.endswith(".lasagna.json") and output_format == "compact":
         path = path.with_name(path.name.removesuffix(".lasagna.json") + ".zarr")
     if output_format == "legacy" and not path.name.endswith(".lasagna.json"):
         raise ValueError("legacy output requires a .lasagna.json path")
-    if output_format == "compact" and path.exists() and not (path / ".zattrs").exists():
+    if output_format == "compact" and output_path_exists(path) and not output_path_exists(
+        path / ".zattrs", require_file=True
+    ):
         raise ValueError(f"unidentified compact output: {path}")
     return path, output_format
 
@@ -43,6 +58,17 @@ def blank_fiber_channels(values):
     return result
 
 
+def validate_packed_array(path, meta, shape, chunks, dtype, codec):
+    if meta.shape != shape or meta.chunks != chunks or meta.dtype != dtype:
+        raise ValueError(f"existing packed array has incompatible layout: {path} "
+                         f"(shape, chunks, dtype: stored {meta.shape}, {meta.chunks}, {meta.dtype}; "
+                         f"requested {shape}, {chunks}, {dtype})")
+    if (meta.filters or meta.compressor != codec or meta.order != "C"
+            or meta.separator != "/" or meta.fill_value != 0):
+        raise ValueError(f"existing packed array has incompatible encoding: {path} "
+                         f"(compressor {meta.compressor}, requested {codec})")
+
+
 def _create_array(group, name, shape, chunks, dtype, codec):
     """``codec``: the compressor metadata, or None."""
     if name in group:
@@ -50,12 +76,7 @@ def _create_array(group, name, shape, chunks, dtype, codec):
             array = open_zarr(Path(group.path) / name)
         except ValueError as error:  # such as Fortran order
             raise ValueError(f"existing packed array has incompatible encoding: {group.path}/{name}: {error}") from error
-        if tuple(array.shape) != tuple(shape) or tuple(array.chunks) != tuple(chunks) or np.dtype(array.dtype) != np.dtype(dtype):
-            raise ValueError(f"existing packed array has incompatible layout: {group.path}/{name}")
-        if (array.filters or array.compressor != codec
-                or array.meta.separator != "/" or array.fill_value != 0):
-            raise ValueError(f"existing packed array has incompatible encoding: {group.path}/{name} "
-                             f"(compressor {array.compressor}, requested {codec})")
+        validate_packed_array(Path(group.path) / name, array.meta, shape, chunks, dtype, codec)
         return
     from lasagna.tiled_predict3d import _writer_codec
     group.create_array(name, shape=shape, chunks=chunks, dtype=dtype, separator="/", **_writer_codec(codec))
@@ -159,6 +180,11 @@ class CompactOutputAdapter:
     def product_by_name(self, name):
         return next(p for p in self.products if p.name == name)
 
+    def group_layout(self, level):
+        products = self.by_level[level]
+        channels = [c.name for p in products for c in p.channels]
+        return channels, np.result_type(*(p.dtype for p in products))
+
     def _level_stop(self, product):
         return product.level + 1 if product.pyramid_policy == "none" else self.n_levels
 
@@ -187,15 +213,25 @@ class CompactOutputAdapter:
     def update_metadata(self, products):
         pass
 
-    def prepare(self, *, base_shape_zyx, ome_chunk, ome_compressor="blosc-zstd",
-                source_to_base=1., grad_mag_factor=1., crop=None, provenance="inference.json", extra_fields=None):
-        from lasagna.tiled_predict3d import _omezarr_level_shape, omezarr_compressor_config
+    def validate_resume(self, *, base_shape_zyx, source_to_base, grad_mag_factor, extra_fields=None):
+        """Return the compatible manifest, or None for a new store, without writing."""
         root = Path(self.root)
-        if (root / ".zattrs").exists():
+        if output_path_exists(root / ".zattrs", require_file=True):
             attrs = json.loads((root / ".zattrs").read_text())
             if "lasagna" not in attrs:
                 raise ValueError("refusing to adopt unidentified packed output")
             previous = LasagnaVolume.load(root)
+            # The general reader can coerce or skip malformed crops. Do not
+            # silently replace their coverage when appending to a packed store.
+            manifest = attrs["lasagna"]
+            crops = manifest.get("crops", [])
+            if "crops" not in manifest and manifest.get("crop_xyzwhd") is not None:
+                crops = [manifest["crop_xyzwhd"]]
+            if not isinstance(crops, list) or any(
+                not isinstance(c, list) or len(c) != 6 or any(type(v) is not int for v in c)
+                or min(c[:3]) < 0 or min(c[3:]) <= 0 for c in crops
+            ):
+                raise ValueError("invalid packed crop history")
             expected = {f"sd{n}": ChannelGroup(f"sd{n}/{n}", n, [c.name for p in ps for c in p.channels])
                         for n, ps in self.by_level.items()}
             if (previous.groups != expected or previous.base_shape_zyx != tuple(base_shape_zyx)
@@ -207,8 +243,15 @@ class CompactOutputAdapter:
                 raise ValueError("cannot change width_encoding during resume")
             if previous.grad_mag_factor != grad_mag_factor:
                 raise ValueError("cannot change grad_mag_factor during resume")
-        else:
-            previous = None
+            return previous
+        return None
+
+    def prepare(self, *, base_shape_zyx, ome_chunk, ome_compressor="blosc-zstd",
+                source_to_base=1., grad_mag_factor=1., crop=None, provenance="inference.json", extra_fields=None):
+        from lasagna.tiled_predict3d import _omezarr_level_shape, omezarr_compressor_config
+        previous = self.validate_resume(base_shape_zyx=base_shape_zyx, source_to_base=source_to_base,
+                                        grad_mag_factor=grad_mag_factor, extra_fields=extra_fields)
+        root = Path(self.root)
         create_group(root)
         manifest = previous or LasagnaVolume(path=root, version=3, source_to_base=source_to_base,
             base_shape_zyx=tuple(base_shape_zyx), validity_channel=self.validity_channel,
@@ -217,10 +260,9 @@ class CompactOutputAdapter:
         manifest.extra_fields.update(extra_fields or {})
         manifest.extra_fields["blank_invalid"] = self.blank_invalid
         for n, products in self.by_level.items():
-            channels = [c.name for p in products for c in p.channels]
+            channels, dtype = self.group_layout(n)
             manifest.groups[f"sd{n}"] = ChannelGroup(f"sd{n}/{n}", n, channels)
             group = create_group(root / f"sd{n}")
-            dtype = np.result_type(*(p.dtype for p in products))
             levels = range(n, self._level_stop(products[0]))
             stored = [level for level in levels if str(level) in group]
             if ome_compressor is None and stored:

@@ -432,6 +432,12 @@ adding crops. A coarser pyramid level can contain pooled values that
 differ from predictions made directly at that level. Use a new output
 path to change a channel's native level.
 
+For compact output, keep the same `--source-to-base` value and channel
+set when resuming. To add or remove `--pred-dt`, use a new output path.
+Omit `--ome-compressor` to keep each packed group's original compressor.
+All levels of a group must use the same encoding. Rejected changes leave
+the previous `inference.json` and pyramid levels intact.
+
 Keep the same pyramid depth when adding crops. Reducing `--levels`
 would leave stale values in coarser levels. Compact output can add
 levels on resume, but legacy output and the `--pred-dt` staging store

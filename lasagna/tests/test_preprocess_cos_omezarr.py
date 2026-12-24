@@ -1153,6 +1153,16 @@ class PreprocessCosOmezarrTests(unittest.TestCase):
 		self.assertNotEqual(digest(url), digest("s3://bucket/volume.zarr/3"))
 		self.assertNotEqual(digest(url), digest("s3:/bucket/volume.zarr/2"))
 
+	def test_predict3d_does_not_redirect_an_unreadable_legacy_manifest(self):
+		from lasagna.compact_zarr import resolve_output
+
+		with tempfile.TemporaryDirectory() as td:
+			path = Path(td) / "volume.lasagna.json"
+			path.write_text("{}")
+			with mock.patch.object(Path, "stat", side_effect=PermissionError("unreadable manifest")):
+				with self.assertRaisesRegex(PermissionError, "unreadable manifest"):
+					resolve_output(path)
+
 	def test_predict3d_resume_checks_checkpoint_input_and_chunk_grid(self):
 		for layout, name in (("compact", "volume.zarr"), ("legacy", "volume.lasagna.json")):
 			with self.subTest(layout=layout), tempfile.TemporaryDirectory() as td:
@@ -1206,12 +1216,82 @@ class PreprocessCosOmezarrTests(unittest.TestCase):
 					reject_change(scan, model, "checkpoint")
 					reject_change(other, original, "input")
 					sidecar.write_bytes(saved)
+					# A failed scan must not hide a populated channel or a pyramid level.
+					scandir = os.scandir
+					coarse = output / "sd1" if layout == "compact" else bundle / "volume_ny.ome.zarr"
+
+					store = output if layout == "compact" else coarse
+
+					def deny_scan(path="."):
+						if not isinstance(path, int) and Path(path) == store:
+							raise PermissionError("unreadable store")
+						return scandir(path)
+
+					before = snapshot()
+					with mock.patch.object(os, "scandir", deny_scan):
+						with self.assertRaisesRegex(ValueError, "cannot resume.*unreadable store"):
+							predict(scan, original)
+					self.assertEqual(snapshot(), before)
+
+					# Chunk discovery can stop at any chunk. Fail the level listing directly.
+					iterdir = Path.iterdir
+
+					def deny_levels(path):
+						if path == coarse:
+							raise PermissionError("unreadable levels")
+						return iterdir(path)
+
+					with mock.patch.object(Path, "iterdir", deny_levels):
+						with self.assertRaisesRegex(ValueError, "cannot resume.*unreadable levels"):
+							predict(scan, original)
+					self.assertEqual(snapshot(), before)
+
+					# A failed stat after output resolution must not hide existing metadata.
+					stat = Path.stat
+					check_store = preprocess_wrapper._store_has_chunks
+
+					def deny_stat(path, *args, **kwargs):
+						if path == blocked and scanned.called:
+							raise PermissionError("unreadable metadata")
+						return stat(path, *args, **kwargs)
+
+					marker = (output if layout == "compact" else coarse) / ".zattrs"
+					for blocked in (marker, output):
+						with self.subTest(blocked=blocked), mock.patch.object(
+							preprocess_wrapper, "_store_has_chunks", wraps=check_store,
+						) as scanned, mock.patch.object(Path, "stat", deny_stat):
+							with self.assertRaisesRegex(ValueError, "cannot resume.*unreadable metadata"):
+								predict(scan, original)
+						self.assertEqual(snapshot(), before)
+
 					for store in bundle.glob("*.zarr"):
 						attrs = create_group(store).attrs
 						del attrs["checkpoint_sha256"]
 						del attrs["input_location_sha256"]
 					reject_change(scan, model, "checkpoint")
 					reject_change(other, original, "input")  # Older outputs have only the sidecar.
+					# An unreadable fallback must not become a new running or failed record.
+					for broken in (
+						b"{", b"null", b'{"manifest": []}', json.dumps({"manifest": name, "checkpoint": []}).encode(),
+					):
+						sidecar.write_bytes(broken)
+						before = snapshot()
+						with self.assertRaisesRegex(ValueError, "inference[.]json: cannot resume"):
+							predict(scan, original)
+						self.assertEqual(snapshot(), before)
+					sidecar.write_bytes(saved)
+					read_text = Path.read_text
+
+					def deny_sidecar(path, *args, **kwargs):
+						if path == sidecar:
+							raise PermissionError("unreadable provenance")
+						return read_text(path, *args, **kwargs)
+
+					before = snapshot()
+					with mock.patch.object(Path, "read_text", deny_sidecar):
+						with self.assertRaisesRegex(ValueError, "inference[.]json: cannot resume"):
+							predict(scan, original)
+					self.assertEqual(snapshot(), before)
 					# Another output in the same directory can own the sidecar.
 					sidecar.write_text(json.dumps({
 						"manifest": "other.zarr", "checkpoint": {"sha256": "0" * 64},
@@ -1290,6 +1370,7 @@ class PreprocessCosOmezarrTests(unittest.TestCase):
 					self.assertEqual(cli_main(args + first_crop), 0)
 					# Both bases have the same chunk sizes at every level.
 					other_base = _write_zarr_array(root / "other_base.zarr", (18, 8, 8))
+					(bundle / ".predict3d_stale").write_bytes(b"stale scratch")
 					before = {p.relative_to(bundle): p.read_bytes() for p in bundle.rglob("*") if p.is_file()}
 					for option, value, mismatch in (
 						("--base-ref", str(other_base), "base shape"),
@@ -1306,11 +1387,75 @@ class PreprocessCosOmezarrTests(unittest.TestCase):
 								{p.relative_to(bundle): p.read_bytes() for p in bundle.rglob("*") if p.is_file()}, before,
 							)
 
+					def check_rejection(options, mismatch):
+						files = {p.relative_to(bundle): p.read_bytes() for p in bundle.rglob("*") if p.is_file()}
+						with self.assertRaisesRegex(ValueError, mismatch):
+							cli_main(options + second_crop)
+						self.assertEqual(
+							{p.relative_to(bundle): p.read_bytes() for p in bundle.rglob("*") if p.is_file()}, files,
+						)
+
+					metadata_path = output / ".zattrs" if layout == "compact" else output
+					original = before[metadata_path.relative_to(bundle)]
+					for field, value in (("groups", {"sd1": None}), ("crops", [[0, 0, None, 8, 8, 8]])):
+						with self.subTest(field=field):
+							attrs = json.loads(original)
+							manifest = attrs["lasagna"] if layout == "compact" else attrs
+							manifest[field] = value
+							metadata_path.write_text(json.dumps(attrs))
+							check_rejection(args, "cannot resume from existing metadata")
+					metadata_path.write_bytes(original)
+
+					if layout == "compact":
+						for option, value in (("--source-to-base", "2"), ("--pred-dt", str(input_path))):
+							with self.subTest(option=option):
+								check_rejection(args + [option, value], "packed manifest differs")
+
+						for crops in ({"old": []}, [[0.5, 0, 0, 8, 8, 8]], [[0, 0, 0, 8, 8, 0]]):
+							with self.subTest(crops=crops):
+								attrs = json.loads(original)
+								attrs["lasagna"]["crops"] = crops
+								metadata_path.write_text(json.dumps(attrs))
+								check_rejection(args, "invalid packed crop history")
+						metadata_path.write_bytes(original)
+
+						changed = args.copy()
+						codec = changed.index("--ome-compressor")
+						changed[codec + 1] = "none"
+						check_rejection(changed, "incompatible encoding")
+
+						# A conflict in the last group must not extend an earlier pyramid.
+						coarse = output / "sd1" / "3" / ".zarray"
+						metadata = json.loads(coarse.read_bytes())
+						del changed[codec:codec + 2]  # Inherit the native compressor.
+						changed[changed.index("--levels") + 1] = "5"
+						for field, value in (
+							("compressor", None), ("dtype", "<u2"),
+							("shape", [4, *metadata["shape"][1:]]),
+							("chunks", [1, *metadata["chunks"][1:]]),
+						):
+							with self.subTest(field=field):
+								coarse.write_text(json.dumps({**metadata, field: value}))
+								mismatch = "encoding" if field == "compressor" else "layout"
+								check_rejection(changed, f"incompatible {mismatch}")
+						coarse.write_bytes(before[coarse.relative_to(bundle)])
+
+					coarse_store = output / "sd1" if layout == "compact" else bundle / "volume_ny.ome.zarr"
+					header = coarse_store / "3" / ".zarray"
+					saved = header.read_bytes()
+					for invalid in (None, {}, {**json.loads(saved), "compressor": 1}):
+						with self.subTest(header=invalid):
+							header.write_text(json.dumps(invalid))
+							check_rejection(args, "cannot resume from existing metadata")
+					header.write_bytes(saved)
+
 					stores = [output] if layout == "compact" else list(bundle.glob("*.ome.zarr"))
+					if layout == "legacy":
+						create_group(coarse_store).attrs[preprocess_wrapper.CONV3D_2D_KERNELS_MARKER] = True
+						check_rejection(args, "both 3-D convolution kernel paths")
 					for store in stores:
 						create_group(store).attrs[preprocess_wrapper.CONV3D_2D_KERNELS_MARKER] = True
 					validate_portable_bundle(bundle)
-					(bundle / ".predict3d_stale").write_bytes(b"stale scratch")
 					before = {p.relative_to(bundle): p.read_bytes() for p in bundle.rglob("*") if p.is_file()}
 					with mock.patch.object(type(model), "__call__", side_effect=model.__call__) as forward:
 						with self.assertRaisesRegex(ValueError, "Resume inference on MPS"):
