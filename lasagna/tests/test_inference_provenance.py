@@ -32,6 +32,46 @@ def test_bundle_accepts_named_fiberlet_provenance(tmp_path: Path) -> None:
     assert validate_portable_bundle(tmp_path, provenance_name="fiberlets.json") == document
 
 
+@pytest.mark.parametrize("embedded", [False, True])
+def test_bundle_checks_manifest_bytes(tmp_path: Path, embedded: bool) -> None:
+    manifest = tmp_path / ("result.zarr" if embedded else "result.lasagna.json")
+    if embedded:
+        manifest.mkdir()
+    metadata = manifest / ".zattrs" if embedded else manifest
+    metadata.write_text('{"lasagna": {}}' if embedded else '{}')
+    provenance = tmp_path / "inference.json"
+    document = finalize_document({}, path=provenance, status="completed", manifest_path=manifest)
+    entry = document["artifacts"][0]
+    entry["sha256"] = entry["sha256"].upper()
+    provenance.write_text(json.dumps(document))
+    assert validate_portable_bundle(tmp_path) == document
+
+    metadata.write_bytes(metadata.read_bytes() + b"\n")
+    with pytest.raises(ValueError, match="manifest SHA-256"):
+        validate_portable_bundle(tmp_path)
+
+    del entry["sha256"]
+    provenance.write_text(json.dumps(document))
+    assert validate_portable_bundle(tmp_path) == document
+
+
+@pytest.mark.parametrize("digest", [None, "", "0" * 64])
+def test_bundle_rejects_invalid_manifest_digest(tmp_path: Path, digest: str | None) -> None:
+    (tmp_path / "result.json").write_text("{}")
+    entry = {"kind": "manifest", "path": "result.json", "sha256": digest}
+    (tmp_path / "inference.json").write_text(json.dumps({"status": "completed", "artifacts": [entry]}))
+    with pytest.raises(ValueError, match="manifest SHA-256"):
+        validate_portable_bundle(tmp_path)
+
+
+def test_bundle_requires_manifest_file_even_without_digest(tmp_path: Path) -> None:
+    (tmp_path / "result.json").mkdir()
+    entry = {"kind": "manifest", "path": "result.json"}
+    (tmp_path / "inference.json").write_text(json.dumps({"status": "completed", "artifacts": [entry]}))
+    with pytest.raises(ValueError, match="manifest must be a file"):
+        validate_portable_bundle(tmp_path)
+
+
 def test_code_commit_accepts_packaged_build_revision(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("VILLA_CODE_COMMIT", "a" * 40)
     assert code_commit(Path("/outside/checkout")) == "a" * 40

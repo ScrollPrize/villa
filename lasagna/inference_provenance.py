@@ -154,6 +154,9 @@ def validate_portable_bundle(
     value = json.loads((bundle / provenance_path).read_text(encoding="utf-8"))
     if not isinstance(value, dict):
         raise ValueError(f"{provenance_path} must contain a JSON object")
+
+    # Check every reference before reading any manifest bytes.
+    targets: list[Path] = []
     if value.get("status") != "completed":
         raise ValueError(f"inference status must be 'completed', got {value.get('status')!r}")
     artifacts = value.get("artifacts")
@@ -172,6 +175,17 @@ def validate_portable_bundle(
             raise ValueError(f"artifact path escapes bundle: {relative}") from error
         if not target.exists():
             raise ValueError(f"artifact does not exist: {relative}")
+        targets.append(target)
+
+    for artifact, target in zip(value["artifacts"], targets, strict=True):
+        if artifact.get("kind") != "manifest":
+            continue
+        if not target.is_file():
+            raise ValueError(f"manifest must be a file: {artifact['path']}")
+        if "sha256" in artifact:
+            expected = artifact["sha256"]
+            if not isinstance(expected, str) or expected.lower() != sha256_file(target):
+                raise ValueError(f"manifest SHA-256 mismatch: {artifact['path']}")
     return value
 
 
