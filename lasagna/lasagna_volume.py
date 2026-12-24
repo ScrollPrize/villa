@@ -10,6 +10,7 @@ import json
 import math
 import os
 import shutil
+import stat
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -136,6 +137,9 @@ class LasagnaVolume:
 		return candidate
 
 	def _write_backup(self, backup_suffix: str | None) -> None:
+		# Unlike copy2, opening a FIFO directly would wait for a writer.
+		if not stat.S_ISREG(self.path.stat().st_mode):
+			raise shutil.SpecialFileError(f"expected a regular manifest file: {self.path}")
 		backup = self._backup_path(backup_suffix)
 		# copy2 can leave a readable copy behind if copying permissions fails.
 		fd = os.open(backup, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)

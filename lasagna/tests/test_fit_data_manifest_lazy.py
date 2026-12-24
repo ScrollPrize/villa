@@ -208,6 +208,18 @@ class FitDataManifestLazyTests(unittest.TestCase):
 				self.assertEqual(manifest.read_bytes(), b"original")
 				self.assertEqual(manifest.stat().st_mode & 0o777, 0o640)
 
+	@unittest.skipUnless(hasattr(os, "mkfifo"), "requires named pipes")
+	def test_lasagna_volume_backup_rejects_fifo_before_open(self) -> None:
+		with tempfile.TemporaryDirectory() as td:
+			root = Path(td)
+			manifest = root / "vol.lasagna.json"
+			os.mkfifo(manifest)
+			with mock.patch.object(Path, "open", side_effect=AssertionError("attempted FIFO read")):
+				with self.assertRaises(OSError):
+					LasagnaVolume(path=manifest).save(backup_existing=True)
+			self.assertTrue(manifest.is_fifo())
+			self.assertEqual(list(root.iterdir()), [manifest])
+
 	def test_lasagna_volume_save_preserves_restricted_permissions(self) -> None:
 		with tempfile.TemporaryDirectory() as td:
 			root = Path(td)
