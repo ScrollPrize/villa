@@ -386,6 +386,8 @@ class SurfaceTests(unittest.TestCase):
         # Each channel of a ZYXC or CZYX array renders as the same ZYX volume would, at
         # any channel and spatial chunking; validity is one per pixel.
         reg=self.reference.registration
+        # The CUDA reader requires a uint8 scalar reference.
+        reference=self.source('image8',(self.image%256).astype(np.uint8),('z','y','x'),role='image',registration=reg)
         channels=np.stack([self.image+1000*c for c in range(3)])
         signed=np.stack([(self.image%100-50+c).astype(np.int8) for c in range(3)])
         targets,expected={},{}
@@ -398,7 +400,7 @@ class SurfaceTests(unittest.TestCase):
         targets['int8']=self.chunked('int8',np.moveaxis(signed,0,-1),(5,5,5,2),('z','y','x','c'),reg)
         expected['int8']=signed.astype(np.float32)
         for backend in self.backends():
-            with self.subTest(backend=backend),open_sample(self.reference,targets,backend=backend) as reader:
+            with self.subTest(backend=backend),open_sample(reference,targets,backend=backend) as reader:
                 for interpolation in ('linear','bicubic'):
                     result=reader.render_surface(self.surface,(1,2),(3,4),offsets_um=(-1,0,2),interpolation=interpolation)
                     for name,data in expected.items():
