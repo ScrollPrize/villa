@@ -889,6 +889,19 @@ def _input_levels_sha256(fiber: dict[str, Any], normal: dict[str, Any]) -> str:
     return hashlib.sha256(canonical.encode()).hexdigest()
 
 
+def _source_context(fiber: dict[str, Any], normal: dict[str, Any]) -> dict[str, Any]:
+    # The native dataset fingerprint includes this entire object.
+    return {
+        "source_volume": {
+            "sample_id": str(fiber["source"]["sample_id"]),
+            "volume_id": str(fiber["source"]["volume_id"]),
+            "base_shape_zyx": list(fiber["manifest"]["base_shape_zyx"]),
+        },
+        "fiber_prediction": _dependency_identity(fiber),
+        "normal_prediction": _dependency_identity(normal),
+    }
+
+
 def launch_fiberlet(
     config: ManagerConfig,
     fiber_selector: str,
@@ -907,8 +920,9 @@ def launch_fiberlet(
     binary = _resolve_binary(config)
     input_levels_sha256 = _input_levels_sha256(fiber, normal)
     client = tmux or Tmux()
-    sample_id = str(fiber["source"]["sample_id"])
-    volume_id = str(fiber["source"]["volume_id"])
+    source_context = _source_context(fiber, normal)
+    volume = source_context["source_volume"]
+    sample_id, volume_id = volume["sample_id"], volume["volume_id"]
     run_uuid, run_name, session, run_dir = reserve_managed_run(
         config,
         name_stem=f"{sample_id}-{volume_id}-fiberlets",
@@ -922,17 +936,6 @@ def launch_fiberlet(
     dataset_name = f"{run_name}.fiberlets.zarr"
     output = artifacts / dataset_name
     context_path = run_dir / "source_context.json"
-    fiber_identity = _dependency_identity(fiber)
-    normal_identity = _dependency_identity(normal)
-    source_context = {
-        "source_volume": {
-            "sample_id": sample_id,
-            "volume_id": volume_id,
-            "base_shape_zyx": list(fiber["manifest"]["base_shape_zyx"]),
-        },
-        "fiber_prediction": fiber_identity,
-        "normal_prediction": normal_identity,
-    }
     atomic_json(context_path, source_context)
     effective_args = (
         "--threads", str(config.fiberlet_threads),
@@ -972,15 +975,10 @@ def launch_fiberlet(
         },
         "manager": {"version": "0.1", **_git_revision(Path(__file__).resolve().parents[2])},
         "runtime": _runtime_info(python),
-        "source": {
-            "sample_id": sample_id,
-            "volume_id": volume_id,
-            "base_shape_zyx": list(fiber["manifest"]["base_shape_zyx"]),
-            "license": source_license,
-        },
+        "source": {**volume, "license": source_license},
         "dependencies": {
-            "fiber_prediction": {**fiber_identity, "run_name": fiber["run_name"]},
-            "normal_prediction": {**normal_identity, "run_name": normal["run_name"]},
+            "fiber_prediction": {**source_context["fiber_prediction"], "run_name": fiber["run_name"]},
+            "normal_prediction": {**source_context["normal_prediction"], "run_name": normal["run_name"]},
         },
         "processor": {
             "path": str(binary),
@@ -1112,21 +1110,42 @@ def resume_fiberlet(
             expected_kind="lasagna",
         )
     _validate_fiberlet_pair(resolved_fiber, resolved_normal)
-    if _dependency_identity(resolved_fiber) != {key: fiber.get(key) for key in _dependency_identity(resolved_fiber)}:
+    expected = _source_context(resolved_fiber, resolved_normal)
+    source = record.get("source")
+    if not isinstance(source, dict) or any(
+        source.get(key) != value for key, value in expected["source_volume"].items()
+    ):
+        raise ValueError("recorded source volume differs from the Fiberlet inputs")
+    fiber_identity = expected["fiber_prediction"]
+    normal_identity = expected["normal_prediction"]
+    if fiber_identity != {key: fiber.get(key) for key in fiber_identity}:
         raise ValueError("Fiber prediction dependency changed since the original run")
-    if _dependency_identity(resolved_normal) != {key: normal.get(key) for key in _dependency_identity(resolved_normal)}:
+    if normal_identity != {key: normal.get(key) for key in normal_identity}:
         raise ValueError("normal prediction dependency changed since the original run")
     private = record.get("private", {})
     if "input_levels_sha256" in private:
         if _input_levels_sha256(resolved_fiber, resolved_normal) != private["input_levels_sha256"]:
             raise ValueError("input level metadata changed since the original run. Start a new Fiberlet job.")
+
+    command_record = _load_json(run_dir / "command.json", "recorded command")
+    argv = command_record.get("resolved_argv")
+    context_path = run_dir / "source_context.json"
+    if not isinstance(argv, list) or argv.count("--source-context") != 1:
+        raise ValueError("recorded command must specify --source-context exactly once")
+    index = argv.index("--source-context") + 1
+    if index >= len(argv) or argv[index] != str(context_path):
+        raise ValueError(f"recorded --source-context must point to {context_path}")
+    context = _load_json(context_path, "source context")
+    # Compare JSON types too. Python treats True and 1 as equal.
+    if json.dumps(context, sort_keys=True) != json.dumps(expected, sort_keys=True):
+        raise ValueError(f"source context no longer matches the Fiberlet inputs: {context_path}")
+
     client = tmux or Tmux()
     session = str(record.get("tmux_session") or "")
     if session and client.has_session(session):
         raise ValueError(f"Fiberlet run {record.get('run_name')!r} still has a live tmux session")
     record.update(status="created", started_at=None, ended_at=None, exit_code=None, pid=None, process_start_time=None, tmux_window_id=None)
     record.setdefault("lifecycle", {})["fiberlet_preprocess"] = "created"
-    command_record = _load_json(run_dir / "command.json", "recorded command")
     return launch_recorded_job(
         config,
         run_dir=run_dir,

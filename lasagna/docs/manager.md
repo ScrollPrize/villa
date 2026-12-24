@@ -339,6 +339,11 @@ inventory does not reset this check. JSON formatting and inventory
 order do not affect this additional check. Jobs created before this check
 still use the original manifest checks.
 
+The recorded command must still point to the run's `source_context.json`.
+Resume checks the source volume and both prediction identities in that file
+before starting the native process. If the file changed, restore the original
+or start a new job. Whitespace and JSON key order do not matter.
+
 Resume reuses the recorded native command, final Zarr, and both local caches.
 The manager owns the input, output, normal-manifest, remote-cache, anchor-cache,
 fiberlet-cache, and source-context

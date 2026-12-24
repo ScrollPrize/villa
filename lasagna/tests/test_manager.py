@@ -1049,9 +1049,7 @@ def test_published_fiberlet_inventory_rejects_incomplete_output(tmp_path, broken
         manager_fiberlets.validate_published_fiberlet_dataset(dataset)
 
 
-@pytest.mark.parametrize("source,compact", [("fiber", False), ("normal", True)])
-@pytest.mark.parametrize("refresh", ["regenerate", "omit", "unhashed"])
-def test_fiberlet_resume_checks_original_level_metadata(tmp_path, source, compact, refresh):
+def _fiberlet_resume_inputs(tmp_path, *, compact=False):
     python = tmp_path / "venv" / "bin" / "python"
     python.parent.mkdir(parents=True)
     python.touch()
@@ -1064,6 +1062,13 @@ def test_fiberlet_resume_checks_original_level_metadata(tmp_path, source, compac
     normal = _completed_prediction_run(
         config, name="normal", kind="lasagna", channels=["grad_mag", "nx", "ny"], compact=compact,
     )
+    return config, fiber, normal
+
+
+@pytest.mark.parametrize("source,compact", [("fiber", False), ("normal", True)])
+@pytest.mark.parametrize("refresh", ["regenerate", "omit", "unhashed"])
+def test_fiberlet_resume_checks_original_level_metadata(tmp_path, source, compact, refresh):
+    config, fiber, normal = _fiberlet_resume_inputs(tmp_path, compact=compact)
     path = (fiber if source == "fiber" else normal) / "artifacts" / "inference.json"
     provenance = json.loads(path.read_text())
     group = f"{source}.zarr/sd2" if compact else "nx.ome.zarr"
@@ -1107,6 +1112,52 @@ def test_fiberlet_resume_checks_original_level_metadata(tmp_path, source, compac
     record["private"].pop("input_levels_sha256")
     atomic_json(state, record)
     assert resume_fiberlet(config, record["run_name"], tmux=tmux) == run
+
+
+@pytest.mark.parametrize("change", [
+    "missing", "broken", "volume", "record", "fiber", "normal", "redirect", "duplicate",
+])
+def test_fiberlet_resume_validates_native_source_context(tmp_path, change):
+    config, _, _ = _fiberlet_resume_inputs(tmp_path)
+    run = launch_fiberlet(
+        config, "fiber", "normal", original_argv=["fiberlet", "run", "fiber", "normal"],
+        extra_args=(), tmux=FakeTmux(),
+    )
+    state = run / "metadata.json"
+    record = json.loads(state.read_text())
+    record["status"] = record["lifecycle"]["fiberlet_preprocess"] = "interrupted"
+    atomic_json(state, record)
+    context = run / "source_context.json"
+    command = run / "command.json"
+    if change == "record":
+        record["source"]["volume_id"] = "other"
+        atomic_json(state, record)
+    elif change == "missing":
+        context.unlink()
+    elif change == "broken":
+        context.write_text("{")
+    elif change in ("redirect", "duplicate"):
+        doc = json.loads(command.read_text())
+        argv = doc["resolved_argv"]
+        if change == "redirect":
+            argv[argv.index("--source-context") + 1] = str(run / "other.json")
+        else:
+            argv.extend(["--source-context", str(run / "other.json")])
+        atomic_json(command, doc)
+    else:
+        sources = json.loads(context.read_text())
+        if change == "volume":
+            sources["source_volume"]["volume_id"] = "other"
+        else:
+            sources[f"{change}_prediction"]["run_uuid"] = "other"
+        atomic_json(context, sources)
+
+    before = state.read_bytes(), command.read_bytes()
+    tmux = FakeTmux()
+    with pytest.raises(ValueError, match="source[ -](context|volume)"):
+        resume_fiberlet(config, record["run_name"], tmux=tmux)
+    assert not tmux.created
+    assert (state.read_bytes(), command.read_bytes()) == before
 
 
 def test_fiberlet_launch_uses_shared_runner_and_portable_source_identity(tmp_path):
@@ -1193,6 +1244,8 @@ def test_fiberlet_launch_uses_shared_runner_and_portable_source_identity(tmp_pat
     record.update(status="interrupted", ended_at="2026-08-23T01:00:00Z")
     record["lifecycle"]["fiberlet_preprocess"] = "interrupted"
     atomic_json(run_dir / "metadata.json", record)
+    # Reformatting the native context does not change the input identities.
+    (run_dir / "source_context.json").write_text(json.dumps(context))
     resumed_tmux = FakeTmux()
     assert resume_fiberlet(config, record["run_name"], tmux=resumed_tmux) == run_dir
     resumed_command = json.loads((run_dir / "command.json").read_text())
