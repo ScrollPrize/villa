@@ -422,6 +422,15 @@ check cannot detect that. Older stores without these markers rely on the
 matching `inference.json` when available. If neither record exists, verify
 the inputs yourself before resuming.
 
+Keep the same `--tile-size`, `--overlap` and `--border` when resuming,
+even for a different crop. Overlap must cover both discarded borders
+and be smaller than the tile size. For example, a border of 16 needs
+at least 32 voxels of overlap. Each populated store must match. Older
+stores can use the tiling from a matching `inference.json`. If neither
+record exists, use a new output path or pass `--adopt-unrecorded-tiling`
+only if you know the original settings match. This flag cannot override
+a recorded mismatch.
+
 Keep the original base dimensions when resuming. If you change
 `--base-ref` or `--base-scale`, the resulting base shape and the shapes
 of existing pyramid levels must still match. To change dimensions, use

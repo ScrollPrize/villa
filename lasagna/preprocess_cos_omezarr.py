@@ -182,6 +182,8 @@ def _grad_mag_factor_from_input_sd(input_sd: int) -> float:
 
 
 CONV3D_2D_KERNELS_MARKER = "conv3d_2d_kernels"
+TILING_MARKER = "lasagna_inference_tiling"
+_TILING_FIELDS = ("tile_size", "overlap", "border")
 
 
 class _ResumeMismatch(ValueError):
@@ -247,12 +249,19 @@ def _input_location_sha256(location: str) -> str:
 	return hashlib.sha256(os.fsencode(canonical)).hexdigest()
 
 
-def _sidecar_identities(output: Path) -> tuple[str | None, str | None]:
+def _recorded_tiling(record: dict) -> dict[str, int]:
+	# A partial record is not an unrecorded tiling. Don't adopt it.
+	if not isinstance(record, dict) or any(type(record.get(k)) is not int for k in _TILING_FIELDS):
+		raise ValueError("expected integer tile_size, overlap and border in the recorded tiling")
+	return {k: record[k] for k in _TILING_FIELDS}
+
+
+def _sidecar_identities(output: Path) -> tuple[str | None, str | None, dict[str, int] | None]:
 	# Older outputs have no store markers. Sibling outputs share inference.json.
 	try:
 		previous = json.loads((output.parent / "inference.json").read_text(encoding="utf-8"))
 	except FileNotFoundError:
-		return None, None
+		return None, None, None
 	if not isinstance(previous, dict):
 		raise ValueError("expected a provenance object")
 
@@ -267,7 +276,7 @@ def _sidecar_identities(output: Path) -> tuple[str | None, str | None]:
 		return value
 
 	if optional_string(previous, "manifest") != output.name:
-		return None, None
+		return None, None, None
 	checkpoint = previous.get("checkpoint", {})
 	inference = previous.get("inference", {})
 	if not isinstance(checkpoint, dict) or not isinstance(inference, dict):
@@ -276,7 +285,8 @@ def _sidecar_identities(output: Path) -> tuple[str | None, str | None]:
 	if not isinstance(source, dict):
 		raise ValueError("expected an input object")
 	location = optional_string(source, "location")
-	return optional_string(checkpoint, "sha256"), _input_location_sha256(location) if location else None
+	tiling = _recorded_tiling(inference) if any(k in inference for k in _TILING_FIELDS) else None
+	return optional_string(checkpoint, "sha256"), _input_location_sha256(location) if location else None, tiling
 
 
 class _MPSResumeRequired(ValueError):
@@ -1494,6 +1504,7 @@ def run_preprocess_3d(
 	product_accumulator_dtype: str = "float16",
 	output_format: str = "compact",
 	checkpoint_sha256: str | None = None,
+	adopt_unrecorded_tiling: bool = False,
 	on_output_start: Callable[[], None] | None = None,
 ) -> None:
 	"""Run 3D UNet inference and write .lasagna.json with OME-Zarr pyramids.
@@ -1515,6 +1526,13 @@ def run_preprocess_3d(
 			)
 		tile_size = int(_ckpt_meta["patch_size"])
 		print(f"[predict3d] tile_size={tile_size} from checkpoint metadata", flush=True)
+	# The blend ramp discards both tile borders. A larger stride leaves gaps.
+	if not 0 <= 2 * border <= overlap < tile_size:
+		raise _ResumeMismatch(
+			f"predict3d requires 0 <= 2 * border <= overlap < tile_size "
+			f"(border={border}, overlap={overlap}, tile_size={tile_size})"
+		)
+	tiling = {"tile_size": int(tile_size), "overlap": int(overlap), "border": int(border)}
 	if int(input_connections) <= 0:
 		raise ValueError("input_connections must be a positive integer")
 	if int(read_ahead_tiles) <= 0:
@@ -1785,6 +1803,7 @@ def run_preprocess_3d(
 	input_location_sha256 = _input_location_sha256(input_level.location)
 	stored_inputs = []
 	stored_checkpoints = []
+	stored_tilings = []
 	for store in kernel_stores:
 		with read_resume_metadata(store):
 			has_chunks = _store_has_chunks(store)
@@ -1798,9 +1817,11 @@ def run_preprocess_3d(
 				stored_kernels.add(kernels)
 				stored_checkpoints.append(attrs.get("checkpoint_sha256"))
 				stored_inputs.append(attrs.get("input_location_sha256"))
-	if None in stored_inputs or (checkpoint_sha256 is not None and None in stored_checkpoints):
+				stored_tilings.append(_recorded_tiling(attrs[TILING_MARKER]) if TILING_MARKER in attrs else None)
+	if None in stored_inputs or None in stored_tilings or (checkpoint_sha256 is not None and None in stored_checkpoints):
 		with read_resume_metadata(output_location.parent / "inference.json"):
-			old_checkpoint, old_input = _sidecar_identities(output_location)
+			old_checkpoint, old_input, old_tiling = _sidecar_identities(output_location)
+		stored_tilings = [old_tiling if t is None else t for t in stored_tilings]
 		if None in stored_checkpoints:
 			stored_checkpoints.append(old_checkpoint)
 		if None in stored_inputs:
@@ -1811,6 +1832,16 @@ def run_preprocess_3d(
 		mismatch = "checkpoint"
 	elif any(d not in (None, input_location_sha256) for d in stored_inputs):
 		mismatch = "input location"
+	elif any(t is not None and t != tiling for t in stored_tilings):
+		mismatch = "tiling (--tile-size, --overlap, --border)"
+	elif None in stored_tilings and not adopt_unrecorded_tiling:
+		if owned_input_level:
+			input_level.close()
+		raise _ResumeMismatch(
+			f"{output_path}: existing prediction chunks have no recorded tiling. "
+			"Use a new output path or pass --adopt-unrecorded-tiling only if these chunks "
+			"were predicted with the same --tile-size, --overlap and --border."
+		)
 	elif stored_kernels:
 		with read_resume_metadata(output_location):
 			if output_path_exists(output_location):
@@ -1972,6 +2003,7 @@ def run_preprocess_3d(
 	kernel_groups = [create_group(output_path)] if output_format == "compact" else [
 		output_groups[name] for name in ("cos", "grad_mag", "nx", "ny")]
 	for group in kernel_groups:
+		group.attrs[TILING_MARKER] = tiling
 		if group.attrs.get("input_location_sha256") != input_location_sha256:
 			group.attrs["input_location_sha256"] = input_location_sha256
 		if checkpoint_sha256 is not None and group.attrs.get("checkpoint_sha256") != checkpoint_sha256:
@@ -2890,7 +2922,9 @@ def main_predict3d(argv: list[str] | None = None) -> int:
 	p.add_argument("--unet-checkpoint", required=True, help="3D UNet checkpoint (.pt).")
 	p.add_argument("--tile-size", type=int, default=None,
 		help="Inference tile size (default: checkpoint patch_size).")
-	p.add_argument("--overlap", type=int, default=64, help="Tile overlap in voxels.")
+	p.add_argument("--overlap", type=int, default=64, help="Tile overlap in voxels (>= twice the border and < tile size).")
+	p.add_argument("--adopt-unrecorded-tiling", action="store_true",
+		help="Resume chunks without a tiling record only if predicted with these tile settings.")
 	p.add_argument("--border", type=int, default=16, help="Hard discard border at tile edges.")
 	p.add_argument("--cos-scaledown", type=int, default=2, help="Downsample factor for cos channel.")
 	p.add_argument("--scaledown", type=int, default=4, help="Downsample factor for other channels.")
@@ -3111,6 +3145,7 @@ def main_predict3d(argv: list[str] | None = None) -> int:
 		read_ahead_tiles=int(args.read_ahead_tiles),
 		input_level=input_level,
 		checkpoint_sha256=checkpoint_sha256,
+		adopt_unrecorded_tiling=args.adopt_unrecorded_tiling,
 		on_output_start=lambda: write_provenance(provenance_path, provenance),
 		)
 		input_level.close()

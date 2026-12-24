@@ -1215,6 +1215,35 @@ class PreprocessCosOmezarrTests(unittest.TestCase):
 
 					reject_change(scan, model, "checkpoint")
 					reject_change(other, original, "input")
+
+					def reject_tiling(options, reason="different tiling"):
+						before = snapshot()
+						with self.assertRaisesRegex(ValueError, reason):
+							cli_main(args + [str(original), "--input", str(scan), "--ome-chunk", "8"] + options)
+						self.assertEqual(snapshot(), before)
+
+					reject_tiling(["--tile-size", "16"])
+					reject_tiling(["--overlap", "2", "--adopt-unrecorded-tiling"])
+					reject_tiling(["--overlap", "2", "--border", "2"], "requires")
+					reject_tiling(["--overlap", "8"], "requires")
+					sidecar.write_bytes(saved)
+					# A single incompatible store must override a matching sidecar.
+					store = output if layout == "compact" else bundle / "volume_ny.ome.zarr"
+					attrs = create_group(store).attrs
+					key = preprocess_wrapper.TILING_MARKER
+					tiling = attrs[key]
+					self.assertEqual(tiling, {"tile_size": 8, "overlap": 0, "border": 0})
+					attrs[key] = dict(tiling, overlap=4)
+					reject_tiling(["--overlap", "4", "--border", "2"])
+					attrs[key] = dict(tiling, border=False)
+					reject_tiling(["--adopt-unrecorded-tiling"], "recorded tiling")
+					del attrs[key]
+					reject_tiling(["--tile-size", "16"])
+					sidecar.unlink()
+					reject_tiling([], "no recorded tiling")
+					self.assertEqual(cli_main(args + [str(original), "--input", str(scan), "--ome-chunk", "8",
+						"--adopt-unrecorded-tiling"]), 0)
+					self.assertEqual(create_group(store).attrs[key], tiling)
 					sidecar.write_bytes(saved)
 					# A failed scan must not hide a populated channel or a pyramid level.
 					scandir = os.scandir
