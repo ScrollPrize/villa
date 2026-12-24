@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import itertools
 from pathlib import Path
 
 import numpy as np
@@ -9,7 +10,7 @@ from torch.nn import functional as F
 
 from vesuvius.ink_detection.stos.data import MASK_TILE, normalize_raw_ct, tile_validity, try_open_raw_zarr
 from vesuvius.ink_detection.stos.model import ink_logits, load_checkpoint, sample_field
-from vesuvius.ink_detection.volume_io import open_volume, read_bboxes_with_padding
+from vesuvius.ink_detection.volume_io import open_volume, open_volume_root, read_bboxes_with_padding
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -23,6 +24,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--output-stride", type=int, default=1)
     parser.add_argument("--tifxyz", type=Path, default=None)
     parser.add_argument("--scale", type=float, default=1.0)
+    parser.add_argument(
+        "--margin",
+        type=float,
+        default=32.0,
+        help="with --tifxyz and --output-stride: voxels kept on every side of the surface, so it can still be edited",
+    )
     parser.add_argument("--batch-size", type=int, default=8)
     parser.add_argument("--step", type=int, default=None)
     parser.add_argument("--precision", choices=("bfloat16", "float32"), default="bfloat16")
@@ -208,6 +215,156 @@ def infer_bbox(
     logits_seen = np.clip(total_DHW[seen] / weight_DHW[seen], -40.0, 40.0)
     prob_DHW[seen] = 1.0 / (1.0 + np.exp(-logits_seen))
     return prob_DHW
+
+
+def infer_near_surface(
+    model,
+    volume,
+    pts_zyx_P3: np.ndarray,
+    *,
+    margin: float,
+    batch_size: int,
+    step: int,
+    device: torch.device,
+    use_autocast: bool,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Ink logits on the model's own lattice (voxel ``field_stride * j``), in every cell within ``margin`` of a point.
+
+    Returns the cell indices [C, 3] (origin / step) and logits [C, n, n, n], n = step / field_stride, NaN where no
+    window saw CT. Interpolating them at a point gives the ``infer_surface`` logit up to the blend weights between nodes.
+    """
+    side, stride = model.config.view_side, model.config.field_stride
+    if step < stride or step > side or step % stride:
+        raise ValueError(f"step {step}: expected multiple of {stride} in [{stride}, {side}]")
+    if margin < 0:
+        raise ValueError(f"margin {margin} must not be negative")
+    # Up to one node further, which interpolation needs; offsets no wider than a cell, so none is skipped.
+    offsets = np.linspace(-margin, margin + stride, int(np.ceil((2 * margin + stride) / step)) + 1)
+    limit_3 = tuple(-(-int(v) // step) for v in volume.shape[-3:])
+    keys = []
+    for offset_3 in itertools.product(offsets, repeat=3):
+        cell_P3 = np.floor((pts_zyx_P3 + offset_3) / step).astype(np.int64)
+        inside_P = ((cell_P3 >= 0) & (cell_P3 < limit_3)).all(axis=1)
+        keys.append(np.unique(np.ravel_multi_index(tuple(cell_P3[inside_P].T), limit_3)))
+    cells_C3 = np.stack(np.unravel_index(np.unique(np.concatenate(keys)), limit_3), axis=1)
+    if len(cells_C3) == 0:
+        raise ValueError("the surface does not touch the volume")
+
+    n, nodes = step // stride, side // stride
+    slot = {tuple(cell): i for i, cell in enumerate(cells_C3.tolist())}
+    backs = list(itertools.product(range((nodes - 1) // n + 1), repeat=3))
+    windows_W3 = np.unique(np.concatenate([cells_C3 - back for back in np.array(backs)]), axis=0)
+    total = torch.zeros((len(cells_C3), n, n, n), device=device)
+    weight = torch.zeros_like(total)
+    axis_N = torch.arange(nodes, dtype=torch.float32, device=device) * stride - (side - 1) / 2.0
+    g_N = torch.exp(-(axis_N**2) / (2.0 * (side / 8.0) ** 2))
+    win_DHW = g_N[:, None, None] * g_N[None, :, None] * g_N[None, None, :]
+    with torch.no_grad():
+        for i in range(0, len(windows_W3), batch_size):
+            batch = windows_W3[i : i + batch_size].tolist()
+            raw_BDHW, valid_BDHW = _read_aligned_windows(
+                volume, [tuple(v * step for v in w) for w in batch], side, device
+            )
+            if not valid_BDHW.any():
+                continue
+            ct_BDHW = torch.where(valid_BDHW, normalize_raw_ct(raw_BDHW), 0.0)
+            with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_autocast):
+                field_BCDHW = model(ct_BDHW, valid_BDHW)
+            flat_QC = field_BCDHW.float().movedim(1, -1).flatten(0, 3)
+            logit_BDHW = ink_logits(model.ink, flat_QC).view(len(batch), nodes, nodes, nodes)
+            w_BDHW = torch.where(valid_BDHW[:, ::stride, ::stride, ::stride], win_DHW, 0.0)
+            for k, window in enumerate(batch):
+                for back in backs:
+                    c = slot.get(tuple(w + b for w, b in zip(window, back)))
+                    if c is None:
+                        continue
+                    part = tuple(slice(b * n, min((b + 1) * n, nodes)) for b in back)
+                    to = (c, *(slice(0, s.stop - s.start) for s in part))
+                    total[to] += w_BDHW[(k, *part)] * logit_BDHW[(k, *part)]
+                    weight[to] += w_BDHW[(k, *part)]
+    return cells_C3, torch.where(weight > 0, total / weight, torch.nan).cpu().numpy()
+
+
+def logits_to_u8(logits: np.ndarray) -> np.ndarray:
+    """Grey 128 is probability 0.5 and 12.7 levels are one logit, clipped to 1..255; 0 means no CT.
+
+    Logits and not probabilities, because a viewer interpolates between nodes and the sigmoid is steep there.
+    """
+    grey = np.clip(np.rint(np.nan_to_num(logits) * 12.7) + 128, 1, 255)
+    return np.where(np.isnan(logits), 0, grey).astype(np.uint8)
+
+
+def _halve_logits(data_u8_DHW: np.ndarray) -> np.ndarray:
+    """Mean probability of each 2^3 block, as a logit again: a mean of logits would lose thin strokes when zoomed out."""
+    fine_DHW = np.pad(data_u8_DHW, [(0, s % 2) for s in data_u8_DHW.shape])
+    blocks = fine_DHW.reshape(*(v for s in fine_DHW.shape for v in (s // 2, 2)))
+    prob = np.append(0.0, 1.0 / (1.0 + np.exp(-(np.arange(1, 256) - 128) / 12.7))).astype(np.float32)[blocks]
+    count_DHW = (blocks > 0).sum(axis=(1, 3, 5))
+    with np.errstate(divide="ignore", invalid="ignore"):
+        mean_DHW = prob.sum(axis=(1, 3, 5)) / count_DHW
+        return logits_to_u8(np.log(mean_DHW / (1.0 - mean_DHW)))
+
+
+def write_cells(
+    output_path: Path, cells_C3: np.ndarray, data_u8_CDHW: np.ndarray, *, volume_shape, stride: int,
+    ct_multiscales: dict | None, resolution: int, overwrite: bool, levels: int = 4,
+) -> None:
+    """Sparse OME-Zarr over the whole volume: node j of level 0 lies on input voxel stride * j; only cell chunks exist."""
+    from vc_reader.reader import create_group, ome_multiscales
+
+    if output_path.exists() and not overwrite:
+        raise FileExistsError(f"output already exists: {output_path}")
+    entry = ome_multiscales(name=output_path.stem, levels=levels - 1)
+    scale, origin = [float(2**resolution)] * 3, [0.0] * 3
+    for dataset in (ct_multiscales or {}).get("datasets", []):
+        if str(dataset.get("path")) == str(resolution):
+            for t in dataset.get("coordinateTransformations", []):
+                if t["type"] == "scale":
+                    scale = t["scale"]
+                elif t["type"] == "translation":
+                    origin = t["translation"]
+    if ct_multiscales and ct_multiscales.get("axes"):
+        entry["axes"] = ct_multiscales["axes"]
+    for level, dataset in enumerate(entry["datasets"]):
+        f = stride * 2**level
+        dataset["coordinateTransformations"] = [
+            {"type": "scale", "scale": [s * f for s in scale]},
+            {"type": "translation", "translation": [o + s * (f - stride) / 2 for o, s in zip(origin, scale)]},
+        ]
+    group = create_group(output_path, attrs={"multiscales": [entry]}, overwrite=overwrite, auth=None)
+    shape = tuple(-(-int(v) // stride) for v in volume_shape[-3:])
+    chunk = 128
+    n = data_u8_CDHW.shape[1]
+    lo_3, hi_3 = cells_C3.min(axis=0) * n // chunk, ((cells_C3.max(axis=0) + 1) * n - 1) // chunk + 1
+    arrays = []
+    for level in range(levels):
+        array = group.create_array(
+            str(level), shape=shape, chunks=tuple(min(chunk, s) for s in shape), dtype=np.uint8, cname="zstd", level=3,
+            shuffle=2, separator="/", fill_value=0, skip_empty=True,
+        )
+        array.attrs["_ARRAY_DIMENSIONS"] = ["z", "y", "x"]
+        arrays.append(array)
+        shape = tuple((s + 1) // 2 for s in shape)
+    # One region of chunks at a time: a cell may straddle chunks when 128 is not a multiple of n.
+    for index_3 in itertools.product(*(range(a, b) for a, b in zip(lo_3, hi_3))):
+        start_3 = np.array(index_3) * chunk
+        size_3 = np.minimum(chunk, np.array(arrays[0].shape) - start_3)
+        hit_C = ((cells_C3 * n < start_3 + size_3) & ((cells_C3 + 1) * n > start_3)).all(axis=1)
+        if not hit_C.any():
+            continue
+        block_DHW = np.zeros(size_3, dtype=np.uint8)
+        for cell_3, data_DHW in zip(cells_C3[hit_C] * n - start_3, data_u8_CDHW[hit_C]):
+            a, b = np.maximum(cell_3, 0), np.minimum(cell_3 + n, size_3)
+            block_DHW[tuple(map(slice, a, b))] = data_DHW[tuple(map(slice, a - cell_3, b - cell_3))]
+        arrays[0][tuple(map(slice, start_3, start_3 + size_3))] = block_DHW
+    for below, array in zip(arrays, arrays[1:]):
+        lo_3, hi_3 = lo_3 // 2, (hi_3 + 1) // 2
+        for index_3 in itertools.product(*(range(a, b) for a, b in zip(lo_3, hi_3))):
+            start_3 = np.array(index_3) * chunk
+            stop_3 = np.minimum(start_3 + chunk, array.shape)
+            fine_DHW = np.asarray(below[tuple(map(slice, 2 * start_3, np.minimum(2 * stop_3, below.shape)))])
+            if fine_DHW.any():
+                array[tuple(map(slice, start_3, stop_3))] = _halve_logits(fine_DHW)
 
 
 def infer_surface(
@@ -434,7 +591,38 @@ def main(argv: list[str] | None = None) -> None:
         return
 
     if args.output_stride != 1:
-        raise ValueError("--output-stride is only supported with --bbox")
+        if args.output_stride != model.config.field_stride:
+            raise ValueError(f"--output-stride {args.output_stride}: expected 1 or {model.config.field_stride}")
+        from vc_reader import tifxyz
+
+        surface = tifxyz.read(args.tifxyz, mask=False)
+        pts_zyx_P3 = surface.xyz[surface.valid & np.isfinite(surface.xyz).all(axis=-1)][:, ::-1] * float(args.scale)
+        if len(pts_zyx_P3) == 0:
+            raise ValueError(f"{args.tifxyz}: no valid surface points")
+        if args.out.exists() and not args.overwrite:
+            raise FileExistsError(f"output already exists: {args.out}")
+        cells_C3, logits_CDHW = infer_near_surface(
+            model,
+            volume,
+            pts_zyx_P3,
+            margin=args.margin,
+            batch_size=args.batch_size,
+            step=step,
+            device=device,
+            use_autocast=use_autocast,
+        )
+        multiscales = open_volume_root(args.volume, args.auth_json).attrs.get("multiscales")
+        write_cells(
+            args.out,
+            cells_C3,
+            logits_to_u8(logits_CDHW),
+            volume_shape=volume.shape,
+            stride=args.output_stride,
+            ct_multiscales=multiscales[0] if multiscales else None,
+            resolution=args.resolution,
+            overwrite=args.overwrite,
+        )
+        return
 
     prob_HW = infer_surface(
         model,

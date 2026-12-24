@@ -112,3 +112,16 @@ uv run --extra models python -m vesuvius.ink_detection.stos.infer \
 	--tifxyz /path/to/segment \
 	--out /path/to/pred.tif
 ```
+
+Add `--output-stride 4` to predict the 3D ink around that surface instead, as a sparse OME-Zarr over the whole volume (only cells within `--margin` voxels of the surface, default 32, are computed and stored):
+
+```bash
+uv run --extra models python -m vesuvius.ink_detection.stos.infer \
+	--checkpoint /path/to/checkpoint.pt \
+	--volume /path/to/volume.zarr \
+	--tifxyz /path/to/segment \
+	--output-stride 4 --margin 32 \
+	--out /path/to/ink.zarr
+```
+
+Opened as an overlay volume in VC3D, the ink follows the surface while it is edited, as long as it stays within the margin. Voxels hold logits, not probabilities: `128` is probability 0.5, `12.7` levels are one logit, `0` is no CT. Voxel `j` lies on CT voxel `4j`, the model's own lattice.
