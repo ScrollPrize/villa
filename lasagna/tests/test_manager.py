@@ -1225,6 +1225,65 @@ def test_fiberlet_resume_accepts_relative_store_alias(tmp_path):
     assert json.loads(command.read_text()) == doc
 
 
+@pytest.mark.parametrize("change", ["upgrade", "removed", "redirect", "argument", "inserted", "output", "cache"])
+def test_fiberlet_resume_checks_recorded_processor(tmp_path, change):
+    config, run, record = _interrupted_fiberlet(tmp_path)
+    command = run / "command.json"
+    doc = json.loads(command.read_text())
+    argv = doc["resolved_argv"]
+    if change == "upgrade":
+        Path(argv[0]).write_text("different build")
+    elif change == "removed":
+        Path(argv[0]).unlink()
+    elif change == "redirect":
+        argv[0] = str(tmp_path / "another-binary")
+    elif change == "argument":
+        argv[-1] = "9"
+    elif change == "inserted":
+        argv[4:4] = ["--cell-size", "16"]
+    elif change == "output":
+        argv[3] = str(run / "somewhere-else.zarr")
+    else:
+        argv[argv.index("--anchor-cache") + 1] = str(run / "another-cache.zarr")
+    atomic_json(command, doc)
+    state = run / "metadata.json"
+    before = state.read_bytes(), command.read_bytes()
+    tmux = FakeTmux()
+    with pytest.raises(ValueError, match="Fiberlet (command|executable)"):
+        resume_fiberlet(config, record["run_name"], tmux=tmux)
+    assert not tmux.created
+    assert (state.read_bytes(), command.read_bytes()) == before
+
+
+def test_fiberlet_resume_keeps_original_processor_after_config_change(tmp_path):
+    config, run, record = _interrupted_fiberlet(tmp_path)
+    command = run / "command.json"
+    before = json.loads(command.read_text())
+    config = replace(config, fiberlet_binary=str(tmp_path / "missing"), fiberlet_threads=3)
+    assert resume_fiberlet(config, record["run_name"], tmux=FakeTmux()) == run
+    assert json.loads(command.read_text()) == before
+
+
+@pytest.mark.parametrize("change", ["binary", "arguments"])
+def test_fiberlet_runner_rechecks_processor_before_start(tmp_path, monkeypatch, change):
+    config, run, record = _interrupted_fiberlet(tmp_path)
+    resume_fiberlet(config, record["run_name"], tmux=FakeTmux())
+    command = run / "command.json"
+    doc = json.loads(command.read_text())
+    if change == "binary":
+        Path(doc["resolved_argv"][0]).write_text("replacement build")
+    else:
+        doc["resolved_argv"][-1] = "9"
+        atomic_json(command, doc)
+    monkeypatch.setattr(subprocess, "Popen", lambda *a, **kw: pytest.fail("started changed processor"))
+    with pytest.raises(ValueError, match="Fiberlet (executable|command)"):
+        runner_main([str(run)])
+    failed = json.loads((run / "metadata.json").read_text())
+    assert failed["status"] == failed["lifecycle"]["fiberlet_preprocess"] == "failed"
+    assert "Fiberlet" in (run / "run.log").read_text()
+    assert not (run / "artifacts" / "fiberlets.json").exists()
+
+
 def test_fiberlet_launch_uses_shared_runner_and_portable_source_identity(tmp_path):
     python = tmp_path / "venv" / "bin" / "python"
     python.parent.mkdir(parents=True)

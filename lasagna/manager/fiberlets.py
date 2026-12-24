@@ -902,6 +902,21 @@ def _source_context(fiber: dict[str, Any], normal: dict[str, Any]) -> dict[str, 
     }
 
 
+def _fiberlet_command(
+    run_dir: Path, binary: str, fiber_manifest: str, normal_manifest: str,
+    output: Path, arguments: Sequence[str],
+) -> list[str]:
+    cache = run_dir / "cache"
+    return [
+        binary, "preprocess-volume", fiber_manifest, str(output),
+        "--normal-manifest", normal_manifest,
+        "--anchor-cache", str(cache / "fiberlets.anchors.zarr"),
+        "--fiberlet-cache", str(cache / "fiberlets.paths.zarr"),
+        "--source-context", str(run_dir / "source_context.json"),
+        *arguments,
+    ]
+
+
 def launch_fiberlet(
     config: ManagerConfig,
     fiber_selector: str,
@@ -931,8 +946,7 @@ def launch_fiberlet(
     )
     artifacts = run_dir / "artifacts"
     artifacts.mkdir()
-    cache = run_dir / "cache"
-    cache.mkdir()
+    (run_dir / "cache").mkdir()
     dataset_name = f"{run_name}.fiberlets.zarr"
     output = artifacts / dataset_name
     context_path = run_dir / "source_context.json"
@@ -942,14 +956,10 @@ def launch_fiberlet(
         *config.fiberlet_params,
         *extra_args,
     )
-    command = [
-        str(binary), "preprocess-volume", str(fiber["manifest_path"]), str(output),
-        "--normal-manifest", str(normal["manifest_path"]),
-        "--anchor-cache", str(cache / "fiberlets.anchors.zarr"),
-        "--fiberlet-cache", str(cache / "fiberlets.paths.zarr"),
-        "--source-context", str(context_path),
-        *effective_args,
-    ]
+    command = _fiberlet_command(
+        run_dir, str(binary), str(fiber["manifest_path"]), str(normal["manifest_path"]),
+        output, effective_args,
+    )
     python = _runtime_python(config)
     source_license = fiber["source"].get("license")
     record: dict[str, Any] = {
@@ -1113,6 +1123,32 @@ def _check_manifest_argument(run_dir: Path, argument: str, dependency: dict[str,
         )
 
 
+def validate_fiberlet_processor(run_dir: Path, record: dict[str, Any], argv: list[str]) -> None:
+    """Finalization publishes the original processor hash and arguments."""
+    if not isinstance(argv, list) or len(argv) < 6 or argv[4] != "--normal-manifest":
+        raise ValueError("invalid recorded Fiberlet command")
+    processor = record.get("processor")
+    if not isinstance(processor, dict) or not isinstance(processor.get("arguments"), list):
+        raise ValueError("missing recorded Fiberlet processor arguments")
+    if argv[0] != processor.get("path"):
+        raise ValueError("recorded Fiberlet executable path changed")
+    expected_command = _fiberlet_command(
+        run_dir, argv[0], argv[2], argv[5],
+        run_dir / record["artifacts"]["dataset"], processor["arguments"],
+    )
+    if argv != expected_command:
+        raise ValueError("recorded Fiberlet command differs from the original job")
+    binary = Path(argv[0])
+    if not binary.is_absolute() or not binary.is_file() or not os.access(binary, os.X_OK):
+        raise ValueError(f"recorded Fiberlet executable is unavailable: {binary}")
+    try:
+        digest = _sha256(binary)
+    except OSError as error:
+        raise ValueError(f"cannot read recorded Fiberlet executable: {binary}") from error
+    if digest != processor.get("sha256"):
+        raise ValueError("Fiberlet executable changed. Restore the original binary or start a new job.")
+
+
 def resume_fiberlet(
     config: ManagerConfig, selector: str, *, tmux: Tmux | None = None,
 ) -> Path:
@@ -1183,6 +1219,8 @@ def resume_fiberlet(
     # Compare JSON types too. Python treats True and 1 as equal.
     if json.dumps(context, sort_keys=True) != json.dumps(expected, sort_keys=True):
         raise ValueError(f"source context no longer matches the Fiberlet inputs: {context_path}")
+
+    validate_fiberlet_processor(run_dir, record, argv)
 
     client = tmux or Tmux()
     session = str(record.get("tmux_session") or "")

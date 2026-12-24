@@ -350,6 +350,10 @@ before starting the native process. If the file changed, restore the original
 or start a new job. Whitespace and JSON key order do not matter.
 
 Resume reuses the recorded native command, final Zarr, and both local caches.
+Changing manager defaults does not update an interrupted job. If you replaced
+the executable, restore the original build or start a new job so the published
+processor hash and arguments match the run.
+
 The manager owns the input, output, normal-manifest, remote-cache, anchor-cache,
 fiberlet-cache, and source-context
 arguments; configured or passthrough arguments cannot replace them.
