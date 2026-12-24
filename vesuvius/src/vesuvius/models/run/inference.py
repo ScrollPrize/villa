@@ -20,7 +20,7 @@ from torch.utils.data import DataLoader
 from vesuvius.utils.models.load_nnunet_model import load_model_for_inference
 from vesuvius.models.utilities.compilation import has_triton
 from vesuvius.models.utilities.get_accelerator import get_accelerator
-from vesuvius.models.utilities.mps_conv3d import speed_up_3d_convs_on_mps
+from vesuvius.models.utilities.mps_conv3d import speed_up_3d_convs_on_mps, speed_up_3d_convs_on_rocm
 from vesuvius.data.vc_dataset import VCDataset
 from vc_reader.reader import ObjectStore, ZarrWriter, open_zarr
 from pathlib import Path
@@ -637,6 +637,9 @@ class Inferer():
         swapped = speed_up_3d_convs_on_mps(model, self.device)
         if self.verbose and swapped:
             print(f"MPS: running {swapped} 3D convolutions through 2D kernels")
+        swapped = speed_up_3d_convs_on_rocm(model, self.device, fp32_tap_sums=True)
+        if self.verbose and swapped:
+            print(f"ROCm: running {swapped} 3D convolutions through 2D kernels")
         return model
     
     def _load_train_py_model(self, checkpoint_path):

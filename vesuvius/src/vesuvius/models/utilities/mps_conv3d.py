@@ -14,6 +14,11 @@ The modules keep their class hierarchy (``isinstance(m, nn.Conv3d)`` still holds
 objects, so an optimizer built before the swap keeps working) and their ``state_dict`` keys, so checkpoints
 load and save unchanged. On any other device the swapped modules run PyTorch's own kernels. Set
 ``VESUVIUS_MPS_NATIVE_CONV3D=1`` to skip the swap.
+
+AMD GPUs (ROCm) have the same problem with MIOpen's 3-D convolutions. :func:`speed_up_3d_convs_on_rocm` swaps
+only the plain ``Conv3d`` layers with more than one input channel to :class:`ROCmConv3d`, which runs
+:func:`conv3d_as_conv2d` on a ROCm GPU; ``ConvTranspose3d`` keeps PyTorch's kernel there. ``vesuvius.predict``
+also sums the fp16 depth taps in fp32 there. Set ``VESUVIUS_ROCM_NATIVE_CONV3D=1`` to skip that swap.
 """
 from __future__ import annotations
 
@@ -30,7 +35,8 @@ STACK_LIMIT_BYTES = 256 * 2**20
 CHUNK_BYTES = 64 * 2**20
 
 
-def conv3d_as_conv2d(conv: nn.Conv3d, x: torch.Tensor, stack_limit_bytes: int = STACK_LIMIT_BYTES) -> torch.Tensor:
+def conv3d_as_conv2d(conv: nn.Conv3d, x: torch.Tensor, stack_limit_bytes: int = STACK_LIMIT_BYTES,
+                     fp32_tap_sums: bool = False) -> torch.Tensor:
     """``conv(x)`` for a zero-padded ``nn.Conv3d``, computed with ``F.conv2d`` over the output depth planes.
 
     Output plane ``o`` reads input planes ``o * stride + k * dilation - padding`` for the ``kd`` depth taps ``k``. The
@@ -45,6 +51,8 @@ def conv3d_as_conv2d(conv: nn.Conv3d, x: torch.Tensor, stack_limit_bytes: int = 
     convolution per depth tap, each over only the output planes whose input plane lies inside the volume (no padded
     copy), and adds them in place; the depth-major copy of the input is then made in chunks of about
     ``CHUNK_BYTES``.
+
+    On that per-tap path, bf16 taps are always summed in fp32; ``fp32_tap_sums`` sums fp16 taps in fp32 too.
     """
     unbatched = x.dim() == 4
     if unbatched:
@@ -85,8 +93,12 @@ def conv3d_as_conv2d(conv: nn.Conv3d, x: torch.Tensor, stack_limit_bytes: int = 
                 yk = F.conv2d(tap, conv.weight[:, :, k], None, stride, padding, dilation, conv.groups)
                 out_dtype = yk.dtype
                 # Under bf16 autocast, sum the taps in fp32 and round once, as a native 3-D convolution does: bf16
-                # partial sums double the error. fp16 partial sums cost little accuracy, and fp32 ones 23% more time.
-                acc_dtype = torch.float32 if out_dtype == torch.bfloat16 else out_dtype
+                # partial sums double the error. fp16 partial sums cost little accuracy on MPS, and fp32 ones 23% more
+                # time there. On ROCm, fp32 sums of fp16 taps (fp32_tap_sums) removed the large errors of
+                # surface prediction against an fp32 reference (voxels off by more than 7 of 255: 59 to 0) for about 8%
+                # more time, but cost about 12% in ink training, which therefore keeps fp16 sums.
+                acc_dtype = torch.float32 if out_dtype == torch.bfloat16 or (
+                    out_dtype == torch.float16 and fp32_tap_sums) else out_dtype
                 if y is None and hi - lo == d_out:
                     y = yk.to(acc_dtype)
                     continue
@@ -170,3 +182,44 @@ def speed_up_3d_convs_on_mps(model: nn.Module, device: torch.device | str) -> in
     if torch.device(device).type != "mps" or os.environ.get(ENV_KEEP_NATIVE) == "1":
         return 0
     return speed_up_3d_convs(model)
+
+
+ENV_KEEP_NATIVE_ROCM = "VESUVIUS_ROCM_NATIVE_CONV3D"
+
+
+def _on_rocm_gpu(device: torch.device) -> bool:
+    """True for a GPU tensor or device of a ROCm build of PyTorch (ROCm GPUs use the ``cuda`` device type)."""
+    return device.type == "cuda" and torch.version.hip is not None
+
+
+class ROCmConv3d(nn.Conv3d):
+    """``nn.Conv3d`` that runs :func:`conv3d_as_conv2d` on a ROCm GPU and PyTorch's kernel elsewhere.
+
+    MIOpen runs 3-D convolutions much slower than 2-D ones, and its 3-D kernels can ask for a large workspace.
+    """
+
+    fp32_tap_sums = False
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if not _on_rocm_gpu(x.device):
+            return super().forward(x)
+        return conv3d_as_conv2d(self, x, fp32_tap_sums=self.fp32_tap_sums)
+
+
+def speed_up_3d_convs_on_rocm(model: nn.Module, device: torch.device | str, fp32_tap_sums: bool = False) -> int:
+    """Swap eligible ``Conv3d`` layers to :class:`ROCmConv3d` when ``device`` is a ROCm GPU; returns how many.
+
+    Only plain zero-padded ``Conv3d`` layers with more than one input channel are swapped: a single-channel input
+    layer ran slower as 2-D convolutions on an RX 9060 XT, and ``ConvTranspose3d`` keeps PyTorch's kernel. Nothing
+    changes on CUDA, CPU or MPS. Set ``VESUVIUS_ROCM_NATIVE_CONV3D=1`` to skip the swap. ``fp32_tap_sums`` makes the
+    swapped layers sum fp16 taps in fp32 (see :func:`conv3d_as_conv2d`).
+    """
+    if not _on_rocm_gpu(torch.device(device)) or os.environ.get(ENV_KEEP_NATIVE_ROCM) == "1":
+        return 0
+    n = 0
+    for m in model.modules():
+        if _eligible_conv(m) and m.in_channels > 1:
+            m.__class__ = ROCmConv3d
+            m.fp32_tap_sums = fp32_tap_sums
+            n += 1
+    return n
