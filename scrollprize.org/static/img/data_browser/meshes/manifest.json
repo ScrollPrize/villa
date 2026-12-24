@@ -232,5 +232,54 @@
 "kind": "mesh",
 "n": 20002,
 "src": "PHerc1667.ply (scaled-meshes-15072026)"
+},
+"PHerc0525": {
+"file": "PHerc0525.ply",
+"kind": "mesh",
+"n": 21334,
+"texture": "PHerc0525.webp",
+"src": "0525-scaled.ply (photogrammetry 2026-12-session)"
+},
+"PHerc0608p": {
+"file": "PHerc0608p.ply",
+"kind": "mesh",
+"n": 15516,
+"texture": "PHerc0608p.webp",
+"src": "0608-scaled.ply (photogrammetry 2026-12-session)"
+},
+"PHerc1482p": {
+"file": "PHerc1482p.ply",
+"kind": "mesh",
+"n": 19815,
+"texture": "PHerc1482p.webp",
+"src": "1482-scaled.ply (photogrammetry 2026-12-session)"
+},
+"PHerc1585p": {
+"file": "PHerc1585p.ply",
+"kind": "mesh",
+"n": 21358,
+"texture": "PHerc1585p.webp",
+"src": "1585-scaled.ply (photogrammetry 2026-12-session)"
+},
+"PHerc1592p": {
+"file": "PHerc1592p.ply",
+"kind": "mesh",
+"n": 21712,
+"texture": "PHerc1592p.webp",
+"src": "1592-scaled.ply (photogrammetry 2026-12-session)"
+},
+"PHerc1756p": {
+"file": "PHerc1756p.ply",
+"kind": "mesh",
+"n": 10266,
+"texture": "PHerc1756p.webp",
+"src": "1756-scaled.ply (photogrammetry 2026-12-session)"
+},
+"cass94snumero": {
+"file": "cass94snumero.ply",
+"kind": "mesh",
+"n": 21134,
+"texture": "cass94snumero.webp",
+"src": "sncass94-scaled.ply (photogrammetry 2026-12-session)"
 }
 }
