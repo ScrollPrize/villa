@@ -221,6 +221,41 @@ def test_pending_flag(dataset):
     assert [b for b in v['branches'] if b['branch_file'] == 'horizontal.json'][0]['pending'] is True
 
 
+def test_apply_renumbers_the_link_of_a_fiber_with_one_control_point(dataset):
+    path = dataset / 'fibers' / 'other.json'
+    other = json.load(open(path))
+    other['control_points'] = [{'position': other['control_points'][0]['position']}]
+    with open(path, 'wt') as fp:
+        json.dump(other, fp)
+
+    out = _run(dataset, '--apply', '--backup-dir', str(dataset / 'bak'))
+
+    assert 'wrote 3 files' in out
+    v = json.load(open(dataset / 'fibers' / 'test_20260101T000000000_000007.json'))
+    o = json.load(open(path))
+    last_v = len(v['control_points']) - 1
+    ov = [b for b in o['branches'] if b['branch_file'] == 'test_20260101T000000000_000007.json'][0]
+    assert ov['branch_control_point_index'] == last_v
+    assert v['control_points'][last_v]['position'] == ov['branch_control_point_position']
+    assert len(o['control_points']) == 1
+
+
+def test_apply_renumbers_adjacent_links(dataset):
+    paths = [dataset / 'fibers' / n for n in ('test_20260101T000000000_000007.json', 'other.json')]
+    for path in paths:
+        d = json.load(open(path))
+        d['adjacent_branches'] = d.pop('branches')
+        with open(path, 'wt') as fp:
+            json.dump(d, fp)
+
+    _run(dataset, '--apply', '--backup-dir', str(dataset / 'bak'))
+
+    v, o = (json.load(open(path)) for path in paths)
+    last_v = len(v['control_points']) - 1
+    assert v['adjacent_branches'][0]['control_point_index'] == last_v
+    assert o['adjacent_branches'][0]['branch_control_point_index'] == last_v
+
+
 def test_links_inside_a_gap_span_are_dropped_before_promotion():
     """VC3D refuses control points inside a gap span (format v4: the span
     descriptor carries the `gap` tag); the bracket tool must not promote a
