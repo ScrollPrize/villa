@@ -124,6 +124,11 @@ def run(
 	channels = _channels_from_src(c_in=c_in, params=params)
 	if channel_paths is None:
 		channel_paths = {i: Path(f"{output_prefix}_{ch}.ome.zarr") for i, ch in enumerate(channels)}
+		# A later channel can overwrite the source after earlier stores were replaced.
+		source = Path(input_path).absolute()
+		for path in channel_paths.values():
+			if _overlaps_input(path, source):
+				raise ValueError(f"output {path} overlaps input {source}")
 	ch_n = len(channel_paths)
 	normal_pair_channels = {"nx", "ny"}.issubset(set(channels))
 	normal_pair_paths: dict[str, Path] = {}
@@ -265,6 +270,10 @@ def _contains_path(root: Path, path: Path) -> bool:
 	)
 
 
+def _overlaps_input(output: Path, source: Path) -> bool:
+	return _contains_path(output.resolve(), source) or _contains_path(source.resolve(), output.absolute())
+
+
 def run_from_manifest(
 	*,
 	manifest_path: str,
@@ -326,9 +335,8 @@ def run_from_manifest(
 	for ch, path in outputs.items():
 		if not ch or Path(ch).name != ch:
 			raise ValueError(f"invalid channel name: {ch!r}")
-		dest = path.resolve()
 		for source in sources:
-			if _contains_path(dest, source) or _contains_path(source.resolve(), path.absolute()):
+			if _overlaps_input(path, source):
 				raise ValueError(f"output {path} overlaps manifest input {source}")
 
 	for name, group in vol.groups.items():

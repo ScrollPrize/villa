@@ -116,3 +116,23 @@ def test_manifest_channel_count_must_match_source(fit, tmp_path):
     with pytest.raises(ValueError, match="expected CZYX with 3 channels"):
         _convert(manifest, ["cos"])
     assert not list(tmp_path.glob("*.ome.zarr"))
+
+
+@pytest.mark.parametrize("channel", ["cos", "ny"])
+def test_direct_checks_all_outputs_before_replacing_any(fit, tmp_path, channel):
+    manifest, data = fit
+    source = tmp_path / f"out_{channel}.ome.zarr"
+    (tmp_path / "fit.zarr").rename(source)
+    array = ZarrWriter.open(source)
+    array.attrs["preprocess_params"] = {"scaledown": 2, "channels": manifest.groups["fit"].channels}
+    first = tmp_path / "out_cos.ome.zarr"
+    first.mkdir(exist_ok=True)
+    sentinel = first / "keep"
+    sentinel.touch()
+
+    with pytest.raises(ValueError, match="overlaps input"):
+        convert.run(input_path=str(source), output_prefix=str(tmp_path / "out"),
+                    levels=3, chunk=8, workers=1, base_shape=(16, 16, 16))
+    assert sentinel.exists()
+    assert set(tmp_path.glob("*.ome.zarr")) == {first, source}
+    np.testing.assert_array_equal(open_zarr(source)[...], data)
