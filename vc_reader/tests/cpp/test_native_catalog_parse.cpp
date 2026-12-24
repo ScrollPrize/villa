@@ -276,6 +276,23 @@ int main()
                 "no surfaces without the source volume");
         require(sample->surfaceSegmentCount() == 1 && sample->inkDetectionSegmentCount() == 1, "counts");
 
+        // A mesh marked superseded_by gives way to its replacement when that one is listed.
+        for (const bool listed : {true, false}) {
+            const auto parsed = parseOpenDataManifest(std::string(R"({"samples": {"s": {"volumes": {"v": {}}, "segments": {"g": {
+              "original_volume_id": "v", "data": [
+                {"type": "tifxyz-transformed", "parameters": {"target_volume": "v"},
+                 "properties": {"superseded_by": {"path": "new/"}},
+                 "origins": [{"path": "old/", "access_roots": [{"url": "s3://b/"}]}]},
+                {"type": "tifxyz-transformed", "parameters": {"target_volume": "v"},
+                 "origins": [{"path": ")") + (listed ? "new/" : "other/") + R"(", "access_roots": [{"url": "s3://b/"}]}]}]}}}}})");
+            const auto& catalogSample = parsed.samples.front();
+            const auto& replaced = catalogSample.segments.front();
+            const auto chosen = catalogSample.surfaces(replaced);
+            require(chosen.size() == 1 && chosen[0].artifact == &replaced.artifacts[listed ? 1 : 0],
+                    "superseded mesh");
+            require(replaced.artifacts.size() == 2, "the superseded mesh stays listed");
+        }
+
         // Ink images prefer JPEG renders.
         const auto images = inkDetectionImages(segment);
         require(images.size() == 1 && images[0].fileName == "ink-detection-downsampled.jpg" &&

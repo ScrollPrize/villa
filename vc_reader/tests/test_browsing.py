@@ -135,6 +135,23 @@ class BrowsingTests(unittest.TestCase):
         with self.assertRaises(AmbiguousMatchError):
             s.labels.ink(label_set='2021')  # distinct targets stay visible
 
+    def test_superseded_mesh_does_not_hide_the_label_surface(self):
+        def mesh(name, replacement=None):
+            entry = artifact('tifxyz-transformed', name, 'a')
+            entry['origins'] = [dict(path=name + '/', access_roots=[dict(url='s3://bucket/')])]
+            if replacement:
+                entry['properties'] = dict(superseded_by=dict(path=replacement + '/'))
+            return entry
+
+        for meshes, current in (([mesh('mesh-old', 'mesh-new'), mesh('mesh-new')], 'mesh-new'),
+                                ([mesh('mesh-old', 'unlisted')], 'mesh-old')):
+            tree = catalog().raw
+            tree['samples']['s']['segments']['seg']['data'].extend(meshes)
+            segment = Catalog(tree).samples['s'].segments['seg']
+            label = segment.labels.ink(label_set='2021', volume='a')
+            geometry = label.registration.surface.geometry
+            self.assertEqual(geometry.location and str(geometry.location).rstrip('/').rsplit('/', 1)[-1], current)
+
     def test_resolution_all_matches_stable_and_metadata_only(self):
         c = catalog()
         with patch('urllib.request.urlopen', side_effect=AssertionError('network request')):

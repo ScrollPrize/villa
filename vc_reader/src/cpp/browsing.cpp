@@ -139,7 +139,7 @@ Source adapt(const OpenDataSample& sample, const Owner& owner, const OpenDataArt
             std::size_t meshes = 0, meshPosition = 0;
             for (std::size_t i = 0; i < owner.artifacts->size(); ++i) {
                 const auto& candidate = (*owner.artifacts)[i];
-                if (candidate.type == artifact_type::tifxyzTransformed && candidate.targetVolumeId == target) {
+                if (candidate.type == artifact_type::tifxyzTransformed && candidate.targetVolumeId == target && !candidate.replaced) {
                     ++meshes;
                     mesh = &candidate;
                     meshPosition = i;
