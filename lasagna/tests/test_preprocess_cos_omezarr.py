@@ -1114,7 +1114,7 @@ class PreprocessCosOmezarrTests(unittest.TestCase):
 				array = ZarrWriter.open(next(Path(store).rglob(".zarray")).parent)
 				array[tuple(slice(0, c) for c in array.chunks)] = 1
 
-			fresh = root / "predict3d_scan.zarr"  # cleanup treats sibling ".predict3d_*" names as scratch
+			fresh = root / ".predict3d_scan.zarr"
 			self.assertTrue(kernels_used(fresh))
 			write_chunk(fresh)
 			_cleanup_predict3d_temp_files(root)
@@ -1646,6 +1646,51 @@ class PreprocessCosOmezarrTests(unittest.TestCase):
 			self.assertTrue(ZarrWriter.open(Path(ny_path) / "1").chunk_exists((1, 0, 0)))
 			self.assertEqual(int(np.asarray(nx1[4, 0, 0])), 128)
 			self.assertEqual(int(np.asarray(ny1[4, 0, 0])), 128)
+
+	def test_predict3d_keeps_input_inside_legacy_temp_directory(self):
+		with tempfile.TemporaryDirectory() as td:
+			root = Path(td)
+			archive = root / ".tmp.saved.ome.zarr.0.0"
+			archive.mkdir()
+			scan = _write_zarr_array(archive / "scan.zarr", (8, 8, 8))
+			link = root / "input.zarr"
+			link.symlink_to(scan, target_is_directory=True)
+			self._run_predict3d_until_model_build(input_path=link, output_path=root / "run.zarr")
+			self.assertTrue(link.is_dir())
+
+	def test_predict3d_temp_cleanup_preserves_other_hidden_paths(self):
+		with tempfile.TemporaryDirectory() as td:
+			root = Path(td)
+			store = root / ".predict3d_scan.zarr"
+			store.mkdir()
+			backup = root / ".tmp.scan.ome.zarr.backup"
+			backup.mkdir()
+			files = [
+				store / ".zattrs", backup / ".zgroup",
+				root / ".predict3d_model.pt", root / ".predict3d_notes.tmp",
+				root / ".predict3d_pid0_notes_ch0_20261224.tmp",
+				root / ".predict3d_pid9999999999999_acc_fine.tmp",
+			]
+			for path in files:
+				path.write_bytes(b"keep")
+			link = root / ".predict3d_acc_fine.tmp"
+			link.symlink_to(files[0])
+			# A stale chunk directory and a stale rolling accumulator still go.
+			chunk = root / (".tmp.scan.ome.zarr.0.0.42." + "a" * 32)
+			chunk.mkdir()
+			acc = root / ".predict3d_pid0_run_acc_cos_ch0_abcdefgh.tmp"
+			acc.touch()
+			live = root / (f".tmp.old.ome.zarr.scan.ome.zarr.0.{os.getpid()}." + "b" * 32)
+			live.mkdir()
+
+			for finishing in (False, True):
+				_cleanup_predict3d_temp_files(root, remove_current_process=finishing)
+				self.assertFalse(chunk.exists())
+				self.assertFalse(acc.exists())
+				self.assertEqual(live.exists(), not finishing)
+				self.assertTrue(link.is_symlink())
+				for path in files:
+					self.assertEqual(path.read_bytes(), b"keep")
 
 	def test_predict3d_temp_cleanup_is_output_directory_wide(self):
 		with tempfile.TemporaryDirectory() as td:

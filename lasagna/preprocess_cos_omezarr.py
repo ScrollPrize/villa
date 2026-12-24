@@ -375,13 +375,13 @@ def _input_prefixes(source: Path) -> Iterator[Path]:
 				pending.append(prefix.parent.resolve() / prefix.readlink())
 
 
-def _validate_local_output(output_path: str, *input_paths: str | None) -> None:
+def _input_at_path(output_path: str | Path, *input_paths: str | None) -> str | None:
 	if is_remote(os.fspath(output_path)):
-		return
+		return None
 	try:
 		destination_stat = Path(output_path).stat()
 	except FileNotFoundError:
-		return
+		return None
 
 	for input_path in input_paths:
 		if input_path is None or is_remote(os.fspath(input_path)):
@@ -395,7 +395,14 @@ def _validate_local_output(output_path: str, *input_paths: str | None) -> None:
 				path.exists() and os.path.samestat(path.stat(), destination_stat)
 				for path in (resolved, *resolved.parents)
 			):
-				raise _InputOverwriteError(f"output {output_path} would overwrite the input {input_path}")
+				return input_path
+	return None
+
+
+def _validate_local_output(output_path: str, *input_paths: str | None) -> None:
+	input_path = _input_at_path(output_path, *input_paths)
+	if input_path is not None:
+		raise _InputOverwriteError(f"output {output_path} would overwrite the input {input_path}")
 
 
 def run_preprocess(
@@ -1753,7 +1760,12 @@ def run_preprocess_3d(
 					raise _MPSResumeRequired()
 	if on_output_start is not None:
 		on_output_start()
-	_removed_tmp = _cleanup_predict3d_temp_files(out_dir, prefix)
+
+	# An input can itself use a legacy temporary name or sit inside one.
+	def is_input(path: Path) -> bool:
+		return _input_at_path(path, *inputs) is not None
+
+	_removed_tmp = _cleanup_predict3d_temp_files(out_dir, prefix, is_input=is_input)
 	if _removed_tmp > 0:
 		print(f"[predict3d] removed {_removed_tmp} stale temp path(s) from {out_dir}", flush=True)
 	if output_format == "compact":
@@ -1953,7 +1965,7 @@ def run_preprocess_3d(
 		_gpu_ctx.__exit__(None, None, None)
 	if dt_omezarr_path and output_format == "compact":
 		_remove_path_quiet(dt_omezarr_path)
-	_cleanup_predict3d_temp_files(out_dir, prefix, remove_current_process=True)
+	_cleanup_predict3d_temp_files(out_dir, prefix, remove_current_process=True, is_input=is_input)
 	print(f"[predict3d] done. manifest: {output_path}", flush=True)
 	return
 
