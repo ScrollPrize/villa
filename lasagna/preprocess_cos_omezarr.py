@@ -1716,9 +1716,17 @@ def run_preprocess_3d(
 		mismatch = "input location"
 	elif stored_kernels and output_location.exists():
 		# Distinct base shapes can round up to identical downsampled arrays.
-		previous_shape = LasagnaVolume.load(output_location).base_shape_zyx
-		if previous_shape is not None and previous_shape != base_shape_zyx:
+		previous = LasagnaVolume.load(output_location)
+		if previous.base_shape_zyx is not None and previous.base_shape_zyx != base_shape_zyx:
 			mismatch = "base shape"
+		# A coarser array may already exist as a pooled pyramid level. It is
+		# not a native prediction. Compact groups can hold several channels.
+		levels = {name: group.scaledown for group in previous.groups.values() for name in group.channels}
+		if not mismatch and any(
+			name in levels and levels[name] != product.level
+			for product in predict_adapter.output_products for name in product.channel_names
+		):
+			mismatch = "native level"
 	if mismatch:
 		if owned_input_level:
 			input_level.close()

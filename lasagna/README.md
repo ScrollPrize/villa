@@ -427,6 +427,11 @@ Keep the original base dimensions when resuming. If you change
 of existing pyramid levels must still match. To change dimensions, use
 a new output path.
 
+Keep `--cos-scaledown` and `--scaledown` at their original values when
+adding crops. A coarser pyramid level can contain pooled values that
+differ from predictions made directly at that level. Use a new output
+path to change a channel's native level.
+
 Keep the original `--ome-chunk` when resuming. A different value is safe
 only if it gives the same spatial chunk sizes at every existing level
 after clipping to the array dimensions. To change the grid, write to a

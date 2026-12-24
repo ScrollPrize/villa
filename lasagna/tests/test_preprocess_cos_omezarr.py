@@ -1278,14 +1278,20 @@ class PreprocessCosOmezarrTests(unittest.TestCase):
 					self.assertEqual(cli_main(args + first_crop), 0)
 					# Both bases have the same chunk sizes at every level.
 					other_base = _write_zarr_array(root / "other_base.zarr", (18, 8, 8))
-					changed = args.copy()
-					changed[changed.index("--base-ref") + 1] = str(other_base)
 					before = {p.relative_to(bundle): p.read_bytes() for p in bundle.rglob("*") if p.is_file()}
-					with self.assertRaisesRegex(ValueError, "different base shape"):
-						cli_main(changed + second_crop)
-					self.assertEqual(
-						{p.relative_to(bundle): p.read_bytes() for p in bundle.rglob("*") if p.is_file()}, before,
-					)
+					for option, value, mismatch in (
+						("--base-ref", str(other_base), "base shape"),
+						("--cos-scaledown", "2", "native level"),
+						("--scaledown", "1", "native level"),
+					):
+						with self.subTest(option=option):
+							changed = args.copy()
+							changed[changed.index(option) + 1] = value
+							with self.assertRaisesRegex(ValueError, f"different {mismatch}"):
+								cli_main(changed + second_crop)
+							self.assertEqual(
+								{p.relative_to(bundle): p.read_bytes() for p in bundle.rglob("*") if p.is_file()}, before,
+							)
 
 					stores = [output] if layout == "compact" else list(bundle.glob("*.ome.zarr"))
 					for store in stores:
