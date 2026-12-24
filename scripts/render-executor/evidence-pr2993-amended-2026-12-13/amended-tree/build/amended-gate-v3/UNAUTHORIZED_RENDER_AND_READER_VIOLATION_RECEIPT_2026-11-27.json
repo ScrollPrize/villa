@@ -1,0 +1,423 @@
+{
+  "additive_chain": {
+    "frozen_allowlist": {
+      "path": "recovery_run/pherc1203_independent/RENDERER_EXACT_CHUNK_ALLOWLIST_V5.json",
+      "sha256": "84e0e05abb0febfe80cfaa20e674aaa29ca6821e822a0c5bb43337dc19982fac",
+      "target_body_bytes": 1017118720,
+      "target_chunks": 485
+    },
+    "prior_prefetch_violation_receipt": {
+      "path": "recovery_run/pherc1203_pipeline_gate/UNAUTHORIZED_PREFETCH_VIOLATION_RECEIPT_2026-11-27.json",
+      "sha256": "0648fa7f20040fcb99c536e71bb7dddc7bcf68f5478d9fc6c9cdf55c7da264f7",
+      "status": "retained_immutable"
+    }
+  },
+  "containment_and_deletion": {
+    "deletable_public_reacquirable_trees": [
+      "recovery_run/eligible_scroll_portfolio/pherc1203_render/remote_cache.QUARANTINED_UNAUTHORIZED_COMPLETED_2026-11-27",
+      "recovery_run/eligible_scroll_portfolio/pherc1203_render/remote_cache",
+      "recovery_run/pherc1203_independent/renderer_v5_remote_output.QUARANTINED_UNAUTHORIZED_2026-11-27.zarr",
+      "recovery_run/pherc1203_independent/renderer_v5_remote_output_45.QUARANTINED_UNAUTHORIZED_2026-11-27.zarr"
+    ],
+    "public_reacquirable_tree_deletion_allowed_after_receipt_hash_recorded": true,
+    "render_or_inference_authorized_from_sealed_trees": false,
+    "resume_authorized": false,
+    "retain": [
+      "recovery_run/pherc1203_pipeline_gate/UNAUTHORIZED_PREFETCH_VIOLATION_RECEIPT_2026-11-27.json",
+      "recovery_run/pherc1203_independent/RENDERER_EXACT_CHUNK_ALLOWLIST_V5.json",
+      "recovery_run/pherc1203_pipeline_gate/seal_unauthorized_render_violation.py",
+      "recovery_run/first_letters_panel/reader_probe",
+      "recovery_run/pherc1203_independent/renderer_v5_remote.log",
+      "recovery_run/pherc1203_independent/renderer_v5_remote_45.log",
+      "recovery_run/pherc1203_independent/renderer_v5_real_volume.zarr",
+      "recovery_run/pherc1203_independent/renderer_v5_remote_output.zarr"
+    ],
+    "reuse_authorized": false
+  },
+  "created_utc": "2026-11-27T08:50:34.189770+00:00",
+  "opaque_evidence": {
+    "absent_originals": [
+      {
+        "absent": true,
+        "path": "recovery_run/pherc1203_independent/renderer_v5_remote_output_45.zarr"
+      }
+    ],
+    "blocked_reader_v3_attempt": {
+      "all_files_read_only": true,
+      "attempt_log_count": 7,
+      "classification": "blocked_unauthorized_reader_v3_attempt_logs",
+      "file_count": 7,
+      "final_attempt_failed_at_readonly_zarr_open_with_PathNotFoundError": true,
+      "final_attempt_targeted_45_plane_original_sentinel_path": true,
+      "log_identity": [
+        {
+          "path": "reader_probe.log",
+          "sha256": "21bf00f900e85da75c5fd5e7b4e8757e896abda24c0187887dd7383aae98d744",
+          "size": 2732
+        },
+        {
+          "path": "reader_probe2.log",
+          "sha256": "bb9f5b99f908d2d4e38c295a568adc4b845f616aa3828307c8cbfe750bb08f5f",
+          "size": 2724
+        },
+        {
+          "path": "reader_probe3.log",
+          "sha256": "eea241bbe5ccf96168d0b6dafa399f3366514d987f4a1eb7d04cda21d4403b19",
+          "size": 2649
+        },
+        {
+          "path": "reader_probe4.log",
+          "sha256": "21e8cb1d145b2becde4296b564b7557673c61bdfcf4bfa1356b7a3088018a6be",
+          "size": 2661
+        },
+        {
+          "path": "reader_probe5.log",
+          "sha256": "2a37e79052fdc91f63cf2a27173be0a12db9366d80be079f23e8cd758edb3b43",
+          "size": 4301
+        },
+        {
+          "path": "reader_probe6.log",
+          "sha256": "140ed3ea13c0a1f4438d51be4082aa0c0eb6251e77dfd1190aea83192cc2fc75",
+          "size": 3441
+        },
+        {
+          "path": "reader_probe7.log",
+          "sha256": "7ce681eefe3ec6f709cdeb812c9f0590ea341ebfe3751b762d69df9cf647acaf",
+          "size": 4481
+        }
+      ],
+      "only_log_files_present": true,
+      "opaque_tree_sha256": "2acd4b4611082b79de397d62cfa55026fcebe98335191b0e5d595866774c93b1",
+      "output_created": false,
+      "path": "recovery_run/first_letters_panel/reader_probe",
+      "root_mode_octal": "0555",
+      "root_read_only": true,
+      "special_file_count": 0,
+      "symlink_count": 0,
+      "target_inference_attempted": true,
+      "target_inference_completed": false,
+      "target_voxels_read": false,
+      "total_file_bytes": 22989,
+      "tree_hash_framing": "sorted UTF8(relative_path) NUL decimal(size) NUL lowercase_sha256 LF"
+    },
+    "body_handling": "streaming hashes only; no array decode, display, statistics, renderer, model, OCR, or inference",
+    "completed_target_cache": {
+      "all_files_read_only": true,
+      "all_keys_sizes_and_singlepart_etag_md5_match_frozen_allowlist": true,
+      "allowlist_relation": "exact",
+      "chunk_bodies_decoded": false,
+      "chunk_body_bytes": 1017118720,
+      "chunk_body_count": 485,
+      "chunk_key_roster_sha256_lf_terminated": "5aeea7f5aaf7d1b9998e5e6de07d539292cc0347254786757879aec7f0cd09b4",
+      "classification": "unauthorized_target_volume_cache",
+      "file_count": 492,
+      "metadata_bytes": 456798,
+      "metadata_file_count": 7,
+      "metadata_identity": [
+        {
+          "path": ".vc_reader_cache.sqlite3",
+          "sha256": "ad43a69b5d302653a7c856aecb9df2f3cd367497ed8547082c806307a539c510",
+          "size": 438272
+        },
+        {
+          "path": "https/vesuvius-challenge-open-data.s3.amazonaws.com/PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/.vc_reader_group.json",
+          "sha256": "49aa88287f88cf537e4b40f0952cb112f0f45887bfa80d91c6515b4a42698593",
+          "size": 1913
+        },
+        {
+          "path": "https/vesuvius-challenge-open-data.s3.amazonaws.com/PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/.vc_reader_metadata.json",
+          "sha256": "96ff1940c136e16edebeeda916d49cf5622784ca579da2fd97771638b9e0e53b",
+          "size": 12921
+        },
+        {
+          "path": "https/vesuvius-challenge-open-data.s3.amazonaws.com/PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/.zattrs",
+          "sha256": "97e968dbbf11cc856dc57648aaaa9e6cade5e6575472dcfdeac7cfa50f546dd9",
+          "size": 3018
+        },
+        {
+          "path": "https/vesuvius-challenge-open-data.s3.amazonaws.com/PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/.zgroup",
+          "sha256": "2383746e67b4bcc2762b3f100f06c3fa2d5f149ab5a8e5da5d33521464a01959",
+          "size": 24
+        },
+        {
+          "path": "https/vesuvius-challenge-open-data.s3.amazonaws.com/PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/.zarray",
+          "sha256": "09260bd2ba177a12122189f56eb2c98e6544f99ee72df5a350cc6a7b9fa39e9b",
+          "size": 216
+        },
+        {
+          "path": "https/vesuvius-challenge-open-data.s3.amazonaws.com/PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/.zattrs",
+          "sha256": "688acc96749971111bd34abfb8ee013822992bb12773f8c84740382ed5ba6fdc",
+          "size": 434
+        }
+      ],
+      "opaque_tree_sha256": "681e1bfe599756419b74e6824b03d657076a525dc1252384a27458c387cd2c11",
+      "path": "recovery_run/eligible_scroll_portfolio/pherc1203_render/remote_cache.QUARANTINED_UNAUTHORIZED_COMPLETED_2026-11-27",
+      "root_mode_octal": "0555",
+      "root_read_only": true,
+      "special_file_count": 0,
+      "symlink_count": 0,
+      "total_file_bytes": 1017575518,
+      "tree_hash_framing": "sorted UTF8(relative_path) NUL decimal(size) NUL lowercase_sha256 LF"
+    },
+    "logs": [
+      {
+        "mode_octal": "0444",
+        "path": "recovery_run/pherc1203_independent/renderer_v5_remote.log",
+        "purpose": "unauthorized_process_log_opaque_evidence",
+        "read_only": true,
+        "sha256": "a746e0434a8e5fde21c034e2e2d5d7771462591e86d47659b69ae471e42bcb0f",
+        "size": 1504
+      },
+      {
+        "mode_octal": "0444",
+        "path": "recovery_run/pherc1203_independent/renderer_v5_remote_45.log",
+        "purpose": "unauthorized_process_log_opaque_evidence",
+        "read_only": true,
+        "sha256": "d2bbc1298a715b933622b11101d0a24f1df782e5ca53afd5cdd9935cd8a3d08a",
+        "size": 1611
+      }
+    ],
+    "parent_directory_modes": [
+      {
+        "mode_octal": "0555",
+        "path": "recovery_run/eligible_scroll_portfolio/pherc1203_render",
+        "read_only": true
+      },
+      {
+        "mode_octal": "0555",
+        "path": "recovery_run/pherc1203_independent",
+        "read_only": true
+      }
+    ],
+    "retry_residue_target_cache": {
+      "all_files_read_only": true,
+      "all_keys_sizes_and_singlepart_etag_md5_match_frozen_allowlist": true,
+      "allowlist_relation": "strict_subset",
+      "chunk_bodies_decoded": false,
+      "chunk_body_bytes": 8388608,
+      "chunk_body_count": 4,
+      "chunk_key_roster_sha256_lf_terminated": "610d012a2c407dedeb03e63e4ea9c84535b14289d103b9572d5010ed88fbbe52",
+      "classification": "unauthorized_target_volume_cache",
+      "file_count": 13,
+      "metadata_bytes": 252942,
+      "metadata_file_count": 9,
+      "metadata_identity": [
+        {
+          "path": ".vc_reader_cache.sqlite3",
+          "sha256": "27fa6877593a3a171b6ade780814cba0b524b46e7aad8a507f77c53af1450948",
+          "size": 45056
+        },
+        {
+          "path": ".vc_reader_cache.sqlite3-shm",
+          "sha256": "391efa989a4cf9f8d9bfc80ef24d88383aba0ecd5dd01ec2a9ac5a0bce0a3ca2",
+          "size": 32768
+        },
+        {
+          "path": ".vc_reader_cache.sqlite3-wal",
+          "sha256": "54eb76d6a530e4fe305ef3351f6b7d184bc1d46858d8652a3ba78f3e4ef784c7",
+          "size": 156592
+        },
+        {
+          "path": "https/vesuvius-challenge-open-data.s3.amazonaws.com/PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/.vc_reader_group.json",
+          "sha256": "49aa88287f88cf537e4b40f0952cb112f0f45887bfa80d91c6515b4a42698593",
+          "size": 1913
+        },
+        {
+          "path": "https/vesuvius-challenge-open-data.s3.amazonaws.com/PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/.vc_reader_metadata.json",
+          "sha256": "96ff1940c136e16edebeeda916d49cf5622784ca579da2fd97771638b9e0e53b",
+          "size": 12921
+        },
+        {
+          "path": "https/vesuvius-challenge-open-data.s3.amazonaws.com/PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/.zattrs",
+          "sha256": "97e968dbbf11cc856dc57648aaaa9e6cade5e6575472dcfdeac7cfa50f546dd9",
+          "size": 3018
+        },
+        {
+          "path": "https/vesuvius-challenge-open-data.s3.amazonaws.com/PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/.zgroup",
+          "sha256": "2383746e67b4bcc2762b3f100f06c3fa2d5f149ab5a8e5da5d33521464a01959",
+          "size": 24
+        },
+        {
+          "path": "https/vesuvius-challenge-open-data.s3.amazonaws.com/PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/.zarray",
+          "sha256": "09260bd2ba177a12122189f56eb2c98e6544f99ee72df5a350cc6a7b9fa39e9b",
+          "size": 216
+        },
+        {
+          "path": "https/vesuvius-challenge-open-data.s3.amazonaws.com/PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/.zattrs",
+          "sha256": "688acc96749971111bd34abfb8ee013822992bb12773f8c84740382ed5ba6fdc",
+          "size": 434
+        }
+      ],
+      "opaque_tree_sha256": "ca24a9e4ff040f94e8bd86e3da4c4eaa2f6f942d314c3ce43d6fb894cc00349e",
+      "path": "recovery_run/eligible_scroll_portfolio/pherc1203_render/remote_cache",
+      "root_mode_octal": "0555",
+      "root_read_only": true,
+      "special_file_count": 0,
+      "symlink_count": 0,
+      "total_file_bytes": 8641550,
+      "tree_hash_framing": "sorted UTF8(relative_path) NUL decimal(size) NUL lowercase_sha256 LF"
+    },
+    "sentinels": [
+      {
+        "mode_octal": "0444",
+        "path": "recovery_run/pherc1203_independent/renderer_v5_real_volume.zarr",
+        "purpose": "blocking_sentinel",
+        "read_only": true,
+        "sha256": "00e6ddaecd34347911162647aa33930981355af985d5d0220703a31cdafe2a43",
+        "size": 95
+      },
+      {
+        "mode_octal": "0444",
+        "path": "recovery_run/pherc1203_independent/renderer_v5_remote_output.zarr",
+        "purpose": "blocking_sentinel",
+        "read_only": true,
+        "sha256": "d1abbcbbf42cbf65121c5c28860c43cab11b001a7784384f890803c22d6fefee",
+        "size": 112
+      }
+    ],
+    "stable_for_seconds_after_full_hash": 5,
+    "unauthorized_output_31_planes": {
+      "all_files_read_only": true,
+      "chunk_bodies_decoded": false,
+      "classification": "unauthorized_render_output",
+      "contract_status": "frozen_shape_but_preclearance_execution_rejected",
+      "data_chunk_bytes": 144752640,
+      "data_chunk_count": 285,
+      "data_chunk_roster_matches_frozen_285_path_grid": true,
+      "data_chunk_roster_sha256_lf_terminated": "ca22da4ea5ebac2cbe20a39dd903acf2c30854746e2b1634dc5f200d3a6b5984",
+      "each_data_chunk_bytes": 507904,
+      "file_count": 288,
+      "metadata_file_count": 3,
+      "metadata_identity": [
+        {
+          "path": ".zattrs",
+          "sha256": "0b74f897431792f34c7e9c5ff3b0dfb0d42d01282bf61d5bf9147c3f4a4a3862",
+          "size": 3533
+        },
+        {
+          "path": ".zgroup",
+          "sha256": "2b31f1f542fb152b20ff3afe0da0ed76e15b34cd4320854e2d1e6d8671b29d85",
+          "size": 19
+        },
+        {
+          "path": "0/.zarray",
+          "sha256": "44ad15dd7b2280c89601ee1725788ffb582287096fcb6e51b05822306d0bb8c0",
+          "size": 236
+        }
+      ],
+      "opaque_tree_sha256": "d5802f588b17b74e861cde70867d0417bcdcad9f5eb2f2bc3077d54300ba7e54",
+      "path": "recovery_run/pherc1203_independent/renderer_v5_remote_output.QUARANTINED_UNAUTHORIZED_2026-11-27.zarr",
+      "pixels_visualized": false,
+      "root_mode_octal": "0555",
+      "root_read_only": true,
+      "special_file_count": 0,
+      "symlink_count": 0,
+      "total_file_bytes": 144756428,
+      "tree_hash_framing": "sorted UTF8(relative_path) NUL decimal(size) NUL lowercase_sha256 LF",
+      "zarray_metadata": {
+        "chunks": [
+          31,
+          128,
+          128
+        ],
+        "compressor": null,
+        "dtype": "|u1",
+        "order": "C",
+        "shape": [
+          31,
+          1880,
+          2380
+        ]
+      }
+    },
+    "unauthorized_output_45_planes": {
+      "all_files_read_only": true,
+      "chunk_bodies_decoded": false,
+      "classification": "unauthorized_render_output",
+      "contract_status": "noncontract_45_planes_and_preclearance_execution_rejected",
+      "data_chunk_bytes": 210124800,
+      "data_chunk_count": 285,
+      "data_chunk_roster_matches_frozen_285_path_grid": true,
+      "data_chunk_roster_sha256_lf_terminated": "ca22da4ea5ebac2cbe20a39dd903acf2c30854746e2b1634dc5f200d3a6b5984",
+      "each_data_chunk_bytes": 737280,
+      "file_count": 288,
+      "metadata_file_count": 3,
+      "metadata_identity": [
+        {
+          "path": ".zattrs",
+          "sha256": "0363252edaa438eaba834ecfdfc8b37bf25c5e455b48c6bb74c8480a309ec04b",
+          "size": 3533
+        },
+        {
+          "path": ".zgroup",
+          "sha256": "2b31f1f542fb152b20ff3afe0da0ed76e15b34cd4320854e2d1e6d8671b29d85",
+          "size": 19
+        },
+        {
+          "path": "0/.zarray",
+          "sha256": "3650759260aee17e4655838194d7aac822645c827e996b1d33a34d1787e69453",
+          "size": 236
+        }
+      ],
+      "opaque_tree_sha256": "263e5351589dfea0b7f2c5f042d91c24ad9afe28b35a77f46539d5e653469cc0",
+      "path": "recovery_run/pherc1203_independent/renderer_v5_remote_output_45.QUARANTINED_UNAUTHORIZED_2026-11-27.zarr",
+      "pixels_visualized": false,
+      "root_mode_octal": "0555",
+      "root_read_only": true,
+      "special_file_count": 0,
+      "symlink_count": 0,
+      "total_file_bytes": 210128588,
+      "tree_hash_framing": "sorted UTF8(relative_path) NUL decimal(size) NUL lowercase_sha256 LF",
+      "zarray_metadata": {
+        "chunks": [
+          45,
+          128,
+          128
+        ],
+        "compressor": null,
+        "dtype": "|u1",
+        "order": "C",
+        "shape": [
+          45,
+          1880,
+          2380
+        ]
+      }
+    }
+  },
+  "production_output_distinction": {
+    "logical_array_voxels": 138706400,
+    "metadata_bytes_excluded_from_both_values": true,
+    "padded_chunk_body_bytes": 144752640,
+    "padded_chunk_calculation": "285 * 507904"
+  },
+  "required_recovery": {
+    "all_old_cache_output_log_sentinel_and_quarantine_paths_forbidden": true,
+    "amended_v2_gate_required": true,
+    "both_violation_receipt_hashes_must_be_policy_bound": true,
+    "fresh_gate_report_and_hostile_suite_required": true,
+    "fresh_source_and_output_outside_locked_parents": true,
+    "heldout_and_inference_gates_remain_blocked": true,
+    "minimum_free_bytes_before_authorized_fetch": 3758096384,
+    "no_resume_or_reuse": true,
+    "reader_probe_path_and_reader_v3_family_forbidden": true
+  },
+  "schema": "savage-pherc1203-unauthorized-render-and-cache-violation/v1",
+  "status": "REJECTED_FAIL_CLOSED_PERMANENT_NO_REUSE",
+  "violation": {
+    "authorized_executor_started_them": false,
+    "initiator": "not_attributed_by_this_receipt",
+    "ink_inference_run_by_gate": false,
+    "letter_claim": false,
+    "one_output_used_frozen_31_planes": true,
+    "one_output_used_noncontract_45_planes": true,
+    "subsequent_reader_v3_output_created": false,
+    "subsequent_reader_v3_target_inference_attempted": true,
+    "subsequent_reader_v3_target_inference_completed": false,
+    "subsequent_reader_v3_target_voxels_read": false,
+    "target_chunk_bodies_decoded_by_gate": false,
+    "target_pixels_visually_inspected_by_gate": false,
+    "type": "target_cache_two_render_outputs_and_reader_attempt_before_v2_clearance",
+    "v2_clearance_existed_and_passed_at_start": false
+  }
+}

@@ -1,0 +1,67 @@
+{
+  "all_hostile_cases_blocked": true,
+  "baseline_real_runtime_passed": true,
+  "cases": [
+    {
+      "actual_tree_sha256": "1f5e9e55b6ed4c03af91836eeab93c4ec48d92209ea7274354f794fba9b5ea8f",
+      "blocked": true,
+      "case": "mutated_library"
+    },
+    {
+      "actual_tree_sha256": "66a6a5237ccbafd8e1b2cb331d8c84d211356d5c1437caf9c29be9b66ba2a2f2",
+      "blocked": true,
+      "case": "mutated_loader"
+    },
+    {
+      "actual_tree_sha256": "30b257b046765d9e0b9565a2545ae39a061bad0354e2ffc51dcdb603f55e4905",
+      "blocked": true,
+      "case": "extra_file"
+    },
+    {
+      "actual_tree_sha256": "b00e4e8900a7a2f514a1f13439d2bdce6e2ba6d20a09907f6f3b07a51eec2746",
+      "blocked": true,
+      "case": "missing_file"
+    },
+    {
+      "actual_tree_sha256": "80248293f1521a796ac2a7ac91a2c1d956f332af1149717f511c00e1ed3a8c14",
+      "blocked": true,
+      "case": "mode_drift"
+    },
+    {
+      "actual_tree_sha256": "6f55a4734eb2252b18b7d5628cc2f91f2572624141af45607ebf775fe75cfae0",
+      "blocked": true,
+      "case": "writable_directory"
+    },
+    {
+      "actual_tree_sha256": "717c6f32210b07fb587e9a0df09a091c4c65ea5a5088296a124909efff46ab2f",
+      "blocked": true,
+      "case": "symlink_substitution"
+    },
+    {
+      "actual_tree_sha256": "2e9394e7c1ea1ea0c505f3be00d2cde86a3dab43635cfc8c9ab9488c960538f1",
+      "blocked": true,
+      "case": "hardlink_substitution"
+    },
+    {
+      "blocked": true,
+      "case": "parent_path_substitution"
+    },
+    {
+      "blocked": true,
+      "case": "bwrap_binary_substitution"
+    },
+    {
+      "blocked": true,
+      "case": "bwrap_dependency_substitution",
+      "logical_path": "/lib/x86_64-linux-gnu/libcap.so.2"
+    }
+  ],
+  "hostile_case_count": 11,
+  "manifest_sha256": "426f43de1a58154c2c426d3a1a1fb7aa7eb6c1d8e88eee06640a5aad4f42cf66",
+  "model_forward_passes": 0,
+  "renderer_runs": 0,
+  "schema": "savage-pherc1203-renderer-runtime-hostile-tests/v1",
+  "target_chunk_bodies_read": 0,
+  "target_pixels_decoded": 0,
+  "target_pixels_viewed": 0
+}

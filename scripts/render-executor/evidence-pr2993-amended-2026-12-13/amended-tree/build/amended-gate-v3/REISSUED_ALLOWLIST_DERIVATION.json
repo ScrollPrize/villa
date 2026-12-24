@@ -1,0 +1,10 @@
+{
+  "chunk_body_bytes": 1017118720,
+  "chunk_count": 485,
+  "lost_original_pin": "84e0e05abb0febfe80cfaa20e674aaa29ca6821e822a0c5bb43337dc19982fac",
+  "reissued_allowlist": "/home/hatch/workspace/pherc1203-render-2026-12-09/build/evidence-pr2993-amended-2026-12-13/amended-tree/build/amended-gate-v3/RENDERER_EXACT_CHUNK_ALLOWLIST_V5_REISSUED.json",
+  "reissued_allowlist_bytes": 92833,
+  "reissued_allowlist_sha256": "c2c21fffd1678d03a1947bb7abebb8443d6cdf722c8a735405bfba8915ee02ad",
+  "roster_file_sha256": "349bbd5c7a62049cdf5bb41bff173ff1b4590a165432cde80234603579c8a066",
+  "source_key_roster_sha256": "5aeea7f5aaf7d1b9998e5e6de07d539292cc0347254786757879aec7f0cd09b4"
+}

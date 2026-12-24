@@ -1,0 +1,425 @@
+{
+  "schema": "savage-pherc1203-postrender-executor-contract/v2",
+  "claim_boundary": "This contract authorizes only a bounded opaque fetch and offline render integrity check. It does not authorize inference, visual inspection, a letter claim, publication, submission, or a prize claim.",
+  "threat_model": {
+    "in_scope": "accidental or stale same-UID writers, detached renderer descendants, path substitution, aliases, and mutations persistent across pre/post checks",
+    "controls": "read-only bwrap roots, minimal writable mounts, process/open-handle scans, FD-bound scalar reads, openat report creation, fresh pre/post tree hashes",
+    "excluded": "malicious same-UID chmod/mutate/perfectly-restore between checks; kernel or host-runtime compromise"
+  },
+  "paths": {
+    "run_root": "/home/hatch/workspace/pherc1203-render-2026-12-09/runs/pherc1203_v5_authorized_run",
+    "source_store": "/home/hatch/workspace/pherc1203-render-2026-12-09/runs/pherc1203_v5_authorized_run/source_volume.zarr",
+    "output_store": "/home/hatch/workspace/pherc1203-render-2026-12-09/runs/pherc1203_v5_authorized_run/output/surface_31_v5.zarr",
+    "sandbox_tmp": "/home/hatch/workspace/pherc1203-render-2026-12-09/runs/pherc1203_v5_authorized_run/sandbox_tmp",
+    "prefetch_receipt": "/home/hatch/workspace/pherc1203-render-2026-12-09/runs/pherc1203_v5_authorized_run/prefetch_receipt.json",
+    "render_receipt": "/home/hatch/workspace/pherc1203-render-2026-12-09/runs/pherc1203_v5_authorized_run/render_receipt.json",
+    "renderer_log": "/home/hatch/workspace/pherc1203-render-2026-12-09/runs/pherc1203_v5_authorized_run/renderer.log",
+    "network_guard_log": "/home/hatch/workspace/pherc1203-render-2026-12-09/runs/pherc1203_v5_authorized_run/network_guard.log",
+    "network_audit": "/home/hatch/workspace/pherc1203-render-2026-12-09/runs/pherc1203_v5_authorized_run/network_audit.json",
+    "runtime_preflight": "/home/hatch/workspace/pherc1203-render-2026-12-09/runs/pherc1203_v5_authorized_run/runtime_preflight.json",
+    "runtime_postflight": "/home/hatch/workspace/pherc1203-render-2026-12-09/runs/pherc1203_v5_authorized_run/runtime_postflight.json",
+    "resource_audit": "/home/hatch/workspace/pherc1203-render-2026-12-09/runs/pherc1203_v5_authorized_run/resource_audit.json",
+    "process_audit": "/home/hatch/workspace/pherc1203-render-2026-12-09/runs/pherc1203_v5_authorized_run/process_audit.json",
+    "network_guard_so": "/home/hatch/workspace/pherc1203-render-2026-12-09/build/amended-gate/deny_inet_network.so",
+    "network_guard_source": "/home/hatch/workspace/pherc1203-finish-2026-11-27/inventory/PHERC1203_READER_GATE_EVIDENCE_R4_2026-11-27/support/postrender_validator_v2/deny_inet_network.c",
+    "runtime_dependency_manifest": "/home/hatch/workspace/pherc1203-render-2026-12-09/assets/PHERC1203_RUNTIME_DEPENDENCY_BUNDLE_2026-11-27/pherc1203_pipeline_gate_v2/runtime_dependency_bundle/RUNTIME_DEPENDENCY_MANIFEST.json",
+    "runtime_validator": "/home/hatch/workspace/pherc1203-render-2026-12-09/assets/PHERC1203_RUNTIME_DEPENDENCY_BUNDLE_2026-11-27/pherc1203_pipeline_gate_v2/runtime_dependency_bundle/validate_runtime_dependencies.py",
+    "runtime_bundle_manifest": "/home/hatch/workspace/pherc1203-render-2026-12-09/assets/PHERC1203_RUNTIME_DEPENDENCY_BUNDLE_2026-11-27/pherc1203_pipeline_gate_v2/runtime_dependency_bundle/BUNDLE_MANIFEST.json",
+    "runtime_appdir": "/home/hatch/workspace/pherc1203-render-2026-12-09/build/assets/vc3d-appdir",
+    "renderer_launcher": "/home/hatch/workspace/pherc1203-render-2026-12-09/build/assets/vc3d-appdir/AppRun",
+    "allowlist": "/home/hatch/workspace/pherc1203-render-2026-12-09/build/assets/RENDERER_EXACT_CHUNK_ALLOWLIST_V5.json",
+    "surface": "/home/hatch/workspace/pherc1203-render-2026-12-09/build/assets/canonical_crop_v5.tifxyz",
+    "v8_resource_quiescence": "/home/hatch/workspace/pherc1203-render-2026-12-09/build/amended-gate/V8_RESOURCE_QUIESCENCE_TILE89.json",
+    "bwrap": "/usr/bin/bwrap",
+    "postrender_report_parent": "/home/hatch/workspace/pherc1203-render-2026-12-09/runs/pherc1203_postrender_report_v2",
+    "postrender_report": "/home/hatch/workspace/pherc1203-render-2026-12-09/runs/pherc1203_postrender_report_v2/PHERC1203_V5_POSTRENDER_REPORT.json",
+    "postrender_validator": "/home/hatch/workspace/pherc1203-render-2026-12-09/build/amended-gate/validate_postrender_opaque_v2amended.py",
+    "postrender_python": "/home/hatch/workspace/pherc1203-render-2026-12-09/build/work/lane-venv/bin/python"
+  },
+  "bindings": {
+    "allowlist_sha256": "84e0e05abb0febfe80cfaa20e674aaa29ca6821e822a0c5bb43337dc19982fac",
+    "source_key_roster_sha256": "5aeea7f5aaf7d1b9998e5e6de07d539292cc0347254786757879aec7f0cd09b4",
+    "unauthorized_render_and_reader_violation_sha256": "d183ba4ed02d69011b57a2cbf10c034ff8f0218ceb8e869f98f8adb8f1c6ae3f",
+    "renderer_launcher_sha256": "2a57e517c0c106815915dc0cff59c4c0ebba6fafda31eb876f2aa2ebcf5ca646",
+    "renderer_binary_sha256": "90c716ac26d83a994a5dd8714375fe687a9958a1b654015158c6a86d48033922",
+    "surface_tree_sha256": "2cd0a09c2fdf7b7f90460a285a8f686a83511ebd72937a625b93cae7ae89a633",
+    "network_guard_so_sha256": "14b6d4950aa3b477c76f5d84be5d3b50c6b8f1516d207d829896008f47c6d824",
+    "runtime_dependency_manifest_sha256": "d6bc79d3ea27c7040bc8542430473baa9f59ae14f84a529379298ac68a95709e",
+    "runtime_validator_sha256": "ba063632a373b223d343bc5ab13cc8753d1ef9ddd90daf96883e5815907bc2a4",
+    "runtime_bundle_manifest_sha256": "66ba415ffd03dd7e18ac25327de006ef8ca4af5b94e5fb69eedf95b21ec23d5e",
+    "runtime_appdir_tree_sha256": "71eafe0cc386b6f724ab22e6990abdf0aa4b9696e6d184494e53bcdef951dcdc",
+    "runtime_appdir_entry_count": 922,
+    "runtime_external_entry_count": 18,
+    "v8_resource_quiescence_sha256": "d5477710a216283000bbf36c2f5570d7fbdb48968bb5ee7be3647bb405042b3d",
+    "bwrap_sha256": "573236e5328ac2ebb08f59ae3a9805b4f8d12bdef14be8af4450d5463294985f",
+    "postrender_python_sha256": "e50d468e8b0adfb05733f5b87b3cff34829c4a8c1aea50c865aa8bdfe4bb150f",
+    "unauthorized_prefetch_violation_sha256": "0648fa7f20040fcb99c536e71bb7dddc7bcf68f5478d9fc6c9cdf55c7da264f7",
+    "postrender_python_path": "/home/hatch/workspace/pherc1203-render-2026-12-09/build/work/lane-venv/bin/python"
+  },
+  "resource_gate": {
+    "v8_status": "PAUSED_DURABLE_CHECKPOINT_NO_ACTIVE_WORKER",
+    "v8_resume_authorized": false,
+    "minimum_mem_available_bytes": 4294967296,
+    "maximum_load_1m": 9.0,
+    "sample_phases": [
+      "precreate",
+      "pre_renderer",
+      "post_renderer"
+    ],
+    "require_zero_v8_matching_processes_and_open_handles": true,
+    "hold_v8_receipt_fd_through_prelaunch": true
+  },
+  "disk_gate": {
+    "precreate_minimum_free_bytes": 3758096384,
+    "pre_renderer_minimum_free_bytes": 1755365376,
+    "post_renderer_minimum_free_bytes": 1610612736,
+    "pre_renderer_derivation": "144752640 padded output bytes plus 1.5 GiB reserve"
+  },
+  "source_contract": {
+    "chunk_count": 485,
+    "chunk_body_bytes": 1017118720,
+    "metadata_count": 4,
+    "metadata_paths": [
+      ".zattrs",
+      ".zgroup",
+      "0/.zarray",
+      "metadata.json"
+    ],
+    "verification_per_body": [
+      "content-length",
+      "single-part-etag-md5",
+      "sha256"
+    ]
+  },
+  "output_contract": {
+    "shape_zyx": [
+      31,
+      1880,
+      2380
+    ],
+    "chunks_zyx": [
+      31,
+      128,
+      128
+    ],
+    "dtype": "|u1",
+    "compressor": null,
+    "logical_voxels": 138706400,
+    "chunk_count": 285,
+    "chunk_bytes_each": 507904,
+    "padded_chunk_body_bytes": 144752640,
+    "metadata_paths": [
+      ".zattrs",
+      ".zgroup",
+      "0/.zarray"
+    ]
+  },
+  "renderer_command": [
+    "/home/hatch/workspace/pherc1203-render-2026-12-09/build/assets/vc3d-appdir/AppRun",
+    "vc_render_tifxyz",
+    "--volume",
+    "/home/hatch/workspace/pherc1203-render-2026-12-09/runs/pherc1203_v5_authorized_run/source_volume.zarr",
+    "--segmentation",
+    "/home/hatch/workspace/pherc1203-render-2026-12-09/build/assets/canonical_crop_v5.tifxyz",
+    "--scale",
+    "1",
+    "--group-idx",
+    "0",
+    "--num-slices",
+    "31",
+    "--slice-step",
+    "1",
+    "--surface-interpolation",
+    "bicubic",
+    "--voxel-size",
+    "9.362",
+    "--voxel-unit",
+    "micrometer",
+    "--zarr-output",
+    "/home/hatch/workspace/pherc1203-render-2026-12-09/runs/pherc1203_v5_authorized_run/output/surface_31_v5.zarr",
+    "--zarr-compressor",
+    "none",
+    "--pyramid",
+    "0"
+  ],
+  "sandbox": {
+    "outer_environment": "minimal; no LD_PRELOAD inherited by bwrap",
+    "new_process_group": true,
+    "timeout_seconds": 7200,
+    "failure_signal": "SIGKILL to the complete process group",
+    "mount_policy": "Global / is read-only. The exact output directory, precreated guard-log file, and sandbox_tmp at /tmp are the only persistent renderer-writable surfaces. /dev is a new ephemeral nonpersistent bwrap device tmpfs and /proc is ephemeral.",
+    "exact_command_is_required_in_render_receipt": true,
+    "required_flags": [
+      "--die-with-parent",
+      "--new-session",
+      "--unshare-pid",
+      "--clearenv",
+      "--ro-bind / /",
+      "--proc /proc",
+      "--dev /dev"
+    ],
+    "required_inner_environment": {
+      "PATH": "/usr/bin:/bin",
+      "LANG": "C.UTF-8",
+      "LC_ALL": "C.UTF-8",
+      "TMPDIR": "/tmp",
+      "XDG_CACHE_HOME": "/tmp/xdg",
+      "LD_PRELOAD": "/home/hatch/workspace/pherc1203-render-2026-12-09/build/amended-gate/deny_inet_network.so",
+      "SAVAGE_NET_GUARD_LOG": "/home/hatch/workspace/pherc1203-render-2026-12-09/runs/pherc1203_v5_authorized_run/network_guard.log"
+    },
+    "sandbox_tmp_rule": "Must be empty after renderer exit and frozen mode0555. Any spill blocks admission.",
+    "ephemeral_dev_rule": "Inventory/mode and /dev/null are target-blind self-tested; ordinary file creation behavior is recorded and no host residue may remain. /dev bytes are never accepted as evidence."
+  },
+  "runtime_validation": {
+    "schema": "savage-pherc1203-renderer-runtime-dependency-validation/v1",
+    "required_decision": "PASS_RUNTIME_IDENTITY_ONLY",
+    "preflight_phase": "immediately before bwrap Popen",
+    "postflight_phase": "immediately after process-group and output-handle quiescence",
+    "reports_must_be_semantically_identical": true,
+    "reports_must_be_exclusive_created_and_fsynced": true,
+    "target_data_boundary": {
+      "target_chunk_bodies_read": 0,
+      "target_pixels_decoded": 0,
+      "target_pixels_viewed": 0,
+      "renderer_runs": 0,
+      "model_forward_passes": 0
+    }
+  },
+  "postvalidator_sandbox": {
+    "report_parent_creation": "Executor exclusively creates the dedicated empty report directory, opens and holds a directory FD, and verifies dev/ino before and after validation.",
+    "mount_policy": "Global / read-only; only the dedicated report parent is bind-mounted writable at its exact absolute path. /proc and /dev are ephemeral namespace mounts and are not persistent evidence surfaces.",
+    "required_flags": [
+      "--die-with-parent",
+      "--new-session",
+      "--unshare-pid",
+      "--clearenv",
+      "--ro-bind / /",
+      "--proc /proc",
+      "--dev /dev"
+    ],
+    "inner_environment": {
+      "PATH": "/usr/bin:/bin",
+      "LANG": "C.UTF-8",
+      "LC_ALL": "C.UTF-8",
+      "PYTHONDONTWRITEBYTECODE": "1"
+    },
+    "only_persistent_writable_path": "/home/hatch/workspace/pherc1203-render-2026-12-09/runs/pherc1203_postrender_report_v2",
+    "exact_command": [
+      "/usr/bin/bwrap",
+      "--die-with-parent",
+      "--new-session",
+      "--unshare-pid",
+      "--clearenv",
+      "--ro-bind",
+      "/",
+      "/",
+      "--bind",
+      "/home/hatch/workspace/pherc1203-render-2026-12-09/runs/pherc1203_postrender_report_v2",
+      "/home/hatch/workspace/pherc1203-render-2026-12-09/runs/pherc1203_postrender_report_v2",
+      "--proc",
+      "/proc",
+      "--dev",
+      "/dev",
+      "--chdir",
+      "/home/hatch/workspace/pherc1203-render-2026-12-09",
+      "--setenv",
+      "PATH",
+      "/usr/bin:/bin",
+      "--setenv",
+      "LANG",
+      "C.UTF-8",
+      "--setenv",
+      "LC_ALL",
+      "C.UTF-8",
+      "--setenv",
+      "PYTHONDONTWRITEBYTECODE",
+      "1",
+      "--",
+      "/home/hatch/workspace/pherc1203-render-2026-12-09/build/work/lane-venv/bin/python",
+      "/home/hatch/workspace/pherc1203-render-2026-12-09/build/amended-gate/validate_postrender_opaque_v2amended.py",
+      "--run-root",
+      "/home/hatch/workspace/pherc1203-render-2026-12-09/runs/pherc1203_v5_authorized_run",
+      "--report",
+      "/home/hatch/workspace/pherc1203-render-2026-12-09/runs/pherc1203_postrender_report_v2/PHERC1203_V5_POSTRENDER_REPORT.json"
+    ],
+    "report_leaf_creation": "parent-dirfd openat O_CREAT|O_EXCL|O_NOFOLLOW; fchmod0444; fsync file and bound parent; verify parent dev/ino unchanged",
+    "post_exit": "Require bwrap group and descendants absent, zero open handles under run/report trees, report file0444/nlink1/hash-bound, then freeze report parent0555."
+  },
+  "prefetch_receipt": {
+    "schema": "savage-pherc1203-prefetch-receipt/v1",
+    "required_exact_keys": [
+      "allowlist_sha256",
+      "completed",
+      "completed_utc",
+      "fresh",
+      "ink_inference",
+      "metadata",
+      "objects",
+      "resume",
+      "schema",
+      "source_chunk_bytes",
+      "source_chunk_count",
+      "source_key_roster_sha256",
+      "source_metadata_count",
+      "source_store_path",
+      "source_tree_sha256",
+      "started_utc",
+      "target_bodies_decoded",
+      "target_pixels_viewed",
+      "visual_inspection"
+    ]
+  },
+  "network_audit": {
+    "schema": "savage-render-network-audit/v1",
+    "required_values": {
+      "guard_enforced": true,
+      "denied_inet_attempts": 0,
+      "successful_inet_connections": 0,
+      "network_namespace": false
+    },
+    "guard_log_rule": "Only NET_GUARD_LOADED pid=<positive-int> family=0 lines; loaded_pids exactly match unique inner PID-namespace IDs, and renderer_pid is both a guard-loaded PID and an audited renderer child."
+  },
+  "resource_audit": {
+    "schema": "savage-pherc1203-render-resource-audit/v1",
+    "required_exact_keys": [
+      "passed",
+      "samples",
+      "schema",
+      "v8_receipt_dev",
+      "v8_receipt_fd_held_through_prelaunch",
+      "v8_receipt_ino",
+      "v8_receipt_mode",
+      "v8_receipt_path",
+      "v8_receipt_sha256",
+      "v8_receipt_size",
+      "v8_resume_authorized"
+    ],
+    "sample_required_exact_keys": [
+      "disk_free_bytes",
+      "load_1m",
+      "maximum_load_1m",
+      "mem_available_bytes",
+      "minimum_disk_free_bytes",
+      "minimum_mem_available_bytes",
+      "online_cpus",
+      "passed",
+      "phase",
+      "timestamp_utc",
+      "v8_matching_processes",
+      "v8_open_handles"
+    ]
+  },
+  "process_audit": {
+    "schema": "savage-pherc1203-render-process-audit/v1",
+    "required_exact_keys": [
+      "bwrap_pgid",
+      "bwrap_pid",
+      "completed_utc",
+      "descendant_pids_after_wait",
+      "exit_code",
+      "group_members_after_wait",
+      "kill_attempted",
+      "kill_signal_on_failure",
+      "output_open_handles_after_wait",
+      "passed",
+      "observed_renderer_host_pids",
+      "renderer_pids",
+      "schema",
+      "start_new_session",
+      "timeout_occurred",
+      "timeout_seconds"
+    ],
+    "success_values": {
+      "start_new_session": true,
+      "timeout_seconds": 7200,
+      "timeout_occurred": false,
+      "exit_code": 0,
+      "kill_signal_on_failure": "SIGKILL",
+      "kill_attempted": false,
+      "group_members_after_wait": [],
+      "descendant_pids_after_wait": [],
+      "output_open_handles_after_wait": []
+    }
+  },
+  "render_receipt": {
+    "schema": "savage-pherc1203-render-receipt/v2",
+    "log_identity_exact_keys": [
+      "dev",
+      "exclusive_create",
+      "identity_unchanged",
+      "ino",
+      "mode",
+      "nlink",
+      "path",
+      "sha256",
+      "size"
+    ],
+    "required_runtime_bindings": [
+      "runtime_dependency_manifest_path",
+      "runtime_dependency_manifest_sha256",
+      "runtime_validator_path",
+      "runtime_validator_sha256",
+      "runtime_bundle_manifest_path",
+      "runtime_bundle_manifest_sha256",
+      "runtime_appdir_tree_sha256",
+      "runtime_preflight_path",
+      "runtime_preflight_sha256",
+      "runtime_postflight_path",
+      "runtime_postflight_sha256"
+    ],
+    "required_sandbox_bindings": [
+      "bwrap_path",
+      "bwrap_sha256",
+      "sandbox_command",
+      "sandbox_tmp_path",
+      "sandbox_tmp_empty",
+      "resource_audit_path",
+      "resource_audit_sha256",
+      "process_audit_path",
+      "process_audit_sha256",
+      "renderer_log_identity",
+      "network_guard_log_identity"
+    ]
+  },
+  "finalization": {
+    "exact_run_root_top_level_entries": [
+      "network_audit.json",
+      "network_guard.log",
+      "output",
+      "prefetch_receipt.json",
+      "process_audit.json",
+      "render_receipt.json",
+      "renderer.log",
+      "resource_audit.json",
+      "runtime_postflight.json",
+      "runtime_preflight.json",
+      "sandbox_tmp",
+      "source_volume.zarr"
+    ],
+    "permissions": "After all receipts are exclusive-created and fsynced, recursively remove every write bit from the run root. Every file must be regular with link count 1; every directory must be real, non-symlink, and read-only.",
+    "postrender_report_location": "/home/hatch/workspace/pherc1203-render-2026-12-09/runs/pherc1203_postrender_report_v2/PHERC1203_V5_POSTRENDER_REPORT.json",
+    "postrender_report_creation": "bound parent dirfd plus openat O_CREAT|O_EXCL|O_NOFOLLOW; write-all; fchmod0444; fsync file and same parent fd; require regular nlink1 exact size/SHA-256 and unchanged parent dev/ino"
+  },
+  "amendments": [
+    {
+      "id": "E1-paths-rebound",
+      "spec_clause": "SPEC-SHEET \u00a7E1 / \u00a7F4",
+      "change": "All paths (paths block, renderer_command absolute paths, sandbox inner-env LD_PRELOAD/SAVAGE_NET_GUARD_LOG, postvalidator_sandbox exact_command and only_persistent_writable_path, finalization.postrender_report_location) re-bound from the dead /workspace/scratch/66c951800dcb/recovery_run/... root to the fresh layout under ~/workspace/pherc1203-render-2026-12-09/ (run root runs/pherc1203_v5_authorized_run/, report parent runs/pherc1203_postrender_report_v2/, assets build/assets/, amended gate build/amended-gate/), outside every locked recovery_run/ parent."
+    },
+    {
+      "id": "E2-prefetch-violation-bound",
+      "spec_clause": "SPEC-SHEET \u00a7E2 / \u00a7F4",
+      "change": "bindings extended with unauthorized_prefetch_violation_sha256=0648fa7f20040fcb99c536e71bb7dddc7bcf68f5478d9fc6c9cdf55c7da264f7 alongside the existing unauthorized_render_and_reader_violation_sha256=d183ba4ed02d69011b57a2cbf10c034ff8f0218ceb8e869f98f8adb8f1c6ae3f, so both violation receipt hashes are policy bindings."
+    },
+    {
+      "id": "F4-postrender-python-rebound",
+      "spec_clause": "SPEC-SHEET \u00a7F4 (amended gate vehicle)",
+      "change": "paths.postrender_python re-bound from /opt/codex/runtimes/codex-primary-runtime/dependencies/python/bin/python to the local lane venv python /home/hatch/workspace/pherc1203-render-2026-12-09/build/work/lane-venv/bin/python; bindings.postrender_python_sha256 updated to its measured sha256 e50d468e8b0adfb05733f5b87b3cff34829c4a8c1aea50c865aa8bdfe4bb150f; bindings.postrender_python_path added recording the path."
+    },
+    {
+      "id": "E1-runtime-bundle-paths",
+      "spec_clause": "SPEC-SHEET \u00a7E1",
+      "change": "Runtime bundle paths re-bound to the on-machine evidence copy at assets/PHERC1203_RUNTIME_DEPENDENCY_BUNDLE_2026-11-27/pherc1203_pipeline_gate_v2/runtime_dependency_bundle/; added paths.runtime_appdir, paths.renderer_launcher, paths.allowlist, paths.surface, paths.network_guard_source, paths.postrender_validator for executor use. All hash bindings, schemas, rosters, gates and renderer argument values are otherwise byte-identical in substance to contract v2."
+    }
+  ]
+}

@@ -1,0 +1,26 @@
+{
+  "bwrap_pgid": 59785,
+  "bwrap_pid": 59785,
+  "completed_utc": "2026-12-14T02:54:10Z",
+  "descendant_pids_after_wait": [],
+  "exit_code": 0,
+  "group_members_after_wait": [],
+  "kill_attempted": false,
+  "kill_signal_on_failure": "SIGKILL",
+  "observed_renderer_host_pids": [
+    59786,
+    59787
+  ],
+  "output_open_handles_after_wait": [],
+  "passed": true,
+  "renderer_pids": [
+    2,
+    3,
+    4,
+    5
+  ],
+  "schema": "savage-pherc1203-render-process-audit/v1",
+  "start_new_session": true,
+  "timeout_occurred": false,
+  "timeout_seconds": 7200
+}

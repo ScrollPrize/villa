@@ -1,0 +1,49 @@
+{
+  "schema": "pherc1203-determinism-proof/v1",
+  "mode": "prefetch_pipeline_fixture",
+  "renderer_in_loop": false,
+  "renderer_in_loop_status": "PENDING_APPDIR \u2014 build/assets/vc3d-appdir/ absent at build time; renderer-in-the-loop two-run proof not run",
+  "fixture_volume": {
+    "shape": [
+      4,
+      256,
+      256
+    ],
+    "chunks": [
+      4,
+      128,
+      128
+    ],
+    "dtype": "|u1",
+    "compressor": null,
+    "chunk_objects": 4
+  },
+  "evidence_mesh_zip": "/home/hatch/workspace/night-deposit-2026-11-27/k-archive/extracted/content/library/PHERC1203_EXACT_MESH_AND_RENDER_2026-11-27.zip",
+  "evidence_mesh_files_sha256": {
+    "ph1203/mesh/generations.tif": "4c7784f16d93ba20a0fe452b5cc78ac19ab4719b00c789a06b34c821111beb5f",
+    "ph1203/mesh/meta.json": "1bd8829a241ab7f5e01ec832771957dc915c61aded5928c0b138fd1c7c615359",
+    "ph1203/mesh/x.tif": "a4dec241286132934295e9201078c10c33acfb372cc6fe83f7966c44f2d097fa",
+    "ph1203/mesh/y.tif": "6ed257fbf9c51fb8e90ccbca080e935dce6b249239f091d1f4de2079ca23896b",
+    "ph1203/mesh/z.tif": "05edfb45edea267e2cad3a5b313be52d14ba406f6ea9952bec9ecdb223c84013"
+  },
+  "runs": [
+    {
+      "run": 1,
+      "store_tree_sha256": "89c83eedb8dd33282d51cd251997633ed94f0061593df0263d647cfa656ebd63",
+      "receipt_source_tree_sha256": "89c83eedb8dd33282d51cd251997633ed94f0061593df0263d647cfa656ebd63",
+      "objects_roster_sha256": "539092cc4052bedad181bbc972abc629c611679c7c397c1320f0011d939a4149",
+      "chunk_count": 4,
+      "chunk_bytes": 262144
+    },
+    {
+      "run": 2,
+      "store_tree_sha256": "89c83eedb8dd33282d51cd251997633ed94f0061593df0263d647cfa656ebd63",
+      "receipt_source_tree_sha256": "89c83eedb8dd33282d51cd251997633ed94f0061593df0263d647cfa656ebd63",
+      "objects_roster_sha256": "539092cc4052bedad181bbc972abc629c611679c7c397c1320f0011d939a4149",
+      "chunk_count": 4,
+      "chunk_bytes": 262144
+    }
+  ],
+  "byte_identical": true,
+  "target_data_used": false
+}

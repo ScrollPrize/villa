@@ -1,0 +1,26 @@
+{
+  "asset_gates": {
+    "allowlist_sha256": "c2c21fffd1678d03a1947bb7abebb8443d6cdf722c8a735405bfba8915ee02ad",
+    "source_key_roster_sha256": "5aeea7f5aaf7d1b9998e5e6de07d539292cc0347254786757879aec7f0cd09b4",
+    "surface_tree_sha256": "d7ba80b27ef441434784955d35b7fe25c0a6e6d6b25ebc5239da4082967fa259",
+    "network_guard_so_sha256": "14b6d4950aa3b477c76f5d84be5d3b50c6b8f1516d207d829896008f47c6d824",
+    "v8_resource_quiescence_sha256": "d5477710a216283000bbf36c2f5570d7fbdb48968bb5ee7be3647bb405042b3d",
+    "renderer_launcher_sha256": "2a57e517c0c106815915dc0cff59c4c0ebba6fafda31eb876f2aa2ebcf5ca646",
+    "renderer_binary_sha256": "90c716ac26d83a994a5dd8714375fe687a9958a1b654015158c6a86d48033922",
+    "bwrap_sha256": "e318903862396f96de3df57264e0158682b952fd3fb53ac23d876413e7b30f71"
+  },
+  "precreate_sample": {
+    "phase": "precreate",
+    "timestamp_utc": "2026-12-14T02:35:40Z",
+    "mem_available_bytes": 31053496320,
+    "minimum_mem_available_bytes": 4294967296,
+    "load_1m": 3.48291015625,
+    "maximum_load_1m": 9.0,
+    "online_cpus": 8,
+    "v8_matching_processes": [],
+    "v8_open_handles": [],
+    "disk_free_bytes": 632082022400,
+    "minimum_disk_free_bytes": 3758096384,
+    "passed": true
+  }
+}
