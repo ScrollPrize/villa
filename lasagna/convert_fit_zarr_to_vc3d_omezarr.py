@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 import multiprocessing
 from pathlib import Path
+from tempfile import TemporaryDirectory
 import time
 
 import numpy as np
@@ -83,6 +85,8 @@ def run(
 	output_prefix: str,
 	levels: int,
 	chunk: int,
+	channel_paths: dict[int, Path] | None = None,
+	preprocess_params: dict | None = None,
 	workers: int = 0,
 	base_shape: tuple[int, int, int] | None = None,
 ) -> None:
@@ -95,7 +99,7 @@ def run(
 	if str(a.dtype) != "uint8":
 		raise ValueError(f"input dtype must be uint8, got {a.dtype}")
 
-	params = dict(a.attrs.get("preprocess_params", {}) or {})
+	params = preprocess_params if preprocess_params is not None else dict(a.attrs.get("preprocess_params") or {})
 	scaledown = int(params.get("scaledown", 1) or 1)
 	first_filled_level = _first_filled_level_from_downscale(scaledown)
 
@@ -118,7 +122,9 @@ def run(
 		)
 
 	channels = _channels_from_src(c_in=c_in, params=params)
-	ch_n = len(channels)
+	if channel_paths is None:
+		channel_paths = {i: Path(f"{output_prefix}_{ch}.ome.zarr") for i, ch in enumerate(channels)}
+	ch_n = len(channel_paths)
 	normal_pair_channels = {"nx", "ny"}.issubset(set(channels))
 	normal_pair_paths: dict[str, Path] = {}
 
@@ -136,8 +142,8 @@ def run(
 	TAG = "[convert_fit_zarr_to_vc3d_omezarr]"
 	t0_all = time.time()
 
-	for ci, ch in enumerate(channels):
-		out_path = Path(f"{output_prefix}_{ch}.ome.zarr")
+	for done, (ci, out_path) in enumerate(channel_paths.items(), start=1):
+		ch = channels[ci]
 		if normal_pair_channels and ch in {"nx", "ny"}:
 			normal_pair_paths[ch] = out_path
 		g = create_group(out_path, overwrite=True)
@@ -220,7 +226,6 @@ def run(
 		elapsed_ch = time.time() - t0
 		print(f"{TAG} {ch} done in {elapsed_ch:.1f}s", flush=True)
 
-		done = ci + 1
 		elapsed = max(1e-6, time.time() - t0_all)
 		per = elapsed / done
 		eta = max(0.0, per * (ch_n - done))
@@ -249,6 +254,17 @@ def run(
 		)
 
 
+def _contains_path(root: Path, path: Path) -> bool:
+	resolved = path.resolve()
+	if resolved.is_relative_to(root):
+		return True
+	# Overwriting a directory can remove an input symlink inside it. Check
+	# both paths by filesystem identity to catch case aliases on macOS.
+	return root.exists() and any(
+		p.exists() and root.samefile(p) for p in (resolved, *resolved.parents, *path.parents)
+	)
+
+
 def run_from_manifest(
 	*,
 	manifest_path: str,
@@ -275,9 +291,9 @@ def run_from_manifest(
 	if base_shape is None:
 		# Derive from finest-resolution zarr × scaledown
 		min_sd = min(g.sd_fac for g in vol.groups.values())
-		for g in vol.groups.values():
+		for name, g in vol.groups.items():
 			if g.sd_fac == min_sd:
-				zarr_path = str(vol.path.parent / g.zarr_path)
+				zarr_path = str(vol.zarr_abs_path(name))
 				a = open_zarr(zarr_path)
 				sh = tuple(int(v) for v in a.shape)
 				if len(sh) == 4:
@@ -301,43 +317,57 @@ def run_from_manifest(
 	print(f"{TAG} manifest: {manifest_path}", flush=True)
 	print(f"{TAG} base_shape={base_shape}, channels={channels}", flush=True)
 
-	# Convert each selected channel
-	for ch_name in channels:
-		group, ch_idx = vol.channel_group(ch_name)
-		zarr_path = str(vol.path.parent / group.zarr_path)
+	# Resolve the entire selection before overwriting any store. Keep the
+	# original C indices, even when the requested order differs from the array.
+	selected = {ch: vol.channel_group(ch) for ch in channels}
+	outputs = {ch: Path(f"{output_prefix}_{ch}.ome.zarr") for ch in selected}
+	# The documented single-suffix path may itself contain an input.
+	sources = [Path(manifest_path).absolute(), *(vol.zarr_abs_path(name) for name in vol.groups)]
+	for ch, path in outputs.items():
+		if not ch or Path(ch).name != ch:
+			raise ValueError(f"invalid channel name: {ch!r}")
+		dest = path.resolve()
+		for source in sources:
+			if _contains_path(dest, source) or _contains_path(source.resolve(), path.absolute()):
+				raise ValueError(f"output {path} overlaps manifest input {source}")
 
-		# Per-channel output: output_prefix_<channel>.ome.zarr
-		out_prefix = f"{output_prefix}_{ch_name}"
-
-		# Build per-channel preprocess_params so run() can read scaledown + crop
+	for name, group in vol.groups.items():
+		paths = {idx: outputs[ch] for ch, (g, idx) in selected.items() if g is group}
+		if not paths:
+			continue
+		zarr_path = str(vol.zarr_abs_path(name))
 		a = open_zarr(zarr_path)
-		params = dict(a.attrs.get("preprocess_params", {}))
+		if len(a.shape) != 4 or a.shape[0] != len(group.channels):
+			raise ValueError(f"expected CZYX with {len(group.channels)} channels in {name}, got {a.shape}")
+		# Supply missing metadata in memory, including for read-only arrays.
+		params = dict(a.attrs.get("preprocess_params", {}) or {})
 		params.setdefault("scaledown", group.sd_fac)
 		if vol.crops:
-			# Use the first crop for legacy converter compat
 			params.setdefault("crop_xyzwhd", list(vol.crops[0]))
-		# Channel names for this group
 		params["channels"] = group.channels
 
-		# Temporarily set attrs so run() can read them
-		# (run() reads from zarr attrs — if missing, write them)
-		if "preprocess_params" not in a.attrs:
-			try:
-				ZarrWriter.open(zarr_path).attrs["preprocess_params"] = params
-			except Exception:
-				pass  # read-only zarr, run() will use defaults
+		with ExitStack() as stack:
+			# Coarser normal levels need both components. A lone selection
+			# must not replace the other component's published pyramid.
+			if {"nx", "ny"}.issubset(group.channels):
+				pair = {group.channels.index(ch) for ch in ("nx", "ny")}
+				if len(pair.intersection(paths)) == 1:
+					(partner,) = pair.difference(paths)
+					parent = next(iter(paths.values())).parent
+					parent.mkdir(parents=True, exist_ok=True)
+					tmp = stack.enter_context(TemporaryDirectory(dir=parent))
+					paths[partner] = Path(tmp) / "partner.ome.zarr"
 
-		print(f"{TAG} converting {ch_name} (group={[k for k,v in vol.groups.items() if v is group][0]}, "
-			  f"ch_idx={ch_idx}, sd_fac={group.sd_fac})", flush=True)
-
-		run(
-			input_path=zarr_path,
-			output_prefix=out_prefix,
-			levels=levels,
-			chunk=chunk,
-			workers=workers,
-			base_shape=base_shape,
-		)
+			run(
+				input_path=zarr_path,
+				output_prefix=output_prefix,
+				channel_paths=paths,
+				preprocess_params=params,
+				levels=levels,
+				chunk=chunk,
+				workers=workers,
+				base_shape=base_shape,
+			)
 
 
 def main(argv: list[str] | None = None) -> int:

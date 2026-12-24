@@ -1,0 +1,118 @@
+"""Channel selection for legacy CZYX fit groups."""
+
+import numpy as np
+import pytest
+from vc_reader.reader import ZarrWriter, open_group, open_zarr
+
+import convert_fit_zarr_to_vc3d_omezarr as convert
+from lasagna_volume import ChannelGroup, LasagnaVolume
+from omezarr_pyramid import _mean_pool2x_u8, _moment_pool2x_normals
+
+
+@pytest.fixture
+def fit(tmp_path):
+    channels = ["cos", "grad_mag", "nx", "ny"]
+    data = np.random.default_rng(1).integers(1, 255, (4, 8, 8, 8), dtype=np.uint8)
+    data[1, 0, 0, 0] = 0
+    array = ZarrWriter.create(tmp_path / "fit.zarr", shape=data.shape, chunks=(1, 8, 8, 8), dtype=np.uint8)
+    array[:] = data
+    manifest = LasagnaVolume(path=tmp_path / "fit.lasagna.json", base_shape_zyx=(16, 16, 16),
+                             groups={"fit": ChannelGroup("fit.zarr", 1, channels)})
+    manifest.save()
+    return manifest, data
+
+
+def _convert(manifest, channels=None):
+    convert.run_from_manifest(manifest_path=str(manifest.path), output_prefix=str(manifest.path.parent / "out"),
+                              levels=3, chunk=8, workers=1, channels=channels)
+
+
+def test_select_nonzero_channel_without_changing_source_or_siblings(fit, tmp_path):
+    manifest, data = fit
+    source = tmp_path / "fit.zarr"
+    before = dict(open_zarr(source).attrs)
+    sibling = tmp_path / "out_cos.ome.zarr"
+    sibling.mkdir()
+    (sibling / "keep").touch()
+    _convert(manifest, ["grad_mag", "grad_mag"])
+    out = tmp_path / "out_grad_mag.ome.zarr"
+    assert set(tmp_path.glob("*.ome.zarr")) == {out, sibling}
+    assert (sibling / "keep").exists()
+    assert dict(open_zarr(source).attrs) == before
+    assert open_group(out).attrs["vc3d_convert"]["channel_index"] == 1
+    np.testing.assert_array_equal(open_zarr(out / "1")[...], data[1])
+    np.testing.assert_array_equal(open_zarr(out / "2")[...], _mean_pool2x_u8(data[1], zero_overrides=True))
+
+
+@pytest.mark.parametrize("channels", [["ny"], ["ny", "cos", "nx"]])
+def test_selected_normals_keep_paired_reduction(fit, tmp_path, channels):
+    manifest, data = fit
+    _convert(manifest, channels)
+    assert {p.name for p in tmp_path.glob("*.ome.zarr")} == {f"out_{ch}.ome.zarr" for ch in channels}
+    for i, expected in enumerate(_moment_pool2x_normals(data[2], data[3]), start=2):
+        name = manifest.groups["fit"].channels[i]
+        if name in channels:
+            out = tmp_path / f"out_{name}.ome.zarr"
+            assert open_group(out).attrs["vc3d_convert"]["channel_index"] == i
+            np.testing.assert_array_equal(open_zarr(out / "2")[...], expected)
+
+
+def test_default_selection_across_groups(fit, tmp_path):
+    manifest, data = fit
+    manifest.groups["pred"] = ChannelGroup("pred.zarr", 1, ["other", "pred_dt"])
+    manifest.save()
+    array = ZarrWriter.create(tmp_path / "pred.zarr", shape=data[:2].shape, chunks=(1, 8, 8, 8), dtype=np.uint8)
+    array[:] = data[:2]
+    array.attrs["preprocess_params"] = {"keep": True}
+    _convert(manifest)
+    assert {p.name for p in tmp_path.glob("*.ome.zarr")} == {"out_cos.ome.zarr", "out_pred_dt.ome.zarr"}
+    np.testing.assert_array_equal(open_zarr(tmp_path / "out_cos.ome.zarr" / "1")[...], data[0])
+    np.testing.assert_array_equal(open_zarr(tmp_path / "out_pred_dt.ome.zarr" / "1")[...], data[1])
+
+
+def test_selection_cannot_replace_another_manifest_input(fit, tmp_path):
+    manifest, _ = fit
+    target = tmp_path / "out_cos.ome.zarr"
+    target.symlink_to(tmp_path / "fit.zarr", target_is_directory=True)
+    with pytest.raises(ValueError, match="overlaps manifest input"):
+        _convert(manifest, ["cos"])
+
+
+def test_output_cannot_remove_a_symlink_used_by_the_manifest(fit, tmp_path):
+    manifest, _ = fit
+    target = tmp_path / "out_cos.ome.zarr"
+    target.mkdir()
+    link = target / "data"
+    link.symlink_to(tmp_path / "fit.zarr", target_is_directory=True)
+    manifest.groups["fit"].zarr_path = "out_cos.ome.zarr/data"
+    manifest.save()
+    with pytest.raises(ValueError, match="overlaps manifest input"):
+        _convert(manifest, ["cos"])
+    assert link.is_symlink()
+
+
+def test_new_output_cannot_be_nested_in_a_source(fit, tmp_path):
+    manifest, _ = fit
+    alias = tmp_path / "FIT.zarr"
+    if not alias.exists():
+        alias.symlink_to(tmp_path / "fit.zarr", target_is_directory=True)
+    with pytest.raises(ValueError, match="overlaps manifest input"):
+        convert.run_from_manifest(manifest_path=str(manifest.path), output_prefix=str(alias / "out"),
+                                  channels=["cos"], levels=3, chunk=8, workers=1)
+    assert not (alias / "out_cos.ome.zarr").exists()
+
+
+def test_resolve_missing_channel_before_any_write(fit, tmp_path):
+    manifest, _ = fit
+    with pytest.raises(KeyError, match="missing"):
+        _convert(manifest, ["cos", "missing"])
+    assert not list(tmp_path.glob("*.ome.zarr"))
+
+
+def test_manifest_channel_count_must_match_source(fit, tmp_path):
+    manifest, _ = fit
+    manifest.groups["fit"].channels.pop()
+    manifest.save()
+    with pytest.raises(ValueError, match="expected CZYX with 3 channels"):
+        _convert(manifest, ["cos"])
+    assert not list(tmp_path.glob("*.ome.zarr"))
