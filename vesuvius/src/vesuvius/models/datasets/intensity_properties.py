@@ -17,6 +17,10 @@ from functools import partial
 from typing import Dict, List, Any, Optional, Tuple
 
 
+def _is_chunk_reader(array):
+    return hasattr(array, 'chunks') or (hasattr(array, 'shape') and not hasattr(array, 'ravel'))
+
+
 def sample_volume_task(task):
     """
     Sample from a single volume (used by multiprocessing pool).
@@ -33,15 +37,78 @@ def sample_volume_task(task):
     """
     vol_idx, img_data, shape, num_samples = task
 
-    if hasattr(img_data, 'chunks'):  # Zarr array
+    if _is_chunk_reader(img_data):
         sampled_values = sample_from_zarr_with_progress(img_data, num_samples, vol_idx)
     else:  # Numpy array
-        # For numpy arrays, we can flatten and sample
-        flat_data = img_data.flatten()
+        flat_data = img_data.ravel()
         indices = np.random.choice(len(flat_data), size=min(num_samples, len(flat_data)), replace=False)
         sampled_values = flat_data[indices].tolist()
     
     return vol_idx, sampled_values
+
+
+def _chunk_shape(array):
+    chunks = getattr(array, 'chunks', None)
+    ndim = len(array.shape)
+    if (isinstance(chunks, (tuple, list)) and len(chunks) == ndim
+            and all(isinstance(c, (int, np.integer)) and c > 0 for c in chunks)):
+        return tuple(map(int, chunks))
+    return (64,) * ndim  # Bounded tiles for readers without usable chunk metadata.
+
+
+def _chunk_region(origin, chunks, shape):
+    return tuple(slice(o, min(o + c, n)) for o, c, n in zip(origin, chunks, shape))
+
+
+def _point_groups(array, points):
+    """Yield original sample indices and their chunk's bounded slice and origin."""
+    chunks = _chunk_shape(array)
+    grid = tuple((n + c - 1) // c for n, c in zip(array.shape, chunks))
+    ids = np.ravel_multi_index(tuple((points // chunks).T), grid)
+    order = np.argsort(ids, kind='stable')
+    start = 0
+    for end in np.flatnonzero(np.diff(ids[order], append=-1)) + 1:
+        idx = order[start:end]
+        origin = tuple(int(x) // c * c for x, c in zip(points[idx[0]], chunks))
+        yield idx, _chunk_region(origin, chunks, array.shape), origin
+        start = end
+
+
+def _read_points(array, points, *, foreground=False, pbar=None, empty_chunks=None):
+    values = np.zeros(len(points), dtype=float)
+    valid = np.ones(len(points), dtype=bool)
+    # Foreground proposals historically skip any failed label or image lookup.
+    block_errors = Exception if foreground else (ValueError, IndexError, TypeError)
+    point_errors = Exception if foreground else (ValueError, IndexError)
+    for idx, region, origin in _point_groups(array, points):
+        if empty_chunks is not None and origin in empty_chunks:
+            continue
+        try:
+            block = np.asarray(array[region])
+            picked = block[tuple((points[idx] - origin).T)]
+            values[idx] = picked
+        except block_errors:
+            for i in idx:
+                point = tuple(map(int, points[i]))
+                try:
+                    values[i] = float(array[point])
+                except point_errors as e:
+                    if not foreground:
+                        if len(point) == 2:
+                            raise
+                        print(f"Warning: Skipping sample at {point} due to error: {e}")
+                    valid[i] = False
+        else:
+            if empty_chunks is not None and block.shape == tuple(s.stop - s.start for s in region):
+                try:
+                    # A sampled hit rules out emptiness; misses need a whole-block check.
+                    if not (picked > 0).any() and not (block > 0).any():
+                        empty_chunks.add(origin)
+                except (TypeError, ValueError):
+                    pass  # Float-convertible labels need not support comparison to zero.
+        if pbar is not None:
+            pbar.update(len(idx))
+    return values, valid
 
 
 def sample_from_zarr_with_progress(zarr_array, num_samples, vol_idx):
@@ -64,60 +131,27 @@ def sample_from_zarr_with_progress(zarr_array, num_samples, vol_idx):
     """
     shape = zarr_array.shape
     ndim = len(shape)
-    sampled_values = []
-
-    use_progress = num_samples > 10000
-    if use_progress:
-        pbar = tqdm(total=num_samples, desc=f"Sampling zarr volume {vol_idx}", leave=False)
-
-    batch_size = min(1000, num_samples)
-    
-    if ndim == 2:
-        h, w = shape
-        for i in range(0, num_samples, batch_size):
-            batch_count = min(batch_size, num_samples - i)
-            ys = np.random.randint(0, h, size=batch_count)
-            xs = np.random.randint(0, w, size=batch_count)
-            
-            for y, x in zip(ys, xs):
-                value = zarr_array[int(y), int(x)]
-                sampled_values.append(float(value))
-            
-            if use_progress:
-                pbar.update(batch_count)
-                
-    elif ndim == 3:
-        d, h, w = shape
-        for i in range(0, num_samples, batch_size):
-            batch_count = min(batch_size, num_samples - i)
-            zs = np.random.randint(0, d, size=batch_count)
-            ys = np.random.randint(0, h, size=batch_count)
-            xs = np.random.randint(0, w, size=batch_count)
-            
-            for z, y, x in zip(zs, ys, xs):
-                try:
-                    value = zarr_array[int(z), int(y), int(x)]
-                    sampled_values.append(float(value))
-                except (ValueError, IndexError) as e:
-                    print(f"Warning: Skipping sample at ({z}, {y}, {x}) due to error: {e}")
-                    continue
-            
-            if use_progress:
-                pbar.update(batch_count)
-    else:
+    if ndim not in (2, 3):
         raise ValueError(f"Unsupported array dimensionality: {ndim}")
-    
-    if use_progress:
-        pbar.close()
 
-    if len(sampled_values) == 0:
+    # Keep the legacy axis-by-axis RNG calls, including the final short batch.
+    points = np.empty((num_samples, ndim), dtype=np.intp)
+    for start in range(0, num_samples, 1000):
+        batch = points[start:start + 1000]
+        for axis, n in enumerate(shape):
+            batch[:, axis] = np.random.randint(0, n, size=len(batch))
+
+    with tqdm(total=num_samples, desc=f"Sampling zarr volume {vol_idx}", leave=False,
+              disable=num_samples <= 10000) as pbar:
+        values, valid = _read_points(zarr_array, points, pbar=pbar)
+    if not valid.any():
         raise ValueError(
             f"Failed to collect any valid samples from zarr array with shape {shape}. "
             f"This may indicate corrupted data, missing chunks, or incorrect array boundaries. "
             f"Attempted to sample {num_samples} values from volume {vol_idx}."
         )
     
-    return sampled_values
+    return values[valid].tolist()
 
 
 def compute_intensity_properties_parallel(target_volumes, sample_ratio=0.01, max_samples=1000000):
@@ -271,58 +305,90 @@ def _sample_foreground_from_numpy(img_data: np.ndarray, lbl_data: np.ndarray, nu
     return vals
 
 
-def _sample_foreground_from_zarr(img_zarr, lbl_zarr, num_samples: int, vol_idx: int) -> list:
-    """
-    Sample foreground intensities (label > 0) from zarr arrays without loading entire arrays.
+def _stream_foreground(img_zarr, lbl_zarr, num_samples, *, empty_chunks=None):
+    """Apply Algorithm R to foreground voxels, scanning one label chunk at a time."""
+    if num_samples <= 0:
+        return []
+    shape = lbl_zarr.shape
+    if tuple(img_zarr.shape) != tuple(shape):
+        raise ValueError(f"Image and label shape mismatch: {img_zarr.shape} vs {shape}")
+    chunks = _chunk_shape(lbl_zarr)
+    grid = tuple((n + c - 1) // c for n, c in zip(shape, chunks))
+    rs = np.random.RandomState(1234)
+    reservoir = np.empty(num_samples, dtype=float)
+    seen = 0
+    for cell in np.ndindex(grid):
+        origin = tuple(i * c for i, c in zip(cell, chunks))
+        if empty_chunks is not None and origin in empty_chunks:
+            continue
+        region = _chunk_region(origin, chunks, shape)
+        mask = np.asarray(lbl_zarr[region]) > 0
+        if not mask.any():
+            continue
+        vals = np.asarray(img_zarr[region])[mask]
+        fill = min(max(num_samples - seen, 0), len(vals))
+        if fill:
+            reservoir[seen:seen + fill] = vals[:fill]
+            seen += fill
+        rest = vals[fill:]
+        if len(rest):
+            # Voxel t draws a slot in [0, t). Apply collisions in stream order.
+            slots = rs.randint(0, np.arange(seen + 1, seen + len(rest) + 1, dtype=np.int64),
+                               dtype=np.int64)
+            for i in np.flatnonzero(slots < num_samples):
+                reservoir[slots[i]] = rest[i]
+            seen += len(rest)
 
-    Strategy: random coordinate proposals with acceptance if lbl>0, up to a capped number of trials.
-    Falls back to loading the full label if acceptance is too low.
-    """
+    if seen == 0:
+        return []
+    if seen < num_samples:
+        return rs.choice(reservoir[:seen], size=num_samples, replace=True).tolist()
+    rs.shuffle(reservoir)
+    return reservoir.tolist()
+
+
+def _sample_foreground_from_zarr(img_zarr, lbl_zarr, num_samples: int, vol_idx: int) -> list:
+    """Evaluate proposals by chunk; stream a uniform reservoir if acceptance is low."""
     shape = lbl_zarr.shape
     ndim = len(shape)
     if ndim not in (2, 3):
         raise ValueError(f"Unsupported label dimensionality: {ndim}")
+    image_shape = tuple(img_zarr.shape)
+    if num_samples <= 0 or len(image_shape) != ndim:
+        return []
 
     rs = np.random.RandomState(1234)
     sampled = []
+    empty_chunks = set()
     max_trials = max(num_samples * 20, 20000)
     trials = 0
-    use_progress = num_samples > 10000
-    pbar = tqdm(total=num_samples, desc=f"Sampling fg zarr vol {vol_idx}", leave=False) if use_progress else None
+    max_batch = min(262144, max(1000, num_samples * 20))
+    estimate = num_samples
+    with tqdm(total=num_samples, desc=f"Sampling fg zarr vol {vol_idx}", leave=False,
+              disable=num_samples <= 10000) as pbar:
+        while len(sampled) < num_samples and trials < max_trials:
+            count = min(estimate, max_batch, max_trials - trials)
+            # Broadcast bounds across rows: RNG draws interleave axes as in the scalar loop.
+            points = rs.randint(0, shape, size=(count, ndim))
+            labels, valid = _read_points(lbl_zarr, points, foreground=True, empty_chunks=empty_chunks)
+            hits = points[valid & (labels > 0)]
+            if image_shape != tuple(shape):
+                # Scalar lookups outside a smaller image used to fail per proposal.
+                hits = hits[np.all(hits < image_shape, axis=1)]
+            if len(hits):
+                values, valid = _read_points(img_zarr, hits, foreground=True)
+                accepted = values[valid][:num_samples - len(sampled)]
+                sampled.extend(accepted.tolist())
+                pbar.update(len(accepted))
+            trials += count
+            remaining = num_samples - len(sampled)
+            estimate = remaining * trials // len(sampled) if sampled else max_batch
 
-    while len(sampled) < num_samples and trials < max_trials:
-        trials += 1
-        if ndim == 2:
-            y = int(rs.randint(0, shape[0]))
-            x = int(rs.randint(0, shape[1]))
-            try:
-                if float(lbl_zarr[y, x]) > 0:
-                    sampled.append(float(img_zarr[y, x]))
-                    if pbar: pbar.update(1)
-            except Exception:
-                continue
-        else:
-            z = int(rs.randint(0, shape[0]))
-            y = int(rs.randint(0, shape[1]))
-            x = int(rs.randint(0, shape[2]))
-            try:
-                if float(lbl_zarr[z, y, x]) > 0:
-                    sampled.append(float(img_zarr[z, y, x]))
-                    if pbar: pbar.update(1)
-            except Exception:
-                continue
-
-    if pbar:
-        pbar.close()
-
-    # If acceptance was too low, fall back to loading label fully (best effort)
     if len(sampled) < max(100, int(0.1 * num_samples)):
         try:
-            lbl = lbl_zarr[:]
-            img = img_zarr[:]
-            sampled = _sample_foreground_from_numpy(img, lbl, num_samples)
+            return _stream_foreground(img_zarr, lbl_zarr, num_samples, empty_chunks=empty_chunks)
         except Exception:
-            # Return whatever we have
+            # As before, keep the valid proposals if the fallback cannot finish.
             pass
     return sampled
 
@@ -342,7 +408,7 @@ def _fg_worker(args):
     """
     v_idx, img, lbl, ns = args
     try:
-        if hasattr(img, 'chunks') or hasattr(lbl, 'chunks'):
+        if _is_chunk_reader(img) or _is_chunk_reader(lbl):
             return v_idx, _sample_foreground_from_zarr(img, lbl, ns, v_idx)
         else:
             return v_idx, _sample_foreground_from_numpy(np.asarray(img), np.asarray(lbl), ns)
