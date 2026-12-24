@@ -277,6 +277,7 @@ Surface Surface::retargeted(double factor) const
     auto metadata = metadata_;
     metadata.scale = {metadata.scale[0] * factor, metadata.scale[1] * factor};
     metadata.area.reset();
+    metadata.extra.erase("isometry");
     Surface out(rows_, cols_, std::move(xyz), valid_, std::move(metadata), location_);
     out.metadata_.bbox = out.bounds();
     return out;
@@ -545,6 +546,7 @@ void write(const std::filesystem::path& path, Surface& surface, const WriteOptio
         }
         const auto box = surface.bounds().value_or(Bounds{0, 0, 0, 0, 0, 0});
         json document = metadata.document();
+        document.erase("isometry");  // Inherited measurements describe the source grid.
         document["bbox"] = {{box[0], box[1], box[2]}, {box[3], box[4], box[5]}};
         if (!document.contains("type")) document["type"] = "seg";
         if (!document.contains("format")) document["format"] = "tifxyz";

@@ -114,7 +114,7 @@ def test_one_invalid_cell_is_skipped():
 
 @pytest.mark.parametrize("axis,deg", [("z", 37), ("x", 80), ("y", 15)])
 def test_rotation_keeps_isometry(axis, deg):
-    b = iso.compute_grid_isometry(rot(flat_grid(), deg, axis) + [0, 0, 500], SCALE)
+    b = iso.compute_grid_isometry(rot(flat_grid(), deg, axis) + [500, 0, 500], SCALE)
     assert b["within_10pct"] == 1.0
     assert b["area_ratio"] == pytest.approx(1.0)
     assert b["angle_deg"] == pytest.approx([90, 90, 90])
@@ -194,10 +194,10 @@ def test_threshold_boundaries_are_strict():
 # ----------------------------------------------------------------------------- invalid nodes and masks
 
 
-def test_nan_inf_sentinel_and_nonpositive_z_are_invalid():
+def test_nonfinite_and_negative_coordinates_are_invalid():
     P = flat_grid()
     base = iso.compute_grid_isometry(P, SCALE)
-    for bad in ([np.nan, 1, 1], [1, np.inf, 5], [-1, -1, -1], [50, 60, 0], [50, 60, -3]):
+    for bad in ([np.nan, 1, 1], [1, np.inf, 5], [-1, 1, 1], [1, -1, 1], [50, 60, -3]):
         Q = P.copy()
         Q[4, 4] = bad
         b = iso.compute_grid_isometry(Q, SCALE)
@@ -205,12 +205,8 @@ def test_nan_inf_sentinel_and_nonpositive_z_are_invalid():
         assert b["area_ratio"] == pytest.approx(1.0), bad
 
 
-def test_negative_x_with_positive_z_stays_valid():
-    # The format invalidates on Z <= 0 only; X and Y may be anything finite.
-    P = flat_grid()
-    P[..., 0] -= 5000
-    b = iso.compute_grid_isometry(P, SCALE)
-    assert b["edges"] == iso.compute_grid_isometry(flat_grid(), SCALE)["edges"]
+def test_zero_z_is_valid():
+    assert iso.compute_grid_isometry(flat_grid(z=0), SCALE)["edges"] == 12 * 14 + 11 * 15
 
 
 def test_caller_valid_mask_is_combined():
@@ -223,13 +219,12 @@ def test_caller_valid_mask_is_combined():
         iso.compute_grid_isometry(P, SCALE, valid=np.ones((3, 3), bool))
 
 
-def test_mask_threshold_is_255():
+def test_nonzero_mask_pixels_are_valid():
     P = flat_grid()
-    m = np.full(P.shape[:2], 255, np.uint8)
-    m[2, 2] = 254  # below 255: invalid (a `> 0` test would wrongly keep it)
+    m = np.ones(P.shape[:2], np.uint8)
     m[3, 3] = 0
     b = iso.compute_grid_isometry(P, SCALE, mask=m)
-    assert b["edges"] == iso.compute_grid_isometry(P, SCALE)["edges"] - 8
+    assert b["edges"] == iso.compute_grid_isometry(P, SCALE)["edges"] - 4
 
 
 def test_mask_channel_zero_only():
@@ -259,10 +254,11 @@ def test_mask_integer_multiple_invalidates_block():
     assert b["edges"] == iso.compute_grid_isometry(P, SCALE)["edges"] - 4
 
 
-def test_mask_non_integer_size_is_ignored():
+def test_mask_non_integer_size_is_rejected():
     P = flat_grid()
     m = np.zeros((P.shape[0] + 1, P.shape[1]), np.uint8)
-    assert iso.compute_grid_isometry(P, SCALE, mask=m) == iso.compute_grid_isometry(P, SCALE)
+    with pytest.raises(ValueError, match="mask shape"):
+        iso.compute_grid_isometry(P, SCALE, mask=m)
 
 
 def test_mask_on_disk_layouts(tmp_path):
@@ -284,15 +280,17 @@ def test_mask_on_disk_layouts(tmp_path):
     assert iso.segment_isometry(write_segment(tmp_path / "big.tifxyz", P, mask=big))["edges"] == base["edges"] - 4
 
 
-def test_mask_readable_with_pillow_only(tmp_path, monkeypatch):
+def test_multipage_rgb_mask(tmp_path, monkeypatch):
     P = flat_grid()
-    m = np.full(P.shape[:2], 255, np.uint8)
-    m[6, 6] = 100
-    d = write_segment(tmp_path / "p.tifxyz", P, mask=m)
-    want = iso.segment_isometry(d)
-    monkeypatch.setitem(sys.modules, "tifffile", None)  # forces the ImportError path
-    assert iso.segment_isometry(d) == want
-    assert want["edges"] == iso.compute_grid_isometry(P, SCALE)["edges"] - 4
+    m = np.ones((2, *P.shape[:2], 3), np.uint8)
+    m[0, 6, 6, 0] = 0
+    d = write_segment(tmp_path / "p.tifxyz", P, mask=m, photometric="rgb")
+    want = iso.compute_grid_isometry(P, SCALE)["edges"] - 4
+    assert iso.segment_isometry(d)["edges"] == want
+    monkeypatch.setitem(sys.modules, "vc_reader", None)
+    assert iso.segment_isometry(d)["edges"] == want
+    monkeypatch.setitem(sys.modules, "tifffile", None)
+    assert iso.segment_isometry(d)["edges"] == want
 
 
 # ----------------------------------------------------------------------------- degenerate inputs
@@ -382,11 +380,14 @@ def test_cli_default_prints_and_does_not_write(tmp_path):
     assert (d / "meta.json").read_bytes() == before
 
 
-def test_cli_write_is_opt_in(tmp_path):
-    d = write_segment(tmp_path / "s.tifxyz", flat_grid())
+def test_cli_write_collapsed_grid(tmp_path):
+    d = write_segment(tmp_path / "s.tifxyz", np.ones((2, 3, 3)))
     r = run_cli(d, "--write")
     assert r.returncode == 0, r.stderr
-    assert json.loads((d / "meta.json").read_text())["isometry"] == json.loads(r.stdout)
+    block = json.loads(r.stdout)
+    assert block["median_abs_log_ratio"] is None
+    assert block["edges"] == 7 and block["stretched_nodes"] == 6
+    assert json.loads((d / "meta.json").read_text())["isometry"] == block
     assert "wrote isometry" in r.stderr
 
 

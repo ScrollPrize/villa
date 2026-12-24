@@ -19,16 +19,13 @@ the ``isometry`` block proposed in https://github.com/ScrollPrize/villa/issues/2
 ``linf``, ``area_error``     complete cell, with 2D coordinates ``(column * step_u, row * step_v)``
 ===========================  =====================================================================
 
-Validity follows the tifxyz format (``lasagna/tifxyz_format.md``): a node is invalid when any
-coordinate is not finite, when it is the ``(-1, -1, -1)`` sentinel, when ``Z <= 0``, or when
-``mask.tif`` marks it invalid (channel 0 below 255; a mask at an integer multiple of the grid size
-invalidates a node when any of its mask pixels is invalid).
+As in vc_reader, valid nodes have finite, nonnegative coordinates and nonzero mask pixels.
 
 The definitions follow the reference tool named in the issue, ``kit tifxyz isometry`` from
 https://github.com/ChaseHendrick/Scrolls (Apache-2.0). Values are stored unrounded.
 
-Only numpy is required for the metrics; reading a segment directory uses tifffile when it is
-installed and Pillow otherwise.
+The metrics require only NumPy. Segment loading uses vc_reader when installed, otherwise
+tifffile or Pillow.
 
 Command line::
 
@@ -71,29 +68,13 @@ def valid_nodes(xyz: np.ndarray) -> np.ndarray:
     xyz = np.asarray(xyz)
     if xyz.ndim != 3 or xyz.shape[-1] != 3:
         raise ValueError(f"points must have shape (H, W, 3), got {xyz.shape}")
-    finite = np.isfinite(xyz).all(axis=-1)
-    sentinel = (xyz == -1).all(axis=-1)
-    with np.errstate(invalid="ignore"):
-        z_ok = xyz[..., 2] > 0
-    return finite & ~sentinel & z_ok
-
-
-def _integer_multiple(shape, base) -> bool:
-    return bool(base[0] and base[1] and shape[0] % base[0] == 0 and shape[1] % base[1] == 0)
+    return (np.isfinite(xyz) & (xyz >= 0)).all(axis=-1)
 
 
 def apply_mask(valid: np.ndarray, mask) -> np.ndarray:
-    """Apply ``mask.tif`` to a validity mask, following the documented tifxyz loader rules.
+    """Require every pixel in a node's mask block to be nonzero on page 0, channel 0.
 
-    ``mask`` is the array as stored, or a ``(array, layout)`` pair from :func:`read_mask`, where
-    ``layout`` is ``"channel_last"`` for ``(H, W, C)``, ``"pages_first"`` for ``(pages, H, W)``, or
-    ``None`` for a plain 2D mask. Without a layout, a 3D array whose first axis is smaller than both
-    spatial axes is read as pages, otherwise as channels last. Channel 0 (or the first page) is the
-    validity channel, and a value >= 255 keeps the node.
-
-    A mask at the grid's size applies node by node. A mask that is an integer multiple of the grid in
-    both axes invalidates a node when any pixel of its block is below 255. A mask of any other size is
-    ignored, as ``lasagna/tifxyz_format.md`` says the loader ignores it.
+    For ambiguous 3D arrays pass (mask, "pages_first") or (mask, "channel_last").
     """
     if mask is None:
         return valid
@@ -105,54 +86,13 @@ def apply_mask(valid: np.ndarray, mask) -> np.ndarray:
         if layout is None:
             layout = "pages_first" if mask.shape[0] < min(mask.shape[1], mask.shape[2]) else "channel_last"
         mask = mask[0] if layout == "pages_first" else mask[..., 0]
-    elif mask.ndim == 4 and mask.shape[-1] in (3, 4) and layout != "pages_first":
-        mask = mask[0, ..., 0]  # pages of interleaved samples: first page, channel 0
-    if mask.ndim != 2:
-        return valid
+    elif mask.ndim == 4 and mask.shape[-1] in (3, 4):
+        mask = mask[0, ..., 0]
     h, w = valid.shape
+    if mask.ndim != 2 or not mask.size or not h or not w or mask.shape[0] % h or mask.shape[1] % w:
+        raise ValueError(f"mask shape {mask.shape} does not match the grid {valid.shape}")
     mh, mw = mask.shape
-    if (mh, mw) == (h, w):
-        return valid & (mask >= 255)
-    if _integer_multiple((mh, mw), (h, w)):
-        keep = (mask >= 255).reshape(h, mh // h, w, mw // w).all(axis=(1, 3))
-        return valid & keep
-    return valid
-
-
-def read_mask(path):
-    """``mask.tif`` as ``(array, layout)``, keeping pages and channels apart."""
-    path = Path(path)
-    try:
-        import tifffile
-    except ImportError:
-        tifffile = None
-    if tifffile is not None:
-        with tifffile.TiffFile(path) as tf:
-            if len(tf.pages) > 1 and tf.series[0].ndim == 2:
-                # One page per image: the first page is channel 0.
-                return np.stack([pg.asarray() for pg in tf.pages]), "pages_first"
-            series = tf.series[0]
-            arr = series.asarray()
-            axes = series.axes
-        if arr.ndim == 2:
-            return arr, None
-        if axes.endswith("S"):
-            return arr, "channel_last"
-        if axes.endswith("YX"):
-            return arr, "pages_first"
-        return arr, None
-    from PIL import Image
-
-    with Image.open(path) as im:
-        n = getattr(im, "n_frames", 1)
-        if n > 1:
-            frames = []
-            for i in range(n):
-                im.seek(i)
-                frames.append(np.array(im))
-            return np.stack(frames), "pages_first"
-        arr = np.array(im)
-    return arr, ("channel_last" if arr.ndim == 3 else None)
+    return valid & mask.reshape(h, mh // h, w, mw // w).all(axis=(1, 3))
 
 
 def _step_from_scale(scale) -> tuple[float, float]:
@@ -279,7 +219,9 @@ def compute_grid_isometry(points, scale, valid=None, mask=None) -> dict:
         out["within_10pct"] = float(((both > 1.0 / WITHIN_10PCT) & (both < WITHIN_10PCT)).mean())
         out["within_25pct"] = float(((both > 1.0 / WITHIN_25PCT) & (both < WITHIN_25PCT)).mean())
         with np.errstate(divide="ignore"):
-            out["median_abs_log_ratio"] = float(np.median(np.abs(np.log(both))))
+            median = float(np.median(np.abs(np.log(both))))
+        if math.isfinite(median):
+            out["median_abs_log_ratio"] = median
 
     if complete.any():
         n_cells = int(complete.sum())
@@ -335,19 +277,41 @@ def triangle_area_vx2(points, valid=None, mask=None) -> float:
 # ---------------------------------------------------------------------------- segment I/O
 
 
-def _read_tiff(path: Path) -> np.ndarray:
+def _read_tiff(path: Path, *, mask=False) -> np.ndarray:
+    try:
+        from vc_reader import images
+    except ImportError:
+        images = None
+    if images is not None:
+        if not mask:
+            return images.read(path)
+        with images.open(path) as image:
+            return image[tuple(slice(None) if axis in ("y", "x") else 0 for axis in image.axes)]
+
     try:
         import tifffile
-    except ImportError:
-        from PIL import Image
 
-        with Image.open(path) as im:
-            return np.array(im)
-    return tifffile.imread(path)
+        if not mask:
+            return tifffile.imread(path)
+        with tifffile.TiffFile(path) as tf:
+            page = tf.pages[0]
+            data = page.asarray()
+            return data.take(0, axis=page.axes.index("S")) if "S" in page.axes else data
+    except ImportError:
+        pass
+    except ValueError as exc:
+        if "imagecodecs" not in str(exc):
+            raise
+
+    from PIL import Image
+
+    with Image.open(path) as im:
+        data = np.array(im)
+        return data[..., 0] if mask and data.ndim == 3 else data
 
 
 def load_tifxyz(folder) -> tuple[np.ndarray, dict, np.ndarray | None]:
-    """Read a tifxyz directory: ((H, W, 3) float64 points, meta dict, mask as ``(array, layout)`` or None)."""
+    """Read a tifxyz directory: ((H, W, 3) float64 points, meta dict, 2D mask or None)."""
     folder = Path(folder)
     if not folder.is_dir():
         raise FileNotFoundError(f"no tifxyz directory at {folder}")
@@ -370,7 +334,7 @@ def load_tifxyz(folder) -> tuple[np.ndarray, dict, np.ndarray | None]:
     if not isinstance(meta, dict):
         raise ValueError(f"{meta_path} is not a JSON object")
     mask_path = folder / "mask.tif"
-    mask = read_mask(mask_path) if mask_path.is_file() else None
+    mask = _read_tiff(mask_path, mask=True) if mask_path.is_file() else None
     return points, meta, mask
 
 
@@ -405,7 +369,7 @@ def update_meta_isometry(folder, block: dict | None = None) -> dict:
     meta = json.loads(text)
     meta[META_KEY] = block
     newline = "\r\n" if "\r\n" in text else "\n"
-    out = json.dumps(meta, indent=_detect_indent(text), ensure_ascii=False)
+    out = json.dumps(meta, indent=_detect_indent(text), ensure_ascii=False, allow_nan=False)
     if text.endswith("\n"):
         out += "\n"
     if newline != "\n":
@@ -452,12 +416,13 @@ def main(argv=None) -> int:
     args = parser.parse_args(argv)
     try:
         block = segment_isometry(args.segment)
+        report = json.dumps(rounded_block(block) if args.rounded else block, indent=2, allow_nan=False)
         if args.write:
             update_meta_isometry(args.segment, block)
     except (OSError, ValueError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
-    print(json.dumps(rounded_block(block) if args.rounded else block, indent=2))
+    print(report)
     if args.write:
         print(f"wrote isometry to {Path(args.segment) / 'meta.json'}", file=sys.stderr)
     return 0
