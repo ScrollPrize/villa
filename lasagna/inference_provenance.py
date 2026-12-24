@@ -177,35 +177,58 @@ def validate_portable_bundle(
             raise ValueError(f"artifact does not exist: {relative}")
         targets.append(target)
 
-    digests: list[tuple[Path, str, object]] = []
+    manifests: list[tuple[Path, object]] = []
     for artifact, target in zip(value["artifacts"], targets, strict=True):
-        kind = artifact.get("kind")
-        if kind == "manifest":
+        if artifact.get("kind") == "manifest":
             if not target.is_file():
                 raise ValueError(f"manifest must be a file: {artifact['path']}")
             if "sha256" in artifact:
-                digests.append((target, "manifest", artifact["sha256"]))
-        elif kind in ("ome-zarr-channel", "ome-zarr-resolution-group"):
-            levels = artifact.get("levels", [])
-            if not isinstance(levels, list):
-                raise ValueError(f"levels must be a list: {artifact['path']}")
-            for level in levels:
-                index = level.get("level") if isinstance(level, dict) else None
-                if type(index) is not int or index < 0:
-                    raise ValueError(f"level must be a non-negative integer: {artifact['path']}")
-                relative = Path(artifact["path"]) / str(index) / ".zarray"
-                metadata = (bundle / relative).resolve()
-                if not metadata.is_relative_to(bundle):
-                    raise ValueError(f"level metadata escapes bundle: {relative}")
-                if not metadata.is_file():
-                    raise ValueError(f"level metadata must be a file: {relative}")
-                if "metadata_sha256" in level:
-                    digests.append((metadata, "level metadata", level["metadata_sha256"]))
+                manifests.append((target, artifact["sha256"]))
 
-    for path, label, expected in digests:
-        if not isinstance(expected, str) or expected.lower() != sha256_file(path):
-            raise ValueError(f"{label} SHA-256 mismatch: {path.relative_to(bundle).as_posix()}")
+    validate_zarr_levels(bundle, value["artifacts"])
+    for path, expected in manifests:
+        _check_sha256(bundle, path, expected, "manifest")
     return value
+
+
+def _check_sha256(bundle: Path, path: Path, expected: object, label: str) -> None:
+    if not isinstance(expected, str) or expected.lower() != sha256_file(path):
+        raise ValueError(f"{label} SHA-256 mismatch: {path.relative_to(bundle).as_posix()}")
+
+
+def validate_zarr_levels(bundle: Path, artifacts: list[dict[str, Any]]) -> None:
+    """Check only declared array metadata, including for local Fiberlet inputs."""
+    bundle = bundle.resolve()
+    digests: list[tuple[Path, object]] = []
+    for artifact in artifacts:
+        if not isinstance(artifact, dict):
+            raise ValueError("each artifact must be an object")
+        if artifact.get("kind") not in ("ome-zarr-channel", "ome-zarr-resolution-group"):
+            continue
+        path = artifact.get("path")
+        if not isinstance(path, str) or not path or "\x00" in path:
+            raise ValueError("Zarr artifact must contain a relative path")
+        root = Path(path)
+        if root.is_absolute() or ".." in root.parts:
+            raise ValueError(f"artifact path is not portable: {root}")
+        levels = artifact.get("levels", [])
+        if not isinstance(levels, list):
+            raise ValueError(f"levels must be a list: {path}")
+        for level in levels:
+            index = level.get("level") if isinstance(level, dict) else None
+            if type(index) is not int or index < 0:
+                raise ValueError(f"level must be a non-negative integer: {path}")
+            relative = root / str(index) / ".zarray"
+            metadata = (bundle / relative).resolve()
+            if not metadata.is_relative_to(bundle):
+                raise ValueError(f"level metadata escapes bundle: {relative}")
+            if not metadata.is_file():
+                raise ValueError(f"level metadata must be a file: {relative}")
+            if "metadata_sha256" in level:
+                digests.append((metadata, level["metadata_sha256"]))
+
+    for metadata, expected in digests:
+        _check_sha256(bundle, metadata, expected, "level metadata")
 
 
 def base_document(*, artifact_kind: str, context: Mapping[str, Any] | None = None) -> dict[str, Any]:

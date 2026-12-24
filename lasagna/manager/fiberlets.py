@@ -17,6 +17,8 @@ from urllib.parse import urlparse
 
 from vc_reader.reader import ObjectStore
 
+from lasagna.inference_provenance import validate_zarr_levels
+
 from .catalog import (
     CatalogCache, LasagnaPredictionRecord, index_lasagna_predictions,
     normal_predictions_for_volume, resolve_lasagna_prediction,
@@ -259,6 +261,10 @@ def _completed_dependency(
     inference = provenance.get("inference") if isinstance(provenance.get("inference"), dict) else {}
     if inference.get("crop_xyzwhd_base") is not None:
         raise ValueError("whole-volume Fiberlet preprocessing does not accept cropped prediction bundles")
+    try:
+        validate_zarr_levels(bundle, provenance["artifacts"])
+    except ValueError as error:
+        raise ValueError(f"input run {record.get('run_name', selector)!r}: {error}") from error
     source = provenance.get("source") if isinstance(provenance.get("source"), dict) else {}
     model = provenance.get("model") if isinstance(provenance.get("model"), dict) else {}
     if not model.get("atlas_model_id"):

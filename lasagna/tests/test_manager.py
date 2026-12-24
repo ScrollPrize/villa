@@ -982,6 +982,44 @@ def _completed_prediction_run(
     return run_dir
 
 
+@pytest.mark.parametrize("compact", [False, True])
+@pytest.mark.parametrize("kind", ["fiber3d-prediction", "lasagna"])
+def test_fiberlet_inputs_check_declared_zarr_levels(tmp_path, compact, kind):
+    config = configured(tmp_path)
+    fiber = _completed_prediction_run(
+        config, name="fiber", kind="fiber3d-prediction", channels=["presence", "nx", "ny"], compact=compact,
+    )
+    normal = _completed_prediction_run(
+        config, name="normal", kind="lasagna", channels=["grad_mag", "nx", "ny"], compact=compact,
+    )
+    run = fiber if kind == "fiber3d-prediction" else normal
+    path = run / "artifacts" / "inference.json"
+    provenance = json.loads(path.read_text())
+    group = f"{run.name}.zarr/sd2" if compact else "nx.ome.zarr"
+    metadata = path.parent / group / "2" / ".zarray"
+    metadata.parent.mkdir(parents=True)
+    metadata.write_bytes(b"{}")
+    level = {"level": 2, "metadata_sha256": hashlib.sha256(metadata.read_bytes()).hexdigest()}
+    provenance["artifacts"].append({
+        "kind": "ome-zarr-resolution-group" if compact else "ome-zarr-channel",
+        "path": group, "levels": [level],
+    })
+    atomic_json(path, provenance)
+    resolve_fiberlet_inputs(config, "fiber", "normal")
+
+    metadata.write_bytes(b"{}\n")
+    error = rf"input run '{run.name}'.*level metadata SHA-256 mismatch: .*2/\.zarray"
+    with pytest.raises(ValueError, match=error):
+        resolve_fiberlet_inputs(config, "fiber", "normal")
+
+    del level["metadata_sha256"]
+    atomic_json(path, provenance)
+    resolve_fiberlet_inputs(config, "fiber", "normal")
+    metadata.unlink()
+    with pytest.raises(ValueError, match=r"level metadata must be a file: .*2/\.zarray"):
+        resolve_fiberlet_inputs(config, "fiber", "normal")
+
+
 @pytest.mark.parametrize("broken", ["partial", "legacy", "missing", "extra"])
 def test_published_fiberlet_inventory_rejects_incomplete_output(tmp_path, broken):
     dataset = tmp_path / "published.zarr"

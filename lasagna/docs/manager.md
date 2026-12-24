@@ -294,6 +294,11 @@ catalogue and manifests use differing extent conventions). Fiber direction
 `nx`/`ny` are never accepted as surface normals. A missing published normal is
 reported before a run directory is created.
 
+For each Zarr level listed in a local input's `inference.json`, the manager
+checks that the `.zarray` file exists inside the bundle and matches its SHA-256
+when recorded. This check reads no chunks and does not require older inventories
+to list levels or hashes.
+
 For a published normal, the manager uses VC3D's existing open-data cache layout:
 `<cache_dir>/open_data/lasagna/<sample>/<volume>/<identity>/`. The identity is
 VC3D's deterministic identity of the canonical remote artifact URL, model,
