@@ -17,8 +17,8 @@ import numpy as np
 from vc_reader.reader.disk_cache import decoded_cache_path
 
 from dinovol_2.dataset.volume_reader import open_volume
-from dinovol_2.prefetch_volumes import (LogProgress, LevelPlan, configured_levels, inspect_level, main,
-                                      prefetch_level, select_mask_chunks, staged_sources)
+from dinovol_2.prefetch_volumes import (LogProgress, LevelPlan, PrefetchError, configured_levels, inspect_level,
+                                      main, prefetch_level, select_mask_chunks, staged_sources)
 
 
 def config_for(url, cache):
@@ -73,6 +73,7 @@ class PlanningTests(unittest.TestCase):
             ('s3://bucket/ny', 3, 's3://bucket/a', 3)])
         self.assertEqual([v.path for v in staged_sources(config, scope='labels')[1]],
                          ['s3://bucket/surface', 's3://bucket/p', 's3://bucket/nx', 's3://bucket/ny'])
+        self.assertEqual(staged_sources(config_for('s3://bucket/a', '/tmp/cache'), scope='labels'), ([], []))
 
     def test_mask_projection_matches_brute_force_with_padding_edges_and_slabs(self):
         rng = np.random.default_rng(10)
@@ -315,6 +316,18 @@ class PrefetchTests(unittest.TestCase):
         self.requests.clear()
         self.assertEqual(prefetch_level(plan, connections=2)['chunks'], 3)
         self.assertNotIn('/volume.zarr/0/0/0/0', self.requests)
+
+    def test_damaged_cache_entry_is_refetched_but_undecodable_source_fails(self):
+        plan = inspect_level(self.level)
+        prefetch_level(plan)
+        (self.cached / '1/0/0').write_bytes(b'damaged')
+        self.assertEqual(prefetch_level(plan)['chunks'], 3)
+        with open_volume(self.url, 0, cache_dir=self.cache, offline=True) as reader:
+            np.testing.assert_array_equal(reader[:], self.expected)
+        (self.cached / '1/0/0').unlink()
+        (self.source / '1/0/0').write_bytes(b'truncated')
+        with self.assertRaisesRegex(PrefetchError, 'did not decode'):
+            prefetch_level(plan)
 
 
 if __name__ == '__main__':
