@@ -70,6 +70,28 @@ def test_default_selection_across_groups(fit, tmp_path):
     np.testing.assert_array_equal(open_zarr(tmp_path / "out_pred_dt.ome.zarr" / "1")[...], data[1])
 
 
+def test_levels_must_include_every_selected_input_before_writing(fit, tmp_path):
+    manifest, data = fit
+    manifest.groups["pred"] = ChannelGroup("pred.zarr", 3, ["pred_dt"])
+    manifest.save()
+    coarse = data[:1, ::4, ::4, ::4]
+    array = ZarrWriter.create(tmp_path / "pred.zarr", shape=coarse.shape, chunks=coarse.shape, dtype=np.uint8)
+    array[:] = coarse
+
+    # Three levels suffice when the coarser group is not selected.
+    _convert(manifest, ["cos"])
+    marker = tmp_path / "out_cos.ome.zarr" / "keep"
+    marker.touch()
+    with pytest.raises(ValueError, match="group 'pred': --levels must be at least 4"):
+        _convert(manifest)
+    assert marker.exists()
+    assert not (tmp_path / "out_pred_dt.ome.zarr").exists()
+
+    convert.run_from_manifest(manifest_path=str(manifest.path), output_prefix=str(tmp_path / "out"),
+                              levels=4, chunk=8, workers=1)
+    np.testing.assert_array_equal(open_zarr(tmp_path / "out_pred_dt.ome.zarr" / "3")[...], coarse[0])
+
+
 def test_selection_cannot_replace_another_manifest_input(fit, tmp_path):
     manifest, _ = fit
     target = tmp_path / "out_cos.ome.zarr"
@@ -116,6 +138,69 @@ def test_manifest_channel_count_must_match_source(fit, tmp_path):
     with pytest.raises(ValueError, match="expected CZYX with 3 channels"):
         _convert(manifest, ["cos"])
     assert not list(tmp_path.glob("*.ome.zarr"))
+
+
+@pytest.mark.parametrize("last, error", [
+    ("cos", "duplicate channel"),
+    ("nested/ny", "invalid channel name"),
+    ("", "invalid channel name"),
+])
+def test_direct_rejects_invalid_output_names_before_writing(fit, tmp_path, last, error):
+    manifest, _ = fit
+    source = tmp_path / "fit.zarr"
+    array = ZarrWriter.open(source)
+    channels = manifest.groups["fit"].channels[:-1] + [last]
+    array.attrs["preprocess_params"] = {"scaledown": 2, "channels": channels}
+    first = tmp_path / "out_cos.ome.zarr"
+    first.mkdir()
+    marker = first / "keep"
+    marker.touch()
+
+    with pytest.raises(ValueError, match=error):
+        convert.run(input_path=str(source), output_prefix=str(tmp_path / "out"),
+                    levels=3, chunk=8, workers=1, base_shape=(16, 16, 16))
+    assert marker.exists()
+    assert list(tmp_path.glob("out_*")) == [first]
+
+
+@pytest.mark.parametrize("left, right", [("cos", "COS"), ("\u00e9", "e\u0301")])
+@pytest.mark.parametrize("direct", [True, False])
+def test_channel_names_follow_destination_filesystem(fit, tmp_path, left, right, direct):
+    manifest, data = fit
+    names = ["first", left, "third", right]
+    source = tmp_path / "fit.zarr"
+    if direct:
+        array = ZarrWriter.open(source)
+        array.attrs["preprocess_params"] = {"scaledown": 2, "channels": names}
+    else:
+        manifest.groups["fit"].channels = names[:3] + ["fourth"]
+        manifest.groups["other"] = ChannelGroup("other.zarr", 1, [right])
+        manifest.save()
+        other = ZarrWriter.create(tmp_path / "other.zarr", shape=data[3:].shape, chunks=data[3:].shape, dtype=np.uint8)
+        other[:] = data[3:]
+
+    def export():
+        if direct:
+            convert.run(input_path=str(source), output_prefix=str(tmp_path / "out"),
+                        levels=3, chunk=8, workers=1, base_shape=(16, 16, 16))
+        else:
+            _convert(manifest, names)
+
+    # Probe independently of the converter. On a case-sensitive volume
+    # distinct spellings may legitimately represent different channels.
+    (tmp_path / left).mkdir()
+    marker = tmp_path / "out_first.ome.zarr" / "keep"
+    marker.parent.mkdir()
+    marker.touch()
+    if (tmp_path / right).exists():
+        with pytest.raises(ValueError, match="same output"):
+            export()
+        assert marker.exists()
+        assert list(tmp_path.glob("out_*")) == [marker.parent]
+    else:
+        export()
+        for i, name in enumerate(names):
+            np.testing.assert_array_equal(open_zarr(tmp_path / f"out_{name}.ome.zarr" / "1")[...], data[i])
 
 
 @pytest.mark.parametrize("channel", ["cos", "ny"])
@@ -268,3 +353,76 @@ def test_packed_channel_view_keeps_aliases(fit, tmp_path):
     _convert(manifest, ["presence"])
     np.testing.assert_array_equal(open_zarr(tmp_path / "out_presence.ome.zarr" / "1")[...], data[1])
     assert open_zarr(tmp_path / "fit.zarr").attrs["preprocess_params"]["channels"] == physical
+
+
+@pytest.mark.parametrize("source", ["array", "manifest"])
+def test_empty_later_crop_preserves_previews(fit, tmp_path, source):
+    manifest, _ = fit
+    manifest.groups["labels"] = ChannelGroup("labels.zarr", 1, ["pred_dt"])
+    shape = (1, 8, 8, 8)
+    labels = ZarrWriter.create(tmp_path / "labels.zarr", shape=shape, chunks=shape, dtype=np.uint8)
+    outside = (16, 0, 0, 4, 16, 16)
+    if source == "array":
+        labels.attrs["preprocess_params"] = {"crop_xyzwhd": list(outside)}
+    else:
+        manifest.crops = [outside]
+        # The first group overrides the manifest crop and can still be exported.
+        array = ZarrWriter.open(tmp_path / "fit.zarr")
+        array.attrs["preprocess_params"] = {"crop_xyzwhd": [0, 0, 0, 16, 16, 16]}
+    manifest.save()
+
+    _convert(manifest, ["cos"])
+    marker = tmp_path / "out_cos.ome.zarr" / "keep"
+    marker.touch()
+    with pytest.raises(ValueError, match="empty crop selection"):
+        _convert(manifest)
+    assert marker.exists()
+    assert not (tmp_path / "out_pred_dt.ome.zarr").exists()
+
+
+def test_manifest_crop_keeps_partial_voxels_at_both_edges(fit, tmp_path):
+    manifest, data = fit
+    manifest.crops = [(3, 5, 7, 4, 6, 8)]
+    manifest.save()
+    _convert(manifest, ["cos"])
+
+    expected = np.zeros_like(data[0])
+    expected[3:8, 2:6, 1:4] = data[0, 3:8, 2:6, 1:4]
+    np.testing.assert_array_equal(open_zarr(tmp_path / "out_cos.ome.zarr" / "1")[...], expected)
+
+
+def test_later_crop_must_fit_the_destination_before_writing(fit, tmp_path):
+    manifest, _ = fit
+    manifest.base_shape_zyx = (16, 16, 15)
+    manifest.groups["pred"] = ChannelGroup("pred.zarr", 1, ["pred_dt"])
+    manifest.save()
+    shape = (1, 8, 8, 9)
+    pred = ZarrWriter.create(tmp_path / "pred.zarr", shape=shape, chunks=shape, dtype=np.uint8)
+    pred[:] = np.full(shape, 37, dtype=np.uint8)
+    # [6, 9) fits the padded source but extends past the eight-voxel output.
+    pred.attrs["preprocess_params"] = {"crop_xyzwhd": [12, 0, 0, 5, 16, 16]}
+    _convert(manifest, ["cos"])
+    marker = tmp_path / "out_cos.ome.zarr" / "keep"
+    marker.touch()
+    with pytest.raises(ValueError, match="group 'pred': crop ending at .* exceeds level 1"):
+        _convert(manifest)
+    assert marker.exists()
+    assert not (tmp_path / "out_pred_dt.ome.zarr").exists()
+
+    # Keep the last partial voxel of the odd full-resolution grid.
+    pred.attrs["preprocess_params"] = {"crop_xyzwhd": [12, 0, 0, 3, 16, 16]}
+    _convert(manifest)
+    expected = np.zeros((8, 8, 8), dtype=np.uint8)
+    expected[:, :, 6:] = 37
+    np.testing.assert_array_equal(open_zarr(tmp_path / "out_pred_dt.ome.zarr" / "1")[...], expected)
+
+
+def test_nonpositive_crop_grid_preserves_preview(fit, tmp_path):
+    manifest, _ = fit
+    _convert(manifest)
+    marker = tmp_path / "out_cos.ome.zarr" / "keep"
+    marker.touch()
+    with pytest.raises(ValueError, match="base shape dimensions must be positive"):
+        convert.run_from_manifest(manifest_path=str(manifest.path), output_prefix=str(tmp_path / "out"),
+                                  levels=3, chunk=8, workers=1, base_shape=(16, 16, 0))
+    assert marker.exists()

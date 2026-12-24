@@ -47,6 +47,27 @@ def _channels_from_src(*, c_in: int, params: dict) -> list[str]:
 	return [f"ch{i}" for i in range(int(c_in))]
 
 
+def _channel_path(output_prefix: str, ch: str) -> Path:
+	if not ch or "\0" in ch or Path(ch).name != ch:
+		raise ValueError(f"invalid channel name: {ch!r}")
+	return Path(f"{output_prefix}_{ch}.ome.zarr")
+
+
+def _check_output_names(paths: list[Path]) -> None:
+	if len(paths) < 2:
+		return
+	# All outputs share a prefix. Probe their names on the destination
+	# filesystem, which may ignore case or Unicode normalization even for
+	# paths that don't exist yet. Leave existing previews untouched.
+	parent = next(p for p in paths[0].parents if p.is_dir())
+	with TemporaryDirectory(dir=parent) as tmp:
+		for path in paths:
+			try:
+				(Path(tmp) / path.name).mkdir()
+			except FileExistsError:
+				raise ValueError(f"multiple channels would write to the same output: {path}") from None
+
+
 def _first_filled_level_from_downscale(scaledown: int) -> int:
 	d = max(1, int(scaledown))
 	lv = 0
@@ -109,31 +130,19 @@ def run(
 	first_filled_level = _first_filled_level_from_downscale(scaledown)
 
 	c_in, z_full, y_full, x_full = (int(v) for v in a.shape)
-	zs0, ys0, xs0 = 0, 0, 0
-	zs1, ys1, xs1 = z_full, y_full, x_full
-	crop_xyzwhd = params.get("crop_xyzwhd", None)
-	if isinstance(crop_xyzwhd, (list, tuple)) and len(crop_xyzwhd) == 6:
-		x0f, y0f, z0f, wf, hf, df = (int(v) for v in crop_xyzwhd)
-		if wf > 0 and hf > 0 and df > 0:
-			xs0 = max(0, x0f // scaledown)
-			ys0 = max(0, y0f // scaledown)
-			zs0 = max(0, z0f // scaledown)
-			xs1 = min(x_full, _ceil_div(x0f + wf, scaledown))
-			ys1 = min(y_full, _ceil_div(y0f + hf, scaledown))
-			zs1 = min(z_full, _ceil_div(z0f + df, scaledown))
-	if zs1 <= zs0 or ys1 <= ys0 or xs1 <= xs0:
-		raise ValueError(
-			f"empty crop selection for conversion: z=[{zs0},{zs1}) y=[{ys0},{ys1}) x=[{xs0},{xs1})"
-		)
+	(zs0, ys0, xs0), (zs1, ys1, xs1) = _crop_bounds((z_full, y_full, x_full), params, scaledown)
 
 	channels = _channels_from_src(c_in=c_in, params=params)
 	if channel_paths is None:
-		channel_paths = {i: Path(f"{output_prefix}_{ch}.ome.zarr") for i, ch in enumerate(channels)}
+		if len(set(channels)) != len(channels):
+			raise ValueError(f"duplicate channel names would overwrite the same output: {channels!r}")
+		channel_paths = {i: _channel_path(output_prefix, ch) for i, ch in enumerate(channels)}
 		# A later channel can overwrite the source after earlier stores were replaced.
 		source = Path(input_path).absolute()
 		for path in channel_paths.values():
 			if _overlaps_input(path, source):
 				raise ValueError(f"output {path} overlaps input {source}")
+		_check_output_names(list(channel_paths.values()))
 	ch_n = len(channel_paths)
 	normal_pair_channels = {"nx", "ny"}.issubset(set(channels))
 	normal_pair_paths: dict[str, Path] = {}
@@ -264,6 +273,30 @@ def run(
 		)
 
 
+def _crop_bounds(
+	shape_zyx: tuple[int, int, int], params: dict, scaledown: int,
+) -> tuple[tuple[int, int, int], tuple[int, int, int]]:
+	"""Clip a full-resolution XYZ crop to the source grid and return ZYX bounds."""
+	z_full, y_full, x_full = shape_zyx
+	zs0, ys0, xs0 = 0, 0, 0
+	zs1, ys1, xs1 = z_full, y_full, x_full
+	crop_xyzwhd = params.get("crop_xyzwhd", None)
+	if isinstance(crop_xyzwhd, (list, tuple)) and len(crop_xyzwhd) == 6:
+		x0f, y0f, z0f, wf, hf, df = (int(v) for v in crop_xyzwhd)
+		if wf > 0 and hf > 0 and df > 0:
+			xs0 = max(0, x0f // scaledown)
+			ys0 = max(0, y0f // scaledown)
+			zs0 = max(0, z0f // scaledown)
+			xs1 = min(x_full, _ceil_div(x0f + wf, scaledown))
+			ys1 = min(y_full, _ceil_div(y0f + hf, scaledown))
+			zs1 = min(z_full, _ceil_div(z0f + df, scaledown))
+	if zs1 <= zs0 or ys1 <= ys0 or xs1 <= xs0:
+		raise ValueError(
+			f"empty crop selection for conversion: z=[{zs0},{zs1}) y=[{ys0},{ys1}) x=[{xs0},{xs1})"
+		)
+	return (zs0, ys0, xs0), (zs1, ys1, xs1)
+
+
 def _contains_path(root: Path, path: Path) -> bool:
 	resolved = path.resolve()
 	if resolved.is_relative_to(root):
@@ -338,6 +371,8 @@ def run_from_manifest(
 				break
 	if base_shape is None:
 		raise ValueError("Cannot determine base_shape: pass --base-shape or set base_shape_zyx in manifest")
+	if min(base_shape) <= 0:
+		raise ValueError(f"base shape dimensions must be positive, got {base_shape}")
 
 	# Select channels to convert
 	all_ch = vol.all_channels()
@@ -354,12 +389,10 @@ def run_from_manifest(
 	# Resolve the entire selection before overwriting any store. Keep the
 	# original C indices, even when the requested order differs from the array.
 	selected = {ch: vol.channel_group(ch) for ch in channels}
-	outputs = {ch: Path(f"{output_prefix}_{ch}.ome.zarr") for ch in selected}
+	outputs = {ch: _channel_path(output_prefix, ch) for ch in selected}
 	# The documented single-suffix path may itself contain an input.
 	sources = [Path(manifest_path).absolute(), *(vol.zarr_abs_path(name) for name in vol.groups)]
-	for ch, path in outputs.items():
-		if not ch or Path(ch).name != ch:
-			raise ValueError(f"invalid channel name: {ch!r}")
+	for path in outputs.values():
 		for source in sources:
 			if _overlaps_input(path, source):
 				raise ValueError(f"output {path} overlaps manifest input {source}")
@@ -371,6 +404,11 @@ def run_from_manifest(
 		paths = {idx: outputs[ch] for ch, (g, idx) in selected.items() if g is group}
 		if not paths:
 			continue
+		if levels <= group.scaledown:
+			raise ValueError(
+				f"group {name!r}: --levels must be at least {group.scaledown + 1} "
+				f"to include input level {group.scaledown}, got {levels}"
+			)
 		zarr_path = str(vol.zarr_abs_path(name))
 		a = _open_fit(zarr_path)
 		if a.shape[0] != len(group.channels):
@@ -388,9 +426,18 @@ def run_from_manifest(
 			)
 		if vol.crops:
 			params.setdefault("crop_xyzwhd", list(vol.crops[0]))
+		try:
+			_, crop_stop = _crop_bounds(a.shape[1:], params, group.sd_fac)
+			# The crop keeps its offset, so its end must fit the destination grid.
+			target = shape_div2(base_shape, group.scaledown)
+			if any(stop > size for stop, size in zip(crop_stop, target)):
+				raise ValueError(f"crop ending at {crop_stop} exceeds level {group.scaledown} shape {target}")
+		except ValueError as exc:
+			raise ValueError(f"group {name!r}: {exc}") from exc
 		params["channels"] = group.channels
 		plans.append((zarr_path, group, paths, params))
 
+	_check_output_names(list(outputs.values()))
 	for zarr_path, group, paths, params in plans:
 		with ExitStack() as stack:
 			# Coarser normal levels need both components. A lone selection
