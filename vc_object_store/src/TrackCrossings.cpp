@@ -1,9 +1,11 @@
 #include "vc_object_store/TrackCrossings.hpp"
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <cmath>
 #include <cstring>
+#include <exception>
 #include <limits>
 #include <memory>
 #include <stdexcept>
@@ -597,6 +599,8 @@ std::vector<uint32_t> parallel_argsort(
         }
 
         if (!normal_buckets.empty()) {
+            std::atomic_flag failed{};
+            std::exception_ptr sort_error;
 #ifdef _OPENMP
 #pragma omp parallel num_threads(workers)
 #endif
@@ -607,14 +611,23 @@ std::vector<uint32_t> parallel_argsort(
 #pragma omp for schedule(dynamic, 1)
 #endif
                 for (int64_t idx = 0; idx < static_cast<int64_t>(normal_buckets.size()); ++idx) {
+                    if (failed.test())
+                        continue;
                     const size_t b = normal_buckets[static_cast<size_t>(idx)];
                     const size_t beg = bucket_offsets[b];
                     const size_t sz = bucket_offsets[b + 1] - beg;
-                    sort_bucket_lsd_inplace(
-                        keys_a.get() + beg, order_a.data() + beg, sz, lower_mask,
-                        tmp_keys, tmp_order);
+                    try {
+                        sort_bucket_lsd_inplace(
+                            keys_a.get() + beg, order_a.data() + beg, sz, lower_mask,
+                            tmp_keys, tmp_order);
+                    } catch (...) {
+                        if (!failed.test_and_set())
+                            sort_error = std::current_exception();
+                    }
                 }
             }
+            if (sort_error)
+                std::rethrow_exception(sort_error);
         }
 
         for (size_t b : large_buckets) {
