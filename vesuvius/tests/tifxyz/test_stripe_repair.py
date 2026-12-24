@@ -7,6 +7,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 import tifffile
+from vc_reader import tifxyz
 
 from vesuvius.tifxyz.stripe_repair import (
     RepairConfig,
@@ -28,8 +29,8 @@ def _make_cylinder_mesh(
     theta = np.arange(W, dtype=np.float64) * dtheta
     v = np.arange(H, dtype=np.float64) * step
     tt, vv = np.meshgrid(theta, v)
-    x = (radius * np.cos(tt)).astype(np.float32)
-    y = (radius * np.sin(tt)).astype(np.float32)
+    x = (radius * (1 + np.cos(tt))).astype(np.float32)
+    y = (radius * (1 + np.sin(tt))).astype(np.float32)
     z = vv.astype(np.float32)
     return x, y, z
 
@@ -77,7 +78,7 @@ def test_quadratic_surface_recovery():
     v = np.arange(H, dtype=np.float64)
     uu, vv = np.meshgrid(u, v)
     x_gt = (20.0 * uu).astype(np.float32)
-    y_gt = (0.04 * (uu - 20.0) ** 2).astype(np.float32)
+    y_gt = (1.0 + 0.04 * (uu - 20.0) ** 2).astype(np.float32)
     z_gt = (20.0 * vv).astype(np.float32)
 
     x_m, y_m, z_m = x_gt.copy(), y_gt.copy(), z_gt.copy()
@@ -93,10 +94,8 @@ def test_quadratic_surface_recovery():
     assert err_her < err_lin * 0.35
 
 
-def test_rejects_sheet_jump_and_sharp_fold():
-    """Safety gates must NOT bridge a sheet jump (discontinuity) or a U-turn fold."""
+def test_rejects_sheet_jump():
     x_gt, y_gt, z_gt = _make_cylinder_mesh(H=20, W=50, radius=500.0, step=20.0)
-    # Out-of-plane sheet jump (+300 vx in z) -> rejected by chord-ratio gate
     x1, y1, z1 = x_gt.copy(), y_gt.copy(), z_gt.copy()
     x1[:, 20:28] = -1.0
     y1[:, 20:28] = -1.0
@@ -108,19 +107,28 @@ def test_rejects_sheet_jump_and_sharp_fold():
     assert st1.gaps_rejected_chord_ratio == 20
     assert np.all(xo[:, 20:28] == -1.0)
 
-    # Sharp fold / tangent reversal (U-turn) -> rejected by tangent-angle gate
-    u = np.arange(50, dtype=np.float32)
-    x2 = np.broadcast_to(u[None, :] * 20.0, (20, 50)).copy()
-    y2 = np.zeros((20, 50), dtype=np.float32)
-    z2 = np.broadcast_to(np.arange(20, dtype=np.float32)[:, None] * 20.0, (20, 50)).copy()
-    x2[:, 29:] = x2[:, 28:29] - (u[29:] - 28.0)[None, :] * 20.0
-    x2[:, 20:28] = -1.0
-    y2[:, 20:28] = -1.0
-    z2[:, 20:28] = -1.0
-    xo2, _, _, st2 = repair_tifxyz_arrays(x2, y2, z2, RepairConfig(method="hermite", expected_step=20.0))
-    assert st2.gaps_repaired == 0
-    assert st2.gaps_rejected_tangent_angle == 20
-    assert np.all(xo2[:, 20:28] == -1.0)
+
+@pytest.mark.parametrize("method", ["hermite", "linear"])
+@pytest.mark.parametrize("start", [1, 2])
+def test_rejects_reversed_tangent(method, start):
+    x = np.arange(start + 10, dtype=np.float32)[None, :] * 20
+    x[:, start:start + 8] = -1
+    x[:, -1] = x[:, -2] - 20
+    y = np.zeros_like(x)
+    out, _, _, stats = repair_tifxyz_arrays(x, y, y, RepairConfig(method=method, expected_step=20))
+    assert stats.gaps_rejected_tangent_angle == 1
+    assert np.array_equal(out, x)
+
+
+def test_rejects_bridges_that_cross_between_rows():
+    row, col = np.indices((2, 12), dtype=np.float32)
+    x, y = col * 20, 100 + row * 20
+    y[:, [0, -1]] = [[90], [130]]
+    x[:, 2:10] = -1
+    out, _, _, stats = repair_tifxyz_arrays(x, y, np.zeros_like(x), RepairConfig(expected_step=20))
+    assert stats.gaps_rejected_fold == 2
+    assert stats.repaired_vertices == 0
+    assert np.array_equal(out, x)
 
 
 def test_preserves_valid_vertices_and_outer_borders_exactly():
@@ -166,33 +174,30 @@ def test_repair_columns_option_bridges_horizontal_stripes():
 
 
 def test_directory_io_roundtrip_with_meta_and_mask(tmp_path: Path):
-    """repair_tifxyz_dir reads/writes tifxyz files, respects meta.json scale, and updates mask.tif."""
-    in_dir = tmp_path / "in.tifxyz"
-    out_dir = tmp_path / "out.tifxyz"
-    in_dir.mkdir()
+    src, dst = tmp_path / "in", tmp_path / "out"
+    src.mkdir()
+    r, c = np.indices((20, 32), dtype=np.float32)
+    x, y, z = 20 * c, 10 * r, np.full_like(c, 100)
+    y[6:14] = -1
+    z[[5, 14]] = 108
+    for name, data in zip("xyz", (x, y, z)):
+        tifffile.imwrite(src / f"{name}.tif", data)
+    mask = np.repeat((y >= 0).astype(np.uint8), 2, axis=1)
+    mask[1, 5] = 0
+    tifffile.imwrite(src / "mask.tif", mask)
+    meta = {"scale": [0.05, 0.1], "bbox": [[0, 0, 100], [620, 190, 108]], "area_vx2": 1}
+    (src / "meta.json").write_text(json.dumps(meta))
 
-    x_gt, y_gt, z_gt = _make_cylinder_mesh(H=20, W=36, radius=400.0, step=20.0)
-    x_m, y_m, z_m = x_gt.copy(), y_gt.copy(), z_gt.copy()
-    x_m[:, 14:22] = -1.0
-    y_m[:, 14:22] = -1.0
-    z_m[:, 14:22] = -1.0
-
-    tifffile.imwrite(in_dir / "x.tif", x_m)
-    tifffile.imwrite(in_dir / "y.tif", y_m)
-    tifffile.imwrite(in_dir / "z.tif", z_m)
-    mask_in = np.where(x_m != -1.0, np.uint8(255), np.uint8(0))
-    tifffile.imwrite(in_dir / "mask.tif", mask_in)
-    (in_dir / "meta.json").write_text(json.dumps({"format": "tifxyz", "scale": [0.05, 0.05]}))
-
-    stats = repair_tifxyz_dir(in_dir, out_dir, RepairConfig(method="hermite"))
-    assert stats.expected_step_vx == pytest.approx(20.0)
-    assert stats.final_invalid_vertices == 0
-    assert (out_dir / "x.tif").exists()
-    assert (out_dir / "meta.json").exists()
-    mask_out = tifffile.imread(out_dir / "mask.tif")
-    assert np.all(mask_out == 255)
-    meta_out = json.loads((out_dir / "meta.json").read_text())
-    assert meta_out["stripe_repair"]["repaired_vertices"] == 20 * 8
+    stats = repair_tifxyz_dir(src, dst, RepairConfig(repair_columns=True))
+    saved = tifxyz.read(dst)
+    assert stats.repaired_vertices == 8 * 32
+    assert stats.final_invalid_vertices == (~saved.valid).sum() == 1
+    assert not saved.valid[1, 2]
+    assert saved.bbox == saved.bounds() and saved.bbox[-1] > 108
+    assert "area_vx2" not in saved.extra
+    assert saved.extra["stripe_repair"]["repaired_vertices"] == stats.repaired_vertices
+    with pytest.raises(FileExistsError):
+        repair_tifxyz_dir(src, dst)
 
 
 def test_deterministic_and_idempotent():

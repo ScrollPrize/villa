@@ -1,17 +1,4 @@
-"""Curvature-preserving C1 Cubic Hermite strip & seam-gap repair for tifxyz meshes.
-
-Addresses ScrollPrize/villa Issue #2923:
-    PHercParis4 20260623143441-w038-045: 2.4 um mesh has 43 eight-column stripes
-    of invalid (-1) vertices on a continuous curved papyrus surface.
-
-Provides both:
-  - method="linear"  : C0 linear row-bridge baseline (the workaround noted in #2923)
-  - method="hermite" : C1 Cubic Hermite bridge with local secant tangents and
-                       conservative geometric continuity gates (default).
-
-CPU-only, pure NumPy, O(N) vectorized over gap spans, zero external dependencies
-beyond numpy and tifffile.
-"""
+"""Repair narrow gaps in tifxyz meshes using cubic Hermite or linear interpolation."""
 from __future__ import annotations
 
 import argparse
@@ -22,7 +9,6 @@ from pathlib import Path
 from typing import Literal, Optional, Sequence, Tuple
 
 import numpy as np
-import tifffile
 
 RepairMethod = Literal["hermite", "linear"]
 
@@ -60,6 +46,7 @@ class RepairStats:
     gaps_rejected_chord_ratio: int
     gaps_rejected_tangent_angle: int
     gaps_rejected_arc_or_step: int
+    gaps_rejected_fold: int
     elapsed_seconds: float
 
 
@@ -71,7 +58,8 @@ def valid_mask_from_xyz(
 ) -> np.ndarray:
     """Return boolean mask of valid tifxyz vertices."""
     return (
-        (x != invalid_value)
+        (x >= 0) & (y >= 0) & (z >= 0)
+        & (x != invalid_value) & (y != invalid_value) & (z != invalid_value)
         & np.isfinite(x)
         & np.isfinite(y)
         & np.isfinite(z)
@@ -116,18 +104,46 @@ def _find_interior_gaps_1d(valid_2d: np.ndarray, max_gap_width: int) -> Tuple[np
     return s_rows[keep], s_cols[keep], e_cols[keep]
 
 
+def _folded_vertices(xyz: np.ndarray, before: np.ndarray, after: np.ndarray) -> np.ndarray:
+    def quads(valid):
+        return valid[:-1, :-1] & valid[1:, :-1] & valid[:-1, 1:] & valid[1:, 1:]
+
+    complete = quads(after)
+    new = complete & ~quads(before)
+    bad = np.zeros_like(after)
+    # SurfaceMeshing's lower-right triangle shares edges with the upper-left
+    # triangles in the same quad, the quad below and the quad to the right.
+    for dr, dc in ((0, 0), (1, 0), (0, 1)):
+        a = np.s_[:complete.shape[0] - dr, :complete.shape[1] - dc]
+        b = np.s_[dr:, dc:]
+        r, c = np.nonzero(complete[a] & complete[b] & (new[a] | new[b]))
+        p = xyz[r + 1, c + 1]
+        n1 = np.cross(xyz[r + 1, c] - p, xyz[r, c + 1] - p)
+        rr, cc = r + dr, c + dc
+        q = xyz[rr, cc]
+        n2 = np.cross(xyz[rr, cc + 1] - q, xyz[rr + 1, cc] - q)
+        folded = np.sum(n1 * n2, axis=1) <= 0
+        for y, x in ((r[folded], c[folded]), (rr[folded], cc[folded])):
+            bad[y, x] = bad[y, x + 1] = bad[y + 1, x] = bad[y + 1, x + 1] = True
+    return bad
+
+
 def _repair_along_rows(
     xyz: np.ndarray,
     valid: np.ndarray,
     cfg: RepairConfig,
     step: float,
+    excluded: np.ndarray,
+    output_dtype: np.dtype,
 ) -> Tuple[np.ndarray, np.ndarray, dict]:
     """Repair interior invalid runs along axis=1 (columns within each row)."""
-    H, W, _ = xyz.shape
+    W = xyz.shape[1]
     out_xyz = xyz.copy()
     out_valid = valid.copy()
 
-    rows, starts, ends = _find_interior_gaps_1d(valid, cfg.max_gap_width)
+    rows, starts, ends = _find_interior_gaps_1d(valid | excluded, cfg.max_gap_width)
+    usable = valid[rows, starts - 1] & valid[rows, ends]
+    rows, starts, ends = rows[usable], starts[usable], ends[usable]
     n_gaps = int(rows.size)
     counters = {
         "gaps_seen": n_gaps,
@@ -137,6 +153,7 @@ def _repair_along_rows(
         "gaps_rejected_chord_ratio": 0,
         "gaps_rejected_tangent_angle": 0,
         "gaps_rejected_arc_or_step": 0,
+        "gaps_rejected_fold": 0,
         "repaired_vertices": 0,
     }
     if n_gaps == 0:
@@ -168,51 +185,29 @@ def _repair_along_rows(
     expected_len = expected_len[idx_pass]
     chord_dir = chord / np.maximum(chord_len[:, None], 1e-12)
 
-    has_L2 = (starts >= 2)
-    has_L2_valid = np.zeros_like(has_L2)
-    if np.any(has_L2):
-        has_L2_valid[has_L2] = valid[rows[has_L2], starts[has_L2] - 2]
+    left = np.maximum(starts - 2, 0)
+    right = np.minimum(ends + 1, W - 1)
+    has_left = (starts >= 2) & valid[rows, left]
+    has_right = (ends + 1 < W) & valid[rows, right]
+    both = has_left & has_right
+    can_hermite = (cfg.method == "hermite") & both
 
-    has_R2 = (ends + 1 < W)
-    has_R2_valid = np.zeros_like(has_R2)
-    if np.any(has_R2):
-        has_R2_valid[has_R2] = valid[rows[has_R2], ends[has_R2] + 1]
-
-    can_hermite = (cfg.method == "hermite") & has_L2_valid & has_R2_valid
-
-    mL = np.zeros_like(pL)
-    mR = np.zeros_like(pR)
-    ok_tangent = np.ones(rows.size, dtype=bool)
-
-    if np.any(can_hermite):
-        h_idx = np.nonzero(can_hermite)[0]
-        tL = pL[h_idx] - xyz[rows[h_idx], starts[h_idx] - 2]
-        tR = xyz[rows[h_idx], ends[h_idx] + 1] - pR[h_idx]
-        nL = np.linalg.norm(tL, axis=-1, keepdims=True)
-        nR = np.linalg.norm(tR, axis=-1, keepdims=True)
-        uL = tL / np.maximum(nL, 1e-12)
-        uR = tR / np.maximum(nR, 1e-12)
-
-        cos_max_tc = np.cos(np.radians(cfg.max_tangent_chord_angle_deg))
-        cos_max_tt = np.cos(np.radians(cfg.max_tangent_turn_angle_deg))
-
-        c_Lc = np.sum(uL * chord_dir[h_idx], axis=-1)
-        c_Rc = np.sum(uR * chord_dir[h_idx], axis=-1)
-        c_LR = np.sum(uL * uR, axis=-1)
-
-        good_t = (
-            (nL[:, 0] > 1e-6)
-            & (nR[:, 0] > 1e-6)
-            & (c_Lc >= cos_max_tc)
-            & (c_Rc >= cos_max_tc)
-            & (c_LR >= cos_max_tt)
-        )
-        ok_tangent[h_idx] = good_t
-        mL[h_idx] = tL
-        mR[h_idx] = tR
-
+    mL = pL - xyz[rows, np.where(has_left, left, starts - 1)]
+    mR = xyz[rows, np.where(has_right, right, ends)] - pR
+    nL = np.linalg.norm(mL, axis=1)
+    nR = np.linalg.norm(mR, axis=1)
+    uL = mL / np.maximum(nL[:, None], 1e-12)
+    uR = mR / np.maximum(nR[:, None], 1e-12)
+    cos_chord = np.cos(np.radians(cfg.max_tangent_chord_angle_deg))
+    cos_turn = np.cos(np.radians(cfg.max_tangent_turn_angle_deg))
+    ok_tangent = (
+        (~has_left | ((nL > 1e-6) & (np.sum(uL * chord_dir, axis=1) >= cos_chord)))
+        & (~has_right | ((nR > 1e-6) & (np.sum(uR * chord_dir, axis=1) >= cos_chord)))
+        & (~both | (np.sum(uL * uR, axis=1) >= cos_turn))
+    )
     counters["gaps_rejected_tangent_angle"] = int(np.sum(~ok_tangent))
 
+    candidates = []
     for w in np.unique(widths):
         sel = np.nonzero((widths == w) & ok_tangent)[0]
         if sel.size == 0:
@@ -241,6 +236,7 @@ def _repair_along_rows(
                 + h11 * (N * w_mR)
             )
 
+        pred = pred.astype(output_dtype, copy=False)
         chain = np.concatenate([w_pL, pred, w_pR], axis=1)
         seg_lens = np.linalg.norm(np.diff(chain, axis=1), axis=-1)
         arc_ratio = np.sum(seg_lens, axis=1) / np.maximum(expected_len[sel], 1e-12)
@@ -249,6 +245,7 @@ def _repair_along_rows(
             (arc_ratio >= cfg.min_arc_ratio)
             & (arc_ratio <= cfg.max_arc_ratio)
             & (max_seg_ratio <= cfg.max_step_ratio)
+            & valid_mask_from_xyz(pred[..., 0], pred[..., 1], pred[..., 2], cfg.invalid_value).all(axis=1)
         )
         counters["gaps_rejected_arc_or_step"] += int(np.sum(~ok_curve))
 
@@ -265,11 +262,20 @@ def _repair_along_rows(
         out_xyz[g_rows[:, None], col_idx, :] = g_pred
         out_valid[g_rows[:, None], col_idx] = True
 
-        n_h = int(np.sum(w_herm[good_local]))
-        counters["gaps_repaired"] += int(good_local.size)
-        counters["gaps_hermite_used"] += n_h
-        counters["gaps_linear_fallback"] += int(good_local.size) - n_h
-        counters["repaired_vertices"] += int(good_local.size * w)
+        candidates.append((good_sel, col_idx))
+
+    if candidates:
+        bad = _folded_vertices(out_xyz, valid, out_valid)
+        for sel, cols in candidates:
+            r = rows[sel, None]
+            reject = bad[r, cols].any(axis=1)
+            out_valid[r[reject], cols[reject]] = False
+            counters["gaps_rejected_fold"] += int(reject.sum())
+            kept = sel[~reject]
+            counters["gaps_repaired"] += int(kept.size)
+            counters["gaps_hermite_used"] += int(can_hermite[kept].sum())
+            counters["repaired_vertices"] += int(kept.size * cols.shape[1])
+        counters["gaps_linear_fallback"] = counters["gaps_repaired"] - counters["gaps_hermite_used"]
 
     return out_xyz, out_valid, counters
 
@@ -280,40 +286,48 @@ def repair_tifxyz_arrays(
     z: np.ndarray,
     config: Optional[RepairConfig] = None,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, RepairStats]:
-    """Repair continuous invalid stripes/gaps in tifxyz coordinate arrays.
+    """Repair matching 2D float grids and return (x, y, z, stats).
 
-    Args:
-        x, y, z: 2D float arrays of identical shape (H, W) with invalid vertices marked
-                 by config.invalid_value (default -1.0).
-        config: RepairConfig controlling method ("hermite" or "linear") and safety gates.
-
-    Returns:
-        (x_out, y_out, z_out, stats) preserving the input dtype.
+    Valid coordinates are finite, nonnegative and distinct from config.invalid_value.
     """
+    x_out, y_out, z_out, _, stats = _repair(x, y, z, config or RepairConfig())
+    return x_out, y_out, z_out, stats
+
+
+def _repair(x, y, z, cfg, mask=None, scale=None):
     t0 = time.perf_counter()
-    cfg = config or RepairConfig()
     if x.shape != y.shape or x.shape != z.shape or x.ndim != 2:
         raise ValueError(f"Expected 2D arrays of matching shape, got {x.shape}, {y.shape}, {z.shape}")
 
     orig_dtype = x.dtype
     valid = valid_mask_from_xyz(x, y, z, cfg.invalid_value)
+    # A mask-only exclusion is neither a gap nor a usable neighbor.
+    excluded = np.zeros_like(valid) if mask is None else valid & ~mask
+    valid &= ~excluded
     init_invalid = int(np.sum(~valid))
 
-    xyz = np.stack(
-        [x.astype(np.float64), y.astype(np.float64), z.astype(np.float64)],
-        axis=-1,
-    )
-    step = cfg.expected_step if cfg.expected_step is not None else estimate_grid_step(xyz, valid, axis=1)
+    xyz = np.stack((x, y, z), axis=-1, dtype=np.float64)
+    step = step_v = cfg.expected_step
+    if step is None and scale:
+        if scale[0] > 0:
+            step = 1.0 / scale[0]
+        if len(scale) > 1 and scale[1] > 0:
+            step_v = 1.0 / scale[1]
+    if step is None:
+        step = estimate_grid_step(xyz, valid, axis=1)
 
-    out_xyz, out_valid, c1 = _repair_along_rows(xyz, valid, cfg, step)
+    out_xyz, out_valid, c1 = _repair_along_rows(xyz, valid, cfg, step, excluded, orig_dtype)
 
     if cfg.repair_columns:
-        step_v = cfg.expected_step if cfg.expected_step is not None else estimate_grid_step(out_xyz, out_valid, axis=0)
+        if step_v is None:
+            step_v = estimate_grid_step(out_xyz, out_valid, axis=0)
         t_xyz, t_valid, c2 = _repair_along_rows(
             np.transpose(out_xyz, (1, 0, 2)),
             out_valid.T,
             cfg,
             step_v,
+            excluded.T,
+            orig_dtype,
         )
         out_xyz = np.transpose(t_xyz, (1, 0, 2))
         out_valid = t_valid.T
@@ -323,7 +337,7 @@ def repair_tifxyz_arrays(
     x_out = out_xyz[..., 0].astype(orig_dtype, copy=False)
     y_out = out_xyz[..., 1].astype(orig_dtype, copy=False)
     z_out = out_xyz[..., 2].astype(orig_dtype, copy=False)
-    still_inv = ~out_valid
+    still_inv = ~out_valid & ~excluded
     x_out[still_inv] = cfg.invalid_value
     y_out[still_inv] = cfg.invalid_value
     z_out[still_inv] = cfg.invalid_value
@@ -334,7 +348,7 @@ def repair_tifxyz_arrays(
         grid_shape=(int(x.shape[0]), int(x.shape[1])),
         expected_step_vx=float(step),
         initial_invalid_vertices=init_invalid,
-        final_invalid_vertices=int(np.sum(still_inv)),
+        final_invalid_vertices=int(np.sum(~out_valid)),
         repaired_vertices=int(c1["repaired_vertices"]),
         gaps_seen=int(c1["gaps_seen"]),
         gaps_repaired=int(c1["gaps_repaired"]),
@@ -343,9 +357,10 @@ def repair_tifxyz_arrays(
         gaps_rejected_chord_ratio=int(c1["gaps_rejected_chord_ratio"]),
         gaps_rejected_tangent_angle=int(c1["gaps_rejected_tangent_angle"]),
         gaps_rejected_arc_or_step=int(c1["gaps_rejected_arc_or_step"]),
+        gaps_rejected_fold=int(c1["gaps_rejected_fold"]),
         elapsed_seconds=float(elapsed),
     )
-    return x_out, y_out, z_out, stats
+    return x_out, y_out, z_out, out_valid, stats
 
 
 def repair_tifxyz_dir(
@@ -355,38 +370,35 @@ def repair_tifxyz_dir(
     compression: Optional[str] = "zlib",
 ) -> RepairStats:
     """Load a tifxyz directory, repair continuous invalid stripes/gaps, and save."""
+    from vc_reader import images, tifxyz
+
     in_path = Path(in_dir)
     out_path = Path(out_dir)
-    out_path.mkdir(parents=True, exist_ok=True)
+    if out_path.exists() and any(out_path.iterdir()):
+        raise FileExistsError(f"Output directory must be empty: {out_path}")
 
-    x = tifffile.imread(in_path / "x.tif")
-    y = tifffile.imread(in_path / "y.tif")
-    z = tifffile.imread(in_path / "z.tif")
-
-    cfg = config or RepairConfig()
+    x, y, z = (images.read(in_path / f"{axis}.tif") for axis in "xyz")
+    mask = tifxyz.read_mask(in_path, x.shape)
     meta_path = in_path / "meta.json"
-    meta = None
-    if meta_path.exists():
-        meta = json.loads(meta_path.read_text(encoding="utf-8"))
-        if cfg.expected_step is None and "scale" in meta and len(meta["scale"]) >= 1 and meta["scale"][0] > 0:
-            cfg = RepairConfig(**{**asdict(cfg), "expected_step": 1.0 / float(meta["scale"][0])})
+    meta = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.exists() else None
+    cfg = config or RepairConfig()
+    x_out, y_out, z_out, valid, stats = _repair(x, y, z, cfg, mask, meta and meta.get("scale"))
+    coords = (x_out, y_out, z_out)
 
-    x_out, y_out, z_out, stats = repair_tifxyz_arrays(x, y, z, cfg)
-
-    tifffile.imwrite(out_path / "x.tif", x_out, compression=compression)
-    tifffile.imwrite(out_path / "y.tif", y_out, compression=compression)
-    tifffile.imwrite(out_path / "z.tif", z_out, compression=compression)
+    out_path.mkdir(parents=True, exist_ok=True)
+    codec = "deflate" if compression == "zlib" else compression
+    for axis, values in zip("xyz", coords):
+        images.write_tiff(out_path / f"{axis}.tif", values, compression=codec)
+    if mask is not None or cfg.invalid_value >= 0:
+        images.write_tiff(out_path / "mask.tif", valid.astype(np.uint8) * 255, compression=codec)
 
     if meta is not None:
-        meta_out = dict(meta)
-        meta_out["stripe_repair"] = asdict(stats)
-        (out_path / "meta.json").write_text(json.dumps(meta_out, indent=2), encoding="utf-8")
-
-    mask_path = in_path / "mask.tif"
-    if mask_path.exists():
-        valid_out = valid_mask_from_xyz(x_out, y_out, z_out, cfg.invalid_value)
-        mask_out = np.where(valid_out, np.uint8(255), np.uint8(0))
-        tifffile.imwrite(out_path / "mask.tif", mask_out, compression=compression)
+        if stats.repaired_vertices:
+            meta["bbox"] = [[float(a[valid].min()) for a in coords], [float(a[valid].max()) for a in coords]]
+            for key in ("area", "area_vx2", "area_cm2"):
+                meta.pop(key, None)
+        meta["stripe_repair"] = asdict(stats)
+        (out_path / "meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
 
     return stats
 
@@ -403,7 +415,7 @@ def compute_surface_normals(xyz: np.ndarray) -> np.ndarray:
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Repair continuous invalid stripes/gaps in a tifxyz mesh.")
     parser.add_argument("--input", "-i", required=True, help="Input tifxyz directory")
-    parser.add_argument("--output", "-o", required=True, help="Output tifxyz directory")
+    parser.add_argument("--output", "-o", required=True, help="New or empty output tifxyz directory")
     parser.add_argument("--method", choices=["hermite", "linear"], default="hermite")
     parser.add_argument("--max-gap-width", type=int, default=12)
     parser.add_argument("--repair-columns", action="store_true")
