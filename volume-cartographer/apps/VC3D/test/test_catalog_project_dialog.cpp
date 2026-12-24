@@ -9,6 +9,7 @@
 #include <QFile>
 #include <QPushButton>
 #include <QScopeGuard>
+#include <QScreen>
 #include <QTemporaryDir>
 #include <QDir>
 #include <QSettings>
@@ -72,6 +73,37 @@ private slots:
         qputenv("VC3D_CONFIG_DIR", _config.path().toUtf8());
         qputenv("XDG_DATA_HOME", _config.filePath("data").toUtf8());
         qputenv("NO_PROXY", "127.0.0.1");
+    }
+
+    void catalogCanShrinkWithoutStretchingInk()
+    {
+        vcr::catalog::OpenDataManifest manifest;
+        vcr::catalog::OpenDataSample sample;
+        sample.id = "LayoutSample";
+        manifest.samples.push_back(sample);
+        OpenDataCatalogWindow catalog(manifest);
+        auto* samples = catalog.findChild<QTableWidget*>("catalogSamples");
+        auto* open = catalog.findChild<QPushButton*>("openCatalogSample");
+        auto* close = catalog.findChild<QPushButton*>("closeCatalog");
+        QVERIFY(samples && open && close);
+
+        catalog.setStatus(QStringLiteral("Live catalog: source https://example.invalid/") +
+                          QString(100, QLatin1Char('a')));
+        catalog.show();
+        QVERIFY(catalog.width() <= catalog.screen()->availableGeometry().width());
+
+        constexpr int narrowWidth = 900;
+        catalog.resize(narrowWidth, catalog.height());
+        QTRY_COMPARE(catalog.width(), narrowWidth);
+        for (auto* action : {open, close}) {
+            QVERIFY(action->isVisible());
+            QVERIFY(catalog.rect().contains(QRect(action->mapTo(&catalog, QPoint{}), action->size())));
+        }
+        const int inkWidth = samples->columnWidth(4);
+
+        catalog.resize(narrowWidth + 200, catalog.height());
+        QTRY_COMPARE(catalog.width(), narrowWidth + 200);
+        QCOMPARE(samples->columnWidth(4), inkWidth);
     }
 
     void inaccessibleCacheStillLoadsLiveCatalog()
