@@ -1081,6 +1081,38 @@ def finalize_fiberlet_provenance(run_dir: Path, record: dict[str, Any]) -> None:
     atomic_json(run_dir / str(record["artifacts"]["provenance"]), document)
 
 
+def _check_manifest_argument(run_dir: Path, argument: str, dependency: dict[str, Any]) -> None:
+    expected = dependency["manifest_path"]
+    if not argument:
+        raise ValueError("empty recorded manifest path")
+    path = run_dir / argument
+    try:
+        # Native treats a directory or .zattrs as a compact store. It opens
+        # the given path, then normalizes it for hashing and group lookup.
+        if path.is_dir():
+            path /= ".zattrs"
+        native = Path(os.path.abspath(path))
+        matches = (
+            (path.name == ".zattrs") == (expected.name == ".zattrs")
+            and path.samefile(expected)
+            and native.parent.samefile(expected.parent)
+            and native.samefile(expected)
+        )
+        if dependency.get("dependency_kind") == "atlas":
+            # The remote marker names the sidecar or <store>/.zattrs.
+            depth = 2 if expected.name == ".zattrs" else 1
+            matches = (
+                matches and native.parts[-depth:] == expected.parts[-depth:]
+                and native.parents[depth - 1].samefile(expected.parents[depth - 1])
+            )
+    except OSError:
+        matches = False
+    if not matches:
+        raise ValueError(
+            f"recorded manifest {path} no longer matches {expected}. Restore the input or start a new job."
+        )
+
+
 def resume_fiberlet(
     config: ManagerConfig, selector: str, *, tmux: Tmux | None = None,
 ) -> Path:
@@ -1130,10 +1162,22 @@ def resume_fiberlet(
     command_record = _load_json(run_dir / "command.json", "recorded command")
     argv = command_record.get("resolved_argv")
     context_path = run_dir / "source_context.json"
-    if not isinstance(argv, list) or argv.count("--source-context") != 1:
-        raise ValueError("recorded command must specify --source-context exactly once")
-    index = argv.index("--source-context") + 1
-    if index >= len(argv) or argv[index] != str(context_path):
+    if not isinstance(argv, list) or not all(isinstance(arg, str) and "\0" not in arg for arg in argv):
+        raise ValueError("invalid recorded Fiberlet arguments")
+    if len(argv) < 4 or argv[1] != "preprocess-volume":
+        raise ValueError("invalid recorded Fiberlet command")
+
+    def option(name: str) -> str:
+        if argv.count(name) != 1 or any(arg.startswith(name + "=") for arg in argv):
+            raise ValueError(f"recorded command must specify {name} exactly once")
+        index = argv.index(name)
+        if index < 4 or index + 1 == len(argv):
+            raise ValueError(f"invalid recorded {name} argument")
+        return argv[index + 1]
+
+    _check_manifest_argument(run_dir, argv[2], resolved_fiber)
+    _check_manifest_argument(run_dir, option("--normal-manifest"), resolved_normal)
+    if option("--source-context") != str(context_path):
         raise ValueError(f"recorded --source-context must point to {context_path}")
     context = _load_json(context_path, "source context")
     # Compare JSON types too. Python treats True and 1 as equal.

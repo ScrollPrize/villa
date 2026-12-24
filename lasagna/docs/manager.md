@@ -339,6 +339,11 @@ inventory does not reset this check. JSON formatting and inventory
 order do not affect this additional check. Jobs created before this check
 still use the original manifest checks.
 
+The recorded command must still open the same manifests in the same directories.
+A link to a manifest alone can change where the native reader looks for its
+Zarr groups. If you moved an input or the Atlas cache, restore the original
+location or start a new job.
+
 The recorded command must still point to the run's `source_context.json`.
 Resume checks the source volume and both prediction identities in that file
 before starting the native process. If the file changed, restore the original
