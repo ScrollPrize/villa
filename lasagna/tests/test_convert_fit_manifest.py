@@ -159,9 +159,31 @@ def test_invalid_later_group_preserves_first_output(fit, tmp_path, shape, dtype,
     assert set(tmp_path.glob("*.ome.zarr")) == {first}
 
 
-def test_unselected_group_does_not_need_to_exist(fit, tmp_path):
+@pytest.mark.parametrize("base_shape", [None, (16, 16, 16)])
+def test_unselected_group_does_not_need_to_exist(fit, tmp_path, base_shape):
     manifest, data = fit
-    manifest.groups["pred"] = ChannelGroup("missing.zarr", 1, ["pred_dt"])
+    manifest.base_shape_zyx = base_shape
+    manifest.groups = {"pred": ChannelGroup("missing.zarr", 1, ["pred_dt"]), **manifest.groups}
     manifest.save()
     _convert(manifest, ["cos"])
-    np.testing.assert_array_equal(open_zarr(tmp_path / "out_cos.ome.zarr" / "1")[...], data[0])
+    out = tmp_path / "out_cos.ome.zarr"
+    assert open_zarr(out / "0").shape == (16, 16, 16)
+    np.testing.assert_array_equal(open_zarr(out / "1")[...], data[0])
+
+
+def test_inference_requires_the_finest_grid_even_when_unselected(fit, tmp_path):
+    manifest, data = fit
+    manifest.base_shape_zyx = None
+    manifest.groups["pred"] = ChannelGroup("fine.zarr", 0, ["pred_dt"])
+    manifest.save()
+    out = tmp_path / "out_cos.ome.zarr"
+    with pytest.raises(ValueError, match="Cannot determine base_shape"):
+        _convert(manifest, ["cos"])
+    assert not out.exists()
+
+    # The 8³ fit alone cannot distinguish 15 from 16 at level zero.
+    shape = (15, 16, 15)
+    ZarrWriter.create(tmp_path / "fine.zarr", shape=(1, *shape), chunks=(1, 8, 8, 8), dtype=np.uint8)
+    _convert(manifest, ["cos"])
+    assert open_zarr(out / "0").shape == shape
+    np.testing.assert_array_equal(open_zarr(out / "1")[...], data[0])

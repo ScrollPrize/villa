@@ -307,7 +307,11 @@ def run_from_manifest(
 		min_sd = min(g.sd_fac for g in vol.groups.values())
 		for name, g in vol.groups.items():
 			if g.sd_fac == min_sd:
-				zarr_path = str(vol.zarr_abs_path(name))
+				# An unselected store may be absent. Only another group at
+				# this scale can supply the grid without rounding odd extents.
+				zarr_path = vol.zarr_abs_path(name)
+				if not zarr_path.exists():
+					continue
 				a = open_zarr(zarr_path)
 				sh = tuple(int(v) for v in a.shape)
 				if len(sh) == 4:
