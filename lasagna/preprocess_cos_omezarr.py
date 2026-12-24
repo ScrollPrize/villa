@@ -1486,6 +1486,8 @@ def run_preprocess_3d(
 	# Legacy channel stores can be recreated on a shape mismatch. Compact
 	# inference removes the temporary pred_dt store when it finishes.
 	inputs = (input_path, base_ref, pred_dt_path, unet3d_checkpoint, provenance_context)
+	manifest = os.path.join(output_path, ".zattrs") if output_format == "compact" else output_path
+	_validate_local_output(manifest, *inputs)
 	if output_format == "legacy":
 		for store in (cos_omezarr_path, gm_omezarr_path, nx_omezarr_path, ny_omezarr_path):
 			_validate_local_output(store, *inputs)

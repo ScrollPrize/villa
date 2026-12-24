@@ -2575,6 +2575,31 @@ class ValidateLocalOutputTests(unittest.TestCase):
 				self.assertFalse((root / "run.zarr").exists())
 				self.assertFalse((root / "run_cos.ome.zarr" / ".zgroup").exists())
 
+	def test_predict3d_protects_context_at_resolved_manifest(self):
+		for compact in (False, True):
+			with self.subTest(compact=compact), tempfile.TemporaryDirectory() as td:
+				root = Path(td)
+				output = root / "run.lasagna.json"
+				# The default selects an existing legacy sidecar, otherwise run.zarr.
+				manifest = root / "run.zarr" / ".zattrs" if compact else output
+				manifest.parent.mkdir(exist_ok=True)
+				manifest.write_text('{"run_uuid": "previous"}')
+				context = root / "context.json"
+				context.symlink_to(manifest)
+				scan = _write_zarr_array(root / "scan.zarr", (8, 8, 8))
+				checkpoint = root / "model.pt"
+				torch.save({"patch_size": 8}, checkpoint)
+				args = [
+					"predict3d", "--input", str(scan), "--base-ref", str(scan),
+					"--output", str(output), "--unet-checkpoint", str(checkpoint),
+					"--device", "cpu", "--overlap", "0", "--border", "0",
+					"--provenance-context", str(context),
+				]
+				with self.assertRaisesRegex(ValueError, "would overwrite the input"):
+					cli_main(args)
+				self.assertEqual(context.read_text(), '{"run_uuid": "previous"}')
+				self.assertFalse((root / "inference.json").exists())
+
 	def test_predict3d_failure_preserves_provenance_context(self):
 		with tempfile.TemporaryDirectory() as td:
 			root = Path(td)
