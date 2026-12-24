@@ -649,6 +649,7 @@ def run_fiber_trace_3d_inference(
             finalize_document,
             json_digest,
             load_context,
+            record_failure,
         )
     except ImportError:  # pragma: no cover - monorepo package import mode.
         from lasagna.inference_provenance import (
@@ -658,6 +659,7 @@ def run_fiber_trace_3d_inference(
             finalize_document,
             json_digest,
             load_context,
+            record_failure,
         )
     provenance_context = load_context(provenance_context_path)
     provenance = base_document(
@@ -833,11 +835,8 @@ def run_fiber_trace_3d_inference(
     except BaseException as error:
         input_level.close()
         provenance["inference"]["input"]["final_stats"] = input_level.snapshot()
-        finalize_document(
-            provenance, path=provenance_path,
-            status="interrupted" if isinstance(error, KeyboardInterrupt) else "failed",
-            manifest_path=output_manifest,
-            error=type(error).__name__,
+        record_failure(
+            provenance, path=provenance_path, manifest_path=output_manifest, error=error,
         )
         raise
 
