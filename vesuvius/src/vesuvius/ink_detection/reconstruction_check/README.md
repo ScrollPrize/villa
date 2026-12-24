@@ -80,7 +80,9 @@ labels = team predictions on old (ink ≥ 0.5, background ≤ 0.3, eroded), vali
 Read with the table above: neither comparison shows a clear difference, so these measurements give no reason to switch
 or retrain for this scroll and model, but they do not show that both volumes work equally well. (The two team models
 lose ~35 % separation on vctomo without retraining. That is Cohen's d on blocks that every compared map already calls
-clear ink or clear background, so it shows less uniform maps, not 35 % worse detection. As pixel AUC, each model scored
+clear ink or clear background: lower standardized separation on the selected blocks, not 35 % worse detection. Both the
+gap between the block means and their pooled standard deviation change (medians over the 11 segments): gap −25.5 %,
+spread +17.9 % for `july_retreat`; gap −1.2 %, spread +45.9 % for `november19`. As pixel AUC, each model scored
 against the other model's map and averaged over labels from both volumes, the loss is 0.032 (`july_retreat`) and 0.026
 (`november19`) over 53 segments. It depends on the label source: with labels from the old volume only, vctomo is 0.080
 and 0.069 worse; with labels from vctomo only, it is 0.017 better for both. Recipe: whole published maps, ink ≥ 0.5,
@@ -89,8 +91,9 @@ reading quality.)
 The table reproduces our earlier per-segment analysis exactly (separation and AUC per segment).
 
 **Only tested on PHerc0172.** As of 16 December 2026, public vctomo reconstructions existed only for PHerc0125, PHerc0172
-and PHerc0306B, and PHerc0125 had no public segments, so the ink part could not be tested on a second scroll. The
-vctomo volumes published on 23/24 December 2026 (PHerc0139 and others) are not tested.
+and PHerc0306B. PHerc0125 had no public segments and PHerc0306B only one with both surface volumes, while `compare`
+needs at least 8 for a verdict, so PHerc0172 was the only scroll that could be evaluated. The vctomo volumes
+published on 23/24 December 2026 (PHerc0139 and others) are not tested.
 
 ## 2. `leakage`: 3D overlap between train and test segments
 
