@@ -53,6 +53,7 @@ from vesuvius.utils.cli import HyphenUnderscoreParser
 
 
 LOGGER = logging.getLogger(__name__)
+MIN_BLEND_WEIGHT = 1e-6
 DEFAULT_OCCUPANCY_SCAN_LEVEL = "3"
 DEFAULT_OVERLAP = 0.5
 
@@ -623,6 +624,24 @@ class FlatPatchReader:
         return output
 
 
+def normalize_observed_patch(
+    patch: np.ndarray, validity: np.ndarray, preprocessing: str
+) -> tuple[np.ndarray, np.ndarray]:
+    """Normalize measured ZYX samples only and keep complete output profiles."""
+    if patch.shape != validity.shape:
+        raise ValueError("Validity and intensity patches must have the same shape")
+    if not np.all((validity == 0) | (validity == 1)):
+        raise ValueError("Validity samples must be 0 or 1")
+    valid = validity.astype(bool) & np.isfinite(patch)
+    complete = valid.all(axis=0)
+    if valid.all():
+        return normalize_flat_patch(patch, preprocessing), complete
+    features = np.zeros(patch.shape, dtype=np.float32)
+    if complete.any():
+        features[valid] = normalize_flat_patch(patch[valid], preprocessing)
+    return features, complete
+
+
 class FlatBlockDataset(Dataset):
     """Turn scheduled flat blocks into C/Z/Y/X model tensors and metadata."""
 
@@ -633,7 +652,9 @@ class FlatBlockDataset(Dataset):
         blocks: Sequence[Block],
         patch_size: int,
         preprocessing: str,
+        validity_reader: FlatPatchReader | None = None,
     ) -> None:
+        self.validity_reader = validity_reader
         self.reader = reader
         self.blocks = tuple(blocks)
         self.patch_size = int(patch_size)
@@ -650,16 +671,27 @@ class FlatBlockDataset(Dataset):
             self.patch_size,
             self.patch_size,
         )
-        # Measure occupancy before normalization because robust normalization
-        # maps an all-zero patch to nonzero values.
-        nonempty = int(patch_HWZ.any())
         patch_ZYX = np.moveaxis(patch_HWZ, -1, 0)
-        patch_ZYX = normalize_flat_patch(patch_ZYX, self.preprocessing)
+        complete = None
+        if self.validity_reader is None:
+            # Robust normalization can map an all-zero patch to nonzero values.
+            nonempty = int(patch_HWZ.any())
+            patch_ZYX = normalize_flat_patch(patch_ZYX, self.preprocessing)
+        else:
+            validity = self.validity_reader.read(
+                block.y0, block.x0, self.patch_size, self.patch_size
+            )
+            patch_ZYX, complete = normalize_observed_patch(
+                patch_ZYX, np.moveaxis(validity, -1, 0), self.preprocessing
+            )
+            nonempty = int(complete.any())
         image_CZYX = torch.from_numpy(patch_ZYX).unsqueeze(0)
         metadata = torch.tensor(
             [block.y0, block.x0, block.valid_h, block.valid_w, nonempty],
             dtype=torch.int64,
         )
+        if complete is not None:
+            return image_CZYX, metadata, torch.from_numpy(complete)
         return image_CZYX, metadata
 
 
@@ -904,11 +936,12 @@ class ThreadedBatchLoader:
             self.dataset[index]
             for index in range(start, min(len(self.dataset), start + self.batch_size))
         ]
-        images, metadata = zip(*items)
+        images, metadata, *extra = zip(*items)
         images_BCZYX = torch.stack(images)
         if torch.cuda.is_available():
             images_BCZYX = images_BCZYX.pin_memory()
-        return images_BCZYX, torch.stack(metadata)
+        batch = images_BCZYX, torch.stack(metadata)
+        return (*batch, torch.stack(extra[0])) if extra else batch
 
     def __iter__(self):
         starts = iter(range(0, len(self.dataset), self.batch_size))
@@ -948,7 +981,7 @@ def run_block_inference(
         else nullcontext()
     )
     with torch.inference_mode(), autocast:
-        for images_BCZYX, metadata in loader:
+        for images_BCZYX, metadata, *extra in loader:
             # The dataset records occupancy on raw patches; normalized all-zero
             # input is not a valid signal for this skip.
             keep = metadata[:, 4] > 0
@@ -973,6 +1006,7 @@ def run_block_inference(
             images_BCZYX = images_BCZYX[keep].to(
                 device, non_blocking=device.type == "cuda"
             )
+            complete = extra[0][keep].numpy() if extra else None
             metadata = metadata[keep]
             if tta_axes:
                 probabilities = predict_with_mirror_tta(
@@ -987,10 +1021,12 @@ def run_block_inference(
                     image_hw=tuple(int(value) for value in images_BCZYX.shape[-2:]),
                 )
             probabilities_np = probabilities.cpu().numpy()[:, 0]
-            for probability, values in zip(probabilities_np, metadata.numpy()):
+            for i, (probability, values) in enumerate(zip(probabilities_np, metadata.numpy())):
                 y0, x0, valid_h, valid_w = (int(value) for value in values[:4])
                 tile = probability[:valid_h, :valid_w]
                 weights = weight_map[:valid_h, :valid_w]
+                if complete is not None:
+                    weights = weights * complete[i, :valid_h, :valid_w]
                 if mask_f32 is not None:
                     weights = weights * mask_f32[
                         y0 : y0 + valid_h, x0 : x0 + valid_w
@@ -1007,6 +1043,10 @@ def run_block_inference(
                     )
                     tile, weights = tile[source], weights[source]
                     y0, x0 = clipped.y0, clipped.x0
+                if complete is not None:
+                    if not np.isfinite(tile[weights > 0]).all():
+                        raise ValueError("Non-finite probability on a measured profile")
+                    tile = np.where(weights > 0, tile, 0)
                 accumulator.add_tile(
                     y0=y0,
                     x0=x0,
@@ -1033,7 +1073,7 @@ def iter_probability_tiles(
             weight = np.asarray(
                 weight_sum_store[y0:y1, x0:x1], dtype=np.float32
             )
-            np.divide(probability, weight, out=probability, where=weight > 1e-6)
+            np.divide(probability, weight, out=probability, where=weight > MIN_BLEND_WEIGHT)
             np.clip(probability, 0, 1, out=probability)
             probability *= 255
             yield probability.astype(np.uint8, copy=False)
@@ -1054,6 +1094,20 @@ def write_output_tiff(
     with images.TiffWriter(output_path, (height, width), np.uint8, compression="lzw", tile=(tile_h, tile_w)) as writer:
         for (y0, x0), tile in zip(positions, iter_probability_tiles(prob_sum_store, weight_sum_store, tile_shape)):
             writer.write_tile(y0, x0, tile)
+
+
+def write_coverage_tiff(weights: Any, path: Path, tile_shape: tuple[int, int]) -> None:
+    """Distinguish pixels with blend support from valid probabilities encoded as zero."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    height, width = weights.shape
+    h, w = tile_shape
+    with images.TiffWriter(
+        path, (height, width), np.uint8, compression="lzw", tile=tile_shape
+    ) as writer:
+        for y in range(0, height, h):
+            for x in range(0, width, w):
+                support = np.asarray(weights[y : min(y + h, height), x : min(x + w, width)])
+                writer.write_tile(y, x, (support > MIN_BLEND_WEIGHT).astype(np.uint8) * 255)
 
 
 def open_temp_zarr_array(
@@ -1241,6 +1295,29 @@ def _volume_axes(array: Any) -> tuple[bool, int, int, int, int, int]:
     return depth_first, depth, height, width, chunk_h, chunk_w
 
 
+def check_validity_outputs(
+    input_path: str | Path, validity_path: Path, output: Path, coverage: Path | None
+) -> None:
+    """Keep the optional mask output separate from existing files and both inputs."""
+    if coverage is not None:
+        if coverage.suffix.lower() not in {".tif", ".tiff"}:
+            raise ValueError("--coverage-tiff needs a .tif or .tiff path")
+        sidecar = Path(f"{coverage}.roi.json")
+        if (
+            coverage.resolve() == output.resolve()
+            or coverage.is_symlink() or coverage.exists()
+            or sidecar.is_symlink() or sidecar.exists()
+        ):
+            raise ValueError("--coverage-tiff needs a new, separate file")
+    for source in (input_path, validity_path):
+        if _is_url(source):
+            continue
+        root = Path(source).resolve()
+        for path in (output, coverage):
+            if path is not None and path.resolve().is_relative_to(root):
+                raise ValueError("Output TIFFs must be outside the input arrays")
+
+
 def infer_single_zarr(
     *,
     args: argparse.Namespace,
@@ -1297,17 +1374,33 @@ def infer_single_zarr(
         blend_mode,
         bool(args.tta_mirror),
     )
-    reader = FlatPatchReader(
-        input_path=input_zarr,
-        resolution=resolution,
+    reader_options = dict(
         depth_axis_first=depth_first,
         height=height,
         width=width,
         layer_indices=layer_indices,
         output_depth=configured_model.input_depth,
-        preprocessing=configured_model.preprocessing,
         chunk_cache_size=args.chunk_cache_size,
     )
+    reader = FlatPatchReader(
+        input_path=input_zarr, resolution=resolution,
+        preprocessing=configured_model.preprocessing, **reader_options,
+    )
+    validity_reader = None
+    validity_path = getattr(args, "validity_zarr", None)
+    if validity_path is not None:
+        check_validity_outputs(
+            input_zarr, validity_path, output_tiff, getattr(args, "coverage_tiff", None)
+        )
+        validity = open_volume_root(validity_path)
+        if getattr(validity, "shape", None) != volume.shape or np.dtype(validity.dtype) != np.uint8:
+            raise ValueError("--validity-zarr requires a uint8 array matching the input level shape")
+        if layer_indices.size != configured_model.input_depth:
+            raise ValueError("--validity-zarr requires all model input layers")
+        validity_reader = FlatPatchReader(
+            input_path=validity_path, resolution="0", preprocessing="divide_255",
+            **reader_options,
+        )
     mask = (
         None
         if args.mask_path is None
@@ -1321,8 +1414,9 @@ def infer_single_zarr(
             args.mask_path,
             100.0 * float(mask.mean()),
         )
+    # With explicit validity a zero-valued patch may be fully measured.
     occupancy, occupancy_scale, occupancy_level = build_lowres_block_mask(
-        root,
+        root if validity_reader is None else volume,
         height=height,
         width=width,
         user_mask=mask,
@@ -1356,6 +1450,7 @@ def infer_single_zarr(
     LOGGER.info("Output bounds=(%d, %d, %d, %d) shape=%s; parent patch grid retained", *output_bounds, output_shape)
     dataset = FlatBlockDataset(
         reader=reader,
+        validity_reader=validity_reader,
         blocks=blocks,
         patch_size=patch_size,
         preprocessing=configured_model.preprocessing,
@@ -1467,6 +1562,11 @@ def infer_single_zarr(
                 "layer_indices": layer_indices.tolist(), "direction": layer_direction,
                 "parent_grid_retained": True,
             }, indent=2) + "\n", encoding="utf-8")
+        coverage = getattr(args, "coverage_tiff", None)
+        if coverage is not None:
+            write_coverage_tiff(weight_sum, coverage, tile_shape)
+            if roi_bounds is not None:
+                shutil.copyfile(metadata_path, Path(f"{coverage}.roi.json"))
     finally:
         shutil.rmtree(temporary, ignore_errors=True)
 
@@ -1650,6 +1750,16 @@ def parse_args(argv: Sequence[str] | None = None):
     parser.add_argument("--output-prefix", default="")
     parser.add_argument("--mask-path", type=Path)
     parser.add_argument(
+        "--validity-zarr", type=Path,
+        help="Aligned uint8 array with the input level's shape and axis order. "
+             "Use 1 for measured depths and 0 for missing. Normalize measured values "
+             "only and blend pixels with all selected depths. Single input only.",
+    )
+    parser.add_argument(
+        "--coverage-tiff", type=Path,
+        help="New TIFF with 255 where blend weight exceeds 1e-6, 0 elsewhere. Requires --validity-zarr.",
+    )
+    parser.add_argument(
         "--roi", nargs=4, type=int,
         metavar=("ROW_START", "ROW_STOP", "COL_START", "COL_STOP"),
         help="Half-open output rectangle at --resolution; retain original parent patches and CT context.",
@@ -1721,6 +1831,11 @@ def parse_args(argv: Sequence[str] | None = None):
     parser.add_argument("--no-compile", dest="compile_model", action="store_false")
     parser.set_defaults(compile_model=True)
     args = parser.parse_args(argv)
+    if args.validity_zarr is not None and args.folder is not None:
+        parser.error("--validity-zarr requires a single input")
+    if args.coverage_tiff is not None:
+        if args.validity_zarr is None or args.direction == "both":
+            parser.error("--coverage-tiff requires --validity-zarr and a single direction")
     if args.num_workers < 0:
         parser.error("--num-workers must be nonnegative")
     if args.prefetch_factor <= 0:
