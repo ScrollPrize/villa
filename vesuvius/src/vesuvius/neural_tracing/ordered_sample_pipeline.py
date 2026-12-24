@@ -13,6 +13,7 @@ import os
 import queue
 import time
 import traceback
+from collections.abc import Iterator
 from dataclasses import dataclass, replace
 from multiprocessing.connection import Connection
 from typing import Any, Callable
@@ -726,13 +727,17 @@ class OrderedTwoStageSamplePipeline:
             f"{exc_type}: {detail}\n{trace}"
         )
 
+    @staticmethod
+    def _control_messages(connection: Connection) -> Iterator[tuple[Any, ...]]:
+        try:
+            while connection.poll():
+                yield connection.recv()
+        except (EOFError, BrokenPipeError):
+            return
+
     def _read_controls(self) -> None:
         for connection in self.controls:
-            while connection.poll():
-                try:
-                    message = connection.recv()
-                except EOFError:
-                    break
+            for message in self._control_messages(connection):
                 if message and message[0] == "error":
                     raise self._worker_error(message)
 
@@ -742,11 +747,7 @@ class OrderedTwoStageSamplePipeline:
         expected = len(self.processes)
         while len(ready) < expected:
             for connection in self.controls:
-                while connection.poll():
-                    try:
-                        message = connection.recv()
-                    except EOFError:
-                        break
+                for message in self._control_messages(connection):
                     if message and message[0] == "ready":
                         ready.add((str(message[1]), int(message[2])))
                     elif message and message[0] == "error":
