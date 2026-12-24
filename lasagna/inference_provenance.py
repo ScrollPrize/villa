@@ -155,7 +155,7 @@ def validate_portable_bundle(
     if not isinstance(value, dict):
         raise ValueError(f"{provenance_path} must contain a JSON object")
 
-    # Check every reference before reading any manifest bytes.
+    # Check every reference before hashing manifests or array metadata.
     targets: list[Path] = []
     if value.get("status") != "completed":
         raise ValueError(f"inference status must be 'completed', got {value.get('status')!r}")
@@ -177,15 +177,34 @@ def validate_portable_bundle(
             raise ValueError(f"artifact does not exist: {relative}")
         targets.append(target)
 
+    digests: list[tuple[Path, str, object]] = []
     for artifact, target in zip(value["artifacts"], targets, strict=True):
-        if artifact.get("kind") != "manifest":
-            continue
-        if not target.is_file():
-            raise ValueError(f"manifest must be a file: {artifact['path']}")
-        if "sha256" in artifact:
-            expected = artifact["sha256"]
-            if not isinstance(expected, str) or expected.lower() != sha256_file(target):
-                raise ValueError(f"manifest SHA-256 mismatch: {artifact['path']}")
+        kind = artifact.get("kind")
+        if kind == "manifest":
+            if not target.is_file():
+                raise ValueError(f"manifest must be a file: {artifact['path']}")
+            if "sha256" in artifact:
+                digests.append((target, "manifest", artifact["sha256"]))
+        elif kind in ("ome-zarr-channel", "ome-zarr-resolution-group"):
+            levels = artifact.get("levels", [])
+            if not isinstance(levels, list):
+                raise ValueError(f"levels must be a list: {artifact['path']}")
+            for level in levels:
+                index = level.get("level") if isinstance(level, dict) else None
+                if type(index) is not int or index < 0:
+                    raise ValueError(f"level must be a non-negative integer: {artifact['path']}")
+                relative = Path(artifact["path"]) / str(index) / ".zarray"
+                metadata = (bundle / relative).resolve()
+                if not metadata.is_relative_to(bundle):
+                    raise ValueError(f"level metadata escapes bundle: {relative}")
+                if not metadata.is_file():
+                    raise ValueError(f"level metadata must be a file: {relative}")
+                if "metadata_sha256" in level:
+                    digests.append((metadata, "level metadata", level["metadata_sha256"]))
+
+    for path, label, expected in digests:
+        if not isinstance(expected, str) or expected.lower() != sha256_file(path):
+            raise ValueError(f"{label} SHA-256 mismatch: {path.relative_to(bundle).as_posix()}")
     return value
 
 
