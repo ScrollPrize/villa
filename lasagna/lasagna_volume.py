@@ -330,7 +330,7 @@ class LasagnaVolume:
 		self.validate_compact(d)
 		self.path.mkdir(parents=True, exist_ok=True)
 		attrs_path = self.path / ".zattrs"
-		attrs = json.loads(attrs_path.read_text()) if attrs_path.exists() else {}
+		attrs = json.loads(attrs_path.read_text(encoding="utf-8")) if self.manifest_exists(attrs_path) else {}
 		attrs["lasagna"] = d
 		atomic_write(attrs_path, attrs)
 

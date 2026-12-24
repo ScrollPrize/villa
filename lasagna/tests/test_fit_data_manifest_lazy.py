@@ -13,6 +13,17 @@ import fit_data
 from lasagna_volume import ChannelGroup, LasagnaVolume
 
 
+def _deny_stat(target: Path):
+	real_stat = os.stat
+
+	def fail_stat(p, *args, **kwargs):
+		if p in (target, str(target)):
+			raise PermissionError("cannot inspect path")
+		return real_stat(p, *args, **kwargs)
+
+	return mock.patch("os.stat", side_effect=fail_stat)
+
+
 def _write_manifest(
 	root: Path,
 	*,
@@ -175,6 +186,29 @@ class FitDataManifestLazyTests(unittest.TestCase):
 			self.assertTrue((root / "saved_old.fixed.1.lasagna.json").exists())
 			self.assertEqual((root / "saved_old.fixed.lasagna.json").read_text(encoding="utf-8"), "occupied\n")
 
+	def test_lasagna_volume_save_preserves_compact_root_attributes(self) -> None:
+		with tempfile.TemporaryDirectory() as td:
+			root = Path(td) / "prediction.zarr"
+			volume = LasagnaVolume(
+				path=root, version=3, base_shape_zyx=(8, 8, 8), validity_channel="presence",
+				groups={"sd0": ChannelGroup("sd0/0", 0, ["presence"])},
+			)
+			volume.save()
+			attrs = root / ".zattrs"
+			data = json.loads(attrs.read_bytes())
+			data["conv3d_2d_kernels"] = True
+			original = json.dumps(data).encode("utf-8")
+			attrs.write_bytes(original)
+			volume.add_crop((0, 0, 0, 4, 4, 4))
+
+			with _deny_stat(attrs), self.assertRaises(PermissionError):
+				volume.save()
+			self.assertEqual(attrs.read_bytes(), original)
+
+			volume.save()
+			data["lasagna"]["crops"] = [[0, 0, 0, 4, 4, 4]]
+			self.assertEqual(json.loads(attrs.read_bytes()), data)
+
 	def test_lasagna_volume_save_aborts_on_backup_stat_error(self) -> None:
 		for name in ("vol.lasagna.json", "vol_old.fixed.lasagna.json"):
 			with self.subTest(name=name), tempfile.TemporaryDirectory() as td:
@@ -183,15 +217,7 @@ class FitDataManifestLazyTests(unittest.TestCase):
 				manifest.write_bytes(b'{"version": 1, "groups": {}}')
 				(root / "vol_old.fixed.lasagna.json").write_bytes(b"previous backup")
 				original = {p: p.read_bytes() for p in root.iterdir()}
-				target = root / name
-				real_stat = os.stat
-
-				def fail_stat(p, *args, **kwargs):
-					if p in (target, str(target)):
-						raise PermissionError("cannot inspect path")
-					return real_stat(p, *args, **kwargs)
-
-				with mock.patch("os.stat", side_effect=fail_stat), self.assertRaises(PermissionError):
+				with _deny_stat(root / name), self.assertRaises(PermissionError):
 					LasagnaVolume(path=manifest).save(backup_existing=True, backup_suffix="fixed")
 				self.assertEqual({p: p.read_bytes() for p in root.iterdir()}, original)
 
