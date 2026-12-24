@@ -773,6 +773,10 @@
         -32007
       ],
       "mcp": {
+        "extraParams": [
+          "history_limit",
+          "tail_limit"
+        ],
         "paramRenames": {
           "jobId": "job_id"
         },
@@ -3150,6 +3154,28 @@
         "type": "object"
       }
     },
+    "viewer.get_view": {
+      "errors": [
+        -32602,
+        -32002,
+        -32009,
+        -32001
+      ],
+      "mcp": {
+        "tool": "vc3d_get_view"
+      },
+      "params": {
+        "properties": {
+          "viewer": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      }
+    },
     "viewer.list_overlay_volumes": {
       "errors": [
         -32010,
@@ -3208,6 +3234,63 @@
         },
         "required": [
           "enabled"
+        ],
+        "type": "object"
+      }
+    },
+    "viewer.set_focus": {
+      "errors": [
+        -32602,
+        -32003,
+        -32001,
+        -32000
+      ],
+      "mcp": {
+        "tool": "vc3d_set_focus"
+      },
+      "params": {
+        "properties": {
+          "normal": {
+            "properties": {
+              "x": {
+                "type": "number"
+              },
+              "y": {
+                "type": "number"
+              },
+              "z": {
+                "type": "number"
+              }
+            },
+            "required": [
+              "x",
+              "y",
+              "z"
+            ],
+            "type": "object"
+          },
+          "point": {
+            "properties": {
+              "x": {
+                "type": "number"
+              },
+              "y": {
+                "type": "number"
+              },
+              "z": {
+                "type": "number"
+              }
+            },
+            "required": [
+              "x",
+              "y",
+              "z"
+            ],
+            "type": "object"
+          }
+        },
+        "required": [
+          "point"
         ],
         "type": "object"
       }

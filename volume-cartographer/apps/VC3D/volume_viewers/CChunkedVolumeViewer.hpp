@@ -197,6 +197,8 @@ public:
     QPointF volumeToScene(const cv::Vec3f& volPoint) override;
     cv::Vec3f sceneToVolume(const QPointF& scenePoint) const override;
     [[nodiscard]] std::optional<SceneVolumeSample> sampleSceneVolume(const QPointF& scenePoint) const;
+    // Whether the frame on screen was rendered for the live view, not a retained one.
+    bool displayedFrameIsCurrent() const;
     cv::Vec2f sceneToSurfaceCoords(const QPointF& scenePos) const override;
     QPointF surfaceCoordsToScene(float surfX, float surfY) const override { return surfaceToScene(surfX, surfY); }
     void setLinkedCursorVolumePoint(const std::optional<cv::Vec3f>& point) override;
