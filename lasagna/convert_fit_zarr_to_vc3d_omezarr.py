@@ -86,6 +86,8 @@ def run(
 	workers: int = 0,
 	base_shape: tuple[int, int, int] | None = None,
 ) -> None:
+	if chunk <= 0:
+		raise ValueError(f"--chunk must be positive, got {chunk}")
 	if workers <= 0:
 		workers = max(1, multiprocessing.cpu_count())
 
@@ -136,6 +138,16 @@ def run(
 		else:
 			base_full_shape = (z_full, y_full, x_full)
 	crop_z = zs1 - zs0
+
+	if min(base_full_shape) <= 0:
+		raise ValueError(f"base shape dimensions must be positive, got {base_full_shape}")
+	# The crop is written at its original offset, not at the origin.
+	filled_shape = shape_div2(base_full_shape, first_filled_level)
+	crop_stop = (zs1, ys1, xs1)
+	if any(stop > size for stop, size in zip(crop_stop, filled_shape)):
+		raise ValueError(
+			f"crop ending at {crop_stop} exceeds level {first_filled_level} shape {filled_shape}"
+		)
 
 	TAG = "[convert_fit_zarr_to_vc3d_omezarr]"
 	t0_all = time.time()
@@ -214,7 +226,7 @@ def run(
 			"channel_index": ci,
 			"scaledown": scaledown,
 			"crop_scaled_zyx_start": [zs0, ys0, xs0],
-			"crop_scaled_zyx_stop": [zs1, ys1, xs1],
+			"crop_scaled_zyx_stop": list(crop_stop),
 			"crop_offset_zyx": [zs0, ys0, xs0],
 			"base_full_shape": list(base_full_shape),
 			"levels": levels,
@@ -355,7 +367,7 @@ def main(argv: list[str] | None = None) -> int:
 	p.add_argument("--output-prefix", required=True,
 		help="Output prefix; files become <prefix>_<channel>.ome.zarr")
 	p.add_argument("--levels", type=int, default=5, help="Number of pyramid levels to create, including level 0 and the input level.")
-	p.add_argument("--chunk", type=int, default=32, help="Chunk size in x/y/z.")
+	p.add_argument("--chunk", type=int, default=32, help="Positive chunk size in x/y/z.")
 	p.add_argument("--workers", type=int, default=0,
 				   help="Number of parallel workers (default: cpu_count).")
 	p.add_argument("--base-shape", type=int, nargs=3, default=None,
