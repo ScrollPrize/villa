@@ -225,3 +225,46 @@ def test_conflicting_scale_in_grid_source(fit, tmp_path):
     array.attrs["preprocess_params"] = {"scaledown": 1}
     _convert(manifest, ["cos"])
     np.testing.assert_array_equal(open_zarr(tmp_path / "out_cos.ome.zarr" / "1")[...], data[0])
+
+
+def test_swapped_channel_order_stops_before_export(fit, tmp_path):
+    manifest, _ = fit
+    array = ZarrWriter.open(tmp_path / "fit.zarr")
+    array.attrs["preprocess_params"] = {"channels": ["cos", "grad_mag", "nx", "ny"]}
+    manifest.groups["fit"].channels = ["grad_mag", "cos", "nx", "ny"]
+    manifest.save()
+
+    with pytest.raises(ValueError, match="fit.*preprocess_params.channels.*cos.*grad_mag.*manifest.*grad_mag.*cos"):
+        _convert(manifest, ["cos"])
+    assert not list(tmp_path.glob("*.ome.zarr"))
+
+
+def test_stale_channel_order_in_later_selection_preserves_outputs(fit, tmp_path):
+    manifest, _ = fit
+    manifest.groups["labels"] = ChannelGroup("labels.zarr", 1, ["pred_dt"])
+    manifest.save()
+    shape = (1, 8, 8, 8)
+    array = ZarrWriter.create(tmp_path / "labels.zarr", shape=shape, chunks=shape, dtype=np.uint8)
+    array.attrs["preprocess_params"] = {"channels": ["normal_valid"]}
+
+    _convert(manifest, ["cos"])
+    marker = tmp_path / "out_cos.ome.zarr" / "keep"
+    marker.touch()
+    with pytest.raises(ValueError, match="labels.*normal_valid.*pred_dt"):
+        _convert(manifest)
+    assert marker.exists()
+    assert not (tmp_path / "out_pred_dt.ome.zarr").exists()
+
+
+def test_packed_channel_view_keeps_aliases(fit, tmp_path):
+    manifest, data = fit
+    array = ZarrWriter.open(tmp_path / "fit.zarr")
+    physical = ["unused", "variant_presence", "variant_nx", "variant_ny"]
+    array.attrs["preprocess_params"] = {"channels": physical}
+    manifest.extra_fields["packed_channel_view"] = True
+    manifest.groups["fit"].channels = ["unused_fit_0", "presence", "nx", "ny"]
+    manifest.save()
+
+    _convert(manifest, ["presence"])
+    np.testing.assert_array_equal(open_zarr(tmp_path / "out_presence.ome.zarr" / "1")[...], data[1])
+    assert open_zarr(tmp_path / "fit.zarr").attrs["preprocess_params"]["channels"] == physical

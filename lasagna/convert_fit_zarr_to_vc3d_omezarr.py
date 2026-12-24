@@ -377,6 +377,15 @@ def run_from_manifest(
 			raise ValueError(f"expected CZYX with {len(group.channels)} channels in {name}, got {a.shape}")
 		# Supply missing metadata in memory, including for read-only arrays.
 		params = _manifest_params(a, name, group.sd_fac)
+		# Flat fit arrays are read by position, including the partner of a
+		# selected normal. Only packed reference views deliberately alias slots.
+		written = params.get("channels")
+		packed_view = vol.version == 2 and vol.extra_fields.get("packed_channel_view") is True
+		if not packed_view and isinstance(written, list) and written and written != group.channels:
+			raise ValueError(
+				f"group {name!r}: preprocess_params.channels={written!r} "
+				f"does not match manifest channels {group.channels!r}"
+			)
 		if vol.crops:
 			params.setdefault("crop_xyzwhd", list(vol.crops[0]))
 		params["channels"] = group.channels
