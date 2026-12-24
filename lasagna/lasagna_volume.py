@@ -135,6 +135,18 @@ class LasagnaVolume:
 			i += 1
 		return candidate
 
+	def _write_backup(self, backup_suffix: str | None) -> None:
+		backup = self._backup_path(backup_suffix)
+		# copy2 can leave a readable copy behind if copying permissions fails.
+		fd = os.open(backup, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+		try:
+			with os.fdopen(fd, "wb") as dst, self.path.open("rb") as src:
+				shutil.copyfileobj(src, dst)
+			shutil.copystat(self.path, backup)
+		except BaseException:
+			backup.unlink(missing_ok=True)
+			raise
+
 	def save(self, *, backup_existing: bool = False, backup_suffix: str | None = None) -> None:
 		"""Write JSON to self.path atomically."""
 		if self.version == 3:
@@ -163,14 +175,18 @@ class LasagnaVolume:
 			d["base_shape_zyx"] = list(self.base_shape_zyx)
 		self.path.parent.mkdir(parents=True, exist_ok=True)
 		payload = json.dumps(d, indent=2) + "\n"
+		existing = self.manifest_exists(self.path)
+		# Keep existing data private until its permissions have been copied.
+		mode = 0o600 if existing else 0o666
 		tmp_path: Path | None = None
 		try:
 			for _ in range(100):
-				tmp_path = self.path.with_name(
+				candidate = self.path.with_name(
 					f".{self.path.name}.tmp.{os.getpid()}.{uuid.uuid4().hex}"
 				)
 				try:
-					fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
+					fd = os.open(candidate, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
+					tmp_path = candidate
 					break
 				except FileExistsError:
 					continue
@@ -180,13 +196,10 @@ class LasagnaVolume:
 				f.write(payload)
 				f.flush()
 				os.fsync(f.fileno())
-			if self.manifest_exists(self.path):
-				try:
-					shutil.copymode(self.path, tmp_path)
-				except OSError:
-					pass
+			if existing:
+				shutil.copymode(self.path, tmp_path)
 				if backup_existing:
-					shutil.copy2(self.path, self._backup_path(backup_suffix))
+					self._write_backup(backup_suffix)
 			tmp_path.replace(self.path)
 		finally:
 			if tmp_path is not None:

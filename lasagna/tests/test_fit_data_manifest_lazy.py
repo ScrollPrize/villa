@@ -195,6 +195,31 @@ class FitDataManifestLazyTests(unittest.TestCase):
 					LasagnaVolume(path=manifest).save(backup_existing=True, backup_suffix="fixed")
 				self.assertEqual({p: p.read_bytes() for p in root.iterdir()}, original)
 
+	def test_lasagna_volume_save_aborts_on_permission_copy_error(self) -> None:
+		for operation in ("copymode", "copystat"):
+			with self.subTest(operation=operation), tempfile.TemporaryDirectory() as td:
+				root = Path(td)
+				manifest = root / "vol.lasagna.json"
+				manifest.write_bytes(b"original")
+				manifest.chmod(0o640)
+				with mock.patch(f"shutil.{operation}", side_effect=PermissionError), self.assertRaises(PermissionError):
+					LasagnaVolume(path=manifest).save(backup_existing=True, backup_suffix="fixed")
+				self.assertEqual(list(root.iterdir()), [manifest])
+				self.assertEqual(manifest.read_bytes(), b"original")
+				self.assertEqual(manifest.stat().st_mode & 0o777, 0o640)
+
+	def test_lasagna_volume_save_preserves_restricted_permissions(self) -> None:
+		with tempfile.TemporaryDirectory() as td:
+			root = Path(td)
+			manifest = root / "vol.lasagna.json"
+			manifest.write_bytes(b"original")
+			manifest.chmod(0o640)
+			LasagnaVolume(path=manifest).save(backup_existing=True, backup_suffix="fixed")
+			backup = root / "vol_old.fixed.lasagna.json"
+			self.assertEqual(backup.read_bytes(), b"original")
+			for path in (manifest, backup):
+				self.assertEqual(path.stat().st_mode & 0o777, 0o640)
+
 	def test_lasagna_volume_backup_skips_dangling_link(self) -> None:
 		with tempfile.TemporaryDirectory() as td:
 			root = Path(td)
