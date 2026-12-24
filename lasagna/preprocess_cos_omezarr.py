@@ -185,6 +185,25 @@ class _ResumeMismatch(ValueError):
 	"""Reject a resume without replacing the previous inference provenance."""
 
 
+def _compatible_pyramid_depth(store: Path, first_level: int, n_levels: int, *, packed: bool) -> bool:
+	# Writes only invalidate ancestors below n_levels. Shortening the pyramid
+	# would leave stale chunks behind. Only packed groups can add levels.
+	levels = sorted(int(p.parent.name) for p in store.glob("*/.zarray") if p.parent.name.isdecimal())
+	if not levels:
+		return True
+	if levels != list(range(first_level, first_level + len(levels))):
+		return False
+	if not packed:
+		return levels[-1] + 1 == n_levels
+	# An older run may have hidden stale arrays by shortening the dataset list.
+	try:
+		attrs = json.loads((store / ".zattrs").read_text())
+		datasets = attrs["multiscales"][0]["datasets"]
+		return levels[-1] < n_levels and [int(d["path"]) for d in datasets] == levels
+	except (FileNotFoundError, KeyError, IndexError, TypeError, ValueError):
+		return False
+
+
 def _input_location_sha256(location: str) -> str:
 	# Do not copy local paths or signed URLs into the prediction stores.
 	canonical = location.rstrip("/") if is_remote(location) else str(Path(location).resolve())
@@ -1765,6 +1784,15 @@ def run_preprocess_3d(
 	if dt_omezarr_path and output_format == "compact":
 		output_stores[Path(dt_omezarr_path)] = cos_level  # Separate staging pyramid.
 	for store, first_level in output_stores.items():
+		# The separate pred_dt staging store uses the legacy writer.
+		packed = output_format == "compact" and store.parent == output_location
+		if not _compatible_pyramid_depth(store, first_level, n_levels, packed=packed):
+			if owned_input_level:
+				input_level.close()
+			raise _ResumeMismatch(
+				f"{store}: different pyramid depth or inconsistent level metadata. "
+				"Resume with the original --levels or choose a new output path."
+			)
 		for level in range(first_level, n_levels):
 			array = store / str(level)
 			metadata = array / ".zarray"

@@ -432,6 +432,12 @@ adding crops. A coarser pyramid level can contain pooled values that
 differ from predictions made directly at that level. Use a new output
 path to change a channel's native level.
 
+Keep the same pyramid depth when adding crops. Reducing `--levels`
+would leave stale values in coarser levels. Compact output can add
+levels on resume, but legacy output and the `--pred-dt` staging store
+require the original depth. The minimum depth imposed by the channel
+scales still applies.
+
 Keep the original `--ome-chunk` when resuming. A different value is safe
 only if it gives the same spatial chunk sizes at every existing level
 after clipping to the array dimensions. To change the grid, write to a

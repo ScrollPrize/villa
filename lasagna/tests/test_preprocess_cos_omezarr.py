@@ -1223,6 +1223,18 @@ class PreprocessCosOmezarrTests(unittest.TestCase):
 					alias.unlink()
 					alias.symlink_to(other, target_is_directory=True)
 					reject_change(alias, original, "input")
+					# --scaledown 2 already forced three levels. Only compact can add a fourth.
+					args[args.index("--levels") + 1] = "3"
+					self.assertEqual(predict(scan, original), 0)
+					args[args.index("--levels") + 1] = "4"
+					if layout == "compact":
+						self.assertEqual(predict(scan, original), 0)
+						# Simulate an older resume hiding a stale level in the last group.
+						metadata = output / "sd1" / ".zattrs"
+						attrs = json.loads(metadata.read_text())
+						attrs["multiscales"][0]["datasets"].pop()
+						metadata.write_text(json.dumps(attrs))
+					reject_change(scan, original, "pyramid depth")
 
 	def test_predict3d_resume_checks_coarse_levels_before_writing(self):
 		with tempfile.TemporaryDirectory() as td:
@@ -1263,7 +1275,7 @@ class PreprocessCosOmezarrTests(unittest.TestCase):
 					"--output", str(output), "--output-format", layout,
 					"--unet-checkpoint", str(checkpoint), "--device", "cpu",
 					"--tile-size", "8", "--overlap", "0", "--border", "0",
-					"--cos-scaledown", "1", "--scaledown", "2", "--levels", "2",
+					"--cos-scaledown", "1", "--scaledown", "2", "--levels", "4",
 					"--ome-chunk", "4", "--ome-compressor", "blosc-zstd",
 					"--flush-workers", "0", "--input-cache-gib", "0", "--input-io-threads", "1",
 				]
@@ -1283,6 +1295,7 @@ class PreprocessCosOmezarrTests(unittest.TestCase):
 						("--base-ref", str(other_base), "base shape"),
 						("--cos-scaledown", "2", "native level"),
 						("--scaledown", "1", "native level"),
+						("--levels", "3", "pyramid depth"),
 					):
 						with self.subTest(option=option):
 							changed = args.copy()
