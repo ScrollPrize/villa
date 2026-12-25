@@ -17,10 +17,10 @@ python verification/contacts.py
 python verification/paris/dependence.py
 ```
 
-1. [rejoin.py](paris/rejoin.py) removes the designated cube, validates the opposing neighbors, matches every surviving ID to its starting group and checks the 354 measured contact records. It runs `strand.project` with the all-tile conflict guard. It checks each resulting group against [the recorded group assignments](../results/reconnect/assignments.csv) before using the [voxel counts](../results/reconnect/drop/accounting.json) to score. The expected output is **107 joins, no new conflicts**. Initial groups in the wider field can already contain conflicts. This historical evaluation measures proposals. The operator tool withholds remapped neighbors in that situation.
-2. [recount.py](../results/reconnect/recount.py) computes the larger study tables from the [partitions](../results/reconnect/partitions.json.zlib) and counts, including one-to-one instance Dice. Select `nondev / opposed` in [summary.csv](../results/reconnect/strand/summary.csv). The two main rows are `missing` and `connected26`. The separately named `open` row is a different method.
+1. [rejoin.py](paris/rejoin.py) removes the designated cube, validates the opposing neighbors, matches every surviving ID to its starting group and checks the 354 measured contact records. It runs `strand.project` with the all-tile conflict guard. It checks each resulting group against [the recorded group assignments](../results/reconnect/assignments.csv) before using the [voxel counts](../results/reconnect/drop/accounting.json) to score. The expected output is **107 joins, no new conflicts**. All 18 starting assignments had conflicts among the 57 surviving tiles, so the operator tool would withhold remapped neighbors in every case.
+2. [recount.py](../results/reconnect/recount.py) computes the larger study tables from the [partitions](../results/reconnect/partitions.json.zlib) and counts. One-to-one instance Dice, pair scores and conflict counts cover only surviving tiles in the face-connected region that contained the center before removal. Select `nondev / opposed` in [summary.csv](../results/reconnect/strand/summary.csv). The two main rows are `missing` and `connected26`. The separately named `open` row is a different method.
 3. [contacts.py](contacts.py) labels 26-connected components in the [predicted field](paths/external_08-x.xz) and compares their sizes and both seam counts with the recorded measurements. This file contains predictions and two automatically segmented contact faces. It contains no reference masks or CT.
-4. [dependence.py](paris/dependence.py) recomputes the [leave-one-omission-out and regional results](paris/dependence.json). The pooled F1 gain after dropping any one omission ranges from 0.5671 to 0.6148. The two regions with opposed omissions contribute 4 and 14 locations. Voxels, pairs and neighboring omissions are correlated. This range measures sensitivity to one omission. Statistical uncertainty across scrolls remains unknown.
+4. [dependence.py](paris/dependence.py) recomputes the [leave-one-omission-out and regional results](paris/dependence.json). The pooled F1 gain after dropping any one omission ranges from 0.5671 to 0.6148. The two regions contribute four omissions with 10 surviving tiles each and 14 omissions with 24 surviving tiles each. Voxels, pairs and neighboring omissions are correlated. This range measures sensitivity to one omission. Statistical uncertainty across scrolls remains unknown.
 
 ### Count pairs without enumerating them
 
@@ -28,7 +28,7 @@ The [omission list](../results/reconnect/omissions.csv) gives the low and high n
 
 On each side accumulate voxel counts by positive reference ID, by predicted group for positive local labels, and by their joint key where both labels exist. For each key multiply the left count by the right count. Sum products across keys, axes and omissions to obtain reference pairs R, predicted pairs P and correct pairs T. Pooled F1 is `2T / (R + P)`. Five omissions have no positive pairs on either side of the score. They contribute zero to each total, and their individual F1 is undefined.
 
-| Surviving field | R | P | T | Pooled F1 |
+| Method | R | P | T | Pooled F1 |
 | --- | ---: | ---: | ---: | ---: |
 | Missing | 18,149,441,369,273 | 794,994,161,227 | 487,738,085,079 | 0.051491435 |
 | Connected 26 | 18,149,441,369,273 | 15,145,629,049,088 | 10,555,751,824,348 | 0.634072954 |
@@ -76,7 +76,7 @@ The first command estimates the center from 54 keV, 7.91 µm CT and fits each si
 | Gap | external_08 | 3536, 4560, 10192 | Rank 9, component 1 |
 | Right | blind_14 | 3792, 4560, 10192 | Local ID 2, 625 contacts |
 
-This two-neighbor test starts from separately numbered sides. The whole-field benchmark starts with all surviving groups. Keep their assignments separate. In the two-neighbor run, paths 7, 8, 9 and 11 collectively match 2,215,092 of 2,223,534 proposed center voxels. For path 7, end-only matching selects reference 351. The center mask is reserved for scoring.
+This two-neighbor test starts from separately numbered sides. The 18-omission benchmark starts with all surviving groups. Keep their assignments separate. In the two-neighbor run, paths 7, 8, 9 and 11 collectively match 2,215,092 of 2,223,534 proposed center voxels. For path 7, end-only matching selects reference 351. The center mask is reserved for scoring.
 
 For visibility, the program finds the XY planes where an 8-connected piece of path 7 meets both interfaces. Local Z values 112, 201, 202 and 203 qualify. Maximizing the smaller seam count gives Z 201, with 15 contacts per end. The original opening view at Z 67 has 10 on the left and none on the right. All comparison rows use the same display filter, a Gaussian with σ 0.65 pixels, intensity window 12–227 and exponent 0.85. Measurements use the original labels. The full 3D contact count includes every Z plane.
 

@@ -132,7 +132,11 @@ def wide():
             compare(f1(q), e["f1" if key == "all" else key])
     if len(records) != 975:
         raise ValueError("rows")
-    print("Verified", len(records), "whole-field assignment rows")
+    print(
+        "Verified",
+        len(records),
+        "rows scored on surviving tiles in each omission's original face-connected region",
+    )
     for s in csvs("strand/summary.csv"):
         ls = [
             t
@@ -155,7 +159,7 @@ def wide():
                 s["method"],
                 "n",
                 s["n"],
-                "mean Dice",
+                "mean regional Dice",
                 round(float(s["dice_mean"]), 5),
                 "pooled opposing F1",
                 round(float(s["opposite_pooled_f1"]), 5),

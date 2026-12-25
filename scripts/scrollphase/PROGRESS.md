@@ -2,7 +2,7 @@
 
 **Scrollphase 0.5.0   ·   Vesuvius Challenge Progress Prize**
 
-A block of missing segmentation can split one papyrus sheet into two labels even when the original X-ray data are intact. Scrollphase reconstructs the material inside a single gap and exports the connected voxels that support each proposed continuation. On 18 opposed omissions from PHerc. Paris 4, pooled opposite-side pair F1 increased from 0.0515 with the gap left open to 0.6341 with the connected method. Mean surviving-field instance Dice rose from 0.6407 to 0.6570.
+A block of missing segmentation can split one papyrus sheet into two labels even when the original X-ray data are intact. Scrollphase reconstructs the material inside a single gap and exports the connected voxels that support each proposed continuation. On 18 opposed omissions from PHerc. Paris 4, pooled opposite-side pair F1 increased from 0.0515 with the gap left open to 0.6341 with the connected method. Mean regional instance Dice rose from 0.6407 to 0.6570.
 
 ## What the operator gets
 
@@ -16,7 +16,11 @@ A proposed path has a volume, two measured contacts, a label assignment and a re
 
 We removed one previously labeled 256 × 256 × 256 block at a time from a historical field at 7.91 µm, about 2.025 mm on a side. From 74 cubes, 58 were outside the 16 used for regional calibration. Eighteen of the 58 had opposite neighbors. For these omissions we removed incident links, retained the other assignments, and recomputed the missing block from CT alone. The test used no center labels, manual seeds or ink reader outputs in the proposal.
 
-| Method | Mean instance Dice | Mean remote pair F1 | Pooled opposite pair F1 |
+We defined each region by following shared tile faces from the center block before removing it. The [per-omission table](results/reconnect/strand/metrics.csv) scores one-to-one instance Dice, voxel pairs and conflicts only on the surviving tiles in that region. In four cases the region included 10 of the 57 surviving tiles. In the other 14 it included 24. Remote pairs span tiles that do not share a face.
+
+The export guard checks all 57 surviving tiles. All 18 starting assignments had conflicts somewhere in the field, so the operator tool would withhold remapped tiles in every case. The connected method added no conflicts.
+
+| Method | Mean regional Dice | Mean remote pair F1 | Pooled opposite pair F1 |
 | --- | ---: | ---: | ---: |
 | Leave open | 0.6407 | 0.4109 | 0.0515 |
 | Straight match | 0.6396 | 0.3966 | 0.0731 |
@@ -26,7 +30,7 @@ We removed one previously labeled 256 × 256 × 256 block at a time from a histo
 | Same rank, including disconnected pieces | 0.6585 | 0.4550 | 0.6548 |
 | Original predicted links reinserted | 0.6631 | 0.4628 | 0.6852 |
 
-The default connected method improved whole-field identity Dice in 15 cases and tied in three. The more permissive rank rule scores slightly higher but can join disconnected islands. We chose the connected method so a reviewer can follow the actual intervening component. Connectivity cannot exclude a switch onto an adjacent ply.
+The default connected method improved regional instance Dice in 15 cases and tied in three. The more permissive rank rule scores slightly higher but can join disconnected islands. We chose the connected method so a reviewer can follow the actual intervening component. Connectivity cannot exclude a switch onto an adjacent ply.
 
 Opposite-side pair F1 counts pairs of surviving voxels on opposite sides that share the same positive identity. The pooled result weights large overlaps more heavily. Five omissions lacked any positive reference pairs across the gap and received no positive predicted pairs. Their per-case F1 is undefined. Across the remaining 13, mean opposing F1 increased from 0.0562 to 0.5483. Those outcomes describe identities in the surviving volumes.
 
@@ -78,7 +82,7 @@ python results/reconnect/recount.py
 python verification/contacts.py
 ```
 
-The first check reruns the guarded joins from the surviving assignments, then scores the resulting IDs. It must reproduce 107 joins without introducing new conflicts. The separate recount checks all 975 whole-field rows, 78 summaries and 20 two-neighbor cases. The last check traverses all four paths in the displayed example and measures their contacts.
+The first check reruns the guarded joins from the surviving assignments, then scores the resulting IDs. It must reproduce 107 joins without introducing new conflicts. The separate recount checks all 975 regional rows, 78 summaries and 20 two-neighbor cases. The last check traverses all four paths in the displayed example and measures their contacts.
 
 [Full replay instructions](verification/README.md) cover rebuilding the assignments from public CT and recomputing the contingency tables from the reference volumes. See the [operator guide](reconnect.md) for real inputs and the [synthetic example](examples/three_blocks.py) for a small local trial.
 
