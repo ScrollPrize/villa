@@ -25,6 +25,9 @@ Usage (the cache is the fit's --cache, default ~/.cache/vc3d/spiral):
       --cache ~/.cache/vc3d/spiral --ct /path/to/s1_ds2.zarr --ct-group 2 \
       --verify 2000
 
+Arrays and CT may be Zarr v2 or v3, sharded or not (the ``.vcd3d.zarr``
+volumes); a sharded array is packed by its inner chunks.
+
 A local copy of a remote dataset packs under the remote one's identity with
 ``--as <its manifest URL>``, so a service fitting that URL finds the packs.
 The dataset's source document (lasagna-<identity>.json) is written beside its
@@ -48,7 +51,13 @@ import numpy as np
 RESPOOL_FORMAT_VERSION = 2
 
 
-def _read_zarray_meta(array_dir: Path) -> dict:
+def _read_array_meta(array_dir: Path) -> dict:
+    """The array's Zarr v2 metadata, or its Zarr v3 metadata in v2's terms."""
+    if not (array_dir / '.zarray').exists():
+        if not (array_dir / 'zarr.json').exists():
+            raise FileNotFoundError(
+                f'{array_dir}: neither .zarray nor zarr.json, not a Zarr array')
+        return _read_v3_meta(array_dir)
     with open(array_dir / '.zarray') as f:
         meta = json.load(f)
     if meta['dtype'] != '|u1':
@@ -58,6 +67,76 @@ def _read_zarray_meta(array_dir: Path) -> dict:
     if meta.get('filters'):
         raise ValueError(f'{array_dir}: filters are not supported')
     return meta
+
+
+# Zarr v3 codecs numcodecs has under the same name, whose data decodes without
+# the codec's configuration.
+_V3_COMPRESSORS = ('blosc', 'gzip', 'vc-delta3d', 'zstd')
+_SHARD_MISSING = 2 ** 64 - 1
+_CT_CACHE_BYTES = 512 * 128 ** 3  # 1 GiB (512 v2 128^3 chunks, 4096 v3 64^3 chunks)
+
+
+def _read_v3_meta(array_dir: Path) -> dict:
+    """``zarr.json`` as the ``.zarray`` keys the packer reads. ``chunks`` are
+    the chunks that decode on their own: of a sharded array the inner ones,
+    with ``shards`` the shard shape. ``chunk_root`` holds the chunk files."""
+    with open(array_dir / 'zarr.json') as f:
+        meta = json.load(f)
+
+    def require(ok, what):
+        if not ok:
+            raise ValueError(f'{array_dir}: {what}')
+
+    def config(entry):
+        return entry.get('configuration') or {}
+
+    require(meta.get('zarr_format') == 3,
+            f'expected zarr_format 3, got {meta.get("zarr_format")!r}')
+    require(meta.get('node_type') == 'array', 'zarr.json is not an array')
+    require(meta.get('data_type') == 'uint8',
+            f'expected uint8 data_type, got {meta.get("data_type")!r}')
+    fill = meta.get('fill_value')
+    require(fill == 0 and not isinstance(fill, bool),
+            f'expected fill_value 0, got {fill!r}')
+    require(meta['chunk_grid']['name'] == 'regular', 'expected a regular chunk grid')
+    chunks = config(meta['chunk_grid'])['chunk_shape']
+    codecs, shards, index_at_end = meta['codecs'], None, True
+    require(bool(codecs), 'missing codecs')
+    if codecs[0]['name'] == 'sharding_indexed':
+        sharding = config(codecs[0])
+        index_codecs = sharding['index_codecs']
+        require(len(codecs) == 1
+                and [c['name'] for c in index_codecs] == ['bytes', 'crc32c']
+                and config(index_codecs[0]).get('endian') == 'little',
+                'unsupported sharding codecs')
+        shards, chunks, codecs = chunks, sharding['chunk_shape'], sharding['codecs']
+        index_location = sharding.get('index_location', 'end')
+        require(index_location in ('start', 'end'),
+                f'unsupported shard index_location {index_location!r}')
+        index_at_end = index_location == 'end'
+        require(len(chunks) == len(shards)
+                and all(s > 0 and c > 0 and s % c == 0 for s, c in zip(shards, chunks)),
+                f'inner chunks {chunks} do not divide shards {shards}')
+        require(bool(codecs), 'missing codecs')
+    require(len(meta['shape']) == len(chunks) == 3 and all(c > 0 for c in chunks),
+            'expected a 3-D array')
+    names = [c['name'] for c in codecs]
+    require(names[0] == 'bytes' and len(names) <= 2
+            and all(name in _V3_COMPRESSORS for name in names[1:]),
+            f'unsupported codecs {names}')
+    keys = meta['chunk_key_encoding']
+    separator = config(keys).get('separator', '/' if keys['name'] == 'default' else '.')
+    require((keys['name'], separator) in (('default', '/'), ('v2', '/'), ('v2', '.')),
+            f'unsupported chunk key encoding {keys}')
+    return {
+        'shape': meta['shape'],
+        'chunks': chunks,
+        'shards': shards,
+        'index_at_end': index_at_end,
+        'compressor': {'id': names[1]} if names[1:] else None,
+        'dimension_separator': separator,
+        'chunk_root': array_dir / 'c' if keys['name'] == 'default' else array_dir,
+    }
 
 
 def _load_delta3d(codec_id: str):
@@ -101,10 +180,83 @@ def _undecodable(path: Path, size: int, exc: Exception) -> RuntimeError:
         'it is probably truncated or corrupt, delete it and fetch it again')
 
 
+def _read_bytes(path: Path, span: tuple[int, int] | None) -> bytes:
+    """A whole file, or the (offset, size) ``span`` of it (a shard's chunk)."""
+    with open(path, 'rb') as f:
+        if span is None:
+            return f.read()
+        f.seek(span[0])
+        data = f.read(span[1])
+    if len(data) != span[1]:
+        raise RuntimeError(
+            f'{path}: truncated shard chunk ({len(data)} of {span[1]} bytes); '
+            'delete it and fetch it again')
+    return data
+
+
+def _shard_spans(path: Path, meta: dict) -> dict[tuple[int, int, int], tuple[int, int]]:
+    """(offset, size) of every chunk a shard file stores, by its position in
+    the shard."""
+    import google_crc32c
+
+    grid = [s // c for s, c in zip(meta['shards'], meta['chunks'])]
+    index_bytes = 16 * int(np.prod(grid)) + 4
+    with open(path, 'rb') as f:
+        file_size = os.fstat(f.fileno()).st_size
+        if file_size < index_bytes:
+            raw = b''
+        else:
+            if meta['index_at_end']:
+                f.seek(file_size - index_bytes)
+            raw = f.read(index_bytes)
+    if (len(raw) != index_bytes or google_crc32c.value(raw[:-4])
+            != int.from_bytes(raw[-4:], 'little')):
+        raise RuntimeError(f'{path}: the shard index is corrupt; the file is probably '
+                           'truncated, delete it and fetch it again')
+    index = np.frombuffer(raw[:-4], dtype='<u8').reshape(*grid, 2)
+    missing_off = index[..., 0] == _SHARD_MISSING
+    missing_len = index[..., 1] == _SHARD_MISSING
+    if np.any(missing_off ^ missing_len):
+        raise RuntimeError(f'{path}: the shard index is corrupt; delete it and fetch it again')
+    present = ~missing_off
+    spans = index[present]
+    if spans.size:
+        data_start = np.uint64(0 if meta['index_at_end'] else index_bytes)
+        data_end = np.uint64(file_size - index_bytes if meta['index_at_end'] else file_size)
+        offsets = spans[:, 0]
+        if (np.any(offsets < data_start) or np.any(offsets > data_end)
+                or np.any(spans[:, 1] > data_end - offsets)):
+            raise RuntimeError(f'{path}: shard index points past file bounds; the file is '
+                               'probably truncated, delete it and fetch it again')
+    return {tuple(pos): tuple(span)
+            for pos, span in zip(np.argwhere(present).tolist(), spans.tolist())}
+
+
+def _open_chunks(array_dir: Path, meta: dict):
+    """The keys of the chunks the array stores, and ``read(key)`` to decode one."""
+    chunk_shape = meta['chunks']
+    reader = _make_chunk_reader(meta['compressor'], int(np.prod(chunk_shape)))
+    root = meta.get('chunk_root', array_dir)
+    separator = meta.get('dimension_separator', '.')
+    keys = _list_chunk_keys(root, separator)
+    if meta.get('shards') is None:
+        return keys, lambda key: reader(_chunk_path(root, key, separator))
+    shape = meta['shape']
+    grid = [s // c for s, c in zip(meta['shards'], chunk_shape)]
+    chunks = {}
+    for shard in keys:
+        path = _chunk_path(root, shard, separator)
+        for position, span in _shard_spans(path, meta).items():
+            key = tuple(s * g + p for s, g, p in zip(shard, grid, position))
+            if all(k * c < dim for k, c, dim in zip(key, chunk_shape, shape)):
+                chunks[key] = (path, span)
+    return chunks.keys(), lambda key: reader(*chunks[key])
+
+
 def _make_chunk_reader(compressor: dict | None, chunk_voxels: int):
     if compressor is None:
-        def read(path: Path) -> np.ndarray:
-            data = np.fromfile(path, dtype=np.uint8)
+        def read(path: Path, span=None) -> np.ndarray:
+            data = np.frombuffer(_read_bytes(path, span), dtype=np.uint8)
             if data.size != chunk_voxels:
                 raise ValueError(f'{path}: raw chunk has {data.size} bytes, expected {chunk_voxels}')
             return data
@@ -113,9 +265,8 @@ def _make_chunk_reader(compressor: dict | None, chunk_voxels: int):
     if codec_id == 'vcz1':
         delta3d = _load_delta3d(codec_id)
 
-        def read(path: Path) -> np.ndarray:
-            with open(path, 'rb') as f:
-                raw = f.read()
+        def read(path: Path, span=None) -> np.ndarray:
+            raw = _read_bytes(path, span)
             try:
                 decoded = delta3d.decompress_with_magic(
                     raw, chunk_voxels, b'VCZ1')
@@ -133,9 +284,8 @@ def _make_chunk_reader(compressor: dict | None, chunk_voxels: int):
     import numcodecs
     codec = numcodecs.get_codec(compressor)
 
-    def read(path: Path) -> np.ndarray:
-        with open(path, 'rb') as f:
-            raw = f.read()
+    def read(path: Path, span=None) -> np.ndarray:
+        raw = _read_bytes(path, span)
         try:
             decoded = codec.decode(raw)
         except Exception as exc:
@@ -156,14 +306,11 @@ class CtMasker:
     """
 
     def __init__(self, ct_zarr_path: str, ct_group: str, target_shape,
-                 cache_chunks: int = 512):
+                 cache_chunks: int | None = None):
         self.array_dir = Path(ct_zarr_path) / str(ct_group)
-        meta = _read_zarray_meta(self.array_dir)
+        meta = _read_array_meta(self.array_dir)
         self.shape = tuple(meta['shape'])
         self.chunks = tuple(meta['chunks'])
-        self.separator = meta.get('dimension_separator', '.')
-        self._reader = _make_chunk_reader(
-            meta['compressor'], int(np.prod(self.chunks)))
         self.ratio = tuple(
             int(round(ts / cs)) for ts, cs in zip(target_shape, self.shape))
         for axis, (ts, cs, r) in enumerate(
@@ -173,22 +320,22 @@ class CtMasker:
                     f'CT shape {self.shape} does not map onto target shape '
                     f'{tuple(target_shape)} with an integer per-axis ratio '
                     f'(axis {axis}: ratio {r})')
-        self._keys = _list_chunk_keys(self.array_dir, self.separator)
-        self._cache: OrderedDict[tuple, np.ndarray | None] = OrderedDict()
+        self._keys, self._read = _open_chunks(self.array_dir, meta)
+        self._cache: OrderedDict[tuple, np.ndarray] = OrderedDict()
+        if cache_chunks is None:
+            cache_chunks = max(1, _CT_CACHE_BYTES // int(np.prod(self.chunks)))
         self._cache_chunks = int(cache_chunks)
         self._lock = threading.Lock()
 
     def _ct_chunk(self, key: tuple[int, int, int]) -> np.ndarray | None:
         """Decoded CT chunk, or None when absent (all fill / all masked)."""
+        if key not in self._keys:
+            return None
         with self._lock:
             if key in self._cache:
                 self._cache.move_to_end(key)
                 return self._cache[key]
-        value = None
-        if key in self._keys:
-            value = self._reader(
-                _chunk_path(self.array_dir, key, self.separator)
-            ).reshape(self.chunks)
+        value = self._read(key).reshape(self.chunks)
         with self._lock:
             self._cache[key] = value
             while len(self._cache) > self._cache_chunks:
@@ -278,7 +425,7 @@ def pack_arrays(
         return str(out_dir)
 
     array_dirs = [Path(d) for d in array_dirs]
-    metas = [_read_zarray_meta(d) for d in array_dirs]
+    metas = [_read_array_meta(d) for d in array_dirs]
     shape = tuple(metas[0]['shape'])
     chunks = tuple(metas[0]['chunks'])
     for d, m in zip(array_dirs, metas):
@@ -286,8 +433,6 @@ def pack_arrays(
             raise ValueError(
                 f'{d}: shape/chunks {m["shape"]}/{m["chunks"]} differ from '
                 f'{array_dirs[0]}: {shape}/{chunks}')
-    separators = [m.get('dimension_separator', '.') for m in metas]
-    chunk_voxels = int(np.prod(chunks))
     brick = tuple(chunks) if brick_shape is None else tuple(brick_shape)
     if any(c % b for c, b in zip(chunks, brick)):
         raise ValueError(f'brick {brick} must divide the source chunks {chunks}')
@@ -296,9 +441,7 @@ def pack_arrays(
     brick_voxels = int(np.prod(brick))
     grid = tuple((s + b - 1) // b for s, b in zip(shape, brick))
 
-    per_channel_keys = [
-        _list_chunk_keys(d, sep) for d, sep in zip(array_dirs, separators)
-    ]
+    per_channel_keys, readers = zip(*map(_open_chunks, array_dirs, metas))
     keys = sorted(set().union(*per_channel_keys))
     if not keys:
         raise RuntimeError(f'{label}: no chunk files found under {array_dirs}')
@@ -315,17 +458,12 @@ def pack_arrays(
     if progress_callback is not None:
         progress_callback(0, len(keys), 'discovering occupied bricks')
 
-    readers = [
-        _make_chunk_reader(m['compressor'], chunk_voxels) for m in metas
-    ]
-
     def read_chunk(key):
         """Returns (key, kept sub-brick index array, per-channel (n, vox))."""
         channels = []
-        for d, sep, reader, channel_keys in zip(
-                array_dirs, separators, readers, per_channel_keys):
+        for read, channel_keys in zip(readers, per_channel_keys):
             if key in channel_keys:
-                channels.append(reader(_chunk_path(d, key, sep)).reshape(chunks))
+                channels.append(read(key).reshape(chunks))
             else:
                 channels.append(None)
         if ct_masker is not None:
@@ -526,7 +664,7 @@ def main(argv=None):
     for kind in what:
         arrays = source.arrays(kind)
         masker = (CtMasker(args.ct, args.ct_group,
-                           _read_zarray_meta(Path(arrays[0]))['shape'])
+                           _read_array_meta(Path(arrays[0]))['shape'])
                   if args.ct is not None else None)
         out = source.pack_directory(args.cache, kind)
         os.makedirs(os.path.dirname(out), exist_ok=True)
