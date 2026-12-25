@@ -32,7 +32,7 @@ We knew the public aggregate results and had studied this scroll before. Method 
 
 ## Check the effect on reading
 
-The [matched ink experiment](INK.md) measures all 24 omissions under one fixed reader protocol. Pooled recall was 35.83% for the proposed fit, 36.44% for the published M7 repair and 23.98% for inpaint. View [each omission](results/ink/GALLERY.md) or inspect the [per-region geometry measurements](results/ink/geometry-per-region.csv).
+The [matched ink experiment](INK.md) measures all 24 omissions under one fixed reader protocol. Pooled recall was 35.83% for the proposed fit, 36.44% for the published M7 repair and 23.98% for inpaint. The geometry test below generates per-region measurements. Ink verification requires separate study records.
 
 ## Repeat the geometry test
 

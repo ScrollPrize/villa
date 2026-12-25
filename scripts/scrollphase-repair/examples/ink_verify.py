@@ -1,7 +1,6 @@
 """Recount calls from the frozen binary maps using only the two public labels.
 
-Verify all 216 gap rows at the locked thresholds. To recompute the thresholds
-or average precision from continuous scores run ink_replay.py and ink_score.py.
+Requires the separate study records listed in INK.md. --fetch downloads labels only.
 """
 
 import argparse
@@ -123,4 +122,6 @@ if __name__ == "__main__":
     p.add_argument("inputs", type=Path)
     p.add_argument("--fetch", action="store_true")
     a = p.parse_args()
+    if not (ROOT / "ink-receipt.json").is_file():
+        p.error("recount requires separate study records in results/ink (see INK.md)")
     verify(a.inputs, a.fetch)

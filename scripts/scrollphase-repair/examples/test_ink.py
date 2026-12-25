@@ -6,7 +6,7 @@ from tempfile import TemporaryDirectory
 
 import numpy as np
 from ink_plates import crossing
-from ink_replay import registered, retrieve, sample, section
+from ink_replay import REFERENCE, registered, retrieve, sample, section
 from ink_score import gap, score, write_once
 from rim import transform
 
@@ -75,6 +75,9 @@ class Score(unittest.TestCase):
 
 
 class Geometry(unittest.TestCase):
+    @unittest.skipUnless(
+        (REFERENCE / "measured.json").is_file(), "requires study records"
+    )
     def test_manifest(self):
         receipt, locks = registered()
         self.assertEqual(len(receipt["ct"]), 627)

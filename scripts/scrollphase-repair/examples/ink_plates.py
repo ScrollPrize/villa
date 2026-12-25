@@ -1,4 +1,4 @@
-"""Generate the per-gap matched CT and Reader V3 contact sheets, offline."""
+"""Generate contact sheets from replay output and the records listed in INK.md."""
 
 import argparse
 import csv
@@ -7,7 +7,7 @@ import json
 from pathlib import Path
 
 import numpy as np
-from ink_replay import fields, registered
+from ink_replay import TAGS, fields, registered
 from ink_score import PRIMARY, checked_records, gap, labels, logits, sha, write_once
 from PIL import Image, ImageDraw, ImageFont
 from scipy.ndimage import gaussian_filter
@@ -206,5 +206,5 @@ if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
     for name in ["inputs", "fits", "layers", "sections", "labels", "output"]:
         p.add_argument(name, type=Path)
-    p.add_argument("--only", choices=sorted(registered()[1]))
+    p.add_argument("--only", choices=TAGS)
     run(p.parse_args())

@@ -10,6 +10,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 
 import numpy as np
+import tifffile
 
 from scrollphase_repair import fit, mesh, pipeline, review
 from scrollphase_repair.cli import main
@@ -187,6 +188,16 @@ class Fits(unittest.TestCase):
     def test_mismatched_source(self):
         with self.assertRaises(ValueError):
             pipeline.verify(self.fixture / "truth.tifxyz", self.result)
+
+    def test_separate_validity_mask(self):
+        src = shutil.copytree(self.input, self.root / "masked")
+        mask = np.full(self.q.shape[:2], 255, dtype="u1")
+        mask[0, 0] = 0
+        tifffile.imwrite(src / "mask.tif", mask)
+        with self.assertRaisesRegex(ValueError, "mask.tif"):
+            pipeline.propose(src, self.src, self.root / "masked-result")
+        with self.assertRaisesRegex(ValueError, "mask.tif"):
+            pipeline.apply(src, self.result, self.root / "masked-copy", ids=[1])
 
     def test_bad_volume(self):
         altered = self.root / "changed.npy"

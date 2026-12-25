@@ -1,7 +1,6 @@
 """Replay matched PHerc. 1447 CT sampling and CPU Reader V3 inference.
 
-Start from benchmark.py's verified fits. Optionally include the registered alternative
-fits. No ink labels are used, and every CT input is checked before interpolation.
+Requires benchmark.py's verified fits and the separate study records listed in INK.md.
 """
 
 import argparse
@@ -28,6 +27,7 @@ from scrollphase_repair.pipeline import verify
 from scrollphase_repair.volume import digest, sha
 
 REFERENCE = Path(__file__).resolve().parents[1] / "results/ink"
+TAGS = [f"{case}-{i:02d}" for case in cases for i in range(12)]
 CT = "https://vesuvius-challenge-open-data.s3.us-east-1.amazonaws.com/PHerc1447/volumes/20250521151220-8.640um-1.2m-116keV-masked.zarr/"
 RECORDED = "4372c6274fe75166c610abe1e9c277b65e8203eaf2555f5528c7106cb8dcff70"
 depth = np.arange(20, 3, -1) - 11.5
@@ -54,7 +54,7 @@ def registered():
     if sha((REFERENCE / "geometry-lock.json").read_bytes()) != receipt["seal"]:
         raise ValueError("geometry selection changed")
     if (
-        len(locks) != 24
+        set(locks) != set(TAGS)
         or len(receipt["ct"]) != 627
         or set(locks) != set(receipt["records"])
     ):
@@ -484,8 +484,10 @@ if __name__ == "__main__":
     )
     p.add_argument("--geometry-only", action="store_true")
     p.add_argument("--sections", action="store_true")
-    p.add_argument("--only", choices=sorted(registered()[1]))
+    p.add_argument("--only", choices=TAGS)
     args = p.parse_args()
+    if not (REFERENCE / "measured.json").is_file():
+        p.error("replay requires separate study records in results/ink (see INK.md)")
     if not args.geometry_only and (not args.vendor or not args.weights):
         p.error("provide --vendor and --weights")
     replay(args)

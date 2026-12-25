@@ -41,6 +41,9 @@ def inspect(q):
 
 def load(folder):
     folder = Path(folder)
+    mask = folder / "mask.tif"
+    if mask.exists() or mask.is_symlink():
+        raise ValueError(f"Unsupported {mask}. Export invalid vertices as (-1, -1, -1)")
     m = folder / "meta.json"
     if not m.is_file() or m.stat().st_size > 8 * 2**20:
         raise ValueError("expected tifxyz meta.json")

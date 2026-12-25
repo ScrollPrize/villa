@@ -4,7 +4,7 @@
 
 The fitter measures how neighboring profiles in the public M7 surface volume shift relative to one another. It uses those shifts to continue a particular sheet across a hole. It can follow a weak or split peak even when the strongest return belongs to the next winding. Check the result in the original CT. Nearly parallel sheets can still look alike.
 
-See the [Progress Prize write-up](PROGRESS.md), [matched ink study](INK.md) and [all 24 CT comparisons](results/ink/GALLERY.md). Geometry improved on this benchmark. Ink recall went up against inpaint and down slightly against the published M7 repair.
+See the [Progress Prize write-up](PROGRESS.md) and [ink study report](INK.md). Geometry improved on this benchmark. Ink recall went up against inpaint and down slightly against the published M7 repair.
 
 ## Try a two-gap example
 
@@ -30,7 +30,7 @@ The two exported XYZ arrays should agree. Their segment names and UUIDs differ. 
 
 ## Use with VC3D
 
-1. Export or locate a flattened `tifxyz` segment. Work with the original level-zero scan coordinates. Confirm the segment, M7 and CT refer to the **same volume and resolution**. A shifted or differently oriented volume can look plausible. Metadata alone cannot catch a registration mistake.
+1. Export a flattened `tifxyz` segment with all invalid vertices stored as `(-1, -1, -1)`. Repair rejects segments containing `mask.tif`. Deleting the mask can expose excluded coordinates. Work with the original level-zero scan coordinates. Confirm the segment, M7 and CT refer to the **same volume and resolution**. A shifted or differently oriented volume can look plausible. Metadata alone cannot catch a registration mistake.
 2. Supply the matching level-zero array directory, for example `surface-m7.zarr/0`. The directory must contain `.zarray`. A local subset of chunks is enough if every interpolation sample is present. The tool makes no remote requests.
 3. Run the following commands with your paths. Each destination must be new. The fit needs M7. The review also accepts the corresponding raw CT. You can omit `--ct` to make a geometry-only view.
 
@@ -85,6 +85,6 @@ Large changes, sharp bends, local area changes and solutions near the search lim
 
 ## Evidence and availability
 
-See [method and benchmark](METHOD.md) for the exact comparison, negative cases, constraints and references. See [the synthetic generator](examples/curved.py) for an example with known geometry. The installed tool needs no scan downloads or pretrained weights. The optional study includes CT figures and derived measurements.
+See [method and benchmark](METHOD.md) for the exact comparison, negative cases, constraints and references. See [the synthetic generator](examples/curved.py) for an example with known geometry. The installed tool needs no scan downloads or pretrained weights. The ink figures and verification records are available separately from the author.
 
 This directory's original code, example and documentation are under the MIT license in [LICENSE](LICENSE). External scans, models and benchmark materials retain their own terms. The tool uses a precomputed surface volume. No model is trained during repair.

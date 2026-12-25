@@ -38,11 +38,11 @@ We knew the public aggregate results and had previously worked with PHerc. 1447.
 
 At the same 5% background error budget per winding, the released fit recovered **134,367 of 375,004 annotated ink pixels** (35.83%). VC3D inpaint recovered 89,933 (23.98%). The published M7 repair recovered 136,653 (36.44%). All three made 53,818 false calls among 1,076,383 annotated background pixels. The stronger geometry recovered 44,434 more hits than inpaint but lost 2,286 against the other M7 fit. Recovery rose on w058 and fell on w060 against that fit.
 
-The [full experiment](INK.md) covers 216 tiles on nine surfaces. We checked the complete detector outputs before obtaining the label files for this score. An alternative ridge fit gained 5,787 hits over M7. Removing a single gap reverses that lead at the recorded cutoffs. It remains experimental. The figures show why both endpoints matter. [Gap 8](results/ink/plates/w058-08.png) has a large improvement in shape on blank papyrus. [Gap 9](results/ink/plates/w058-09.png) and [gap 12](results/ink/plates/w058-12.png) show the largest gain and loss in recovered ink. Review [every gap](results/ink/GALLERY.md) under the same presentation. No new text is claimed here.
+The [full experiment](INK.md) covers 216 tiles on nine surfaces. We checked the complete detector outputs before obtaining the label files for this score. An alternative ridge fit gained 5,787 hits over M7. Removing a single gap reverses that lead at the recorded cutoffs. It remains experimental. On w058, gap 8 has a large improvement in shape on blank papyrus. Gaps 9 and 12 show the largest gain and loss in recovered ink. No new text is claimed here.
 
 ## Reproduce and use
 
-The repository includes buildable source, a two-hole synthetic example, an offline review page, a pinned two-stage benchmark replay and per-region measurements. Forty installed tests passed. Both fitted arrays reproduced their recorded digests. Eight viewport checks covered the simulated CT review and a real mesh review. No operating speed or external adoption is claimed.
+The repository includes buildable source, a two-hole synthetic example, an offline review page and a pinned two-stage geometry benchmark that generates per-region measurements. Forty installed tests passed. Both fitted arrays reproduced their recorded digests. Eight viewport checks covered the simulated CT review and a real mesh review. No operating speed or external adoption is claimed.
 
 From the surface-repair directory in a fresh Python 3.10+ environment, run the following commands. Only the explicit benchmark fetches need scan access once dependencies are installed.
 
@@ -62,7 +62,7 @@ python examples/benchmark.py fit pinned-data fits --m7 cache/m7 --fetch
 python examples/benchmark.py score pinned-data fits --fetch
 ```
 
-The first benchmark stage creates and checks both proposed surfaces. The second retrieves the control surfaces, checks the outputs and writes `summary.csv` and `per-region.csv`. See [the method](METHOD.md) for the algorithm, fixed revisions and limits. [Recount the ink calls](INK.md#quick-independent-recount) with just the two public label files, or [replay the detector](INK.md#full-replay) from the original CT. Downloaded source data and derivative images retain their own terms.
+The first benchmark stage creates and checks both proposed surfaces. The second retrieves the control surfaces, checks the outputs and writes `summary.csv` and `per-region.csv`. See [the method](METHOD.md) for the algorithm, fixed revisions and limits. The [ink recount and detector replay](INK.md#study-records) require additional files from the author. Downloaded source data and derivative images retain their own terms.
 
 ## Sources and credit
 
