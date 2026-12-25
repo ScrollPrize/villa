@@ -2168,9 +2168,9 @@ class FitContext:
                 flat['total'],
                 lambda lo, hi, points=flat['zyxs']: points[lo:hi])
             starts = flat['starts_cpu'].numpy()
-            # One register_edges call for all strips: it filters row by row
-            # and appends, so the edges are the same as one call per strip,
-            # without a device round trip per strip (~180k strips on PHerc0332).
+            # One register_edges call for all strips. It filters row by row and
+            # appends, so the edges are the same as with one call per strip,
+            # without the per-call CPU overhead (~180k strips on PHerc0332).
             strip_edges = []
             for strip_idx, strip in enumerate(self.unattached_pcl_strips):
                 node_ids = start + np.arange(
