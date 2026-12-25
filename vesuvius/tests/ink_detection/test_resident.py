@@ -50,7 +50,8 @@ def test_robust_tables(device):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-def test_resident_order_and_edges(monkeypatch):
+@pytest.mark.parametrize("layers", [[1, 2, 3], [3, 2, 1]])
+def test_resident_order_and_edges(monkeypatch, layers):
     reads = []
 
     class Volume(np.ndarray):
@@ -70,13 +71,13 @@ def test_resident_order_and_edges(monkeypatch):
 
     def model(x):
         sizes.append(len(x))
-        return x[:, :, 1]
+        return x[:, :, 0]
 
     config = SimpleNamespace(model=model, amp_dtype=torch.float16)
     monkeypatch.setattr(resident, "groups", lambda blocks, d, s, n:
                         (blocks[i:i+n] for i in range(0, len(blocks), n)))
     reads.clear()
-    actual = resident.predict(volume, [1, 2, 3], blocks, weights, config, torch.device("cuda"),
+    actual = resident.predict(volume, layers, blocks, weights, config, torch.device("cuda"),
                               4, infer.normalize_flat_patch, infer.logits_to_probabilities)
     assert sizes[0] == 3
     assert reads == [0, 16, 32]
@@ -84,17 +85,18 @@ def test_resident_order_and_edges(monkeypatch):
     counts = np.zeros_like(sums)
     for b in blocks:
         region = np.s_[b.y0:b.y0 + 16, b.x0:b.x0 + 16]
-        patch = volume[1:4][:, region[0], region[1]]
+        patch = np.asarray(volume)[layers][:, region[0], region[1]]
         if patch.any():
             norm = infer.normalize_flat_patch(patch, "tifxyz_robust")
-            sums[region] += torch.tensor(norm[1], device="cuda").sigmoid().cpu().numpy() * weights
+            sums[region] += torch.tensor(norm[0], device="cuda").sigmoid().cpu().numpy() * weights
             counts[region] += weights
     np.divide(sums, counts, out=sums, where=counts > 1e-6)
     np.testing.assert_array_equal(actual, (sums.clip(0, 1) * 255).astype(np.uint8))
 
 
+@pytest.mark.parametrize("direction", ["forward", "reverse"])
 @pytest.mark.parametrize("budget", [1, 8192])
-def test_small_budget_or_cuda_oom_uses_bounded_loader(monkeypatch, tmp_path, budget):
+def test_small_budget_or_cuda_oom_uses_bounded_loader(monkeypatch, tmp_path, budget, direction):
     class Volume(np.ndarray):
         chunks = (3, 16, 16)
 
@@ -118,5 +120,6 @@ def test_small_budget_or_cuda_oom_uses_bounded_loader(monkeypatch, tmp_path, bud
     args = infer.parse_args(["v", "m", "out.tif", "--gpus", "0", "--resident-mib", str(budget)])
     config = infer.ConfiguredModel(None, 16, 3, "tifxyz_robust", torch.float16)
     infer.infer_single_zarr(args=args, input_zarr="v", configured_model=config,
-                           device=torch.device("cuda"), output_tiff=tmp_path / "out.tif")
+                           device=torch.device("cuda"), output_tiff=tmp_path / "out.tif",
+                           layer_direction=direction)
     assert called == (["bounded"] if budget == 1 else [True, "bounded"])

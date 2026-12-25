@@ -1394,13 +1394,15 @@ def infer_single_zarr(
         patch_size=(patch_size, patch_size), mode=blend_mode
     ).numpy()
     loader_threads = args.loader_threads
-    if (device.type == "cuda" and len(args.gpu_ids) <= 1 and blocks
-            and depth_first and volume.dtype == np.uint8 and volume.chunks
-            and configured_model.preprocessing == "tifxyz_robust"
-            and len(layer_indices) == configured_model.input_depth
-            and np.all(np.diff(layer_indices) == 1) and min(output_shape) >= patch_size
+    local_uint8 = (device.type == "cuda" and len(args.gpu_ids) <= 1 and blocks
+                   and depth_first and volume.dtype == np.uint8 and volume.chunks
+                   and configured_model.preprocessing == "tifxyz_robust" and args.auto_loader)
+    if local_uint8:
+        loader_threads = 4
+    steps = np.diff(layer_indices)
+    if (local_uint8 and len(layer_indices) == configured_model.input_depth
+            and (np.all(steps == 1) or np.all(steps == -1)) and min(output_shape) >= patch_size
             and mask is None and roi_bounds is None and not args.tta_mirror
-            and args.auto_loader
             and output_shape[0] * output_shape[1] <= args.max_ram_accumulation_gb * 1024**3
             and not isinstance(configured_model.model, ProbabilityMeanEnsemble)):
         from .resident import groups, predict
@@ -1423,7 +1425,6 @@ def infer_single_zarr(
             write_output_tiff(image, None, output_tiff, tile_shape)
             return
         LOGGER.info("Using bounded CPU loader")
-        loader_threads = 4
     loader_kwargs: dict[str, Any] = {
         "dataset": dataset,
         "batch_size": effective_batch_size,

@@ -55,7 +55,7 @@ def groups(blocks, depth, size, batch):
 def predict(volume, layers, blocks, weights, configured, device, batch, normalize, probabilities):
     depth, height, width = len(layers), *volume.shape[1:]
     size = len(weights)
-    start = int(layers[0])
+    start, reverse = int(min(layers)), layers[0] > layers[-1]
     rows = volume.chunks[1]
     result = np.zeros((height, width), dtype=np.uint8)
     top = end = 0
@@ -81,8 +81,8 @@ def predict(volume, layers, blocks, weights, configured, device, batch, normaliz
                 state[:, :overlap].copy_(sums[:, -overlap:])
             source, sums, top, end = data, state, first, last
             for row in range(top + overlap, end, rows):
-                strip = volume[start:start + depth, row:row + rows, :]
-                source[:, row-top:row-top+rows].copy_(torch.from_numpy(np.asarray(strip)))
+                strip = torch.from_numpy(np.asarray(volume[start:start + depth, row:row + rows, :]))
+                source[:, row-top:row-top+rows].copy_(strip.flip(0) if reverse else strip)
                 del strip
         windows = source.unfold(1, size, 1).unfold(2, size, 1).permute(1, 2, 0, 3, 4)
         y, x = torch.tensor([(b.y0 - top, b.x0) for b in part], device=device).T
