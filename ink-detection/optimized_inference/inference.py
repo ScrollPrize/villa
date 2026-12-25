@@ -20,7 +20,7 @@ from contextlib import suppress
 import cv2
 import numpy as np
 import torch
-from device_utils import amp_device_type, empty_cache
+from device_utils import amp_device_type, empty_cache, keep_worker_descriptors_private
 import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.data import DataLoader, Dataset
@@ -367,6 +367,7 @@ def create_inference_dataloader(
             prefetch_factor=CFG.prefetch_factor if CFG.workers > 0 else None,
             drop_last=False,
             multiprocessing_context='spawn' if CFG.workers > 0 else None,
+            worker_init_fn=keep_worker_descriptors_private if CFG.workers > 0 else None,
         )
         logger.info(f"Created dataloader with {len(dataset)} tiles")
         return loader, (h, w), partition_info
