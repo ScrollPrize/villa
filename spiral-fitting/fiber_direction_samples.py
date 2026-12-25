@@ -28,6 +28,11 @@ from remote_zarr import chunk_url, fetch, get_json, is_http, list_s3_chunk_indic
 
 
 FORMAT_VERSION = 2
+# Parallel chunk reads for the command line. The reads are network-bound: one
+# at a time leaves the connection idle most of the time. A service extracting
+# missing directions uses spiral_service.FIBER_DIRECTION_WORKERS (64); 16 gets
+# most of that speed at about a third of its peak memory.
+DEFAULT_CLI_WORKERS = 16
 
 
 def _manifest_location(location):
@@ -365,8 +370,8 @@ def main():
     parser.add_argument("--cell-size", type=int, default=2,
                         help="deduplication cell edge in prediction voxels")
     parser.add_argument("--overwrite", action="store_true")
-    parser.add_argument("--workers", type=int, default=1,
-                        help="parallel chunk downloads (default: 1)")
+    parser.add_argument("--workers", type=int, default=DEFAULT_CLI_WORKERS,
+                        help="parallel chunk downloads (default: %(default)s)")
     args = parser.parse_args()
     if args.adopt is not None:
         if args.cache is None or args.manifest or args.output:
