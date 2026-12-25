@@ -28,7 +28,9 @@ Against quality, the difference of +14 starts has a paired 95% interval of +1 to
 
 In the secondary equal-vertex comparison each method used 14,754 positions, up to 32 on each start. Path found 785 wrong sites, quality 297 and outer 473. They also selected 8,716, 7,289 and 12,957 connected correct sites. Scores for this second question cannot substitute for the failed primary decision. The inspection shortcut is research code only. The installed software and the viewer have not changed.
 
-## Reproduction
+## Reproduction in the private archive
+
+These checks require the original `order/focus/FIXED.sha256`, study roster and grading records, absent from villa. See the [local checks](../../REPRODUCE.md) for the supported commands.
 
 The [plan and initial implementation](https://github.com/sa6ag9/vesuvius-growpatch/commit/b94dd357c2e4879787f36a53d094165cd33a537b) preceded the repeat study. An [indexing error](RESTART.md) stopped the first invocation before the first cube was scheduled. The [fixed runner](https://github.com/sa6ag9/vesuvius-growpatch/commit/901af8cfc470a6b85994a4ff4916923830fa63cb) preceded scoring. No weights, selections or thresholds were revised after the run.
 

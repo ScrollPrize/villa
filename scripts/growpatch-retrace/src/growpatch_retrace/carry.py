@@ -69,12 +69,7 @@ def verify(path, expected=None):
     if r.get("version") != __version__ or mesh.canonical(r) != raw:
         raise ValueError("receipt")
     folder = path / "surface"
-    if folder.is_symlink() or set(r["files"]) != {
-        "x.tif",
-        "y.tif",
-        "z.tif",
-        "meta.json",
-    }:
+    if set(r["files"]) != mesh.proposal_files(folder):
         raise ValueError("surface inventory")
     for k, h in r["files"].items():
         if mesh.file_hash(mesh.safe(folder / k)) != h:

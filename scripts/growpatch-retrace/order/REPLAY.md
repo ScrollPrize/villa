@@ -1,6 +1,6 @@
 # Reproduce the competing-layer study
 
-Use the **retrace** directory. This study adds a separately installable comparison tool to the core and a set of source-only review and evidence scripts. The two original surface operations are unchanged.
+These commands describe the private research checkout. They require the omitted `study` package, evidence, manifests and release artifacts. For villa use the [source install and local checks](../REPRODUCE.md) and [local viewer](REVIEW.md).
 
 ## Offline count check
 

@@ -6,7 +6,7 @@ Use this optional view when you have time to inspect up to 32 positions. The def
 
 ## From a verified review
 
-From the private checkout's `retrace` directory, use the review SHA-256 printed when [Witness](USAGE.md) wrote the review. For a real job, keep the saved hash alongside your original input records. The command is part of the checkout and uses the standard library. It leaves the installed 0.1.0 wheel unchanged.
+From `scripts/growpatch-retrace`, use the review SHA-256 printed when [Witness](USAGE.md) wrote the review. For a real job, keep the saved hash alongside your original input records. The command is part of the checkout and uses the standard library. It leaves the installed 0.1.0 wheel unchanged.
 
 ```sh
 python3 -B -m witness.walk "$RUN/inspection" "$RUN/list" --expected "$REVIEW_SHA"
@@ -21,7 +21,7 @@ The tool checks the input receipt and all three referenced files. It checks that
 
 ## Try a simulation
 
-After installing the [three wheels](USAGE.md), run the following from `retrace`. The fixed digest below is specific to this synthetic example on the [replay environment](REPLAY.md).
+After the [source install](USAGE.md), run from `scripts/growpatch-retrace`. The digest below is for this simulation on Linux. If your build produces different bytes, use the `review_sha256` printed by your demo.
 
 ```sh
 RUN=$(mktemp -d)

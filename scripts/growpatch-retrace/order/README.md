@@ -6,14 +6,14 @@ A local CT trace can start on one winding and continue onto its neighbor at a co
 
 ## Install and compare
 
-With Python 3.12, the core wheel, the companion wheel and the core dependencies available locally, install both wheels. From the repository's `retrace` directory run the following commands. Keep your scan and the new outputs outside the checkout.
+From `scripts/growpatch-retrace`, install the core and companion in an isolated Python environment. Keep your scan and the new outputs outside the checkout.
 
 ```sh
-python -m pip install --no-index --no-deps dist/growpatch_retrace-0.1.0-py3-none-any.whl order/dist/growpatch_retrace_order-0.1.0-py3-none-any.whl
+python -m pip install '.[zarr]' ./order
 growpatch-retrace-order --help
 ```
 
-For a previously accepted cell use its upper-left row and column, counting from zero. In this example the local array's world origin is supplied in X, Y, Z order. Replace the input paths and numbers with the actual survey. Use the metadata volume identifier and its voxel pitch in micrometers.
+For a [supported GrowPatch cell](../README.md#use-an-existing-growpatch-cell) use its upper-left row and column, counting from zero. In this example the local array's world origin is supplied in X, Y, Z order. Replace the input paths and numbers with the actual survey. Use the metadata volume identifier and its voxel pitch in micrometers.
 
 ```sh
 growpatch-retrace-order grow "$SCAN" "$OUT" --origin 4560 2408 0 \

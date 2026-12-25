@@ -12,7 +12,6 @@ from pathlib import Path
 import numpy as np
 from scipy import ndimage as nd
 from growpatch_retrace_order import compare, flags
-from .experiment import write
 
 
 def phantom(seed, reversed_depth, separation, condition):
@@ -105,6 +104,8 @@ def trial(seed, reverse, sep, condition):
 
 
 def main():
+    from .experiment import write
+
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("output", type=Path)
     opt = p.parse_args()

@@ -4,13 +4,10 @@ Start with a **paired comparison at extent 128**, its saved comparison SHA-256 a
 
 ## Run locally
 
-Use 64-bit Python and the numerical dependencies in the parent study's requirements-replay.txt. The tested environment used CPython 3.12 on Linux. From the retrace directory of the private repository, install the three wheels together with the dependencies already installed.
+From `scripts/growpatch-retrace`, install the three packages in an isolated 64-bit Python environment.
 
 ```sh
-python -m pip install --no-deps --no-index \
-  dist/growpatch_retrace-0.1.0-py3-none-any.whl \
-  order/dist/growpatch_retrace_order-0.1.0-py3-none-any.whl \
-  witness/dist/growpatch_retrace_witness-0.1.0-py3-none-any.whl
+python -m pip install '.[zarr]' ./order ./witness
 python -m growpatch_witness --version
 RUN=$(mktemp -d)
 python -B -m witness.demo "$RUN/simulation"

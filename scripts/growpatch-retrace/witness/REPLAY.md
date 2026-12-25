@@ -1,6 +1,6 @@
 # Verify the review experiment
 
-Start in `retrace` of the private repository. Use a fresh external directory. The recorded environment used CPython 3.12.14 on x86-64 Linux. The evaluator needs only Python's standard library. The numerical run and builds use the parent [pinned environment](../requirements-replay.txt).
+For villa use the [source install and demo](USAGE.md). The commands below require the private repository’s `retrace` directory, including omitted manifests, evidence and release artifacts. Use a fresh external directory. The recorded environment used CPython 3.12.14 on x86-64 Linux. The evaluator needs only Python's standard library. The numerical run and builds use the parent [pinned environment](../requirements-replay.txt).
 
 ## 1. Check the existing records without a network connection
 

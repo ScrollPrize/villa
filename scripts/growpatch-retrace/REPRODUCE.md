@@ -1,6 +1,40 @@
-# Reproduce the measurements and build
+# Local checks and research replay
 
-Begin in the **retrace** directory on Linux, not the repository root. Keep working files outside the checkout. Run only the sections you need. Use a fresh output path on every run. Read the [data terms](https://dl.ash2txt.org/LICENSE.txt) before downloading. Each team member is responsible for complying with the EduceLab-Scrolls agreement. No source scans, meshes, hand masks or private readings are distributed here.
+## Run from this checkout
+
+Start in `scripts/growpatch-retrace` with Python 3.10 or later. The demos and tests need no scroll data.
+
+```sh
+RUN=$(mktemp -d)
+python3 -m venv "$RUN/venv"
+. "$RUN/venv/bin/activate"
+python -m pip install '.[zarr]' ./order ./witness
+python -m witness.demo "$RUN/demo"
+python -m order.viewer "$RUN/simulation.html" --demo
+for suite in tests span_tests order/tests witness/tests; do
+  python -m unittest discover -s "$suite" || exit 1
+done
+python -m unittest order.lines.tests witness.walk_tests
+```
+
+Open `$RUN/demo/inspection/review.html` locally. See [Retrace](README.md) for expansion, [Span](span/USAGE.md) for survey reconstruction and [Witness](witness/USAGE.md) for reviewing a pair.
+
+### Start from a Paris 4 quad
+
+Read the [data terms](https://dl.ash2txt.org/LICENSE.txt) before downloading. Set `SCAN` to a local copy of the EduceLab-Scrolls Paris 4 CT cube `01744_02768_04048_volume.nrrd` (external_01). Inspect the center of the first proposal in CT before using its cell as a new start.
+
+```sh
+growpatch-retrace grow "$SCAN" "$RUN/seed" --nrrd-axes zyx --auto \
+  --extent 32 --volume-id 20230205180739 --voxel-um 7.91
+growpatch-retrace grow "$SCAN" "$RUN/from-quad" --nrrd-axes zyx \
+  --mesh "$RUN/seed/surface" --quad 16 16 --extent 48 \
+  --volume-id 20230205180739 --voxel-um 7.91
+growpatch-retrace verify "$RUN/from-quad"
+```
+
+## Private research archive
+
+All remaining sections describe the original private checkout. Villa omits the `study` package, release wheels, frozen manifests and bulk evidence. The historical audits, stock comparison, grading and exact replay commands below require that archive, even with the public CT available. The same limitation applies to the [Order](order/REPLAY.md) and [Witness](witness/REPLAY.md) research procedures.
 
 ## 1. Audit every file offline
 

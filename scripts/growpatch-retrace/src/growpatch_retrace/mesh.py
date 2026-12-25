@@ -62,6 +62,36 @@ def read_xyz(p):
     return a
 
 
+def proposal_files(folder):
+    expected = {"x.tif", "y.tif", "z.tif", "meta.json"}
+    if folder.is_symlink() or {p.name for p in folder.iterdir()} != expected:
+        raise ValueError("unexpected surface inventory")
+    return expected
+
+
+def check_mask(path, shape, vertices=...):
+    p = path / "mask.tif"
+    if p.exists() or p.is_symlink():
+        mask = channel(p)
+        rows, cols = shape
+        height, width = mask.shape
+        if min(rows, cols, height, width) < 1 or height % rows or width % cols:
+            raise ValueError("mask shape does not match coordinate grid")
+        blocks = mask.reshape(rows, height // rows, cols, width // cols)
+        valid = (blocks > 0).all(axis=(1, 3))
+    else:
+        p = path / "growth_exclusions.tif"
+        if not p.exists() and not p.is_symlink():
+            return None
+        exclusions = channel(p)
+        if exclusions.shape != shape or exclusions.dtype != np.uint8:
+            raise ValueError("expected uint8 growth exclusions on the coordinate grid")
+        valid = exclusions == 0
+    if not valid[vertices].all():
+        raise ValueError("masked anchor")
+    return p
+
+
 def from_quad(path, row, col, volume_id):
     path = Path(path)
     meta = json.loads(safe(path / "meta.json").read_text())
@@ -79,15 +109,16 @@ def from_quad(path, row, col, volume_id):
         "xyz_sha256": fingerprint(a),
         "metadata_sha256": file_hash(path / "meta.json"),
     }
-    for f in ("mask", "generations"):
-        p = path / (f + ".tif")
-        if p.exists() or p.is_symlink():
-            m = channel(p)
-            if m.shape != a.shape[:2] or not np.all(
-                m[row : row + 2, col : col + 2] > 0
-            ):
-                raise ValueError("anchor has unsupported vertices")
-            record[f + "_sha256"] = file_hash(p)
+    quad = np.s_[row : row + 2, col : col + 2]
+    mask = check_mask(path, a.shape[:2], quad)
+    if mask is not None:
+        record[mask.stem + "_sha256"] = file_hash(mask)
+    p = path / "generations.tif"
+    if p.exists() or p.is_symlink():
+        generations = channel(p)
+        if generations.shape != a.shape[:2] or not (generations[quad] >= 0).all():
+            raise ValueError("invalid anchor generations")
+        record["generations_sha256"] = file_hash(p)
     return center, axes, record
 
 
@@ -185,14 +216,13 @@ def verify(path, expected=None):
     r = json.loads(raw)
     if r.get("version") != __version__ or canonical(r) != raw:
         raise ValueError("receipt format")
-    required = {"surface/" + k + ".tif" for k in "xyz"} | {"surface/meta.json"}
+    required = {"surface/" + k for k in proposal_files(p / "surface")}
     keys = ["measured", "agreement", "spread", "support", "heights"]
     required.update("diagnostics/" + q + ".tif" for q in keys)
     if set(r["files"]) != required:
         raise ValueError("inventory")
-    for folder in ("surface", "diagnostics"):
-        if (p / folder).is_symlink():
-            raise ValueError("untrusted output directory")
+    if (p / "diagnostics").is_symlink():
+        raise ValueError("untrusted output directory")
     for name in sorted(required):
         if file_hash(safe(p / name)) != r["files"][name]:
             raise ValueError("modified " + name)

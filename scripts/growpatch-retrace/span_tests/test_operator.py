@@ -186,6 +186,13 @@ class Disk(unittest.TestCase):
         with self.assertRaises(ValueError):
             operator.survey(self.survey, "other", 8)
 
+    def test_masked_anchor(self):
+        mask = np.full((4, 5), 255, "u1")
+        mask[2, 3] = 0
+        save_plane(self.survey / "mask.tif", mask)
+        with self.assertRaisesRegex(ValueError, "masked"):
+            self.publish()
+
     def test_double(self):
         save_plane(self.survey / "y.tif", anchors()[..., 1].astype("d"))
         with self.assertRaises(ValueError):

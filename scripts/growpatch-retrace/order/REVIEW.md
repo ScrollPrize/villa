@@ -20,7 +20,7 @@ printf '%s\n' "$RUN/simulation.html"
 
 Open the file in a local browser with JavaScript enabled. Select a point on the map or a column on the section. The arrow keys step through the same coordinates. **Next difference** follows marked positions in row-major order and wraps around. **Seed** returns to the middle of the survey. **Hide traces** removes the two curves and section cursor while preserving scale. **Save PNG** creates a labeled snapshot of both panels. The software never chooses, writes or merges a replacement mesh.
 
-## Four real checks
+## Four real checks in the private archive
 
 With permission to use the [original EduceLab-Scrolls data](../study/PROVENANCE.md), build any of the following views. The first command retrieves one 14,480,210-byte CT source and verifies its digest. The programs verify both XYZ arrays and the flag map against [forecasts recorded before grading](evidence/forecasts.csv.gz), then replay the comparison before writing the HTML. No label file is requested. Omit `--download` with the same populated cache for a completely offline run.
 

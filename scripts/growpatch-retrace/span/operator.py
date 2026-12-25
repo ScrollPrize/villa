@@ -9,6 +9,8 @@ import numpy as np
 
 from growpatch_retrace.mesh import (
     safe,
+    proposal_files,
+    check_mask,
     read_xyz,
     save_plane,
     canonical,
@@ -105,6 +107,7 @@ def survey(path, volume_id, step):
     ):
         raise ValueError("invalid XYZ survey scale")
     points = read_xyz(path)
+    check_mask(path, points.shape[:2])
     if points.dtype.kind != "f" or points.dtype.itemsize != 4:
         raise ValueError("please supply float32 anchors to preserve precision")
     return (
@@ -162,10 +165,10 @@ def reconstruct(path, source, volume_id, um, step=32, method="transport"):
 def verify(path):
     """An offline consistency check. A fresh reconstruction is required to test the CT."""
     root = Path(path)
-    if root.is_symlink() or (root / "surface").is_symlink():
+    if root.is_symlink():
         raise ValueError("symlink in package")
     receipt = json.loads(safe(root / "span.json").read_text())
-    expected = {f"surface/{p}" for p in ("meta.json", "x.tif", "y.tif", "z.tif")}
+    expected = {f"surface/{p}" for p in proposal_files(root / "surface")}
     if (
         receipt["version"] not in ("0.1.0", VERSION)
         or set(receipt["files"]) != expected

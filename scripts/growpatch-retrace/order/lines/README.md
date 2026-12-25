@@ -43,7 +43,9 @@ At 18 starts at least one of the four CT operators could not produce a chart. Or
 
 The rule required no loss in near yield, strictly fewer far results and no increase in the fraction of returned positions that were far. It held in both groups, overall and when omitting each of 51 entire lines in turn. Among 20,000 paired resamples of lines, the central 95% interval for the near change was +17 to +220 sites. For the far change it was −107 to +52. A reduction in the far count remains uncertain, despite the observed improvement. Neither interval represents performance across new scrolls.
 
-## Verify and replay
+## Verify and replay in the private archive
+
+Both the audit and CT replay require the original `order/lines/FIXED.sha256` manifest, absent from villa. The [local tests](../../REPRODUCE.md) exercise the line protocol without that archive.
 
 The [plan and implementation](https://github.com/sa6ag9/vesuvius-growpatch/commit/7739e8e738324ef39411eea60c00e27e8ff41cf6) preceded the first solver run. The [prediction record](https://github.com/sa6ag9/vesuvius-growpatch/commit/469748e76b9e781b25d8667a9e03988c54b37683) preceded distance scoring. Its SHA-256 is `00f7039f05e8020d5982250fe9c6297f891a723db52fffe537aa888d060eb20c`. Run from `retrace/`. The offline check uses the standard library and the archived tables. It does not recompute the CT predictions.
 

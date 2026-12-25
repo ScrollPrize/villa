@@ -8,7 +8,7 @@ import numpy as np
 from examples.contact import COLUMN, NORMAL, ORIGIN, ROW, sample
 from growpatch_retrace import Unsupported, retrace
 from growpatch_retrace.geometry import inspect
-from growpatch_retrace.mesh import write, verify
+from growpatch_retrace.mesh import save_plane, write, verify
 from growpatch_retrace.expand import change, apply, load, parser, preserve, verify_pair
 
 
@@ -119,6 +119,16 @@ class ExtensionTest(unittest.TestCase):
                 apply(args)
             with self.assertRaises(ValueError):
                 verify_pair(args.parent, args.output, "0" * 64, made["trace_sha256"])
+
+    def test_masked_parent(self):
+        with tempfile.TemporaryDirectory() as t:
+            args = self.create(Path(t))
+            mask = self.small.valid.astype("u1")
+            mask[10, 10] = 0
+            save_plane(args.parent / "surface/mask.tif", mask)
+            with self.assertRaisesRegex(ValueError, "surface inventory"):
+                apply(args)
+            self.assertFalse(args.output.exists())
 
     def test_mutated_input(self):
         with tempfile.TemporaryDirectory() as t:

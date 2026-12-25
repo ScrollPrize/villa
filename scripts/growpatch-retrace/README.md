@@ -4,18 +4,16 @@ Grow a local papyrus surface from measured CT and a single start. Open the new `
 
 On 16 previously studied P.Herc. Paris 4 cubes, Retrace recovered **22.120 mm² of seed-connected correct area** against **19.641 mm²** for saved stock GrowPatch threshold 1, with more area on 13 of 16. A comparison using identical foreground input recovered **22.539 mm²**. A separate direct-CT method, Scrollphase, covered more than Retrace (22.763 mm²), with more wrong named area. One difficult site dominates the reduction in wrong-sheet area versus stock. The two-view experimental crossing method failed its comparison. No ink inference is made.
 
-[Study and limitations](RESULTS.md) · [Replay instructions](REPRODUCE.md) · [Data and attribution](study/PROVENANCE.md) · [All 16 pairs](figures/identity.png)
-
-![Aligned views of the upper median case, showing hand-identity assignments, CT texture and the same XY section on both surfaces](figures/external_01.png)
+[Study and limitations](RESULTS.md) · [Local checks and research replay](REPRODUCE.md) · [Span](span/USAGE.md) · [Paired comparison](order/README.md) · [Witness](witness/USAGE.md)
 
 ## First run
 
-Use Python 3.10 or later in an isolated environment. The measured build used Python 3.12 on Linux x86-64. The wheel requires NumPy, SciPy and tifffile. Install numcodecs for compressed Zarr. Budget 2 GB of free RAM per individual tracing process and more for the historical benchmarks. Use an isotropic index grid. The fixed CT thickness settings were studied at **7.91 µm**. The metadata pitch does not rescale the algorithm.
+Use Python 3.10 or later in an isolated environment. The measured build used Python 3.12 on Linux x86-64. The source install below includes imagecodecs for LZW TIFFs and numcodecs for compressed Zarr. Budget 2 GB of free RAM per individual tracing process and more for the historical benchmarks. Use an isotropic index grid. The fixed CT thickness settings were studied at **7.91 µm**. The metadata pitch does not rescale the algorithm.
 
-From this directory, install the included wheel or run `python -m pip install '.[zarr]'` from source. This exercise uses two simulated touching sheets.
+Run from `scripts/growpatch-retrace`. This exercise uses two simulated touching sheets.
 
 ```sh
-python -m pip install dist/growpatch_retrace-0.1.0-py3-none-any.whl
+python -m pip install '.[zarr]'
 python -m examples.contact --demo demo
 python -m growpatch_retrace grow demo/contact.npy small \
   --origin 100 200 300 --seed 156 256 356 --normal 0 1 0 \
@@ -28,7 +26,7 @@ Keep the printed `trace_sha256` separately. A check without it tests internal co
 
 ### Preserve a reviewed center
 
-Check the small result in cross-section first. Then set `PARENT` to its recorded digest. For the demonstration only, you can read that digest locally with the command below. For a custody check use a trusted external record.
+Check the small result in cross-section first. Expansion requires the original proposal. Verification rejects extra files in `surface/`, including a later `mask.tif`. Keep edits in a separate copy. Set `PARENT` to the original proposal’s recorded digest. For the demonstration only, you can read that digest locally with the command below. For a custody check use a trusted external record.
 
 ```sh
 PARENT=$(python -c 'import hashlib; print(hashlib.sha256(open("small/trace.json","rb").read()).hexdigest())')
@@ -44,7 +42,9 @@ The marked region includes every earlier blank, every accepted coordinate and al
 
 ### Use an existing GrowPatch cell
 
-Choose one complete, trusted quad. The corner is zero-based row, column. The following shows syntax with sample local names. Replace all selections and use the volume identifier matching the mesh and viewer. For an executable public-data example see [the replay guide](REPRODUCE.md).
+Choose one complete, trusted quad. The corner is zero-based row, column. The following shows syntax with sample local names. Replace all selections and use the volume identifier matching the mesh and viewer. See [the local example](REPRODUCE.md) for a Paris 4 cube.
+
+Supply single-page 2D TIFFs of at most 32 million pixels each. Use matching float32 or float64 XYZ grids with finite, nonnegative coordinates at all four corners. Set `format` to `tifxyz` in `meta.json` and match any nonempty `target_volume` to `--volume-id`. An optional `mask.tif` can have an integer number of pixels per vertex along each axis. Every pixel covering the four corners must be positive. Without a mask, a nonzero entry in a grid-sized uint8 `growth_exclusions.tif` excludes that vertex. An optional `generations.tif` must match the XYZ grid. Generation zero is allowed.
 
 ```sh
 python -m growpatch_retrace grow scan.zarr/0 proposal \
@@ -80,4 +80,4 @@ Both separate 32³ checks must agree on the same unique signed permutation, with
 
 The other module, `python -m growpatch_retrace.carry`, is an **experimental negative control** for crossing tile boundaries. Use the local command above for the measured result. See [the comparison](RESULTS.md) before considering it.
 
-This private research build contains no source scans, identity volumes or candidate readings. Observe the [Challenge data agreement](https://dl.ash2txt.org/LICENSE.txt). Data used in this work were obtained from EduceLab-Scrolls. The published comparison code is covered by [Udeme Ekanem’s included MIT license](study/published/LICENSE-Ekanem.txt).
+This checkout contains no source scans, identity volumes or candidate readings. Observe the [Challenge data agreement](https://dl.ash2txt.org/LICENSE.txt). Data used in this work were obtained from EduceLab-Scrolls. The historical comparison used Udeme Ekanem’s published GrowPatch controls.

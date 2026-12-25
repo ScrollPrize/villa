@@ -251,8 +251,12 @@ class ProposalTest(IO):
             self.grow("trace/surface/result", start)
         with self.assertRaises(ValueError):
             self.grow("copy", start + ["--normal", "0", "0", "1"])
-        m = np.full((25, 25), 255, "u1")
-        m[12, 13] = 0
+        mesh.save_plane(patch / "generations.tif", np.zeros((25, 25), "u2"))
+        m = np.full((50, 75), 255, "u1")
+        m[0, 0] = 0
+        mesh.save_plane(patch / "mask.tif", m)
+        mesh.from_quad(patch, 12, 12, "demo")
+        m[25, 41] = 0
         mesh.save_plane(patch / "mask.tif", m)
         with self.assertRaises(ValueError):
             self.grow("third", start)

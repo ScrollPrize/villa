@@ -7,7 +7,7 @@ name = "growpatch-retrace"
 version = "0.1.0"
 description = "Trace one local papyrus sheet from a GrowPatch anchor"
 requires-python = ">=3.10"
-dependencies = ["numpy>=1.26", "scipy>=1.11", "tifffile>=2023.12.9"]
+dependencies = ["numpy>=1.26", "scipy>=1.11", "tifffile>=2023.12.9", "imagecodecs"]
 
 [project.optional-dependencies]
 zarr = ["numcodecs>=0.12"]
