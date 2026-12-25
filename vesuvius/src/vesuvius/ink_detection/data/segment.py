@@ -152,6 +152,35 @@ def discover_segment_labels(
     )
 
 
+def require_labels_on_surface_grid(segment: Segment) -> None:
+    """Refuse label stores whose spatial shape differs from the segment's surface zarr.
+
+    Samples read labels at the surface's flat indices and zero pad past a label's
+    edge, so a label store of another size would otherwise train off grid without an
+    error. Compares the last two axes (height, width) of level 0 as stored, so a
+    singleton height or width is never dropped and Z cannot stand in for it. A
+    segment without its own ``<name>.zarr`` (remote or explicit surface volumes) is
+    not checked here.
+    """
+    surface = segment.segment_dir / f"{segment.segment_name}.zarr"
+    if not surface.is_dir():
+        return
+    from vesuvius.ink_detection.volume_io import open_volume
+
+    expected = tuple(open_volume(surface, 0).shape[-2:])
+    for kind in ("inklabels", "supervision_mask", "validation_mask"):
+        path = getattr(segment, kind)
+        if path is None:
+            continue
+        shape = tuple(open_volume(path, 0).shape[-2:])
+        if shape != expected:
+            raise ValueError(
+                f"{path} is {shape[0]}x{shape[1]}, but the surface {surface.name} is "
+                f"{expected[0]}x{expected[1]}; labels must be on the surface grid "
+                "(check the dataset with preprocessing/validate_segments.py)"
+            )
+
+
 def gather_segments(config: InkDataConfig) -> tuple[Segment, ...]:
     """Discover usable segment representations in stable directory-name order."""
     segments: list[Segment] = []
@@ -230,5 +259,6 @@ def gather_segments(config: InkDataConfig) -> tuple[Segment, ...]:
                     raise ValueError(
                         f"{segment_dir.name} is missing required image, supervision, or labels"
                     )
+                require_labels_on_surface_grid(segment)
             segments.append(segment)
     return tuple(segments)
