@@ -76,6 +76,22 @@ class BrowsingTests(unittest.TestCase):
             old = renders.zarr(include_superseded=True, artifact_id='render1')
             self.assertEqual(renders[old.id].artifact_id, 'render1')
 
+    def test_collection_membership_is_by_id_or_entity(self):
+        c = catalog()
+        scroll = c.samples['s']
+        self.assertIn('s', c.samples)
+        self.assertIn(scroll, c.samples)  # a fresh wrapper, not the iterated object
+        self.assertIn(c.samples['s'], c.samples)
+        self.assertNotIn('absent', c.samples)
+        self.assertNotIn(scroll.volumes['a'], c.samples)  # wrong entity type
+        self.assertNotIn(None, c.samples)
+        self.assertIn('a', scroll.volumes)
+        self.assertIn(scroll.volumes['a'], scroll.volumes)
+        self.assertNotIn('absent', scroll.volumes)
+        # Membership matches iteration: superseded entries only when included.
+        self.assertNotIn('historical', scroll.volumes)
+        self.assertIn('historical', scroll.volumes.filter(include_superseded=True))
+
     def test_custom_surface_volume_requires_explicit_artifact_kind(self):
         scroll = catalog().samples['s']
         image = Source('image', Storage('/tmp/image.zarr', 'zarr'), role='image', axes=('z', 'y', 'x'))
