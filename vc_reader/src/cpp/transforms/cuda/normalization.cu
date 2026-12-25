@@ -246,8 +246,13 @@ template<class T> __device__ void uint8_counts(KernelIndex vcr_launch, View<T> d
         const bool bad = i < data.size && !uint8_bin(data.ptr[i],b);
         if (__any_sync(0xffffffffu,bad)) { binned = false; break; }
         if (i >= data.size || (valid && !valid[i])) b = 256;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
+        // __match_any_sync needs GPU target 70 or later. Below it every thread adds its own value.
+        if (b < 256) atomicAdd(&local[b],1u);
+#else
         const unsigned peers = __match_any_sync(0xffffffffu,b);
         if (b < 256 && lane == unsigned(__ffs(peers)) - 1) atomicAdd(&local[b],unsigned(__popc(peers)));
+#endif
     }
     if (__syncthreads_or(!binned)) {
         if (!threadIdx.x) atomicExch(&count[256],1ull);
