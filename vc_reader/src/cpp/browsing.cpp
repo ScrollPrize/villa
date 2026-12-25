@@ -98,6 +98,16 @@ struct Owner {
     const OpenDataSegment* segment = nullptr;
 };
 
+std::string_view transformRevision(const OpenDataArtifact& artifact)
+{
+    const auto* revision = jsonObject(artifact.parameters, "transform_revision");
+    if (!revision) return "1";
+    if (!revision->is_string()) return {};
+    const auto& value = revision->get_ref<const std::string&>();
+    if (value.find_first_not_of("0123456789") != std::string::npos) return {};
+    return value;
+}
+
 Source adapt(const OpenDataSample& sample, const Owner& owner, const OpenDataArtifact& artifact, const std::string& identifier,
              const std::string& ownerKey, const std::string& snapshot)
 {
@@ -135,11 +145,13 @@ Source adapt(const OpenDataSample& sample, const Owner& owner, const OpenDataArt
     } else if (owner.kind == "segment" && artifact.targetVolumeId) {
         const auto& target = *artifact.targetVolumeId;
         if (artifact.type == artifact_type::inkLabels) {
+            const auto revision = transformRevision(artifact);
             const OpenDataArtifact* mesh = nullptr;
             std::size_t meshes = 0, meshPosition = 0;
             for (std::size_t i = 0; i < owner.artifacts->size(); ++i) {
                 const auto& candidate = (*owner.artifacts)[i];
-                if (candidate.type == artifact_type::tifxyzTransformed && candidate.targetVolumeId == target && !candidate.replaced) {
+                if (candidate.type == artifact_type::tifxyzTransformed && candidate.targetVolumeId == target &&
+                    !revision.empty() && transformRevision(candidate) == revision) {
                     ++meshes;
                     mesh = &candidate;
                     meshPosition = i;

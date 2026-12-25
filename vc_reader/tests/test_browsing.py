@@ -135,22 +135,25 @@ class BrowsingTests(unittest.TestCase):
         with self.assertRaises(AmbiguousMatchError):
             s.labels.ink(label_set='2021')  # distinct targets stay visible
 
-    def test_superseded_mesh_does_not_hide_the_label_surface(self):
-        def mesh(name, replacement=None):
-            entry = artifact('tifxyz-transformed', name, 'a')
-            entry['origins'] = [dict(path=name + '/', access_roots=[dict(url='s3://bucket/')])]
-            if replacement:
-                entry['properties'] = dict(superseded_by=dict(path=replacement + '/'))
-            return entry
+    def test_label_surface_matches_transform_revision(self):
+        old = artifact('tifxyz-transformed', 'mesh-old', 'a')
+        old['properties'] = dict(superseded_by=dict(path='new/'))
+        new = artifact('tifxyz-transformed', 'mesh-new', 'a', transform_revision='2')
+        for mesh, path in ((old, 'old/'), (new, 'new/')):
+            mesh['origins'] = [dict(path=path, access_roots=[dict(url='https://example.org/')])]
 
-        for meshes, current in (([mesh('mesh-old', 'mesh-new'), mesh('mesh-new')], 'mesh-new'),
-                                ([mesh('mesh-old', 'unlisted')], 'mesh-old')):
+        def location(*meshes, **parameters):
+            label = artifact('ink-labels', 'label', 'a', label_set='2021', **parameters)
             tree = catalog().raw
-            tree['samples']['s']['segments']['seg']['data'].extend(meshes)
+            tree['samples']['s']['segments']['seg']['data'] = [label, *meshes]
             segment = Catalog(tree).samples['s'].segments['seg']
-            label = segment.labels.ink(label_set='2021', volume='a')
-            geometry = label.registration.surface.geometry
-            self.assertEqual(geometry.location and str(geometry.location).rstrip('/').rsplit('/', 1)[-1], current)
+            return segment.labels.ink().registration.surface.geometry.location
+
+        self.assertEqual(location(old, new), 'https://example.org/old/')
+        self.assertEqual(location(old, new, transform_revision='2'), 'https://example.org/new/')
+        self.assertIsNone(location(new))
+        new['parameters'].pop('transform_revision')
+        self.assertIsNone(location(old, new))
 
     def test_resolution_all_matches_stable_and_metadata_only(self):
         c = catalog()
