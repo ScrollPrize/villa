@@ -246,6 +246,10 @@ def convert_array(path: Path, *, workers=8, dry_run=False, progress=print):
 
 def compress_cache(root, *, workers=8, dry_run=False, report=None, progress=print):
     """Convert all raw arrays under root; leave compressed arrays untouched."""
+    if isinstance(root, str) and not root.strip():
+        raise ValueError('compress-cache root must not be empty')
+    if isinstance(report, str) and not report.strip():
+        raise ValueError('compress-cache report path must not be empty')
     root = Path(root).expanduser().resolve()
     if not root.is_dir():
         raise ValueError(f'not a directory: {root}')

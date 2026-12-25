@@ -1,4 +1,7 @@
+from contextlib import redirect_stderr, redirect_stdout
+import io
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -113,6 +116,75 @@ class CacheConversionTests(unittest.TestCase):
         self.assertTrue(marker.exists())
         self.assertEqual(json.loads(report.read_text())['arrays'], rows)
         self.assertEqual(conversion.compress_cache(self.root, progress=None), [])
+
+    def run_cli(self, args):
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with redirect_stdout(stdout), redirect_stderr(stderr):
+            code = main(args)
+        return code, stdout.getvalue(), stderr.getvalue()
+
+    def test_empty_root_is_refused_and_touches_nothing(self):
+        path, meta, raw, chunk, _ = self.array()
+        cwd = os.getcwd()
+        try:
+            os.chdir(self.root)
+            for root in ['', '   ']:
+                with self.subTest(root=repr(root)):
+                    with self.assertRaisesRegex(ValueError, 'root must not be empty'):
+                        conversion.compress_cache(root, dry_run=True, progress=None)
+                    code, _, stderr = self.run_cli(['compress-cache', root, '--dry-run'])
+                    self.assertEqual(code, 1)
+                    self.assertIn('root must not be empty', stderr)
+        finally:
+            os.chdir(cwd)
+        self.assert_original(path, meta, raw, chunk)
+
+    def test_explicit_current_and_empty_dirs_still_work(self):
+        path, meta, raw, chunk, _ = self.array()
+        cwd = os.getcwd()
+        try:
+            os.chdir(self.root)
+            code, stdout, _ = self.run_cli(['compress-cache', '.', '--dry-run'])
+        finally:
+            os.chdir(cwd)
+        self.assertEqual(code, 0)
+        self.assertIn('Total: 1 arrays', stdout)
+        empty = self.root / 'empty'
+        empty.mkdir()
+        code, stdout, _ = self.run_cli(['compress-cache', str(empty), '--dry-run'])
+        self.assertEqual(code, 0)
+        self.assertIn('Total: 0 arrays', stdout)
+        self.assert_original(path, meta, raw, chunk)
+
+    def test_empty_report_path_is_refused(self):
+        self.array()
+        with self.assertRaisesRegex(ValueError, 'report path must not be empty'):
+            conversion.compress_cache(self.root, dry_run=True, report='', progress=None)
+        code, _, stderr = self.run_cli(
+            ['compress-cache', str(self.root), '--dry-run', '--report', ''])
+        self.assertEqual(code, 1)
+        self.assertIn('report path must not be empty', stderr)
+        report = self.root / 'report.json'
+        code, _, _ = self.run_cli(
+            ['compress-cache', str(self.root), '--dry-run', '--report', str(report)])
+        self.assertEqual(code, 0)
+        self.assertTrue(report.exists())
+
+    def test_inapplicable_cli_arguments_are_refused_before_catalog_load(self):
+        cases = [
+            (['volumes', 'PHercParis4', '--resolve'], '--resolve requires --resolution'),
+            (['volumes', 'PHercParis4', '--rel-tol', '-0.5'], '--rel-tol requires --resolution'),
+            (['volumes', 'PHercParis4', '--rel-tol', '0.01'], '--rel-tol requires --resolution'),
+            (['labels', 'PHercParis4', '--label-set', ''], '--label-set must not be empty'),
+            (['labels', 'PHercParis4', '--label-set', '  '], '--label-set must not be empty'),
+        ]
+        for args, message in cases:
+            with self.subTest(args=args):
+                with patch('vc_reader.cli.Catalog.load', side_effect=AssertionError('catalog load')):
+                    code, stdout, stderr = self.run_cli(args)
+                self.assertEqual(code, 1)
+                self.assertEqual(stdout, '')
+                self.assertIn(message, stderr)
 
     def test_budgeted_and_consolidated_stores_are_rejected(self):
         path, _, _, _, _ = self.array()
