@@ -1,4 +1,4 @@
-"""The layers of vc_render_tifxyz bend smoothly across grid cells. Run with: python test_render_tifxyz_normals.py /path/to/vc_render_tifxyz"""
+"""The layers of vc_render_tifxyz bend smoothly across grid cells, and --auto-flip-normals turns them toward the scroll centre. Run with: python test_render_tifxyz_normals.py /path/to/vc_render_tifxyz"""
 import json, subprocess, sys, tempfile, unittest
 from pathlib import Path
 try:
@@ -25,6 +25,34 @@ class NormalsTest(unittest.TestCase):
             layer = tifffile.imread(t / "o" / "00.tif").astype(float)[20:-20, 20:-20]
             kink = np.abs(np.diff(layer, 2, axis=1).mean(axis=0)).max()  # mean over rows of the second difference along the columns
         self.assertLess(kink, 3.0, "kink of the offset layer at a cell edge, grey levels")
+
+    def test_auto_flip_normals_turns_layers_toward_the_centre(self):
+        # A sheet bent around the z axis (centre x = y = 150, radius 100) stored in both grid orientations. Each voxel
+        # holds its distance from that axis, so a layer's mean grey level is its radius.
+        radius, angles, heights = 100.0, np.arange(-13, 14) * STEP / 100.0, np.arange(1, 8) * STEP
+        means = {}
+        with tempfile.TemporaryDirectory() as t:
+            t = Path(t); vol = t / "v.zarr"; (vol / "0").mkdir(parents=True); (vol / ".zgroup").write_text('{"zarr_format": 2}')
+            shape = (64, 300, 300)
+            (vol / "0" / ".zarray").write_text(json.dumps({"zarr_format": 2, "shape": list(shape), "chunks": list(shape), "dtype": "|u1", "compressor": None, "filters": None, "fill_value": 0, "order": "C", "dimension_separator": "."}))
+            distance = np.hypot(*np.meshgrid(np.arange(300) - 150.0, np.arange(300) - 150.0, indexing="ij"))
+            (vol / "0" / "0.0.0").write_bytes(np.broadcast_to(np.minimum(distance, 255).astype(np.uint8), shape).tobytes())
+            a, z = np.meshgrid(angles, heights)  # rows run along z, columns around the axis
+            for grid, columns in (("counter-clockwise", slice(None)), ("clockwise", slice(None, None, -1))):
+                mesh = t / f"{grid}.tifxyz"; mesh.mkdir()
+                for name, v in (("x", 150 + radius * np.cos(a)), ("y", 150 + radius * np.sin(a)), ("z", z)):
+                    tifffile.imwrite(mesh / f"{name}.tif", v[:, columns].astype(np.float32))
+                (mesh / "meta.json").write_text(json.dumps({"format": "tifxyz", "type": "seg", "uuid": grid, "scale": [1 / STEP, 1 / STEP]}))
+                for mode, flags in (("as stored", []), ("auto", ["--auto-flip-normals"])):
+                    out = t / f"{grid} {mode}"
+                    subprocess.run([RENDERER, "-v", str(vol), "-s", str(mesh), "-g", "0", "--scale", "1", "--num-slices", "3", "--slice-step", "20", "--surface-interpolation", "linear", "--pyramid", "0", "--tif-output", str(out)] + flags, check=True, capture_output=True)
+                    means[grid, mode] = [tifffile.imread(out / f"{i:02d}.tif").astype(float)[STEP:-STEP, STEP:-STEP].mean() for i in (0, 2)]
+        # As stored, the two grids' layer stacks run in opposite directions ...
+        self.assertNotEqual(np.argmin(means["counter-clockwise", "as stored"]), np.argmin(means["clockwise", "as stored"]))
+        # ... and --auto-flip-normals turns both toward the centre: layer 0 at radius 120, layer 2 at radius 80.
+        for grid in ("counter-clockwise", "clockwise"):
+            outer, inner = means[grid, "auto"]
+            self.assertGreater(outer - inner, 30, f"{grid}: layer 0 reads radius {outer:.0f}, layer 2 radius {inner:.0f}")
 
 if __name__ == "__main__":
     unittest.main()
