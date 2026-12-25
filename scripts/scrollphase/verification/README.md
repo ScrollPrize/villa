@@ -12,10 +12,18 @@ Use a fresh Python 3.12 environment. On Linux, check the file manifest before in
 sha256sum -c SCROLLPHASE.sha256
 python -m pip install numpy scipy tifffile
 python verification/paris/rejoin.py
+python verification/paris/scope.py
 python results/reconnect/recount.py
 python verification/contacts.py
 python verification/paris/dependence.py
 ```
+
+**Which tiles contribute to Dice?** [scope.py](paris/scope.py) rebuilds both assignments and checks [36 rows of integer counts](paris/scope.csv). For each omission, double the one-to-one matched count and divide by the sum of reference and predicted foreground counts. Average the 18 ratios with equal weight. The original region follows shared faces from the center before exclusion. The full field includes every surviving tile. The omitted center contributes no voxels.
+
+| Tiles scored per omission | Gap open | Connected | Improvements / ties |
+| --- | ---: | ---: | ---: |
+| Region, 10 or 24 tiles | 0.64065 | 0.65698 | 15 / 3 |
+| Full field, 57 tiles | 0.72169 | 0.72802 | 15 / 3 |
 
 1. [rejoin.py](paris/rejoin.py) removes the designated cube, validates the opposing neighbors, matches every surviving ID to its starting group and checks the 354 measured contact records. It runs `strand.project` with the all-tile conflict guard. It checks each resulting group against [the recorded group assignments](../results/reconnect/assignments.csv) before using the [voxel counts](../results/reconnect/drop/accounting.json) to score. The expected output is **107 joins, no new conflicts**. All 18 starting assignments had conflicts among the 57 surviving tiles, so the operator tool would withhold remapped neighbors in every case.
 2. [recount.py](../results/reconnect/recount.py) computes the larger study tables from the [partitions](../results/reconnect/partitions.json.zlib) and counts. One-to-one instance Dice, pair scores and conflict counts cover only surviving tiles in the face-connected region that contained the center before removal. Select `nondev / opposed` in [summary.csv](../results/reconnect/strand/summary.csv). The two main rows are `missing` and `connected26`. The separately named `open` row is a different method.

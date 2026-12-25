@@ -18,7 +18,9 @@ We removed one previously labeled 256 × 256 × 256 block at a time from a histo
 
 We defined each region by following shared tile faces from the center block before removing it. The [per-omission table](results/reconnect/strand/metrics.csv) scores one-to-one instance Dice, voxel pairs and conflicts only on the surviving tiles in that region. In four cases the region included 10 of the 57 surviving tiles. In the other 14 it included 24. Remote pairs span tiles that do not share a face.
 
-The export guard checks all 57 surviving tiles. All 18 starting assignments had conflicts somewhere in the field, so the operator tool would withhold remapped tiles in every case. The connected method added no conflicts.
+**Correction to the original Dice description.** The 0.64065 and 0.65698 scores in the submission measure the region around each gap. We repeated the same one-to-one assignment over all 57 surviving tiles. Mean full-field Dice rose from **0.72169 to 0.72802**. Both comparisons improved in 15 cases and tied in three. The [36 rows of integer counts](verification/paris/scope.csv) and [replay](verification/paris/scope.py) cover both definitions. Pooled opposite-side F1 uses the opposing neighbors in either case and stays at 0.05149 and 0.63407.
+
+The export guard checks all 57 surviving tiles. All 18 starting assignments had 5–11 conflicts somewhere in the field, so the operator tool would withhold remapped tiles in every case. The connected method added no conflicts. Proposed paths and the mapping remain available for inspection.
 
 | Method | Mean regional Dice | Mean remote pair F1 | Pooled opposite pair F1 |
 | --- | ---: | ---: | ---: |
@@ -78,6 +80,7 @@ From `scripts/scrollphase`, start with the [20 opposed axes at 18 omissions](res
 sha256sum -c SCROLLPHASE.sha256
 python -m pip install numpy scipy tifffile
 python verification/paris/rejoin.py
+python verification/paris/scope.py
 python results/reconnect/recount.py
 python verification/contacts.py
 ```
