@@ -533,25 +533,33 @@ TEST_CASE("ink detection options include the surface's ink channels")
     CHECK(!overlay.hasLoadedSelection());
 }
 
-TEST_CASE("an unreadable ink channel shows nothing instead of throwing")
+TEST_CASE("a selected ink channel follows the displayed revision even when unreadable")
 {
     int argc = 0;
     QCoreApplication app(argc, nullptr);
     CState state;
-    auto surface = makeSurface("segment");
-    surface->setChannel("ink_bad", cv::Mat());
-    surface->setChannelLoader([](const std::string& name) -> cv::Mat {
+    InkDetectionOverlayController overlay(&state);
+    auto current = makeSurface("segment");
+    current->setChannel("ink", cv::Mat_<uint8_t>(3, 3, uint8_t(190)));
+    state.setSurface("segmentation", current);
+    REQUIRE(overlay.options().size() == 1);
+    overlay.setSelectedPath(overlay.options().front().localPath);
+    REQUIRE(overlay.hasLoadedSelection());
+
+    auto earlier = makeSurface("segment");
+    earlier->setChannel("ink", cv::Mat_<uint8_t>(3, 3, uint8_t(35)));
+    state.setSurface("segmentation", earlier);
+    REQUIRE(overlay.hasLoadedSelection());
+    CHECK(qRed(overlay.selectedImageForTesting().pixel(0, 0)) == 35);
+
+    auto missing = makeSurface("segment");
+    missing->setChannel("ink", cv::Mat());
+    missing->setChannelLoader([](const std::string& name) -> cv::Mat {
         throw std::runtime_error("geometry revision not found: " + name);
     });
-    state.setSurface("segmentation", surface, false, false);
-
-    InkDetectionOverlayController overlay(&state);
-    overlay.refreshAvailableDetections();
-    REQUIRE(overlay.options().size() == 1);
-    CHECK_NOTHROW(overlay.setSelectedPath(overlay.options()[0].localPath));
+    CHECK_NOTHROW(state.setSurface("segmentation", missing));
     CHECK(!overlay.hasLoadedSelection());
-    // An edit update on the same surface rereads it without throwing either.
-    CHECK_NOTHROW(state.setSurface("segmentation", surface, false, true));
+    CHECK_NOTHROW(state.setSurface("segmentation", missing, false, true));
     CHECK(!overlay.hasLoadedSelection());
 }
 
@@ -591,8 +599,8 @@ TEST_CASE("an in-place edit rereads the selected ink channel")
     QCoreApplication app(argc, nullptr);
     CState state;
     auto surface = makeSurface("segment");
-    cv::Mat_<uint8_t> ink(6, 6, uint8_t(0));
-    ink(0, 0) = 200;
+    cv::Mat_<uint8_t> ink(132, 132, uint8_t(0));
+    ink(0, 1) = 200;
     surface->setChannel("ink_model_b", ink);
     state.setSurface("segmentation", surface, false, false);
 
@@ -601,17 +609,14 @@ TEST_CASE("an in-place edit rereads the selected ink channel")
     REQUIRE(overlay.options().size() == 1);
     overlay.setSelectedPath(overlay.options()[0].localPath);
     REQUIRE(overlay.hasLoadedSelection());
-    CHECK(qRed(overlay.selectedImageForTesting().pixel(0, 0)) == 200);
+    CHECK(qRed(overlay.selectedImageForTesting().pixel(1, 0)) == 200);
 
-    // Flip the rows in place, as the segment's Flip command does, then publish
-    // the edit: the map follows the grid.
     surface->flipU();
     state.setSurface("segmentation", surface, false, true);
     REQUIRE(overlay.hasLoadedSelection());
-    CHECK(qRed(overlay.selectedImageForTesting().pixel(0, 5)) == 200);
-    CHECK(qAlpha(overlay.selectedImageForTesting().pixel(0, 0)) == 0);
+    CHECK(qRed(overlay.selectedImageForTesting().pixel(1, 131)) == 200);
+    CHECK(qAlpha(overlay.selectedImageForTesting().pixel(1, 0)) == 0);
 
-    // A new ink channel added in place shows up after the next edit update.
     surface->setChannel("ink_model_c", cv::Mat_<uint8_t>(3, 3, uint8_t(5)));
     state.setSurface("segmentation", surface, false, true);
     CHECK(overlay.options().size() == 2);
@@ -637,6 +642,8 @@ TEST_CASE("ink detection overlay reads an ink channel from the object store")
     for (int r = 0; r < 6; ++r)
         for (int c = 0; c < 6; ++c) ink(r, c) = uint8_t(10 * r + c);
     source.setChannel("ink", ink);
+    source.setChannel("ink_rgb", cv::Mat(3, 3, CV_8UC3, cv::Scalar(255, 0, 0)));
+    source.setChannel("ink_rgba", cv::Mat(3, 3, CV_8UC4, cv::Scalar(10, 20, 30, 40)));
     const auto uuid = vo::util::newUuid();
     {
         vo::ObjectRecord record;
@@ -663,7 +670,7 @@ TEST_CASE("ink detection overlay reads an ink channel from the object store")
     state.setSurface("segmentation", loaded, false, false);
     InkDetectionOverlayController overlay(&state);
     overlay.refreshAvailableDetections();
-    REQUIRE(overlay.options().size() == 1);
+    REQUIRE(overlay.options().size() == 3);
     overlay.setSelectedPath(overlay.options().front().localPath);
     REQUIRE(overlay.hasLoadedSelection());
     const QImage& image = overlay.selectedImageForTesting();
@@ -671,6 +678,11 @@ TEST_CASE("ink detection overlay reads an ink channel from the object store")
     CHECK(image.height() == 6);
     CHECK(qRed(image.pixel(3, 2)) == 23);
     CHECK(qRed(image.pixel(5, 5)) == 55);
+
+    overlay.setSelectedPath(overlay.options()[1].localPath);
+    CHECK(image.pixel(0, 0) == qRgb(255, 0, 0));
+    overlay.setSelectedPath(overlay.options()[2].localPath);
+    CHECK(image.pixel(0, 0) == qRgba(10, 20, 30, 40));
 
     state.setSurface("segmentation", nullptr, false, false);
     loaded.reset();

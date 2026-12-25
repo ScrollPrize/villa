@@ -92,11 +92,11 @@ private:
                                     const std::string& colormapId) const;
     void refreshOptionsForActiveSurface();
     std::shared_ptr<QuadSurface> activeSurface() const;
-    std::string activeSegmentKey() const;
     bool imageMatchesSurface(const QuadSurface& surface) const;
 
     CState* _state{nullptr};
     SurfaceCatalog* _catalog{nullptr};
+    std::weak_ptr<QuadSurface> _optionsSurface;
     std::vector<Option> _options;
     // The image being downloaded (its file), if any.
     std::filesystem::path _fetchingPath;
@@ -104,7 +104,6 @@ private:
     std::string _selectedSegmentKey;
     std::unordered_map<std::string, std::filesystem::path> _selectedPathBySegment;
     LoadedImage _selectedImage;
-    std::uint64_t _selectedChannelSignature = 0;  // of the ink channel _selectedImage was made from
     int _opacity{70};
     int _opacityBeforeToggle{70};
     std::string _colormapId;

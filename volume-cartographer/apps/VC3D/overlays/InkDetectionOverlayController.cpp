@@ -46,33 +46,6 @@ std::vector<std::string> inkChannelNames(const QuadSurface& surface)
     return names;
 }
 
-// A cheap fingerprint of a channel: its shape, type, buffer and a strided
-// sample of its values. Edits change channels in place (flip, rotate, crop,
-// resize), so an edit update rereads the selected map only when this changes
-// instead of converting the whole map again on every update.
-std::uint64_t channelSignature(const cv::Mat& channel)
-{
-    std::uint64_t hash = 1469598103934665603ull;
-    const auto mix = [&](std::uint64_t value) { hash = (hash ^ value) * 1099511628211ull; };
-    mix(static_cast<std::uint64_t>(channel.rows));
-    mix(static_cast<std::uint64_t>(channel.cols));
-    mix(static_cast<std::uint64_t>(channel.type()));
-    mix(reinterpret_cast<std::uintptr_t>(channel.data));
-    if (channel.empty()) {
-        return hash;
-    }
-    const int rowStep = std::max(1, channel.rows / 64);
-    const int colStep = std::max(1, channel.cols / 64);
-    const std::size_t elementSize = channel.elemSize();
-    for (int r = 0; r < channel.rows; r += rowStep) {
-        const uchar* row = channel.ptr(r);
-        for (int c = 0; c < channel.cols; c += colStep)
-            for (std::size_t b = 0; b < elementSize; ++b)
-                mix(row[static_cast<std::size_t>(c) * elementSize + b]);
-    }
-    return hash;
-}
-
 // Tracer inpaint's flags: weak fills yellow, fills the scan does not back red;
 // supported fills and untouched cells stay clear.
 QImage inpaintSupportImage(const cv::Mat& support)
@@ -225,9 +198,9 @@ InkDetectionOverlayController::InkDetectionOverlayController(CState* state, QObj
     , _state(state)
 {
     if (_state) {
-        connect(_state, &CState::surfaceChanged, this, [this](const std::string& name, std::shared_ptr<Surface>, bool isEditUpdate) {
-            if (isEditUpdate && name == "segmentation" && activeSegmentKey() == _selectedSegmentKey) {
-                // An Inpaint run updates the surface in place: redraw its flags.
+        connect(_state, &CState::surfaceChanged, this, [this](const std::string& name, std::shared_ptr<Surface> surface, bool isEditUpdate) {
+            if (isEditUpdate && name == "segmentation" && surface &&
+                surface == _optionsSurface.lock() && surface->id == _selectedSegmentKey) {
                 refreshSurfaceChannelOption();
                 return;
             }
@@ -467,10 +440,11 @@ void InkDetectionOverlayController::refreshOptionsForActiveSurface()
         _selectedPathBySegment[_selectedSegmentKey] = _selectedPath;
     }
 
-    // The detections a catalog surface was published with, kept in its artifacts.
-    const std::string nextSegmentKey = activeSegmentKey();
+    const auto surface = _state ? _state->surface("segmentation") : nullptr;
+    const auto quad = std::dynamic_pointer_cast<QuadSurface>(surface);
+    const std::string nextSegmentKey = quad ? quad->id : std::string{};
     std::vector<Option> next;
-    if (const auto surface = _state ? _state->surface("segmentation") : nullptr) {
+    if (surface) {
         try {
             vc::objects::ObjectRecord selected;
             selected.meta = surface->meta.dump();
@@ -481,15 +455,12 @@ void InkDetectionOverlayController::refreshOptionsForActiveSurface()
         } catch (const std::exception&) {
             next.clear();
         }
-        if (const auto quad = std::dynamic_pointer_cast<QuadSurface>(surface);
-            quad && !inpaintSupportFlags(*quad).empty()) {
+    }
+    if (quad) {
+        if (!inpaintSupportFlags(*quad).empty()) {
             next.push_back(inpaintSupportOption());
         }
-    }
-    // Ink maps stored on the surface itself. The key names the surface too, so
-    // the same channel name on another surface is a different option.
-    if (const auto surface = activeSurface(); surface && surface->id == nextSegmentKey) {
-        for (const auto& name : inkChannelNames(*surface))
+        for (const auto& name : inkChannelNames(*quad))
             next.push_back({QString::fromStdString(name), {}, {},
                             std::filesystem::path("surface-channel") / nextSegmentKey / name, name});
     }
@@ -510,10 +481,12 @@ void InkDetectionOverlayController::refreshOptionsForActiveSurface()
         std::equal(next.begin(), next.end(), _options.begin(), [](const Option& a, const Option& b) {
             return a.localPath == b.localPath;
         });
-    if (nextSegmentKey == _selectedSegmentKey && sameOptions && nextSelectedPath == _selectedPath) {
+    if (quad == _optionsSurface.lock() && nextSegmentKey == _selectedSegmentKey &&
+        sameOptions && nextSelectedPath == _selectedPath) {
         return;
     }
 
+    _optionsSurface = quad;
     _selectedSegmentKey = nextSegmentKey;
     _options = std::move(next);
     _selectedPath = std::move(nextSelectedPath);
@@ -530,12 +503,6 @@ std::shared_ptr<QuadSurface> InkDetectionOverlayController::activeSurface() cons
     return _state ? std::dynamic_pointer_cast<QuadSurface>(_state->surface("segmentation")) : nullptr;
 }
 
-std::string InkDetectionOverlayController::activeSegmentKey() const
-{
-    auto surface = activeSurface();
-    return surface ? surface->id : std::string{};
-}
-
 InkDetectionOverlayController::Option InkDetectionOverlayController::inpaintSupportOption()
 {
     Option option;
@@ -547,53 +514,42 @@ InkDetectionOverlayController::Option InkDetectionOverlayController::inpaintSupp
 
 void InkDetectionOverlayController::refreshSurfaceChannelOption()
 {
-    auto surface = _state ? std::dynamic_pointer_cast<QuadSurface>(_state->surface("segmentation")) : nullptr;
-    const bool hasChannel = surface && !inpaintSupportFlags(*surface).empty();
-    const auto existing = std::find_if(_options.begin(), _options.end(), [](const Option& option) {
-        return option.surfaceChannel == kInpaintSupportChannel;
-    });
-    if (hasChannel != (existing != _options.end())) {
-        // Became available or went away: rebuild the list.
-        _selectedSegmentKey.clear();
-        refreshOptionsForActiveSurface();
-        return;
-    }
-    if (hasChannel && _selectedPath == existing->localPath) {
-        _selectedImage = {};
-        loadSelectedImage();
-        refreshAll();
-        return;
-    }
-
-    // Edits (growth, resize, flip, rotate, crop) change the surface's ink
-    // channels in place too: rebuild if the set of them changed, and reread
-    // the selected one if its values did.
+    const auto surface = activeSurface();
+    const bool hasSupport = surface && !inpaintSupportFlags(*surface).empty();
+    const bool listedSupport = std::any_of(_options.begin(), _options.end(), isInpaintSupport);
     std::vector<std::string> listed;
     for (const auto& option : _options)
         if (!option.surfaceChannel.empty() && !isInpaintSupport(option))
             listed.push_back(option.surfaceChannel);
-    if (surface && inkChannelNames(*surface) != listed) {
-        _selectedSegmentKey.clear();
+    if (hasSupport != listedSupport || (surface && inkChannelNames(*surface) != listed)) {
         refreshOptionsForActiveSurface();
         return;
     }
+
     const auto selected = std::find_if(_options.begin(), _options.end(), [&](const Option& option) {
         return option.localPath == _selectedPath;
     });
-    if (!surface || selected == _options.end() || selected->surfaceChannel.empty() || isInpaintSupport(*selected)) {
+    if (!surface || selected == _options.end() || selected->surfaceChannel.empty()) {
         return;
     }
-    cv::Mat current;
-    try {
-        current = surface->channel(selected->surfaceChannel, SURF_CHANNEL_NORESIZE);
-    } catch (const std::exception&) {
-        current.release();
+    if (!_selectedImage.scalar.empty()) {
+        try {
+            const auto current = surface->channel(selected->surfaceChannel, SURF_CHANNEL_NORESIZE);
+            if (current.type() == CV_8UC1 && current.size() == _selectedImage.scalar.size() &&
+                cv::norm(current, _selectedImage.scalar, cv::NORM_INF) == 0) {
+                return;
+            }
+        } catch (const std::exception&) {
+            _selectedImage = {};
+            emit selectionChanged();
+            refreshAll();
+            return;
+        }
     }
-    if (channelSignature(current) != _selectedChannelSignature) {
-        _selectedImage = {};
-        loadSelectedImage();
-        refreshAll();
-    }
+    _selectedImage = {};
+    loadSelectedImage();
+    emit selectionChanged();
+    refreshAll();
 }
 
 void InkDetectionOverlayController::loadSelectedImage()
@@ -621,9 +577,9 @@ void InkDetectionOverlayController::loadSelectedImage()
     }
 
     cv::Mat src;
+    bool nativeRgb = false;
     std::error_code ec;
     if (option != _options.end() && !option->surfaceChannel.empty()) {
-        // A store channel is read from the surface's geometry revision on first use.
         const auto surface = activeSurface();
         if (!surface || surface->id != _selectedSegmentKey) {
             return;
@@ -631,10 +587,10 @@ void InkDetectionOverlayController::loadSelectedImage()
         try {
             src = surface->channel(option->surfaceChannel, SURF_CHANNEL_NORESIZE);
         } catch (const std::exception&) {
-            // Unreadable (store gone, revision missing, bad array): show nothing.
-            src.release();
+            return;
         }
-        _selectedChannelSignature = channelSignature(src);
+        // Store channels retain TIFF component order. File-backed surfaces use imageMat.
+        nativeRgb = surface->path.empty();
     } else if (!std::filesystem::is_regular_file(_selectedPath, ec)) {
         // Published images are downloaded into the published-file cache when first shown.
         if (option == _options.end() || _fetchingPath == _selectedPath) {
@@ -672,6 +628,7 @@ void InkDetectionOverlayController::loadSelectedImage()
         loaded.baseImage = renderSingleChannelImage(loaded.scalar, _colormapId);
     } else {
         loaded.baseImage = colorMatToImage(src);
+        if (nativeRgb) loaded.baseImage.rgbSwap();
     }
     loaded.image = applyImageFlips(loaded.baseImage);
 
