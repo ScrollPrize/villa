@@ -9,6 +9,7 @@ import json
 import logging
 import math
 import shutil
+import sys
 import tempfile
 import threading
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -405,7 +406,8 @@ def compute_nonempty_mask_from_lowres_array(array: Any) -> np.ndarray:
     if len(shape) != 3:
         raise ValueError(f"Occupancy array must be rank 2 or 3, got {shape!r}")
     depth_axis = 0 if int(np.argmin(shape)) == 0 else 2
-    return np.any(values != 0, axis=depth_axis)
+    # Reduce the numeric volume directly, without a second 3D boolean volume.
+    return np.any(values, axis=depth_axis)
 
 
 def build_lowres_block_mask(
@@ -644,12 +646,15 @@ class FlatBlockDataset(Dataset):
 
     def __getitem__(self, index: int):
         block = self.blocks[index]
-        patch_HWZ = self.reader.read(
-            block.y0,
-            block.x0,
-            self.patch_size,
-            self.patch_size,
-        )
+        if (self.preprocessing == "tifxyz_robust" and isinstance(self.reader, FlatPatchReader)
+                and self.reader.output_depth == self.reader.layer_indices.size
+                and block.valid_h == block.valid_w == self.patch_size):
+            # No padding: normalize directly from the raw view without an H/W/Z copy.
+            patch_HWZ = self.reader._read_raw(
+                block.y0, block.y0 + self.patch_size, block.x0, block.x0 + self.patch_size
+            )
+        else:
+            patch_HWZ = self.reader.read(block.y0, block.x0, self.patch_size, self.patch_size)
         # Measure occupancy before normalization because robust normalization
         # maps an all-zero patch to nonzero values.
         nonempty = int(patch_HWZ.any())
@@ -872,6 +877,10 @@ class ChunkAccumulator:
         probability, weight = self.buffers.pop(key)
         self.seen_counts.pop(key, None)
         y0, y1, x0, x1 = self._bounds(key)
+        if self.weight_sum_store is None:
+            # All contributions are in. Keep only the final byte per pixel.
+            self.prob_sum_store[y0:y1, x0:x1] = _encode_tile(probability, weight)
+            return
         self.prob_sum_store[y0:y1, x0:x1] = probability
         self.weight_sum_store[y0:y1, x0:x1] = weight
 
@@ -942,6 +951,31 @@ def run_block_inference(
     """Forward nonempty flat patches and feed their weighted probabilities."""
 
     mask_f32 = None if mask is None else mask.astype(np.float32, copy=False)
+
+    def blend(probabilities, metadata, copied) -> None:
+        if copied is not None:
+            copied.synchronize()
+        for probability, values in zip(probabilities.numpy()[:, 0], metadata.numpy()):
+            y0, x0, valid_h, valid_w = (int(value) for value in values[:4])
+            tile = probability[:valid_h, :valid_w]
+            weights = weight_map[:valid_h, :valid_w]
+            if mask_f32 is not None:
+                weights = weights * mask_f32[y0 : y0 + valid_h, x0 : x0 + valid_w]
+            if roi_bounds is not None:
+                clipped = clip_block_to_roi(Block(y0, x0, valid_h, valid_w), roi_bounds)
+                if clipped is None:
+                    continue
+                source_y0 = clipped.y0 + roi_bounds[0] - y0
+                source_x0 = clipped.x0 + roi_bounds[2] - x0
+                source = (
+                    slice(source_y0, source_y0 + clipped.valid_h),
+                    slice(source_x0, source_x0 + clipped.valid_w),
+                )
+                tile, weights = tile[source], weights[source]
+                y0, x0 = clipped.y0, clipped.x0
+            accumulator.add_tile(y0=y0, x0=x0, tile=tile, tile_weights=weights)
+
+    pending = None
     autocast = (
         torch.autocast("cuda", dtype=amp_dtype)
         if device.type == "cuda"
@@ -970,10 +1004,12 @@ def run_block_inference(
             # Only CUDA gets non_blocking: on torch 2.11/2.12 an MPS copy can
             # read this boolean-index temporary after it is freed
             # (pytorch/pytorch#189690).
-            images_BCZYX = images_BCZYX[keep].to(
+            # Indexing copies out of pinned memory, which makes the upload block.
+            if not bool(keep.all()):
+                images_BCZYX, metadata = images_BCZYX[keep], metadata[keep]
+            images_BCZYX = images_BCZYX.to(
                 device, non_blocking=device.type == "cuda"
             )
-            metadata = metadata[keep]
             if tta_axes:
                 probabilities = predict_with_mirror_tta(
                     model,
@@ -986,33 +1022,25 @@ def run_block_inference(
                     model(images_BCZYX),
                     image_hw=tuple(int(value) for value in images_BCZYX.shape[-2:]),
                 )
-            probabilities_np = probabilities.cpu().numpy()[:, 0]
-            for probability, values in zip(probabilities_np, metadata.numpy()):
-                y0, x0, valid_h, valid_w = (int(value) for value in values[:4])
-                tile = probability[:valid_h, :valid_w]
-                weights = weight_map[:valid_h, :valid_w]
-                if mask_f32 is not None:
-                    weights = weights * mask_f32[
-                        y0 : y0 + valid_h, x0 : x0 + valid_w
-                    ]
-                if roi_bounds is not None:
-                    clipped = clip_block_to_roi(Block(y0, x0, valid_h, valid_w), roi_bounds)
-                    if clipped is None:
-                        continue
-                    source_y0 = clipped.y0 + roi_bounds[0] - y0
-                    source_x0 = clipped.x0 + roi_bounds[2] - x0
-                    source = (
-                        slice(source_y0, source_y0 + clipped.valid_h),
-                        slice(source_x0, source_x0 + clipped.valid_w),
-                    )
-                    tile, weights = tile[source], weights[source]
-                    y0, x0 = clipped.y0, clipped.x0
-                accumulator.add_tile(
-                    y0=y0,
-                    x0=x0,
-                    tile=tile,
-                    tile_weights=weights,
-                )
+            # On CUDA, blend the previous batch while the GPU runs this one.
+            if device.type == "cuda":
+                probabilities = probabilities.to("cpu", non_blocking=True)
+                copied = torch.cuda.Event(blocking=True)
+                copied.record(torch.cuda.current_stream(device))
+                if pending is not None:
+                    blend(*pending)
+                pending = probabilities, metadata, copied
+            else:
+                blend(probabilities.cpu(), metadata, None)
+        if pending is not None:
+            blend(*pending)
+
+
+def _encode_tile(probability, weight):
+    np.divide(probability, weight, out=probability, where=weight > 1e-6)
+    np.clip(probability, 0, 1, out=probability)
+    probability *= 255
+    return probability.astype(np.uint8, copy=False)
 
 
 def iter_probability_tiles(
@@ -1027,16 +1055,16 @@ def iter_probability_tiles(
     for y0 in range(0, height, tile_h):
         for x0 in range(0, width, tile_w):
             y1, x1 = min(height, y0 + tile_h), min(width, x0 + tile_w)
+            if weight_sum_store is None:
+                yield prob_sum_store[y0:y1, x0:x1]
+                continue
             probability = np.asarray(
                 prob_sum_store[y0:y1, x0:x1], dtype=np.float32
             )
             weight = np.asarray(
                 weight_sum_store[y0:y1, x0:x1], dtype=np.float32
             )
-            np.divide(probability, weight, out=probability, where=weight > 1e-6)
-            np.clip(probability, 0, 1, out=probability)
-            probability *= 255
-            yield probability.astype(np.uint8, copy=False)
+            yield _encode_tile(probability, weight)
 
 
 def write_output_tiff(
@@ -1351,6 +1379,7 @@ def infer_single_zarr(
         occupancy_scale,
         roi_bounds=roi_bounds,
     )
+    del occupancy
     LOGGER.info("Selected %d patches for inference", len(blocks))
     output_blocks = blocks if roi_bounds is None else [clip_block_to_roi(block, roi_bounds) for block in blocks]
     LOGGER.info("Output bounds=(%d, %d, %d, %d) shape=%s; parent patch grid retained", *output_bounds, output_shape)
@@ -1361,6 +1390,41 @@ def infer_single_zarr(
         preprocessing=configured_model.preprocessing,
     )
     effective_batch_size = args.batch_size * max(1, len(args.gpu_ids))
+    weight_map = compute_importance_map_2d(
+        patch_size=(patch_size, patch_size), mode=blend_mode
+    ).numpy()
+    loader_threads = args.loader_threads
+    local_uint8 = (device.type == "cuda" and len(args.gpu_ids) <= 1 and blocks
+                   and depth_first and volume.dtype == np.uint8 and volume.chunks
+                   and configured_model.preprocessing == "tifxyz_robust" and args.auto_loader)
+    if local_uint8:
+        loader_threads = 4
+    steps = np.diff(layer_indices)
+    if (local_uint8 and len(layer_indices) == configured_model.input_depth
+            and (np.all(steps == 1) or np.all(steps == -1)) and min(output_shape) >= patch_size
+            and mask is None and roi_bounds is None and not args.tta_mirror
+            and output_shape[0] * output_shape[1] <= args.max_ram_accumulation_gb * 1024**3
+            and not isinstance(configured_model.model, ProbabilityMeanEnsemble)):
+        from .resident import groups, predict
+
+        free, _ = torch.cuda.mem_get_info(device)
+        limit = min(free, args.resident_mib * 2**20)
+        spans = groups(blocks, len(layer_indices), patch_size, effective_batch_size)
+        max_rows = max(g[-1].y0 - g[0].y0 + patch_size for g in spans) + 2 * chunk_h
+        required = 2 * min(height, max_rows) * width * (len(layer_indices) + 8) + 2 * 1024**3
+        image = None
+        if required <= limit:
+            try:
+                image = predict(volume, layer_indices, blocks, weight_map, configured_model,
+                                device, effective_batch_size, normalize_flat_patch, logits_to_probabilities)
+            except torch.OutOfMemoryError:
+                LOGGER.warning("Resident inference ran out of CUDA memory")
+        if image is not None:
+            LOGGER.info("Resident inference complete")
+            output_tiff.with_suffix(output_tiff.suffix + ".roi.json").unlink(missing_ok=True)
+            write_output_tiff(image, None, output_tiff, tile_shape)
+            return
+        LOGGER.info("Using bounded CPU loader")
     loader_kwargs: dict[str, Any] = {
         "dataset": dataset,
         "batch_size": effective_batch_size,
@@ -1375,18 +1439,15 @@ def infer_single_zarr(
             prefetch_factor=args.prefetch_factor,
             multiprocessing_context="spawn",
         )
-    if args.loader_threads > 0:
+    if loader_threads > 0:
         loader = ThreadedBatchLoader(
             dataset,
             batch_size=effective_batch_size,
-            num_threads=args.loader_threads,
+            num_threads=loader_threads,
             prefetch_batches=args.prefetch_factor,
         )
     else:
         loader = DataLoader(**loader_kwargs)
-    weight_map = compute_importance_map_2d(
-        patch_size=(patch_size, patch_size), mode=blend_mode
-    ).numpy()
     tta_axes = (
         compute_equal_length_mirror_axes(
             (configured_model.input_depth, patch_size, patch_size)
@@ -1401,15 +1462,13 @@ def infer_single_zarr(
             min(tile_shape[0], output_shape[0]),
             min(tile_shape[1], output_shape[1]),
         )
-        accumulation_bytes = 2 * 4 * output_shape[0] * output_shape[1]
+        accumulation_bytes = output_shape[0] * output_shape[1]
         if accumulation_bytes <= args.max_ram_accumulation_gb * 1024**3:
-            # Two float32 planes in RAM avoid one temp-zarr write per chunk
-            # here and one read per chunk when the TIFF is encoded.
             LOGGER.info(
-                "Accumulating in RAM (%.2f GiB)", accumulation_bytes / 1024**3
+                "Storing completed tiles in RAM (%.2f GiB)", accumulation_bytes / 1024**3
             )
-            probability_sum = np.zeros(output_shape, dtype=np.float32)
-            weight_sum = np.zeros(output_shape, dtype=np.float32)
+            probability_sum = np.zeros(output_shape, dtype=np.uint8)
+            weight_sum = None
         else:
             probability_sum = open_temp_zarr_array(
                 temporary / "probability.zarr",
@@ -1656,7 +1715,8 @@ def parse_args(argv: Sequence[str] | None = None):
     )
     parser.add_argument("--resolution", default="0")
     parser.add_argument(
-        "--num-workers", "--workers", dest="num_workers", type=int, default=4
+        "--num-workers", "--workers", dest="num_workers", type=int,
+        help="Loader processes (default 4, or a faster loader where one applies)",
     )
     parser.add_argument("--prefetch-factor", type=int, default=2)
     parser.add_argument(
@@ -1718,9 +1778,18 @@ def parse_args(argv: Sequence[str] | None = None):
     )
     parser.add_argument("--gpus")
     parser.add_argument("--compile-mode", default="reduce-overhead")
-    parser.add_argument("--no-compile", dest="compile_model", action="store_false")
+    parser.add_argument("--resident-mib", type=int, default=0 if sys.platform == "win32" else 2**31,
+                        help="CUDA budget in MiB for resident inference (0 uses CPU readers, default on Windows)")
+    parser.add_argument("--no-compile", dest="compile_model", action="store_false",
+                        help="Run eagerly, without torch.compile or a CUDA graph")
     parser.set_defaults(compile_model=True)
     args = parser.parse_args(argv)
+    if args.resident_mib < 0:
+        parser.error("--resident-mib must be nonnegative")
+    # Only a command that leaves the loader open may get another one.
+    args.auto_loader = args.num_workers is None and not args.loader_threads
+    if args.num_workers is None:
+        args.num_workers = 4
     if args.num_workers < 0:
         parser.error("--num-workers must be nonnegative")
     if args.prefetch_factor <= 0:
@@ -1757,6 +1826,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         device_type=args.device,
         compile_model=args.compile_model,
         compile_mode=args.compile_mode,
+        use_cuda_graph=args.compile_model and not isinstance(configured.model, ProbabilityMeanEnsemble),
     )
     configured = replace(configured, model=prepared_model)
     if args.folder is not None:

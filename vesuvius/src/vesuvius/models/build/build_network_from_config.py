@@ -55,10 +55,6 @@ from .decoder import Decoder
 from .activations import SwiGLUBlock, GLUBlock
 from .simple_conv_blocks import ConvDropoutNormReLU
 from .guidance import TokenBook3D
-from .primus_wrapper import PrimusEncoder, PrimusDecoder
-from .mednext.factory import get_mednext_v1_config
-from .mednext_wrapper import MedNeXtEncoder, MedNeXtDecoder
-from .pretrained_backbones.dinov2 import build_dinov2_backbone, build_dinov2_decoder
 
 
 class LearnedMLPZProjection(nn.Module):
@@ -868,6 +864,7 @@ class NetworkFromConfig(nn.Module):
             return
 
         input_shape = tuple(model_config.get("input_shape", self.patch_size))
+        from .pretrained_backbones.dinov2 import build_dinov2_backbone
         self.guide_backbone = build_dinov2_backbone(
             self.guide_backbone_name,
             input_channels=self.in_channels,
@@ -1132,6 +1129,7 @@ class NetworkFromConfig(nn.Module):
         decoder_type = model_config.get("pretrained_decoder_type", "primus_patch_decode")
         config_path = model_config.get("pretrained_backbone_config_path")
 
+        from .pretrained_backbones.dinov2 import build_dinov2_backbone, build_dinov2_decoder
         self.shared_encoder = build_dinov2_backbone(
             self.pretrained_backbone,
             input_channels=self.in_channels,
@@ -1226,6 +1224,8 @@ class NetworkFromConfig(nn.Module):
         if model_id in (None, ""):
             raise ValueError("mednext_model_id must be explicitly set for mednext architectures")
 
+        from .mednext.factory import get_mednext_v1_config
+        from .mednext_wrapper import MedNeXtEncoder, MedNeXtDecoder
         base_cfg = get_mednext_v1_config(model_id)
         width_factor = int(model_config.get("mednext_width_factor", 1))
         if width_factor not in {1, 2}:
@@ -1425,6 +1425,7 @@ class NetworkFromConfig(nn.Module):
         print(f"Using decoder activation: {decoder_act_str}")
         
         # Initialize shared Primus encoder
+        from .primus_wrapper import PrimusEncoder, PrimusDecoder
         self.shared_encoder = PrimusEncoder(
             input_channels=self.in_channels,
             config_name=config_name,
@@ -1575,6 +1576,7 @@ class NetworkFromConfig(nn.Module):
         # For MAE training with Primus, we need to get the mask
         if return_mae_mask:
             # MAE training requires mask from the encoder
+            from .primus_wrapper import PrimusEncoder
             if not isinstance(self.shared_encoder, PrimusEncoder):
                 raise RuntimeError(
                     "MAE training (return_mae_mask=True) is only supported with Primus architecture. "
