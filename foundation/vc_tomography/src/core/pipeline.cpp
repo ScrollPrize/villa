@@ -1408,7 +1408,8 @@ namespace {
     static decltype(auto) name(A&&... a) { return ns::name(std::forward<A>(a)...); }
 #define VC_TOMOGRAPHY_BACKEND_OPS(ns)                                                                              \
     VC_TOMOGRAPHY_FORWARD(ns, add_into) VC_TOMOGRAPHY_FORWARD(ns, luminosity_sums)                                 \
-    VC_TOMOGRAPHY_FORWARD(ns, luminosity_apply) VC_TOMOGRAPHY_FORWARD(ns, divide)                                  \
+    VC_TOMOGRAPHY_FORWARD(ns, luminosity_apply) VC_TOMOGRAPHY_FORWARD(ns, luminosity_scale)                        \
+    VC_TOMOGRAPHY_FORWARD(ns, divide)                                                                              \
     VC_TOMOGRAPHY_FORWARD(ns, extend_filter_context) VC_TOMOGRAPHY_FORWARD(ns, prepare_measured)                \
     VC_TOMOGRAPHY_FORWARD(ns, mend_null_weights)                                                               \
     VC_TOMOGRAPHY_FORWARD(ns, add_scaled) VC_TOMOGRAPHY_FORWARD(ns, minus_log) VC_TOMOGRAPHY_FORWARD(ns, multiply) \
@@ -1519,11 +1520,13 @@ void SliceReconstructor::Impl::grid_block(int L, int H, const std::vector<ScanCh
         tick("accumulate");
         if (joins) {
             Ops::luminosity_sums(aR, aRW, L, H, NX, seam[s], this->lum, b.Atot, b.Btot);
-            Ops::luminosity_apply(aR, aRW, b.Wp, b.Aha, b.Bha, b.Atot, b.Btot, L, H, NX, cfg.luminosity_repartition);
+            // (the legacy reference shifts the levels, as the reference does)
+            if (cfg.legacy_reference) Ops::luminosity_apply(aR, aRW, b.Wp, b.Aha, b.Bha, b.Atot, b.Btot, L, H, NX, cfg.luminosity_repartition);
+            else Ops::luminosity_scale(aR, aRW, b.Wp, b.Aha, b.Bha, b.Atot, b.Btot, L, H, NX, cfg.luminosity_repartition);
         }
         if (sharp && joins) {
             Ops::luminosity_sums(aR2, aRW2, L, H, NX, seam[s], this->lum, b.Atot2, b.Btot2);
-            Ops::luminosity_apply(aR2, aRW2, b.Wp2, b.Aha2, b.Bha2, b.Atot2, b.Btot2, L, H, NX, cfg.luminosity_repartition);
+            Ops::luminosity_scale(aR2, aRW2, b.Wp2, b.Aha2, b.Bha2, b.Atot2, b.Btot2, L, H, NX, cfg.luminosity_repartition);
         }
         tick("luminosity");
         before = true;

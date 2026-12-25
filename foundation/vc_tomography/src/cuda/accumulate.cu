@@ -105,6 +105,15 @@ __global__ void lum_apply_kernel(float* R, const float* RW, const float* Wp, con
     R[o] = __fadd_rn(R[o], __fsub_rn(__fmul_rn(d, Wp[o]), __fmul_rn(dfin, RW[o])));
 }
 
+__global__ void lum_scale_kernel(float* R, const float* RW, const float* Wp, const float* Aha, const float* Bha,
+                                 const float* Atot, const float* Btot, int LH, int NX, float rep) {
+    const int x = blockIdx.x * blockDim.x + threadIdx.x;
+    const int q = blockIdx.y + 65535 * blockIdx.z;  // rows of (L * H) may exceed gridDim.y's limit
+    if (x >= NX || q >= LH) return;
+    const size_t o = static_cast<size_t>(q) * NX + x;
+    R[o] *= luminosity_gain(luminosity_gains(Aha[q], Bha[q], Atot[q], Btot[q], rep), Wp[o], RW[o]);
+}
+
 __global__ void mend_kernel(float* R, const float* RW, int LH, int NX, float thr, int x0, int x1) {
     const int q = blockIdx.x * blockDim.x + threadIdx.x;
     if (q >= LH) return;
@@ -267,6 +276,14 @@ void luminosity_apply(float* R, const float* RW, const float* W_prev, const floa
     const int LH = L * H;
     dim3 grid((NX + 255) / 256, std::min(LH, 65535), (LH + 65534) / 65535);
     lum_apply_kernel<<<grid, 256, 0, as_stream(stream)>>>(R, RW, W_prev, A_ha, B_ha, A_tot, B_tot, L * H, NX, rep);
+    VC_TOMOGRAPHY_CUDA_CHECK(cudaGetLastError());
+}
+
+void luminosity_scale(float* R, const float* RW, const float* W_prev, const float* A_ha, const float* B_ha,
+                      const float* A_tot, const float* B_tot, int L, int H, int NX, float rep, void* stream) {
+    const int LH = L * H;
+    dim3 grid((NX + 255) / 256, std::min(LH, 65535), (LH + 65534) / 65535);
+    lum_scale_kernel<<<grid, 256, 0, as_stream(stream)>>>(R, RW, W_prev, A_ha, B_ha, A_tot, B_tot, LH, NX, rep);
     VC_TOMOGRAPHY_CUDA_CHECK(cudaGetLastError());
 }
 
