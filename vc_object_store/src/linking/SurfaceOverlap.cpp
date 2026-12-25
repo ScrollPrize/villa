@@ -1211,6 +1211,17 @@ EvaluatedPair evaluatePair(const LoadedSurface& seed, size_t seedPairIdx,
     return out;
 }
 
+void runWorkers(size_t count, auto work)
+{
+    if (count == 0) return;
+    std::vector<std::future<void>> jobs;
+    jobs.reserve(count - 1);
+    for (size_t i = 1; i < count; ++i)
+        jobs.push_back(std::async(std::launch::async, work, i));
+    work(0);
+    for (auto& job : jobs) job.get();
+}
+
 void validateParams(const SurfaceOverlapParams& params)
 {
     auto positive = [](double value, const char* name) {
@@ -1307,9 +1318,6 @@ detail::Detection detail::detectSurfaceOverlaps(StoredGeometry& inputs,
             } else failed.insert(object.uuid);
         }
     } else {
-        // Read raw geometry snapshots serially from StoredGeometry in small
-        // RAM-bounded batches (<= requestedWorkers and <= 16 MiB raw bytes),
-        // then unpack, validate, scale, sample, and tile-bound them in parallel.
         struct LoadSlot {
             size_t oi = 0;
             bool hasSnapshot = false;
@@ -1357,23 +1365,12 @@ detail::Detection detail::detectSurfaceOverlaps(StoredGeometry& inputs,
                 for (size_t bi = 0; bi < batch.size(); ++bi)
                     if (batch[bi].hasSnapshot) workIndices.push_back(bi);
 
-                auto runSlot = [&](size_t bi) {
-                    auto& slot = batch[bi];
+                runWorkers(workIndices.size(), [&](size_t i) {
+                    auto& slot = batch[workIndices[i]];
                     const auto& object = objects[slot.oi];
                     slot.surface = buildLoadedSurface(object, std::move(slot.snapshot), params,
                                                       scales.at(object.uuid), true, slot.problem);
-                };
-
-                if (workIndices.size() == 1) {
-                    runSlot(workIndices[0]);
-                } else if (workIndices.size() > 1) {
-                    std::vector<std::thread> loadPool;
-                    loadPool.reserve(workIndices.size() - 1);
-                    for (size_t k = 1; k < workIndices.size(); ++k)
-                        loadPool.emplace_back(runSlot, workIndices[k]);
-                    runSlot(workIndices[0]);
-                    for (auto& t : loadPool) t.join();
-                }
+                });
             }
 
             for (auto& slot : batch) {
@@ -1436,229 +1433,50 @@ detail::Detection detail::detectSurfaceOverlaps(StoredGeometry& inputs,
     for (size_t si = 0; si < surfaces.size(); ++si) totalPairs += pairsAfter(si);
     objects::util::reportProgress(progress, "checking surface pairs", 0, totalPairs);
 
-    if (!progress && requestedWorkers > 1 && surfaces.size() > 1) {
-        // Fine-grained 2D (seed, sampleSlice) work-stealing across all seeds
-        // prevents large-patch stragglers while freeing slice collectors as soon
-        // as each seed finishes harvesting.
-        struct HarvestSlice {
-            size_t si = 0;
-            size_t sliceIdx = 0;
-            size_t begin = 0;
-            size_t end = 0;
-        };
-        std::vector<std::unique_ptr<SeedHarvestContext>> contexts(surfaces.size());
-        std::vector<std::vector<LocalSlots>> sliceResults(surfaces.size());
-        std::vector<std::unique_ptr<std::atomic_size_t>> remainingSlices(surfaces.size());
-        std::vector<TargetMatches> seedMatches(surfaces.size());
-        std::vector<HarvestSlice> slices;
-
-        for (size_t si = 0; si < surfaces.size(); ++si) {
-            if (allTargets[si].empty()) continue;
-            const size_t nSamples = surfaces[si].samples.size();
-            const size_t kSlices = std::min(requestedWorkers * 4,
-                                            std::max<size_t>(1, (nSamples + 16383) / 16384));
-            sliceResults[si].resize(kSlices);
-            remainingSlices[si] = std::make_unique<std::atomic_size_t>(kSlices);
-            for (size_t k = 0; k < kSlices; ++k) {
-                const size_t b = nSamples * k / kSlices;
-                const size_t e = nSamples * (k + 1) / kSlices;
-                slices.push_back(HarvestSlice{si, k, b, e});
-            }
+    uint64_t processedPairs = 0;
+    for (std::size_t si = 0; si < surfaces.size(); ++si) {
+        const LoadedSurface& seed = surfaces[si];
+        const auto item = "surface " + std::to_string(si + 1) + "/" + std::to_string(surfaces.size());
+        const auto surfaceProgress = objects::util::subtaskProgress(progress, "checking surface pairs",
+            processedPairs, totalPairs, item);
+        const auto& targets = allTargets[si];
+        auto matches = [&] {
+            PhaseTimer timer(profile.enabled ? &profile.harvest : nullptr);
+            return harvestTargets(seed, surfaces, targets, index, params, cancel,
+                                  profile.queries, surfaceProgress, requestedWorkers);
+        }();
+        if (cancelled()) {
+            report.problems.push_back("surface-overlap: cancelled");
+            detection.publish = false;
+            return detection;
         }
+        objects::util::reportProgress(surfaceProgress, "fitting overlaps");
 
-        if (!slices.empty()) {
-            // Build per-seed occupancy filters in parallel before harvesting slices.
-            std::vector<size_t> activeSeeds;
-            activeSeeds.reserve(surfaces.size());
-            for (size_t si = 0; si < surfaces.size(); ++si)
-                if (!allTargets[si].empty()) activeSeeds.push_back(si);
-
-            {
-                PhaseTimer harvestTimer(profile.enabled ? &profile.harvest : nullptr);
-                std::atomic_size_t nextCtx{0};
-                const size_t ctxWorkers = std::min(requestedWorkers, activeSeeds.size());
-                std::vector<std::thread> ctxPool;
-                ctxPool.reserve(ctxWorkers);
-                for (size_t w = 0; w < ctxWorkers; ++w) {
-                    ctxPool.emplace_back([&]() {
-                        while (!cancelled()) {
-                            const size_t idx = nextCtx.fetch_add(1, std::memory_order_relaxed);
-                            if (idx >= activeSeeds.size()) break;
-                            const size_t si = activeSeeds[idx];
-                            auto ctx = std::make_unique<SeedHarvestContext>();
-                            ctx->init(surfaces, allTargets[si], float(params.tolerance));
-                            contexts[si] = std::move(ctx);
-                        }
-                    });
-                }
-                for (auto& t : ctxPool) t.join();
-
-                if (!cancelled()) {
-                    std::atomic_size_t totalQueries{0};
-                    std::atomic_size_t nextSlice{0};
-                    const size_t sliceWorkers = std::min(requestedWorkers, slices.size());
-                    std::vector<std::thread> pool;
-                    pool.reserve(sliceWorkers);
-                    for (size_t w = 0; w < sliceWorkers; ++w) {
-                        pool.emplace_back([&]() {
-                            while (!cancelled()) {
-                                const size_t taskIdx = nextSlice.fetch_add(1, std::memory_order_relaxed);
-                                if (taskIdx >= slices.size()) break;
-                                const auto& task = slices[taskIdx];
-                                const size_t si = task.si;
-                                sliceResults[si][task.sliceIdx] = harvestSampleRange(
-                                    surfaces[si], surfaces, allTargets[si], *contexts[si],
-                                    index, params, task.begin, task.end, cancel, &totalQueries);
-                                if (remainingSlices[si]->fetch_sub(1, std::memory_order_acq_rel) == 1) {
-                                    // Last slice for seed si: merge in source order and release slice RAM.
-                                    const auto& targets = allTargets[si];
-                                    LocalSlots merged(targets.size());
-                                    for (auto& rangeSlots : sliceResults[si]) {
-                                        for (size_t slot = 0; slot < targets.size(); ++slot) {
-                                            if (!rangeSlots[slot]) continue;
-                                            if (!merged[slot]) {
-                                                merged[slot] = std::move(rangeSlots[slot]);
-                                            } else {
-                                                merged[slot]->merge(*rangeSlots[slot]);
-                                            }
-                                        }
-                                    }
-                                    std::vector<LocalSlots>().swap(sliceResults[si]);
-                                    contexts[si].reset();
-                                    for (size_t slot = 0; slot < targets.size(); ++slot) {
-                                        if (merged[slot])
-                                            seedMatches[si].emplace_back(targets[slot], std::move(*merged[slot]));
-                                    }
-                                }
-                            }
-                        });
-                    }
-                    for (auto& t : pool) t.join();
-                    profile.queries += totalQueries.load();
-                }
+        std::vector<EvaluatedPair> evals(matches.size());
+        std::atomic_size_t nextMatch{0};
+        runWorkers(std::min(requestedWorkers, matches.size()), [&](size_t) {
+            while (!cancelled()) {
+                const size_t mi = nextMatch.fetch_add(1, std::memory_order_relaxed);
+                if (mi >= matches.size()) break;
+                const auto& [ti, collector] = matches[mi];
+                evals[mi] = evaluatePair(seed, seedIndex[si], surfaces[ti], seedIndex[ti],
+                                         collector.take(), params, agreementRadius, profile.enabled);
             }
-            if (cancelled()) {
-                report.problems.push_back("surface-overlap: cancelled");
-                detection.publish = false;
-                return detection;
-            }
-
-            // Flatten all matched (si, ti) pairs in deterministic (si, ti) order
-            // and evaluate RANSAC + overlap agreement across the worker pool.
-            struct PairJob {
-                size_t si = 0;
-                size_t matchIdx = 0;
-            };
-            std::vector<PairJob> pairJobs;
-            for (size_t si = 0; si < surfaces.size(); ++si) {
-                for (size_t mi = 0; mi < seedMatches[si].size(); ++mi)
-                    pairJobs.push_back(PairJob{si, mi});
-            }
-            if (!pairJobs.empty()) {
-                std::vector<EvaluatedPair> evals(pairJobs.size());
-                std::atomic_size_t nextPair{0};
-                const size_t fitWorkers = std::min(requestedWorkers, pairJobs.size());
-                std::vector<std::thread> fitPool;
-                fitPool.reserve(fitWorkers);
-                for (size_t w = 0; w < fitWorkers; ++w) {
-                    fitPool.emplace_back([&]() {
-                        while (!cancelled()) {
-                            const size_t pj = nextPair.fetch_add(1, std::memory_order_relaxed);
-                            if (pj >= pairJobs.size()) break;
-                            const size_t si = pairJobs[pj].si;
-                            auto& [ti, collector] = seedMatches[si][pairJobs[pj].matchIdx];
-                            const auto correspondences = collector.take();
-                            collector = CorrespondenceCollector(0);
-                            evals[pj] = evaluatePair(surfaces[si], seedIndex[si], surfaces[ti], seedIndex[ti],
-                                                     correspondences, params, agreementRadius, profile.enabled);
-                        }
-                    });
-                }
-                for (auto& t : fitPool) t.join();
-                if (cancelled()) {
-                    report.problems.push_back("surface-overlap: cancelled");
-                    detection.publish = false;
-                    return detection;
-                }
-                for (auto& ev : evals) {
-                    profile.fitPairs += ev.fitCount;
-                    profile.fit += ev.fitSeconds;
-                    profile.agreement += ev.agreementSeconds;
-                    if (!ev.rejection.empty()) ++rejections[ev.rejection];
-                    if (ev.candidate) candidates.push_back(std::move(*ev.candidate));
-                }
-            }
+        });
+        if (cancelled()) {
+            report.problems.push_back("surface-overlap: cancelled");
+            detection.publish = false;
+            return detection;
         }
-    } else {
-        uint64_t processedPairs = 0;
-        for (std::size_t si = 0; si < surfaces.size(); ++si) {
-            const LoadedSurface& seed = surfaces[si];
-            const auto item = "surface " + std::to_string(si + 1) + "/" + std::to_string(surfaces.size());
-            const auto surfaceProgress = objects::util::subtaskProgress(progress, "checking surface pairs",
-                processedPairs, totalPairs, item);
-            const auto& targets = allTargets[si];
-            auto matches = [&] {
-                PhaseTimer timer(profile.enabled ? &profile.harvest : nullptr);
-                return harvestTargets(seed, surfaces, targets, index, params, cancel,
-                                      profile.queries, surfaceProgress, requestedWorkers);
-            }();
-            if (cancelled()) {
-                report.problems.push_back("surface-overlap: cancelled");
-                detection.publish = false;
-                return detection;
-            }
-            objects::util::reportProgress(surfaceProgress, "fitting overlaps");
-            if (requestedWorkers > 1 && matches.size() > 1) {
-                std::vector<EvaluatedPair> evals(matches.size());
-                std::atomic_size_t nextMatch{0};
-                const size_t poolSize = std::min(requestedWorkers, matches.size());
-                std::vector<std::thread> pool;
-                pool.reserve(poolSize);
-                for (size_t w = 0; w < poolSize; ++w) {
-                    pool.emplace_back([&]() {
-                        while (!cancelled()) {
-                            const size_t mi = nextMatch.fetch_add(1, std::memory_order_relaxed);
-                            if (mi >= matches.size()) break;
-                            const auto ti = matches[mi].first;
-                            const auto correspondences = matches[mi].second.take();
-                            evals[mi] = evaluatePair(seed, seedIndex[si], surfaces[ti], seedIndex[ti],
-                                                     correspondences, params, agreementRadius, profile.enabled);
-                        }
-                    });
-                }
-                for (auto& t : pool) t.join();
-                if (cancelled()) {
-                    report.problems.push_back("surface-overlap: cancelled");
-                    detection.publish = false;
-                    return detection;
-                }
-                for (auto& ev : evals) {
-                    profile.fitPairs += ev.fitCount;
-                    profile.fit += ev.fitSeconds;
-                    profile.agreement += ev.agreementSeconds;
-                    if (!ev.rejection.empty()) ++rejections[ev.rejection];
-                    if (ev.candidate) candidates.push_back(std::move(*ev.candidate));
-                }
-            } else {
-                for (auto& [ti, collector] : matches) {
-                    if (cancelled()) {
-                        report.problems.push_back("surface-overlap: cancelled");
-                        detection.publish = false;
-                        return detection;
-                    }
-                    const auto correspondences = collector.take();
-                    auto ev = evaluatePair(seed, seedIndex[si], surfaces[ti], seedIndex[ti],
-                                           correspondences, params, agreementRadius, profile.enabled);
-                    profile.fitPairs += ev.fitCount;
-                    profile.fit += ev.fitSeconds;
-                    profile.agreement += ev.agreementSeconds;
-                    if (!ev.rejection.empty()) ++rejections[ev.rejection];
-                    if (ev.candidate) candidates.push_back(std::move(*ev.candidate));
-                }
-            }
-            processedPairs += pairsAfter(si);
-            objects::util::reportProgress(progress, "checking surface pairs", processedPairs, totalPairs, item);
+        for (auto& ev : evals) {
+            profile.fitPairs += ev.fitCount;
+            profile.fit += ev.fitSeconds;
+            profile.agreement += ev.agreementSeconds;
+            if (!ev.rejection.empty()) ++rejections[ev.rejection];
+            if (ev.candidate) candidates.push_back(std::move(*ev.candidate));
         }
+        processedPairs += pairsAfter(si);
+        objects::util::reportProgress(progress, "checking surface pairs", processedPairs, totalPairs, item);
     }
     objects::util::reportProgress(progress, "checking surface pairs", totalPairs, totalPairs);
     for (const auto& [reason, count] : rejections)
