@@ -54,6 +54,7 @@ struct HttpOptions {
     long request_timeout_ms = 0;
     bool path_as_is = false;
     bool bypass_proxy = false;
+    long total_timeout_ms = 0;  // HTTP: all attempts and the waits between them; 0 for no limit
 };
 
 struct HttpResponse {
@@ -449,7 +450,9 @@ private:
         const bool get = std::strcmp(method, "GET") == 0, post = std::strcmp(method, "POST") == 0, put = std::strcmp(method, "PUT") == 0 || post;
         const bool upload_body = put || (any_status && upload_size > 0);
         const std::string payload = put && auth->kind == "s3" ? payload_hash(upload, upload_size) : sigv4_empty_payload();
-        for (int attempt = 0; attempt <= options_.retries; ++attempt) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(options_.total_timeout_ms);
+        int attempt = 0;
+        for (;; ++attempt) {
             reset();
             Transfer transfer{write, body_status, begin_body};
             transfer.any_status = any_status;
@@ -463,7 +466,13 @@ private:
             curl_easy_setopt(h, CURLOPT_USERAGENT, "vc_reader");
             curl_easy_setopt(h, CURLOPT_ACCEPT_ENCODING, "");
             curl_easy_setopt(h, CURLOPT_CONNECTTIMEOUT_MS, options_.connect_timeout_ms);
-            curl_easy_setopt(h, CURLOPT_TIMEOUT_MS, options_.request_timeout_ms);
+            long timeout_ms = options_.request_timeout_ms;
+            if (options_.total_timeout_ms > 0) {
+                const long left = std::max(1L, long(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                                        deadline - std::chrono::steady_clock::now()).count()));
+                timeout_ms = timeout_ms > 0 ? std::min(timeout_ms, left) : left;
+            }
+            curl_easy_setopt(h, CURLOPT_TIMEOUT_MS, timeout_ms);
             curl_easy_setopt(h, CURLOPT_LOW_SPEED_LIMIT, 1L);
             curl_easy_setopt(h, CURLOPT_LOW_SPEED_TIME, options_.stall_timeout_s);
             curl_easy_setopt(h, CURLOPT_TCP_KEEPALIVE, 1L);
@@ -541,12 +550,13 @@ private:
                 }
                 last_error = "HTTP " + std::to_string(status);
             } else last_error = curl_easy_strerror(rc);
-            if (attempt < options_.retries) {
-                std::this_thread::sleep_for(std::chrono::duration<float>(delay));
-                delay = std::min(delay * 2, 8.0f);
-            }
+            if (attempt >= options_.retries ||
+                (options_.total_timeout_ms > 0 && std::chrono::steady_clock::now() + std::chrono::duration<float>(delay) >= deadline))
+                break;
+            std::this_thread::sleep_for(std::chrono::duration<float>(delay));
+            delay = std::min(delay * 2, 8.0f);
         }
-        throw std::runtime_error(std::string(method) + " " + url + " failed after " + std::to_string(options_.retries + 1) +
+        throw std::runtime_error(std::string(method) + " " + url + " failed after " + std::to_string(attempt + 1) +
                                  " attempts: " + last_error);
     }
 
@@ -789,7 +799,7 @@ inline std::shared_ptr<HttpClient> httpClient(const HttpOptions& options = {})
         key += *text + '\0';
     for (const long number : {long(options.connections), options.connect_timeout_ms, options.stall_timeout_s,
                               long(options.retries), options.request_timeout_ms, long(options.path_as_is),
-                              long(options.bypass_proxy)})
+                              long(options.bypass_proxy), options.total_timeout_ms})
         key += std::to_string(number) + '\0';
     std::lock_guard lock(clients.mutex);
     auto& client = clients.byOptions[key];
