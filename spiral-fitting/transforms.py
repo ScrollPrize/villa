@@ -12,6 +12,7 @@ from einops import rearrange
 import flow_grad_smoothing
 import gap_triton
 import sample_spiral
+from config import validate_flow_coarse_scale_factor
 from flow_fields import (
     BSplineCylindricalFlowField,
     BSplineFlowField,
@@ -421,8 +422,11 @@ class SpiralAndTransform(nn.Module):
         # single-field model with identical parameters and state_dict keys.
         self.num_flow_stages = int(config.get('model_num_flow_stages', 1) or 1)
         assert self.num_flow_stages >= 1
+        coarse_scale_factor = validate_flow_coarse_scale_factor(
+            config.get('model_flow_coarse_scale_factor', 6))
         self.flow_field = flow_field_cls(
             flow_resolution,
+            spatial_scale_factor=coarse_scale_factor,
             num_stages=self.num_flow_stages,
             direct_lr=config.get('model_flow_field_direct_lr', False),
         )
