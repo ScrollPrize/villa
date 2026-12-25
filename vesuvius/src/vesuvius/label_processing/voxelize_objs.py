@@ -27,6 +27,7 @@ PYRAMID_LEVELS = 6
 PYRAMID_MEMORY_BYTES = 2**30
 MERGE_VOXELS = 2**22
 SLAB_VOXELS = 2**26
+LOAD_ROWS = 512  # a multiple of the 8 rows of a block
 
 # Shared immutable voxel data and output handles for slice worker threads.
 _SLICE_STATE = {}
@@ -668,13 +669,14 @@ def _frame(nets, u, w, frame):
 
 
 @njit(nogil=True, cache=True)
-def _paint_sample(brick, low, label, patches, row, col, matrix, steps, sample_row, sample_col):
+def _paint_sample(brick, low, label, patches, corner, row, col, matrix, steps, sample_row, sample_col):
     """Label the voxel of ``brick`` (from ZYX ``low``) that holds one sample, if empty.
 
     The position of the sample is that of ``Surface.points_at`` to the last bit.
     """
     a, b, c, d = _weights(_position(sample_col, steps[1]) - np.float32(col))
     e, f, g, h = _weights(_position(sample_row, steps[0]) - np.float32(row))
+    row, col = row - corner[0], col - corner[1]
     x = y = z = np.float32(0)
     for k in range(3):
         v = ((patches[row, col, k] * a + patches[row, col, 3 + k] * b
@@ -699,7 +701,7 @@ def _paint_sample(brick, low, label, patches, row, col, matrix, steps, sample_ro
 
 
 @njit(nogil=True, cache=True)
-def _paint_cell(brick, low, label, patches, row, col, matrix, bounds, nets, steps, rects, frame, finest):
+def _paint_cell(brick, low, label, patches, corner, row, col, matrix, bounds, nets, steps, rects, frame, finest):
     """Label the empty voxels of ``brick`` (from ZYX ``low``) that hold a sample of one cell.
 
     Not every sample is visited. A small rectangle of samples is a plane and some bending, which leaves few
@@ -715,7 +717,7 @@ def _paint_cell(brick, low, label, patches, row, col, matrix, bounds, nets, step
         if (bottom - top + 1) * (right - left + 1) <= 8:  # sooner tried than ruled out
             for i in range(top, bottom + 1):
                 for j in range(left, right + 1):
-                    _paint_sample(brick, low, label, patches, row, col, matrix, steps, i, j)
+                    _paint_sample(brick, low, label, patches, corner, row, col, matrix, steps, i, j)
             continue
         middle, between = (top + bottom) // 2, (left + right) // 2
         u, w = _position(between, steps[1]) - np.float64(col), _position(middle, steps[0]) - np.float64(row)
@@ -752,7 +754,7 @@ def _paint_cell(brick, low, label, patches, row, col, matrix, bounds, nets, step
             # Parallel slopes leave a normal made of rounding, about 1e-15 of their product, which rules out nothing.
             flat = beyond != 0 and along != 0 and total > 1e-6 * rise * fall
             if not flat:  # folded onto a line, there is nothing to aim at
-                _paint_sample(brick, low, label, patches, row, col, matrix, steps, middle, between)
+                _paint_sample(brick, low, label, patches, corner, row, col, matrix, steps, middle, between)
             reach_side, reach_other = reach_side + abs(beyond) * wide, reach_other + abs(along) * high
             nx, ny, nz = normal
             for z in range(first[2], last[2] + 1):
@@ -779,7 +781,7 @@ def _paint_cell(brick, low, label, patches, row, col, matrix, bounds, nets, step
                             t = w + (other[0] * dx + other[1] * dy + other[2] * dz) / along
                             i = int(np.rint(min(max((row + t) * steps[0], top), bottom)))
                             j = int(np.rint(min(max((col + s) * steps[1], left), right)))
-                            _paint_sample(brick, low, label, patches, row, col, matrix, steps, i, j)
+                            _paint_sample(brick, low, label, patches, corner, row, col, matrix, steps, i, j)
                         left_empty |= brick[z, y, x] == 0
         unknown |= left_empty
         if not small or (left_empty and (extent > finest or (not flat and extent > 0.25))):
@@ -792,8 +794,8 @@ def _paint_cell(brick, low, label, patches, row, col, matrix, bounds, nets, step
 
 
 @njit(nogil=True, cache=True)
-def _paint(brick, low, label, patches, blocks, fast, matrix, steps, first_rows, first_cols):
-    """Paint the cells of ``blocks``, the first row and column of 8 x 8 cells."""
+def _paint(brick, low, label, patches, corner, blocks, fast, matrix, steps, first_rows, first_cols):
+    """Paint the cells of ``blocks``, the first row and column of 8 x 8 cells. ``patches`` starts at ``corner``."""
     bounds, nets, frame = np.empty((8, 3)), np.empty((3, 4, 4)), np.empty((6, 3))
     rects, unknown = np.empty((130, 4), np.int64), np.ones((len(blocks), 64), np.bool_)
     # Cells next to each other fill most of what the first pass leaves. The fast mode stops there.
@@ -803,37 +805,71 @@ def _paint(brick, low, label, patches, blocks, fast, matrix, steps, first_rows, 
         for n in range(len(blocks)):
             for cell in range(64):
                 row, col = blocks[n, 0] + cell // 8, blocks[n, 1] + cell % 8
-                if (unknown[n, cell] and row < len(patches) - 1 and col < patches.shape[1] - 1
+                if (unknown[n, cell] and row < len(first_rows) - 1 and col < len(first_cols) - 1
                         and first_rows[row] < first_rows[row + 1] and first_cols[col] < first_cols[col + 1]
-                        and _cell_bounds(patches, row, col, matrix, bounds, nets)):
+                        and _cell_bounds(patches, row - corner[0], col - corner[1], matrix, bounds, nets)):
                     rects[0] = first_rows[row], first_rows[row + 1] - 1, first_cols[col], first_cols[col + 1] - 1
                     unknown[n, cell] = _paint_cell(
-                        brick, low, label, patches, row, col, matrix, bounds, nets, steps, rects, frame, finest)
+                        brick, low, label, patches, corner, row, col, matrix, bounds, nets, steps, rects, frame, finest)
                 else:
                     unknown[n, cell] = False
 
 
-def _load_patches(surface_path, transform_info):
-    """What ``_paint`` takes of a surface, with the bounds of its blocks of cells."""
+def _patches(vertices, rows, cols):
+    """A window of a grid of vertices, NaN where one is missing, with the slopes that ``points_at`` takes.
+
+    A slope depends on the vertices up to two away, so the window is computed with that margin.
+    """
+    window = tuple(slice(max(0, some.start - 2), some.stop + 2) for some in (rows, cols))
+    field = GridField(vertices[window], ~np.isnan(vertices[window][..., 0]))
+    inside = tuple(slice(some.start - wide.start, some.stop - wide.start) for some, wide in zip((rows, cols), window))
+    return np.concatenate((field.xyz, field.derivatives[0]))[(slice(None), *inside)].transpose(1, 2, 0, 3).reshape(
+        rows.stop - rows.start, cols.stop - cols.start, 12)
+
+
+def _load_surface(surface_path, transform_info):
+    """A surface with its sampling, and the bounds of its blocks of cells.
+
+    Only the vertices stay in memory, 12 bytes each. Their slopes take 36 more and are computed where they are used.
+    """
     surface = tifxyz.read(surface_path)
     if min(surface.shape) < 2:
         return None, np.empty((0, 2), np.int64), np.empty((0, 6))
-    grid = np.full(surface.xyz.shape, np.nan, dtype=np.float32)
-    grid[surface.valid] = _map_geometry(surface.xyz[surface.valid], transform_info)
-    lengths = [np.linalg.norm(np.diff(grid, axis=axis), axis=-1) for axis in (0, 1)]
-    steps = tuple(max(1, int(math.ceil(4 * float(np.max(length, initial=0, where=np.isfinite(length))))))
-                  for length in lengths)
-    matrix = np.eye(3, 4, dtype=np.float32)
+    height, width = surface.shape
+    vertices = np.full((height, width, 3), np.nan, dtype=np.float32)
+    perm, matrix = [0, 1, 2], np.eye(3, 4, dtype=np.float32)
     if transform_info is not None:
         perm = list(transform_info["perm"])
         matrix = np.ascontiguousarray(transform_info["matrix"][np.argsort(perm)])
-        grid[surface.valid] = surface.xyz[surface.valid][:, perm]
-    field = GridField(grid, surface.valid)  # the slopes that points_at takes
-    patches = np.moveaxis(np.concatenate((field.xyz, field.derivatives[0])), 0, 2).reshape(*surface.shape, 12)
-    boxes = _block_boxes(patches, matrix)
+    longest, filled = [0.0, 0.0], []
+    for start in range(0, height - 1, LOAD_ROWS):
+        rows = slice(start, min(start + LOAD_ROWS + 1, height))
+        valid = surface.valid[rows]
+        vertices[rows][valid] = surface.xyz[rows][valid][:, perm]
+        grid = np.full((*valid.shape, 3), np.nan, dtype=np.float32)
+        grid[valid] = _map_geometry(surface.xyz[rows][valid], transform_info)
+        for axis in (0, 1):
+            length = np.linalg.norm(np.diff(grid, axis=axis), axis=-1)
+            longest[axis] = max(longest[axis], float(np.max(length, initial=0, where=np.isfinite(length))))
+        filled.append(rows)
+    steps = tuple(max(1, int(math.ceil(4 * length))) for length in longest)
+    boxes = np.concatenate([_block_boxes(_patches(vertices, rows, slice(0, width)), matrix) for rows in filled])
     blocks = np.argwhere(np.isfinite(boxes[:, :, 0]))
     firsts = [_first_samples(step, size) for step, size in zip(steps, surface.shape)]
-    return (patches, matrix, steps, *firsts), 8 * blocks, boxes[tuple(blocks.T)]
+    return (vertices, matrix, steps, *firsts), 8 * blocks, boxes[tuple(blocks.T)]
+
+
+def _warn_outside(boxes, spatial_shape):
+    """Say so when surfaces miss the volume: usually the shape or the affine is of another scan level."""
+    size = np.array(spatial_shape[::-1])
+    outside = sum(not np.any(np.all((box[:, :3] <= size) & (box[:, 3:] >= -1), axis=1)) for box in boxes)
+    if outside:
+        print(f"WARNING: {outside} of {len(boxes)} surfaces are outside the volume and get no voxels. "
+              "Check --spatial-shape and --transform.")
+        every = np.concatenate(boxes)
+        if len(every):
+            low, high = every[:, 2::-1].min(axis=0).round().astype(int), every[:, :2:-1].max(axis=0).round().astype(int)
+            print(f"The surfaces span (z, y, x) = {tuple(low.tolist())} to {tuple(high.tolist())}.")
 
 
 def _paint_labels(surfaces, spatial_shape, levels, workers, fast):
@@ -849,7 +885,20 @@ def _paint_labels(surfaces, spatial_shape, levels, workers, fast):
     def meeting(near, axis, low, size):
         return near[(boxes[near, axis] <= low + size) & (boxes[near, axis + 3] >= low - 1)]
 
-    def paint(level, z, row, col, near):
+    class Windows(dict):
+        """The patches that one slab needs of each surface, made when a chunk first asks for them."""
+        def __init__(self, near):
+            self.near = near
+
+        def __missing__(self, label):
+            vertices = surfaces[label - 1][0]
+            some = blocks[self.near[labels[self.near] == label]]
+            low, high = some.min(axis=0), np.minimum(some.max(axis=0) + 9, vertices.shape[:2])
+            window = _patches(vertices, slice(low[0], high[0]), slice(low[1], high[1]))
+            self[label] = window, (int(low[0]), int(low[1]))
+            return self[label]
+
+    def paint(level, z, row, col, near, windows):
         """One chunk of a level through the slab at ``z``, made of up to four of the level below."""
         chunk = levels[level].chunks[1:]
         size, low = [side << level for side in chunk], (z, row * chunk[0] << level, col * chunk[1] << level)
@@ -861,11 +910,11 @@ def _paint_labels(surfaces, spatial_shape, levels, workers, fast):
         if level == 0:
             inside = brick[:, :height - low[1], :width - low[2]]
             for label in np.unique(labels[near])[::-1]:  # later surfaces win: they go first
-                patches, matrix, *samples = surfaces[label - 1]
-                _paint(inside, low, label, patches, blocks[near[labels[near] == label]], fast, matrix, *samples)
+                _paint(inside, low, label, *windows[label], blocks[near[labels[near] == label]], fast,
+                       *surfaces[label - 1][1:])
         else:
             for r, c in product(range(2), repeat=2):
-                finer = paint(level - 1, z, 2 * row + r, 2 * col + c, near)
+                finer = paint(level - 1, z, 2 * row + r, 2 * col + c, near, windows)
                 if finer is not None:
                     finer = finer[::2, ::2, ::2]
                     part = brick[:, r * finer.shape[1]:, c * finer.shape[2]:][:, :finer.shape[1], :finer.shape[2]]
@@ -879,12 +928,13 @@ def _paint_labels(surfaces, spatial_shape, levels, workers, fast):
         near = meeting(np.arange(len(boxes)), 2, z, step)
         top = len(levels) - 1
         size = [side << top for side in levels[top].chunks[1:]]
+        windows = Windows(near)
         for row in range(-(-height // size[0])):
             beside = meeting(near, 1, row * size[0], size[0])
             if len(beside):  # with small chunks most are empty
                 first, last = max(boxes[beside, 0].min(), 0), min(boxes[beside, 3].max() + 1, width - 1)
                 for col in range(int(first // size[1]), int(last // size[1]) + 1):
-                    paint(top, z, row, col, beside)
+                    paint(top, z, row, col, beside, windows)
 
     with ThreadPoolExecutor(max_workers=workers) as executor:
         starts = range(0, depth, step)
@@ -1105,7 +1155,8 @@ def main():
         parser.error("--fast is only for Zarr labels, without normals or frames")
     if painted:  # read before an existing output is replaced
         with ThreadPoolExecutor(max_workers=N_PROCESSES) as executor:
-            surfaces = list(executor.map(_load_patches, surface_paths, repeat(transform_info)))
+            surfaces = list(executor.map(_load_surface, surface_paths, repeat(transform_info)))
+        _warn_outside([boxes for _, _, boxes in surfaces], args.spatial_shape)
     # Surfaces that fill more voxels than fit in memory are done in slabs of slices.
     filled = np.zeros(z_dim)
     for surface_path in () if painted else surface_paths:

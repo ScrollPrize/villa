@@ -345,13 +345,47 @@ def test_painted_labels_match_the_sampled_surfaces(tmp_path, monkeypatch, axes, 
     assert results[0] == results[1]
 
 
+def whole_surface(path):
+    """The arguments of ``_paint`` after the label, for every cell of a surface."""
+    (vertices, *geometry), blocks, _ = voxelizer._load_surface(path, None)
+    patches = voxelizer._patches(vertices, *map(slice, (0, 0), vertices.shape[:2]))
+    return lambda fast: (patches, (0, 0), blocks, fast, *geometry)
+
+
+def test_windows_of_a_surface_have_the_slopes_of_the_whole(tmp_path):
+    rng = np.random.default_rng(5)
+    xyz = rng.uniform(1, 90, (30, 41, 3)).astype(np.float32)
+    mask = (rng.random((30, 41)) > .2).astype(np.uint8)
+    tifxyz.write(tmp_path / 'holes', tifxyz.Surface(xyz, mask=mask), tile=16)
+    vertices = voxelizer._load_surface(tmp_path / 'holes', None)[0][0]
+    np.testing.assert_array_equal(~np.isnan(vertices), mask[..., None].repeat(3, axis=2) > 0)
+    whole = voxelizer._patches(vertices, slice(0, 30), slice(0, 41))
+    for _ in range(200):
+        low = rng.integers(0, (29, 40))
+        high = np.minimum(low + rng.integers(2, 20, 2), (30, 41))
+        rows, cols = map(slice, low, high)
+        np.testing.assert_array_equal(voxelizer._patches(vertices, rows, cols), whole[rows, cols])
+
+
+@pytest.mark.parametrize('rows', [8, 24, 512])
+def test_loading_in_strips_keeps_steps_and_bounds(tmp_path, monkeypatch, rows):
+    xyz = np.random.default_rng(6).uniform(1, 90, (50, 19, 3)).astype(np.float32)
+    tifxyz.write(tmp_path / 'a', tifxyz.Surface(xyz), tile=16)
+    results = []
+    for size in (rows, 4096):
+        monkeypatch.setattr(voxelizer, 'LOAD_ROWS', size)
+        (_, _, steps, *_), blocks, boxes = voxelizer._load_surface(tmp_path / 'a', None)
+        results.append((steps, blocks.tolist(), boxes.tolist()))
+    assert results[0] == results[1]
+
+
 def assert_every_sample_is_painted(path, xyz, mask, shape, split):
     """Paint two bricks that meet at x = ``split`` and compare with every sample of ``points_at``."""
     tifxyz.write(path, tifxyz.Surface(xyz.astype(np.float32), mask=mask), tile=16)
-    (patches, matrix, *samples), blocks, _ = voxelizer._load_patches(path, None)
+    arguments = whole_surface(path)(False)
     labels = np.zeros(shape, np.uint16)
     for low, brick in ((0, labels[:, :, :split]), (split, labels[:, :, split:])):
-        voxelizer._paint(brick, (0, 0, low), 1, patches, blocks, False, matrix, *samples)
+        voxelizer._paint(brick, (0, 0, low), 1, *arguments)
     ids = voxelizer.process_surface(path, False, False, None, shape)[0]
     np.testing.assert_array_equal(np.flatnonzero(labels), ids)
     return ids
@@ -413,6 +447,21 @@ def test_an_unreadable_surface_leaves_the_existing_output(tmp_path, monkeypatch)
     assert before == {path: path.read_bytes() for path in output.rglob('*') if path.is_file()}
 
 
+def test_surfaces_outside_the_volume_are_reported(tmp_path, monkeypatch, capsys):
+    write_surface(tmp_path / 'in' / 'a')
+    write_surface(tmp_path / 'in' / 'b')
+    for shift, expected in ((0, None), (100, 'WARNING: 2 of 2 surfaces are outside')):
+        (tmp_path / 'move.json').write_text(json.dumps(
+            {'transformation_matrix': [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, shift]]}))
+        monkeypatch.setattr(sys, 'argv', ['voxelize', str(tmp_path / 'in'), '--spatial-shape', '10', '10', '10',
+                                          '--transform', str(tmp_path / 'move.json'),
+                                          '--output_path', str(tmp_path / 'out')])
+        voxelizer.main()
+        out = capsys.readouterr().out
+        assert ('WARNING' in out) == bool(expected)
+        assert expected is None or expected in out and '(z, y, x) = (102, 2, 2) to (102, 6, 6)' in out
+
+
 def test_fast_labels_miss_little_and_add_nothing(tmp_path, monkeypatch):
     rng = np.random.default_rng(3)
     row, col = np.mgrid[:21, :30].astype(np.float32)
@@ -437,9 +486,8 @@ def test_fast_labels_keep_a_surface_folded_onto_a_line(tmp_path, monkeypatch):
     sample_everywhere(monkeypatch)
     xyz = np.zeros((4, 5, 3), np.float32) + np.arange(5, dtype=np.float32)[None, :, None] * 7 + 3
     tifxyz.write(tmp_path / 'line', tifxyz.Surface(xyz), tile=16)
-    (patches, matrix, *samples), blocks, _ = voxelizer._load_patches(tmp_path / 'line', None)
     labels = np.zeros((40, 40, 40), np.uint16)
-    voxelizer._paint(labels, (0, 0, 0), 1, patches, blocks, True, matrix, *samples)
+    voxelizer._paint(labels, (0, 0, 0), 1, *whole_surface(tmp_path / 'line')(True))
     ids = voxelizer.process_surface(tmp_path / 'line', False, False, None, labels.shape)[0]
     assert np.count_nonzero(labels) > 0.9 * len(ids)
 
