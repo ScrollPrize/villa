@@ -86,6 +86,7 @@ const sidebars = {
       collapsible: true,
       collapsed: true,
       items: [
+        { type: 'doc', id: 'first-letters-2027' },
         { type: 'doc', id: '30_2024_gp_submissions' },
         { type: 'doc', id: '28_2024_prizes' },
         { type: 'doc', id: 'submissions_closed' },

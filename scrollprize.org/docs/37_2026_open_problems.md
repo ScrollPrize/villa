@@ -501,7 +501,7 @@ This process helped recover readable text in PHerc. 1667\. **But it is not guara
 
 </Admonition>
 
-The current ink detection model, which works on 2.4 µm data, is [https://huggingface.co/scrollprize/ink\_canonical\_2um](https://huggingface.co/scrollprize/ink_canonical_2um), inference code: [https://github.com/ScrollPrize/villa/tree/main/ink-detection/optimized\_inference](https://github.com/ScrollPrize/villa/tree/main/ink-detection/optimized_inference). The [Ink Detection tutorial](tutorial5) covers training and running these models, and the [First Letters prizes](/prizes#first-letters-prizes) reward finding ink in new scrolls.
+The current ink detection model, which works on 2.4 µm data, is [https://huggingface.co/scrollprize/ink\_canonical\_2um](https://huggingface.co/scrollprize/ink_canonical_2um), inference code: [https://github.com/ScrollPrize/villa/tree/main/ink-detection/optimized\_inference](https://github.com/ScrollPrize/villa/tree/main/ink-detection/optimized_inference). The [Ink Detection tutorial](tutorial5) covers training and running these models, and the [2027 First Letters Prize](/2027_first_letters) challenged teams to find ink in new scrolls.
 
 We have evidence that working on 1.1 µm data yields cleaner results than 2.4 µm data. But scanning at high resolution is impractical.
 
