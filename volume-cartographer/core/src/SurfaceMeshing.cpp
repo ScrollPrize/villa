@@ -125,10 +125,14 @@ const char* skipObjSpace(const char* p, const char* end)
     return p;
 }
 
-// One whitespace-delimited number. False when it is missing, malformed, out of range or
-// followed by anything but whitespace.
-template <typename T>
-bool parseObjField(const char*& p, const char* end, T& value)
+#if defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__) && __ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__ < 260000
+// libc++ requires macOS 26 for floating-point from_chars.
+bool parseObjField(const char*&, const char*, float&)
+{
+    return false;
+}
+#else
+bool parseObjField(const char*& p, const char* end, float& value)
 {
     p = skipObjSpace(p, end);
     const auto [next, ec] = std::from_chars(p, end, value);
@@ -136,8 +140,8 @@ bool parseObjField(const char*& p, const char* end, T& value)
     p = next;
     return true;
 }
+#endif
 
-// The stream reader, one line at a time (the reader before from_chars).
 void readUvObjLineStream(const std::string& line, UvMesh& mesh)
 {
     std::istringstream iss(line);
@@ -182,8 +186,7 @@ void readUvObjLineStream(const std::string& line, UvMesh& mesh)
     }
 }
 
-// The v, vt and f statements without a string stream per line and per corner. Returns false,
-// having added nothing, for a line it would not read exactly as readUvObjLineStream does.
+// Leave the mesh unchanged on failure so the stream reader can retry the line.
 bool readUvObjLineFast(const std::string& line, UvMesh& mesh)
 {
     const char* end = line.data() + line.size();
