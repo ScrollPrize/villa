@@ -9,16 +9,41 @@ from __future__ import annotations
 import json
 import math
 import os
+import posixpath
 import shutil
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
+from urllib.parse import urlsplit, urlunsplit
 
 
 LASAGNA_VOLUME_VERSION = 2
 # validity_channel value meaning: a voxel is valid iff its stored native chunk exists.
 VALIDITY_BY_CHUNKS = "chunks"
+
+
+def is_remote_location(location: str) -> bool:
+	"""Whether a manifest location or group path is an absolute http, https or s3 URL."""
+	parsed = urlsplit(str(location).strip())
+	return parsed.scheme in {"http", "https", "s3"} and bool(parsed.netloc)
+
+
+def _read_remote_manifest(location: str) -> tuple[str, str]:
+	"""Return a remote manifest's text and the URL of the directory that holds it."""
+	from vc_reader.reader import ObjectStore
+	from vc_reader.reader.auth import resolve_access
+
+	parsed = urlsplit(location)
+	if parsed.query or "@" in parsed.netloc:
+		# The fit saves --input in its checkpoint and tifxyz metadata.
+		raise ValueError("remote Lasagna manifest locations must not carry credentials or a query string")
+	path = parsed.path.rstrip("/")
+	parent = urlunsplit(parsed._replace(path=posixpath.dirname(path), fragment=""))
+	payload = ObjectStore(parent, auth=resolve_access(parent)).read(posixpath.basename(path))
+	if payload is None:
+		raise FileNotFoundError(f"remote Lasagna manifest does not exist: {location}")
+	return bytes(payload).decode("utf-8"), parent
 
 
 @dataclass
@@ -65,9 +90,16 @@ class LasagnaVolume:
 	provenance_json: str = ""
 	extra_fields: dict = field(default_factory=dict)
 	validity_channel: str | None = None
+	# Directory URL of a manifest opened from a remote location; "" for a local manifest.
+	remote_base: str = ""
 
 	@property
 	def base_directory(self) -> Path:
+		if self.remote_base:
+			raise ValueError(
+				f"remote lasagna volume {self.remote_base} has no local directory; "
+				"paths relative to the manifest need a local manifest copy"
+			)
 		return self.path if self.version == 3 else self.path.parent
 
 	@property
@@ -127,6 +159,8 @@ class LasagnaVolume:
 
 	def save(self, *, backup_existing: bool = False, backup_suffix: str | None = None) -> None:
 		"""Write JSON to self.path atomically."""
+		if self.remote_base:
+			raise ValueError(f"cannot save a remote lasagna volume: {self.remote_base}")
 		if self.version == 3:
 			self._save_compact()
 			return
@@ -189,14 +223,21 @@ class LasagnaVolume:
 	def load(path: str | Path, *, require_umbilicus: bool = False) -> LasagnaVolume:
 		"""Load a .lasagna.json file. Raises on any problem."""
 		p = Path(path)
-		compact = p.is_dir()
+		location = os.fspath(path).strip()
+		remote = is_remote_location(location)
+		if remote:
+			# Kept for messages only; a remote manifest has no local path.
+			p = Path(urlsplit(location)._replace(query="", fragment="").geturl())
+		compact = not remote and p.is_dir()
 		if not compact and not p.name.endswith(".lasagna.json"):
 			raise ValueError(
 				f"expected .lasagna.json file, got: {p.name}\n"
 				"Lasagna volumes must be described by a .lasagna.json manifest."
 			)
+		# Like the native loader, a remote manifest's relative group paths resolve against its directory.
+		remote_text, remote_base = _read_remote_manifest(location) if remote else ("", "")
 		d = (json.loads((p / ".zattrs").read_text(encoding="utf-8"))["lasagna"]
-			 if compact else json.loads(p.read_text(encoding="utf-8")))
+			 if compact else json.loads(remote_text if remote else p.read_text(encoding="utf-8")))
 		if compact:
 			LasagnaVolume.validate_compact(d)
 		known_fields = {
@@ -235,7 +276,7 @@ class LasagnaVolume:
 		for name, gd in d.get("groups", {}).items():
 			groups[str(name)] = ChannelGroup.from_dict(gd)
 		return LasagnaVolume(
-			path=p.resolve(),
+			path=p if remote_base else p.resolve(),
 			version=version,
 			source_to_base=float(d.get("source_to_base", 1.0)),
 			crops=crops,
@@ -248,6 +289,7 @@ class LasagnaVolume:
 			provenance_json=str(d.get("provenance", "")).strip(),
 			extra_fields={key: value for key, value in d.items() if key not in known_fields},
 			validity_channel=d.get("validity_channel"),
+			remote_base=remote_base,
 		)
 
 	@staticmethod
