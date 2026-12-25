@@ -21,6 +21,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--weights", choices=("teacher", "student"), default="teacher")
     parser.add_argument("--bbox", type=int, nargs=6, default=None, metavar=("Z0", "Y0", "X0", "Z1", "Y1", "X1"))
     parser.add_argument("--output-stride", type=int, default=1)
+    parser.add_argument("--margin", type=int, default=0, help="with --bbox: read this many output cells beyond each face, then crop")
     parser.add_argument("--tifxyz", type=Path, default=None)
     parser.add_argument("--scale", type=float, default=1.0)
     parser.add_argument("--batch-size", type=int, default=8)
@@ -128,14 +129,22 @@ def infer_bbox(
     device: torch.device,
     use_autocast: bool,
     output_stride: int = 1,
+    margin: int = 0,
 ) -> np.ndarray:
     z0, y0, x0, z1, y1, x1 = bbox_6
+    if z1 <= z0 or y1 <= y0 or x1 <= x0:
+        raise ValueError(f"bbox {bbox_6} must be positive along all axes")
+    if margin < 0:
+        raise ValueError("margin must be a non negative number of output cells")
+    if margin:
+        m = margin * output_stride
+        big = infer_bbox(model, volume, (z0 - m, y0 - m, x0 - m, z1 + m, y1 + m, x1 + m), batch_size=batch_size,
+                         step=step, device=device, use_autocast=use_autocast, output_stride=output_stride)
+        return np.ascontiguousarray(big[margin:-margin, margin:-margin, margin:-margin])
     side = model.config.view_side
     field_stride = model.config.field_stride
     if output_stride not in (1, field_stride):
         raise ValueError(f"output_stride {output_stride}: expected 1 or model field_stride ({field_stride})")
-    if z1 <= z0 or y1 <= y0 or x1 <= x0:
-        raise ValueError(f"bbox {bbox_6} must be positive along all axes")
 
     if output_stride == 1:
         reach_side = side - field_stride + 1
@@ -409,6 +418,8 @@ def main(argv: list[str] | None = None) -> None:
             cache_max_gb=args.cache_max_gb,
         )
 
+    if args.margin and args.bbox is None:
+        raise ValueError("--margin is only supported with --bbox")
     if args.bbox is not None:
         prob_DHW = infer_bbox(
             model,
@@ -419,6 +430,7 @@ def main(argv: list[str] | None = None) -> None:
             device=device,
             use_autocast=use_autocast,
             output_stride=args.output_stride,
+            margin=args.margin,
         )
         out_u8_DHW = np.rint(np.clip(prob_DHW, 0.0, 1.0) * 255.0).astype(np.uint8)
         if args.out.suffix == ".npz":
