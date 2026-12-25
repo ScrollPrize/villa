@@ -8,13 +8,18 @@ import torch
 
 from vesuvius.ink_detection.stos.data import MASK_TILE, normalize_raw_ct, tile_validity
 from vesuvius.ink_detection.stos.infer import (
+    HANN_AXIS_EPS,
     _read_aligned_windows,
+    blend_window_3d,
     dense_window_logits,
+    hann_window_3d,
     infer_bbox,
     infer_surface,
+    parse_args,
     shifted_field_logits,
+    surface_blend_weights,
 )
-from vesuvius.ink_detection.stos.model import ink_logits, sample_field, stos, stos_config
+from vesuvius.ink_detection.stos.model import LinearInk, ink_logits, sample_field, stos, stos_config
 
 
 class _ArrayVolume:
@@ -247,3 +252,203 @@ def test_infer_bbox_output_stride_matches_single_window_shifted_logits() -> None
         output_stride=4,
     )
     assert odd_prob_DHW.shape == (16, 15, 13)
+
+
+@pytest.mark.parametrize("reach_side", (15, 16))
+def test_hann_window_3d_shape_symmetry_and_edge_safety(reach_side: int) -> None:
+    win = hann_window_3d(reach_side, torch.device("cpu"))
+    assert tuple(win.shape) == (reach_side, reach_side, reach_side)
+    assert win.dtype == torch.float32
+    assert torch.isfinite(win).all()
+    corner_eps = HANN_AXIS_EPS ** 3
+    assert float(win.min()) == pytest.approx(corner_eps, rel=1e-5)
+    assert float(win.min()) > 0.0
+
+    for axis in (0, 1, 2):
+        torch.testing.assert_close(win, win.flip((axis,)), atol=1e-6, rtol=1e-6)
+
+    center = reach_side // 2
+    if reach_side % 2 == 1:
+        assert float(win[center, center, center]) == pytest.approx(1.0, abs=1e-6)
+    else:
+        assert float(win[center - 1 : center + 1, center - 1 : center + 1, center - 1 : center + 1].max()) > 0.95
+    assert float(win[0, center, center]) < 1e-3
+    assert float(win[0, 0, 0]) == pytest.approx(corner_eps, rel=1e-5)
+
+
+def test_blend_window_helpers_and_cli_parsing() -> None:
+    unit_hann = hann_window_3d(1, torch.device("cpu"))
+    assert tuple(unit_hann.shape) == (1, 1, 1)
+    assert float(unit_hann.item()) == pytest.approx(1.0)
+
+    uniform = blend_window_3d("uniform", 16, 5, torch.device("cpu"))
+    assert tuple(uniform.shape) == (5, 5, 5)
+    torch.testing.assert_close(uniform, torch.ones((5, 5, 5), dtype=torch.float32))
+
+    with pytest.raises(ValueError, match="reach_side"):
+        hann_window_3d(0, torch.device("cpu"))
+    with pytest.raises(ValueError, match="blend_window"):
+        blend_window_3d("invalid", 16, 5, torch.device("cpu"))
+    with pytest.raises(ValueError, match="blend_window"):
+        surface_blend_weights("invalid", np.zeros((2, 3), dtype=np.float32), side=16, reach_scalar=12.0)
+
+    # Points exactly on 0.0 and reach_scalar boundaries must stay strictly positive.
+    pts_S3 = np.array([[0.0, 0.0, 0.0], [6.0, 6.0, 6.0], [12.0, 12.0, 12.0]], dtype=np.float32)
+    w_hann = surface_blend_weights("hann", pts_S3, side=16, reach_scalar=12.0)
+    assert w_hann.shape == (3,)
+    assert np.isfinite(w_hann).all()
+    assert w_hann[0] == pytest.approx(HANN_AXIS_EPS ** 3, rel=1e-6)
+    assert w_hann[1] == pytest.approx(1.0)
+    assert w_hann[2] == pytest.approx(HANN_AXIS_EPS ** 3, rel=1e-6)
+    assert np.all(surface_blend_weights("hann", pts_S3, side=1, reach_scalar=0.0) == 1.0)
+
+    default_args = parse_args(["--checkpoint", "c.pt", "--volume", "v.zarr", "--bbox", "0", "0", "0", "16", "16", "16", "--out", "o.npz"])
+    assert default_args.blend_window == "gaussian"
+    hann_args = parse_args(["--checkpoint", "c.pt", "--volume", "v.zarr", "--bbox", "0", "0", "0", "16", "16", "16", "--out", "o.npz", "--blend-window", "hann"])
+    assert hann_args.blend_window == "hann"
+    uniform_args = parse_args(["--checkpoint", "c.pt", "--volume", "v.zarr", "--bbox", "0", "0", "0", "16", "16", "16", "--out", "o.npz", "--blend-window", "uniform"])
+    assert uniform_args.blend_window == "uniform"
+
+
+def test_infer_bbox_and_surface_hann_no_nan_at_boundaries(tmp_path: Path) -> None:
+    from vc_reader import tifxyz
+
+    torch.manual_seed(0)
+    config = stos_config(
+        widths=(4, 4, 8, 8, 8, 8),
+        blocks=(1, 1, 1, 1, 1, 1),
+        stem="strided",
+        field_width=8,
+        field_stride=4,
+        ink_head="linear",
+        view_side=64,
+    )
+    model = stos(config).eval()
+    side = config.view_side
+    reach_side = side - config.field_stride + 1
+
+    rng = np.random.default_rng(11)
+    vol_DHW = rng.integers(40, 220, size=(80, 80, 80), dtype=np.uint8)
+    # Leave a zero-masked prefix so valid outer boundary voxels sit beside unseen voxels.
+    vol_DHW[:16, :, :] = 0
+    vol = _ArrayVolume(vol_DHW)
+
+    default_prob = infer_bbox(
+        model, vol, (16, 0, 0, 80, 80, 80), batch_size=4, step=reach_side,
+        device=torch.device("cpu"), use_autocast=False,
+    )
+    gauss_prob = infer_bbox(
+        model, vol, (16, 0, 0, 80, 80, 80), batch_size=4, step=reach_side,
+        device=torch.device("cpu"), use_autocast=False, blend_window="gaussian",
+    )
+    np.testing.assert_array_equal(default_prob, gauss_prob)
+
+    for window_kind in ("hann", "uniform"):
+        prob_non_overlap = infer_bbox(
+            model, vol, (16, 0, 0, 80, 80, 80), batch_size=4, step=reach_side,
+            device=torch.device("cpu"), use_autocast=False, blend_window=window_kind,
+        )
+        assert prob_non_overlap.shape == (64, 80, 80)
+        assert np.isfinite(prob_non_overlap).all()
+        assert np.all((prob_non_overlap > 0.0) & (prob_non_overlap < 1.0))
+
+        prob_stride4 = infer_bbox(
+            model, vol, (16, 0, 0, 77, 77, 77), batch_size=4, step=32,
+            device=torch.device("cpu"), use_autocast=False, output_stride=4, blend_window=window_kind,
+        )
+        assert prob_stride4.shape == (16, 20, 20)
+        assert np.isfinite(prob_stride4).all()
+
+    # Place surface vertices directly at window origin (0.0) and reach_scalar (60.0) edges.
+    yy_HW, xx_HW = np.meshgrid(
+        np.array([0.0, 30.0, 60.0], dtype=np.float32),
+        np.array([0.0, 30.0, 60.0], dtype=np.float32),
+        indexing="ij",
+    )
+    zz_HW = np.full_like(yy_HW, 30.0)
+    surf_dir = tmp_path / "boundary_surf"
+    tifxyz.write(str(surf_dir), tifxyz.Surface(np.stack([xx_HW, yy_HW, zz_HW], axis=-1), scale=(1.0, 1.0)), overwrite=True, mask=False)
+
+    surface_step = int(side - config.field_stride)
+    for window_kind in ("hann", "uniform"):
+        surf_prob = infer_surface(
+            model, vol, surf_dir, scale=1.0, batch_size=4, step=surface_step,
+            device=torch.device("cpu"), use_autocast=False, blend_window=window_kind,
+        )
+        assert surf_prob.shape == (3, 3)
+        assert np.isfinite(surf_prob).all()
+        assert np.all((surf_prob > 0.0) & (surf_prob < 1.0))
+
+
+class _BorderGlowMockModel(torch.nn.Module):
+    """Deterministic model emitting 0.0 inside each window and +3.0 glow near its 6 faces."""
+
+    def __init__(self, view_side: int = 32, border: int = 3, glow_logit: float = 3.0) -> None:
+        super().__init__()
+        self.config = stos_config(
+            widths=(4, 4, 8, 8, 8, 8),
+            blocks=(1, 1, 1, 1, 1, 1),
+            stem="unet",
+            field_width=1,
+            field_stride=1,
+            ink_head="linear",
+            view_side=view_side,
+        )
+        self.ink = LinearInk(1)
+        with torch.no_grad():
+            self.ink.linear.weight.fill_(1.0)
+            self.ink.linear.bias.zero_()
+        self.border = border
+        self.glow_logit = glow_logit
+
+    def forward(self, ct_BDHW: torch.Tensor, valid_BDHW: torch.Tensor) -> torch.Tensor:
+        B, D, H, W = ct_BDHW.shape
+        out = torch.zeros((B, 1, D, H, W), dtype=torch.float32, device=ct_BDHW.device)
+        b = self.border
+        out[:, :, :b, :, :] = self.glow_logit
+        out[:, :, -b:, :, :] = self.glow_logit
+        out[:, :, :, :b, :] = self.glow_logit
+        out[:, :, :, -b:, :] = self.glow_logit
+        out[:, :, :, :, :b] = self.glow_logit
+        out[:, :, :, :, -b:] = self.glow_logit
+        return out
+
+
+def test_hann_blend_reduces_tile_boundary_seam_gradient() -> None:
+    side = 32
+    step = 16
+    model = _BorderGlowMockModel(view_side=side, border=1, glow_logit=3.0).eval()
+    vol = _ArrayVolume(np.full((64, 64, 64), 100, dtype=np.uint8))
+
+    probs = {
+        kind: infer_bbox(
+            model, vol, (0, 0, 0, 64, 64, 64), batch_size=8, step=step,
+            device=torch.device("cpu"), use_autocast=False, blend_window=kind,
+        )
+        for kind in ("uniform", "gaussian", "hann")
+    }
+
+    def _interior_seam_jump(prob_DHW: np.ndarray) -> float:
+        # Exclude the outer 1-voxel bbox perimeter (single-tile faces) and measure the
+        # max gradient jump across interior tile-boundary planes at indices 16, 32, 48.
+        core = prob_DHW[2:-2, 2:-2, 2:-2]
+        return float(max(
+            np.abs(np.diff(core, axis=0)).max(),
+            np.abs(np.diff(core, axis=1)).max(),
+            np.abs(np.diff(core, axis=2)).max(),
+        ))
+
+    uniform_jump = _interior_seam_jump(probs["uniform"])
+    gaussian_jump = _interior_seam_jump(probs["gaussian"])
+    hann_jump = _interior_seam_jump(probs["hann"])
+    print(
+        f"\nseam jumps (border=1): uniform={uniform_jump:.6f}, "
+        f"gaussian={gaussian_jump:.6f}, hann={hann_jump:.6f}"
+    )
+
+    assert uniform_jump > 0.25
+    assert hann_jump < uniform_jump * 0.01
+    assert hann_jump < gaussian_jump
+    assert not np.allclose(probs["hann"], probs["gaussian"], atol=1e-6)
+    # Interior seam center (covered by another tile's center) stays close to true 0.5 (logit=0).
+    assert abs(float(probs["hann"][16, 32, 32]) - 0.5) < 1e-3
