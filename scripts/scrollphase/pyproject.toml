@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=77.0.3"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "scrollphase"
+version = "0.5.0"
+description = "Trace multiple papyrus sheets from CT and inspect alternative assignments"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.10"
+dependencies = ["numpy>=1.26", "scipy>=1.11", "tifffile>=2023.12.9", "numcodecs>=0.12"]
+
+[project.scripts]
+scrollphase-volume = "scrollphase.volume:main"
+scrollphase-ct = "scrollphase.raw:main"
+scrollphase-grow = "scrollphase.grow:main"
+scrollphase = "scrollphase.cli:main"
+scrollphase-apply = "scrollphase.edit:main"
+scrollphase-review = "scrollphase.studio:main"
+
+[tool.setuptools.package-data]
+scrollphase = ["viewer.html", "viewer.js", "discharge.cpp", "components.cpp", "spread.cpp", "prices.cpp", "mapct.cpp", "paris4-links.json"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+
+
+
+
+
+

@@ -1,0 +1,4 @@
+include README.md reconnect.md phase.md growth.md
+recursive-include examples *.py
+recursive-include native *.patch *.py
+recursive-include tests *.py
