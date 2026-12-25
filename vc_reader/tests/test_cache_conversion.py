@@ -1,5 +1,6 @@
 import json
 from pathlib import Path
+import sqlite3
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -123,6 +124,38 @@ class CacheConversionTests(unittest.TestCase):
                 conversion.convert_array(path, progress=None)
             file.unlink()
 
+
+    def test_unlimited_cache_index_is_converted_and_reconciled(self):
+        # Every cached open writes this index; it is unlimited unless cache_max_bytes is set.
+        from vc_reader.reader.disk_cache import disk_budget
+        cache = self.root
+        self.root = cache / 's3' / 'bucket'
+        self.root.mkdir(parents=True)
+        path, meta, raw, chunk, marker = self.array()
+        self.root = cache
+        stage = path.parent / '.array.delta3d-x'
+        stage.mkdir()
+        (stage / '.zarray').write_text(json.dumps(meta))
+        (stage / '0.0.0').write_bytes(raw.tobytes())
+        disk_budget(str(cache), 1 << 30)  # a limit lifted in this process stays reconciled
+        self.assertEqual(disk_budget(str(cache), 2**63 - 1).max_bytes, 2**63 - 1)
+        result = conversion.convert_array(path, progress=None)
+        self.assertEqual(result['status'], 'converted')
+        with open_zarr(str(path), threads=1) as reader:
+            np.testing.assert_array_equal(reader[:2], raw)
+        # A later limit charges the converted files, and never staging.
+        disk_budget(str(cache), 1 << 30)
+        with sqlite3.connect(cache / '.vc_reader_cache.sqlite3') as db:
+            total, = db.execute('select total from budget where id=1').fetchone()
+        self.assertEqual(total, chunk.stat().st_size)
+
+    def test_limited_cache_index_is_still_rejected(self):
+        from vc_reader.reader.disk_cache import disk_budget
+        path, meta, raw, chunk, _ = self.array()
+        disk_budget(str(self.root), 1 << 30)
+        with self.assertRaisesRegex(ValueError, 'byte-budgeted'):
+            conversion.convert_array(path, progress=None)
+        self.assert_original(path, meta, raw, chunk)
 
 if __name__ == '__main__':
     unittest.main()

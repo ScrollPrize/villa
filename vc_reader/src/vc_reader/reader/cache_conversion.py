@@ -7,6 +7,7 @@ the original. Missing chunks are never fetched or materialized.
 from __future__ import annotations
 
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from contextlib import closing
 import ctypes
 import errno
 import json
@@ -14,6 +15,7 @@ import math
 import os
 from pathlib import Path
 import shutil
+import sqlite3
 import sys
 import tempfile
 import time
@@ -97,6 +99,31 @@ def _inventory(path: Path, meta: dict):
     return files, chunks
 
 
+def _has_byte_limit(index: Path) -> bool:
+    """Whether a cache index stores a byte limit (an unreadable index counts as one).
+
+    Every cached open writes this index, unlimited unless cache_max_bytes is set.
+    Without a limit nothing reads it, and the first open with a limit rebuilds it
+    from the files, so only a stored limit could be left with stale accounting.
+    """
+    wal = index.with_name(index.name + '-wal')
+    try:
+        with tempfile.TemporaryDirectory() as scratch:
+            if wal.exists():
+                # Reading a WAL writes its -shm, so read a copy: dry runs write nothing.
+                copy = Path(scratch) / index.name
+                shutil.copyfile(index, copy)
+                shutil.copyfile(wal, copy.with_name(wal.name))
+                uri = copy.as_uri()
+            else:
+                uri = f'{index.as_uri()}?immutable=1'
+            with closing(sqlite3.connect(uri, uri=True)) as db:
+                row = db.execute('SELECT max_bytes FROM budget WHERE id=1').fetchone()
+    except (sqlite3.Error, OSError):
+        return True
+    return row is None or row[0] != 2**63 - 1
+
+
 def _validate_metadata(path: Path, meta: dict):
     dtype = np.dtype(meta['dtype'])
     if (meta.get('zarr_format') != 2 or len(meta['shape']) != 3 or len(meta['chunks']) != 3
@@ -106,7 +133,8 @@ def _validate_metadata(path: Path, meta: dict):
             or meta.get('filters') or meta.get('order', 'C') != 'C'):
         raise ValueError(f'conversion requires unfiltered C-order 3D uint8/uint16 Zarr v2: {path}')
     for parent in (path, *path.parents):
-        if (parent / '.vc_reader_cache.sqlite3').exists():
+        index = parent / '.vc_reader_cache.sqlite3'
+        if index.exists() and _has_byte_limit(index):
             raise ValueError(f'conversion of a byte-budgeted cache is not supported: {parent}')
         if (parent / '.zmetadata').exists():
             raise ValueError(f'remove/rebuild consolidated Zarr metadata before conversion: {parent}')

@@ -115,8 +115,12 @@ public:
             throw std::invalid_argument("cache_max_bytes must be nonnegative");
         std::lock_guard lock(mutex_);
         transaction([&] {
+            const bool lifted = number("SELECT max_bytes FROM budget WHERE id=1") == std::numeric_limits<std::int64_t>::max();
             set_limit(bytes);
-            if (!reconciled_ && bytes != std::numeric_limits<std::int64_t>::max()) reconcile();
+            if (bytes != std::numeric_limits<std::int64_t>::max()) {
+                if (!reconciled_) reconcile();
+                else if (lifted) resize_chunks();  // compress-cache may have rewritten them meanwhile
+            }
             evict();
         });
     }
@@ -792,11 +796,37 @@ private:
         reconciled_ = true;
     }
 
+    // Charge indexed chunks their current sizes.
+    void resize_chunks()
+    {
+        std::vector<std::pair<std::string, std::int64_t>> sizes;
+        {
+            Statement s(db_, "SELECT path FROM chunks WHERE path NOT IN (SELECT path FROM appends)");
+            while (s.step()) {
+                std::string path = reinterpret_cast<const char*>(sqlite3_column_text(s.get(), 0));
+                std::error_code ec;
+                const auto size = std::filesystem::file_size(utf8Path(path), ec);
+                if (!ec) sizes.emplace_back(std::move(path), static_cast<std::int64_t>(size));
+            }
+        }
+        for (const auto& [path, size] : sizes) {
+            Statement s(db_, "UPDATE chunks SET size=? WHERE path=?");
+            s.integer(1, size); s.text(2, path); s.step();
+        }
+    }
+
+    // compress-cache's staging, which a kill can leave holding either copy of an array.
+    static bool compress_staging(const std::filesystem::path& name)
+    {
+        const auto s = utf8String(name);
+        return s.front() == '.' && s.find(".delta3d-") != std::string::npos;
+    }
+
     template<class Entries> void scan(const std::filesystem::path& base, Entries& files)
     {
         namespace fs = std::filesystem;
         for (auto it = fs::recursive_directory_iterator(base); it != fs::recursive_directory_iterator(); ++it) {
-            if (it->is_symlink()) {
+            if (it->is_symlink() || (it->is_directory() && compress_staging(it->path().filename()))) {
                 it.disable_recursion_pending();
                 continue;
             }
