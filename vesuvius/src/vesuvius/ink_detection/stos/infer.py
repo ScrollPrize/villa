@@ -21,6 +21,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--weights", choices=("teacher", "student"), default="teacher")
     parser.add_argument("--bbox", type=int, nargs=6, default=None, metavar=("Z0", "Y0", "X0", "Z1", "Y1", "X1"))
     parser.add_argument("--output-stride", type=int, default=1)
+    parser.add_argument("--global-grid", action="store_true", help="with --bbox: window starts on multiples of --step in volume coordinates, so overlapping boxes share windows")
     parser.add_argument("--tifxyz", type=Path, default=None)
     parser.add_argument("--scale", type=float, default=1.0)
     parser.add_argument("--batch-size", type=int, default=8)
@@ -56,6 +57,13 @@ def tile_starts(start: int, stop: int, span: int, step: int) -> list[int]:
     if starts[-1] < last:
         starts.append(last)
     return starts
+
+
+def tile_starts_global(start: int, stop: int, span: int, step: int) -> list[int]:
+    """Window starts on the grid of multiples of step that touch [start, stop), so any two boxes share their windows."""
+    if stop <= start:
+        raise ValueError(f"empty interval [{start}, {stop})")
+    return list(range(-(-(start - span + 1) // step) * step, stop, step))
 
 
 def _read_aligned_windows(
@@ -128,6 +136,7 @@ def infer_bbox(
     device: torch.device,
     use_autocast: bool,
     output_stride: int = 1,
+    global_grid: bool = False,
 ) -> np.ndarray:
     z0, y0, x0, z1, y1, x1 = bbox_6
     side = model.config.view_side
@@ -156,9 +165,10 @@ def infer_bbox(
         out_step = step // output_stride
 
     shape_3 = (cz1 - cz0, cy1 - cy0, cx1 - cx0)
-    starts_z = tile_starts(cz0, cz1, out_span, out_step)
-    starts_y = tile_starts(cy0, cy1, out_span, out_step)
-    starts_x = tile_starts(cx0, cx1, out_span, out_step)
+    starts = tile_starts_global if global_grid else tile_starts
+    starts_z = starts(cz0, cz1, out_span, out_step)
+    starts_y = starts(cy0, cy1, out_span, out_step)
+    starts_x = starts(cx0, cx1, out_span, out_step)
     grid_origins = [(sz, sy, sx) for sz in starts_z for sy in starts_y for sx in starts_x]
 
     total_DHW = np.zeros(shape_3, dtype=np.float32)
@@ -419,6 +429,7 @@ def main(argv: list[str] | None = None) -> None:
             device=device,
             use_autocast=use_autocast,
             output_stride=args.output_stride,
+            global_grid=args.global_grid,
         )
         out_u8_DHW = np.rint(np.clip(prob_DHW, 0.0, 1.0) * 255.0).astype(np.uint8)
         if args.out.suffix == ".npz":
@@ -435,6 +446,8 @@ def main(argv: list[str] | None = None) -> None:
 
     if args.output_stride != 1:
         raise ValueError("--output-stride is only supported with --bbox")
+    if args.global_grid:
+        raise ValueError("--global-grid is only supported with --bbox")
 
     prob_HW = infer_surface(
         model,
