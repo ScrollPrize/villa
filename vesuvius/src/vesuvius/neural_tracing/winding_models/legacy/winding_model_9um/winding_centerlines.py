@@ -59,7 +59,7 @@ import click
 import cv2
 import numpy as np
 from vc_reader import tifxyz
-from vc_reader.reader import ObjectStore, ZarrWriter, create_group, open_zarr
+from vc_reader.reader import ObjectStore, ZarrWriter, create_group, ome_multiscales, open_zarr
 from scipy import ndimage
 from scipy.interpolate import interp1d
 from scipy.spatial import cKDTree
@@ -611,10 +611,6 @@ class OmeZarrWriter:
         ]
         self._buffer_z_chunks: list[int | None] = [None] * self.pyramid_levels
         self.stored_chunk_count = 0
-        axes = [{'name': axis, 'type': 'space'} for axis in 'zyx']
-        if unit:
-            for axis in axes:
-                axis['unit'] = unit
         self.attributes = {
             'kind': 'winding_centerlines',
             'created': datetime.now(UTC).isoformat(),
@@ -630,18 +626,13 @@ class OmeZarrWriter:
             },
             'complete': False,
             'parameters': parameters,
-            'multiscales': [{
-                'version': '0.4',
-                'name': 'winding_centerlines',
-                'axes': axes,
-                'datasets': [{
-                    'path': str(level),
-                    'coordinateTransformations': [{
-                        'type': 'scale',
-                        'scale': [value * (1 << level) for value in scale_zyx],
-                    }],
-                } for level in range(self.pyramid_levels)],
-            }],
+            'multiscales': [ome_multiscales(
+                name='winding_centerlines',
+                levels=self.pyramid_levels - 1,
+                scale=scale_zyx,
+                unit=unit or '',
+                reduction='nearest',
+            )],
         }
         self.group = create_group(path, attrs=self.attributes, auth=None)
         self.writers = []
