@@ -1,6 +1,6 @@
 """Recount calls from the frozen binary maps using only the two public labels.
 
-Requires the separate study records listed in INK.md. --fetch downloads labels only.
+Requires the included study records listed in INK.md. --fetch downloads labels only.
 """
 
 import argparse
@@ -123,5 +123,5 @@ if __name__ == "__main__":
     p.add_argument("--fetch", action="store_true")
     a = p.parse_args()
     if not (ROOT / "ink-receipt.json").is_file():
-        p.error("recount requires separate study records in results/ink (see INK.md)")
+        p.error("recount requires study records in results/ink (see INK.md)")
     verify(a.inputs, a.fetch)

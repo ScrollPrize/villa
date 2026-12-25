@@ -1,6 +1,6 @@
 # Does a better surface recover more annotated ink?
 
-**Availability.** This checkout supports the [geometry benchmark](METHOD.md#repeat-the-geometry-test) and [offline ink tests](#offline-tests). The ink numbers below are reported results. This checkout omits the gallery and the [study records](#study-records) needed to verify those results.
+[Recount the predictions](#study-records) · [Rebuild from CT](#detector-replay-with-the-original-records) · [Independent verification](https://github.com/sa6ag9/villa/tree/c22ee50e18f19332f93a529b36ad3e5343fd3669/scripts/scrollphase-repair/verification)
 
 **The mesh improved substantially. The ink result depended on the comparator.** At the same false-positive budget, Scrollphase Repair recovered 44,434 more annotated ink pixels than VC3D inpaint and 2,286 fewer than the published M7 repair. The two M7-based fits have access to surface predictions that the inpaint baseline lacks. The primary test covered 24 artificial omissions on two windings of one scroll, PHerc. 1447.
 
@@ -12,13 +12,24 @@
 | Experimental ridge fit | 80.22% | 48.11% | 26.53% | 142,440 | 37.98% |
 | Intact reference | 100.00% | 49.48% | 28.29% | 148,270 | 39.54% |
 
-All five rows used 53,818 false positives across 1,076,383 annotated background pixels. There were 375,004 annotated ink pixels. A hit is a pixel in the public ink mask. Pixels in the same stroke share information. These are neither independent trials nor letter counts.
+All five rows used 53,818 false positives across 1,076,383 annotated background pixels. There were 375,004 annotated ink pixels. A hit is a pixel in the public ink mask. Pixels in the same stroke share information. Counts describe correlated pixels, with no claim of deciphered letters.
 
 The alternate ridge fit beat the published M7 repair by 5,787 hits overall. In w058 gap 9 alone its gain was 16,066. Leaving that gap out with thresholds fixed reverses the difference. The released algorithm remains the preselected transport fit. Its geometry result stays positive when any one gap is removed, as detailed in [the geometry study](METHOD.md).
 
 ## Results by gap
 
 On w058 gap 8 the fit recovers 4,046 of 4,096 hidden coordinates within tolerance, compared with 1,197 for the M7 baseline. This is blank papyrus according to the labels. Gaps 9 and 12 have the largest gain and loss in ink hits versus M7. On w060 gap 1, 303 displacements exceed ten normal voxels, 77% of the released fit's large errors. Gap 9 on w060 has no valid labels and contributes only to geometry.
+
+### Which pixels changed?
+
+Using the two public certainty masks, we compared the exact locations of positives in the [frozen binary calls](results/ink/calls.npz). For the M7 comparison the fitter gains 1,781 hits on w058 and loses 4,067 on w060. The [paired pixel counts](https://github.com/sa6ag9/villa/blob/c22ee50e18f19332f93a529b36ad3e5343fd3669/scripts/scrollphase-repair/verification/paired.csv) show each gap and all four agreement cells for both labeled classes.
+
+| Against | Ink detected only by Repair | Ink detected only by control | Net hits | Background calls changed in each direction |
+| --- | ---: | ---: | ---: | ---: |
+| VC3D inpaint | 65,579 | 21,145 | +44,434 | 33,728 |
+| Published M7 | 21,139 | 23,425 | −2,286 | 22,836 |
+
+False-call totals are matched per winding. Individual gaps have different totals, and the same number of false calls can occur in different places. Comparing geometry and hits requires both measurements.
 
 ## Study design and outcomes
 
@@ -35,7 +46,7 @@ A subsequent border-normalization experiment used the surviving outer strip to e
 
 ## Offline tests
 
-From this directory, run the sampling and scoring tests without downloading any data. The manifest test skips when the measurement register is absent.
+From this directory, run the sampling and scoring tests without downloading any data. The included [measurement register](results/ink/measured.json) enables the manifest test. Expect 15 tests and no skips.
 
 ```sh
 python -m pip install .
@@ -44,11 +55,9 @@ python examples/test_ink.py -v
 
 ## Study records
 
-The remaining commands require files outside this checkout. Request the original records from the author of [villa PR 3135](https://github.com/ScrollPrize/villa/pull/3135) and place them in `results/ink/` under this directory. The `--fetch` options cannot retrieve these records.
+From `scripts/scrollphase-repair`, the first check needs only the included [predicted calls](results/ink/calls.npz), [receipt](results/ink/ink-receipt.json), [winding and pooled scores](results/ink/ink-summary.csv), [per-gap scores](results/ink/ink-by-gap.csv) and two public label files. The compressed predictions occupy 54,168 bytes. Their SHA-256 is `8d5efb54a0e4b541e2a38ca9b7057c0e3d59012206e590281066fb81cd6a7b1e`.
 
-* The recount requires `calls.npz`, `ink-receipt.json`, `ink-summary.csv` and `ink-by-gap.csv`.
-* Detector replay also requires `measured.json`, `geometry-lock.json`, `tile-locks.json` and `sections.json`, even for the four primary surfaces.
-* The nine-surface comparison additionally requires a separate `ordered-surfaces` checkout in `../ordered-surfaces`. Villa does not include that solver.
+The [standalone verifier](https://github.com/sa6ag9/villa/tree/c22ee50e18f19332f93a529b36ad3e5343fd3669/scripts/scrollphase-repair/verification) checks these calls using a second implementation. The [tile register](results/ink/tile-locks.json), [geometry inputs](results/ink/geometry-lock.json), [measured block hashes](results/ink/measured.json) and [section locations](results/ink/sections.json) support the full CT replay. Compare geometry with the [per-region](results/ink/geometry-per-region.csv) and [pooled](results/ink/geometry-summary.csv) records. Public source data, masks, model weights and reader code stay with their providers.
 
 ### Recount with the original records
 
@@ -62,12 +71,12 @@ A successful run verifies 216 gap rows and 27 sets of summary counts. This check
 
 ### Detector replay with the original records
 
-Use a local environment with a 64-bit CPU and at least 8 GB RAM. Tested with CPython 3.12, NumPy 2.5.5, SciPy 1.17.0, CPU PyTorch 2.8.0, tifffile 2026.12.12 and Pillow 13.0.0. For plots install DejaVu Sans. The optional solver for the extra alternatives needs the adjacent ordered-surfaces module, Python development headers and a C++17 compiler. You can omit that module for the four primary surfaces.
+The commands below use relative paths. Keep generated artifacts out of version control. Use a local environment with a 64-bit CPU and at least 8 GB RAM. Tested with CPython 3.12, NumPy 2.5.5, SciPy 1.17.0, CPU PyTorch 2.8.0, tifffile 2026.12.12 and Pillow 13.0.0. For plots install DejaVu Sans. The optional solver for the five extra alternatives needs Scrollphase 0.5.0, Python development headers and a C++17 compiler. You can omit that module for the four primary surfaces.
 
-Run the recount above to populate the label files and the [geometry test](METHOD.md#repeat-the-geometry-test) to generate the fits. Then prepare the reader from the public upstream sources. The preparation command pulls eleven Git blobs from ScrollPrize/villa and the Reader V3 checkpoint. It removes imports for the unused Primus and DINOv2 networks from the network builder and verifies the resulting files by SHA-256. Inspect the files in the dedicated vendor directory before inference. The reader loads weights only and checks the entire state dictionary. Keep downloaded code and data outside the checkout.
+Run the recount above to populate the label files and the [geometry test](METHOD.md#repeat-the-geometry-test) to generate the fits. Then prepare the reader from the public upstream sources. The preparation command pulls eleven Git blobs from ScrollPrize/villa and the Reader V3 checkpoint. It removes imports for the unused Primus and DINOv2 networks from the network builder and verifies the resulting files by SHA-256. Inspect the files in the dedicated vendor directory before inference. The reader loads weights only and checks the entire state dictionary. Use a disposable working copy or separate data paths for the replay.
 
 ```sh
-python -m pip install torch==2.8.0
+python -m pip install torch==2.8.0 --index-url https://download.pytorch.org/whl/cpu
 python examples/prepare_reader.py ../reader-inputs --fetch
 python examples/ink_replay.py pinned-data fits ../reader-output \
   --vendor ../reader-inputs/vendor --weights ../reader-inputs/v3.pth \
@@ -76,12 +85,16 @@ python examples/ink_score.py ../reader-output pinned-data ../scores
 python examples/ink_plates.py pinned-data fits ../reader-output ../reader-output/plates pinned-data ../plates
 ```
 
-Budget about 2 GB combined cache and output space. Each CT object is 2 MiB. Omitting `--ct-cache` avoids the disk copy and may repeat downloads. The code resumes completed tiles. Use a new directory if the set of methods or section option changes. The four-model replay verifies the calibrated fit against its original XYZ hash and verifies every CT stack against the registered measurements. Floating-point scores may differ by CPU or library versions. Exact logit hashes are printed for comparison. Output receipts can differ from the historical record because they include the replay code's own hash.
+Budget about 2 GB combined cache and output space. Each CT object is 2 MiB. Omitting `--ct-cache` avoids the disk copy and may repeat downloads. The code resumes completed tiles. Use a new directory if the set of methods or section option changes. The four-model replay verifies the calibrated fit against its original XYZ hash and verifies every CT stack against the registered measurements. Floating-point scores may differ by CPU or library versions. The replay prints an exact or different verdict for each logit array. Use the independent verifier to make a mismatch fail the check. Output receipts can differ from the historical record because they include the replay code's own hash.
 
-Run the nine-surface comparison only if you also have the separate solver.
+For all nine surfaces, install the [pinned Scrollphase solver](https://github.com/sa6ag9/villa/tree/8ca9ea6e443fbc4c7889ef172d7d0153ab5173ab/scripts/scrollphase). The following uses a sparse checkout to avoid checking out other tools. Use a fresh directory. The four primary surfaces above work without this step.
 
 ```sh
-python -m pip install ../ordered-surfaces
+solver=$(mktemp -d)
+git clone --filter=blob:none --sparse --single-branch --branch scrollphase-0.5.0 https://github.com/sa6ag9/villa.git "$solver"
+git -C "$solver" sparse-checkout set scripts/scrollphase
+git -C "$solver" checkout --detach 8ca9ea6e443fbc4c7889ef172d7d0153ab5173ab
+python -m pip install "$solver/scripts/scrollphase"
 python examples/alternatives.py pinned-data cache/m7 fits
 python examples/ink_replay.py pinned-data fits ../full-output --full --geometry-only --fetch
 python examples/ink_replay.py pinned-data fits ../full-output --full \
@@ -90,5 +103,7 @@ python examples/ink_replay.py pinned-data fits ../full-output --full \
 python examples/ink_score.py ../full-output pinned-data ../full-scores --full
 python examples/rim.py ../full-output pinned-data ../follow-up
 ```
+
+Use the [standalone verifier](https://github.com/sa6ag9/villa/tree/c22ee50e18f19332f93a529b36ad3e5343fd3669/scripts/scrollphase-repair/verification) with `--layers ../full-output` to test the continuous predictions against the pinned calls independently. For the four-surface run use `--layers ../reader-output --primary`.
 
 All roles and credit for the original data and control fits are listed in [METHOD.md](METHOD.md#sources-and-terms). Additional credit goes to Domenico Russo for [Reader V3](https://huggingface.co/domenicor046/reader-v3/tree/aee1d64bced4eb35546348f3d276b9e2a0b99c46) and to the [Vesuvius Challenge team](https://github.com/ScrollPrize/villa) for the model architecture. The software license does not replace the licenses for source data, rendered CT, labels or third-party software. Use the figures and derived data for research under the source terms, including [CC BY-NC 4.0](https://creativecommons.org/licenses/by-nc/4.0/).

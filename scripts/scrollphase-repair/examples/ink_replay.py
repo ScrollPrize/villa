@@ -1,6 +1,6 @@
 """Replay matched PHerc. 1447 CT sampling and CPU Reader V3 inference.
 
-Requires benchmark.py's verified fits and the separate study records listed in INK.md.
+Requires benchmark.py's verified fits and the included study records listed in INK.md.
 """
 
 import argparse
@@ -487,7 +487,7 @@ if __name__ == "__main__":
     p.add_argument("--only", choices=TAGS)
     args = p.parse_args()
     if not (REFERENCE / "measured.json").is_file():
-        p.error("replay requires separate study records in results/ink (see INK.md)")
+        p.error("replay requires study records in results/ink (see INK.md)")
     if not args.geometry_only and (not args.vendor or not args.weights):
         p.error("provide --vendor and --weights")
     replay(args)

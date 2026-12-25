@@ -6,6 +6,12 @@ The fitter measures how neighboring profiles in the public M7 surface volume shi
 
 See the [Progress Prize write-up](PROGRESS.md) and [ink study report](INK.md). Geometry improved on this benchmark. Ink recall went up against inpaint and down slightly against the published M7 repair.
 
+## Check the evidence
+
+- [Geometry](METHOD.md#repeat-the-geometry-test) · On 24 artificial gaps in PHerc. 1447, 87,757 of 98,304 hidden positions fell within three reference-normal voxels. The published M7 repair recovered 68,214 and VC3D inpaint recovered 46,900.
+- [Ink recount](INK.md#study-records) · Verify 216 gap rows using the included [binary predictions](results/ink/calls.npz) and two public label files. The released fit gained 44,434 annotated hits over inpaint and lost 2,286 against M7 at equal false calls.
+- Open the [standalone verifier](https://github.com/sa6ag9/villa/tree/c22ee50e18f19332f93a529b36ad3e5343fd3669/scripts/scrollphase-repair/verification) to audit those predictions with standard Python, check the thresholds from continuous outputs or run the [separate two-scroll geometry check](https://github.com/sa6ag9/villa/blob/c22ee50e18f19332f93a529b36ad3e5343fd3669/scripts/scrollphase-repair/verification/transfer/README.md).
+
 ## Try a two-gap example
 
 Use Python 3.10 or newer. A CPU is sufficient. No network access, model weights or GPU are needed to run the installed commands. The example creates a curved target and a brighter second sheet. Run these commands from this directory in a fresh virtual environment.
@@ -85,6 +91,6 @@ Large changes, sharp bends, local area changes and solutions near the search lim
 
 ## Evidence and availability
 
-See [method and benchmark](METHOD.md) for the exact comparison, negative cases, constraints and references. See [the synthetic generator](examples/curved.py) for an example with known geometry. The installed tool needs no scan downloads or pretrained weights. The ink figures and verification records are available separately from the author.
+See [method and benchmark](METHOD.md) for the exact comparison, negative cases, constraints and references. See [the synthetic generator](examples/curved.py) for an example with known geometry. The installed tool needs no scan downloads or pretrained weights. The [ink study](INK.md) includes a separate CT replay for generating the registered figures locally.
 
 This directory's original code, example and documentation are under the MIT license in [LICENSE](LICENSE). External scans, models and benchmark materials retain their own terms. The tool uses a precomputed surface volume. No model is trained during repair.

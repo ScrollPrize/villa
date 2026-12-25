@@ -32,7 +32,7 @@ We knew the public aggregate results and had studied this scroll before. Method 
 
 ## Check the effect on reading
 
-The [matched ink experiment](INK.md) measures all 24 omissions under one fixed reader protocol. Pooled recall was 35.83% for the proposed fit, 36.44% for the published M7 repair and 23.98% for inpaint. The geometry test below generates per-region measurements. Ink verification requires separate study records.
+The [matched ink experiment](INK.md) measures all 24 omissions under one fixed reader protocol. Pooled recall was 35.83% for the proposed fit, 36.44% for the published M7 repair and 23.98% for inpaint. The geometry test below generates per-region measurements. Use the included [prediction records](results/ink) and the [standalone verifier](https://github.com/sa6ag9/villa/tree/c22ee50e18f19332f93a529b36ad3e5343fd3669/scripts/scrollphase-repair/verification) to check ink counts and the [separate two-scroll geometry check](https://github.com/sa6ag9/villa/blob/c22ee50e18f19332f93a529b36ad3e5343fd3669/scripts/scrollphase-repair/verification/transfer/README.md) for PHerc. 814 and 841.
 
 ## Repeat the geometry test
 

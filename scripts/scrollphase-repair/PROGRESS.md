@@ -32,7 +32,7 @@ The two M7 fits have access to an additional volume that inpaint lacks. The smoo
 
 **Where to inspect.** Start at w058 gap 8. The method put 4,046 of 4,096 positions inside the tolerance, compared with 1,197 for the published M7 fit. Then examine w058 gaps 1 and 3 and w060 gap 11, the three cases in which Scrollphase lost. At w060 gap 1, 2,644 vertices met the tolerance and 303 errors exceeded ten voxels. That single gap accounts for 77% of the remaining large errors. One-based gap IDs are in row-major order within each winding. Compare the same CT cuts with the outlines hidden before checking any repair.
 
-We knew the public aggregate results and had previously worked with PHerc. 1447. Development included 46 overlapping visible-strip experiments. Predicted coordinates were fixed before retrieving the intact coordinates for this comparison. Nearby vertices are correlated. The result establishes agreement on the stated benchmark. Transfer to unseen scrolls and natural tears remains unmeasured.
+We knew the public aggregate results and had previously worked with PHerc. 1447. Development included 46 overlapping visible-strip experiments. Predicted coordinates were fixed before retrieving the intact coordinates for this comparison. Nearby vertices are correlated. The result establishes agreement on the stated benchmark. A [separate two-scroll geometry check](https://github.com/sa6ag9/villa/blob/c22ee50e18f19332f93a529b36ad3e5343fd3669/scripts/scrollphase-repair/verification/transfer/README.md) used 24 additional artificial gaps on PHerc. 814 and 841. Repair placed 81,352 of 98,304 positions within tolerance, compared with 48,359 for the published M7 method. It led that method in 24 of 24 gaps and bounded geometric continuation in 22 of 24. Both losses are included. These comparisons measure agreement with known mesh coordinates. Performance on natural tears remains unmeasured.
 
 ## Does the recovered surface help the reader?
 
@@ -40,11 +40,13 @@ At the same 5% background error budget per winding, the released fit recovered *
 
 The [full experiment](INK.md) covers 216 tiles on nine surfaces. We checked the complete detector outputs before obtaining the label files for this score. An alternative ridge fit gained 5,787 hits over M7. Removing a single gap reverses that lead at the recorded cutoffs. It remains experimental. On w058, gap 8 has a large improvement in shape on blank papyrus. Gaps 9 and 12 show the largest gain and loss in recovered ink. No new text is claimed here.
 
+The [standalone verifier](https://github.com/sa6ag9/villa/tree/c22ee50e18f19332f93a529b36ad3e5343fd3669/scripts/scrollphase-repair/verification) tests the saved binary maps against the published labels without importing Repair. It can also verify the original logit hashes, recover the 18 cutoffs and recompute average precision from a local detector replay. See the [gap table](results/ink/ink-by-gap.csv) and [paired pixel counts](https://github.com/sa6ag9/villa/blob/c22ee50e18f19332f93a529b36ad3e5343fd3669/scripts/scrollphase-repair/verification/paired.csv) to inspect where the methods disagree.
+
 ## Reproduce and use
 
-The repository includes buildable source, a two-hole synthetic example, an offline review page and a pinned two-stage geometry benchmark that generates per-region measurements. Forty installed tests passed. Both fitted arrays reproduced their recorded digests. Eight viewport checks covered the simulated CT review and a real mesh review. No operating speed or external adoption is claimed.
+The repository includes buildable source, a two-hole synthetic example, an offline review page and a pinned two-stage geometry benchmark that generates per-region measurements. The installed suite has 41 tests, including the separate-mask regression. The 15 ink tests include the measurement register. Both fitted arrays reproduced their recorded digests. Eight viewport checks covered the simulated CT review and a real mesh review. No operating speed or external adoption is claimed.
 
-From the surface-repair directory in a fresh Python 3.10+ environment, run the following commands. Only the explicit benchmark fetches need scan access once dependencies are installed.
+From `scripts/scrollphase-repair` in a fresh Python 3.10+ environment, run the following commands. Only the explicit benchmark fetches need scan access once dependencies are installed.
 
 ```sh
 python -m pip install .
@@ -62,7 +64,7 @@ python examples/benchmark.py fit pinned-data fits --m7 cache/m7 --fetch
 python examples/benchmark.py score pinned-data fits --fetch
 ```
 
-The first benchmark stage creates and checks both proposed surfaces. The second retrieves the control surfaces, checks the outputs and writes `summary.csv` and `per-region.csv`. See [the method](METHOD.md) for the algorithm, fixed revisions and limits. The [ink recount and detector replay](INK.md#study-records) require additional files from the author. Downloaded source data and derivative images retain their own terms.
+The first benchmark stage creates and checks both proposed surfaces. The second retrieves the control surfaces, checks the outputs and writes `summary.csv` and `per-region.csv`. See [the method](METHOD.md) for the algorithm, fixed revisions and limits. The [ink recount and detector replay](INK.md#study-records) use the included records and pinned public inputs. Downloaded source data and derivative images retain their own terms.
 
 ## Sources and credit
 
