@@ -135,6 +135,16 @@ class BrowsingTests(unittest.TestCase):
         with self.assertRaises(AmbiguousMatchError):
             s.labels.ink(label_set='2021')  # distinct targets stay visible
 
+    def test_volume_published_only_as_vcd3d_is_its_image(self):
+        volume = lambda name, *data: dict(id=name, properties=dict(pixel_size_um=8), data=list(data))
+        c = Catalog(dict(samples=dict(s=dict(sample=dict(id='s', properties=dict(type='scroll')), volumes=dict(
+            both=volume('both', artifact('ome-zarr-vcd3d', 'small'), artifact('ome-zarr', 'ct')),
+            only=volume('only', artifact('ome-zarr-vcd3d', 'small')))))))
+        volumes = ScrollSource('s', catalog=c).volumes
+        self.assertEqual(volumes['both'].source.artifact_kind, 'ome-zarr')
+        self.assertEqual(volumes['only'].source.artifact_kind, 'ome-zarr-vcd3d')
+        self.assertEqual([(m.volume.id, m.level) for m in volumes.at_resolution(16)], [('both', 1), ('only', 1)])
+
     def test_resolution_all_matches_stable_and_metadata_only(self):
         c = catalog()
         with patch('urllib.request.urlopen', side_effect=AssertionError('network request')):

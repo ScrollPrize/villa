@@ -154,6 +154,22 @@ void testIndex()
     rejects([&] { return atResolution(scroll.volumes(), -1); }, "negative resolution");
 }
 
+void testCompressedVolumeImage()
+{
+    const json doc = {{"samples", {{"s", {
+        {"sample", {{"id", "s"}, {"properties", {{"type", "scroll"}}}}},
+        {"volumes", {
+            {"both", {{"id", "both"}, {"properties", {{"pixel_size_um", 8}}}, {"data", {artifact("ome-zarr-vcd3d", "small"), artifact("ome-zarr", "ct")}}}},
+            {"only", {{"id", "only"}, {"properties", {{"pixel_size_um", 8}}}, {"data", {artifact("ome-zarr-vcd3d", "small"), artifact("surface-prediction-zarr-vcd3d", "rep")}}}}}}}}}}};
+    const auto volumes = Catalog(parseOpenDataManifest(doc.dump())).scroll("s").volumes();
+    require(volumes.at("both").source().artifactId == "ct", "the plain store is preferred");
+    const auto image = volumes.at("only").source();
+    require(image.artifactId == "small" && image.role == "image" && !image.derived && image.storage.pyramid, "the compressed store is the image");
+    const auto& registration = std::get<VolumeRegistration>(*image.registration);
+    require(registration.affine && registration.affine->forward == Affine::blockReduced(1), "placed on its base");
+    require(atResolution(volumes, 16).visible().size() == 2, "one candidate per volume");
+}
+
 void testOverlays()
 {
     const auto catalog = fixture();
@@ -215,6 +231,7 @@ int main()
         testDescriptors();
         testSnapshot();
         testIndex();
+        testCompressedVolumeImage();
         testOverlays();
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n';
