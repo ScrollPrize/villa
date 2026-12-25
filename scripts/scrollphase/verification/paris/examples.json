@@ -1,0 +1,632 @@
+{
+ "blind_01-x": {
+  "base": [
+   4304,
+   2256,
+   1744
+  ],
+  "case": "blind_01-x",
+  "hashes": {
+   "ct": "faa4a58c069455369f67c6bcfe3339e065572cb3afe404a64ceb60f2287f1515",
+   "pred": "cb44d4bf12ce4c60e7d3174d98acef77a651c6fb05faf8135df35b4ee2b12856",
+   "truth": "b36a31cb3a010cdd4b25fc700587d72751cc2ba58cb34c3dd3c6ed41c8d93df3"
+  },
+  "order": [
+   "blind_36",
+   "blind_01",
+   "blind_20"
+  ],
+  "pitch": 7.91,
+  "run": "c482c7f56bbd74df6da183b305542d8d3c0d369ed4af89382de64c4aefc3b169",
+  "shape": [
+   256,
+   256,
+   768
+  ],
+  "study": "11571cfe63b6c2f0d11158be5a17384610296395bb10f74ab33ecc34fbcbdee2",
+  "values": [
+   0,
+   67,
+   68,
+   69,
+   70,
+   71,
+   72,
+   73,
+   91,
+   92,
+   93,
+   94,
+   95,
+   96,
+   97,
+   98,
+   159,
+   160,
+   161,
+   162,
+   163,
+   241,
+   242,
+   244,
+   249
+  ],
+  "volume": "PHercParis4-Scroll1A",
+  "witnesses": [],
+  "y": false,
+  "z": 128
+ },
+ "blind_21-y": {
+  "base": [
+   2768,
+   3792,
+   10192
+  ],
+  "case": "blind_21-y",
+  "hashes": {
+   "ct": "95961cb75cd3479bbae18862612d3294e1c2a32e5b91342ebf99a8c1f475db22",
+   "pred": "5bef2178d51bc69bbd79e06ddaa913da6e65b7984cb69da2710963ffc3e464e6",
+   "truth": "3ad188866508f81d706e17dc77a9adc959425a0b6c2cb028bf6414ae60528d59"
+  },
+  "order": [
+   "blind_19",
+   "blind_21",
+   "fresh_01"
+  ],
+  "pitch": 7.91,
+  "run": "476e392572f4bfc831abeed57953efd1274bd19a7392c6bf85339c776381c9a8",
+  "shape": [
+   256,
+   256,
+   768
+  ],
+  "study": "943f8235c589d79a766d97ba8b2cb18694833aef280cedfcdd924cfbcc2f92c7",
+  "values": [
+   0,
+   1,
+   2,
+   25,
+   29,
+   36,
+   37,
+   38,
+   118,
+   123,
+   124,
+   125,
+   137,
+   140,
+   236,
+   237,
+   238,
+   239,
+   240,
+   283,
+   284
+  ],
+  "volume": "PHercParis4-Scroll1A",
+  "witnesses": [
+   {
+    "code": 12,
+    "color": "#46dbc5",
+    "contacts": [
+     {
+      "count": 2095,
+      "local": 12,
+      "name": "blind_19",
+      "tile": 0
+     },
+     {
+      "count": 2063,
+      "local": 4,
+      "name": "fresh_01",
+      "tile": 1
+     }
+    ],
+    "hit": 1163122,
+    "id": 11,
+    "modes": [
+     137,
+     137,
+     140
+    ],
+    "part": 1,
+    "preferred": 255,
+    "rank": 9,
+    "ref": 137,
+    "volume": 1718451
+   },
+   {
+    "code": 6,
+    "color": "#ffae58",
+    "contacts": [
+     {
+      "count": 608,
+      "local": 15,
+      "name": "blind_19",
+      "tile": 0
+     },
+     {
+      "count": 1778,
+      "local": 7,
+      "name": "fresh_01",
+      "tile": 1
+     }
+    ],
+    "hit": 289551,
+    "id": 14,
+    "modes": [
+     36,
+     36,
+     37
+    ],
+    "part": 3,
+    "preferred": 237,
+    "rank": 10,
+    "ref": 37,
+    "volume": 937036
+   }
+  ],
+  "y": true,
+  "z": 176
+ },
+ "blind_26-y": {
+  "base": [
+   3792,
+   3280,
+   10192
+  ],
+  "case": "blind_26-y",
+  "hashes": {
+   "ct": "5164078c5e416a3433c4d8c6537cb737825de68ddbb91d27f9ab96c2f5b8ab49",
+   "pred": "eaa3e9ce7ba94a96e04b64e2173b7551dea100b211857bac257c7dfd09527b30",
+   "truth": "4b77faabcdcc658b4789cf1673b1c40b85741f246d5206753da87d53f2f9bc0f"
+  },
+  "order": [
+   "blind_12",
+   "blind_26",
+   "blind_02"
+  ],
+  "pitch": 7.91,
+  "run": "957fa8da1e77aad6e06233ea2ad0bc233c9e76613664ca466c3488718ba71515",
+  "shape": [
+   256,
+   256,
+   768
+  ],
+  "study": "a186f40e2149b113b00305dcdd7383e4abb4a1916913c117dfddae48d9ffa145",
+  "values": [
+   0,
+   25,
+   29,
+   30,
+   36,
+   37,
+   38,
+   140,
+   225,
+   282,
+   348,
+   349,
+   350,
+   351,
+   352
+  ],
+  "volume": "PHercParis4-Scroll1A",
+  "witnesses": [
+   {
+    "code": 12,
+    "color": "#46dbc5",
+    "contacts": [
+     {
+      "count": 924,
+      "local": 7,
+      "name": "blind_12",
+      "tile": 0
+     },
+     {
+      "count": 479,
+      "local": 13,
+      "name": "blind_02",
+      "tile": 1
+     }
+    ],
+    "hit": 192981,
+    "id": 6,
+    "modes": [
+     350,
+     350,
+     348
+    ],
+    "part": 1,
+    "preferred": 100,
+    "rank": 7,
+    "ref": 350,
+    "volume": 199227
+   },
+   {
+    "code": 13,
+    "color": "#ffae58",
+    "contacts": [
+     {
+      "count": 1360,
+      "local": 9,
+      "name": "blind_12",
+      "tile": 0
+     },
+     {
+      "count": 505,
+      "local": 12,
+      "name": "blind_02",
+      "tile": 1
+     }
+    ],
+    "hit": 256839,
+    "id": 8,
+    "modes": [
+     351,
+     351,
+     351
+    ],
+    "part": 1,
+    "preferred": 249,
+    "rank": 9,
+    "ref": 351,
+    "volume": 278990
+   },
+   {
+    "code": 3,
+    "color": "#af9bff",
+    "contacts": [
+     {
+      "count": 1533,
+      "local": 11,
+      "name": "blind_12",
+      "tile": 0
+     },
+     {
+      "count": 1165,
+      "local": 10,
+      "name": "blind_02",
+      "tile": 1
+     }
+    ],
+    "hit": 349452,
+    "id": 10,
+    "modes": [
+     30,
+     30,
+     30
+    ],
+    "part": 1,
+    "preferred": 250,
+    "rank": 11,
+    "ref": 30,
+    "volume": 384481
+   },
+   {
+    "code": 2,
+    "color": "#f7779e",
+    "contacts": [
+     {
+      "count": 433,
+      "local": 12,
+      "name": "blind_12",
+      "tile": 0
+     },
+     {
+      "count": 1480,
+      "local": 9,
+      "name": "blind_02",
+      "tile": 1
+     }
+    ],
+    "hit": 168797,
+    "id": 11,
+    "modes": [
+     29,
+     29,
+     29
+    ],
+    "part": 8,
+    "preferred": 123,
+    "rank": 12,
+    "ref": 29,
+    "volume": 184464
+   },
+   {
+    "code": 1,
+    "color": "#9fdb62",
+    "contacts": [
+     {
+      "count": 965,
+      "local": 13,
+      "name": "blind_12",
+      "tile": 0
+     },
+     {
+      "count": 905,
+      "local": 8,
+      "name": "blind_02",
+      "tile": 1
+     }
+    ],
+    "hit": 202823,
+    "id": 12,
+    "modes": [
+     25,
+     25,
+     25
+    ],
+    "part": 1,
+    "preferred": 191,
+    "rank": 13,
+    "ref": 25,
+    "volume": 238631
+   },
+   {
+    "code": 6,
+    "color": "#8ec9ff",
+    "contacts": [
+     {
+      "count": 1097,
+      "local": 14,
+      "name": "blind_12",
+      "tile": 0
+     },
+     {
+      "count": 1184,
+      "local": 7,
+      "name": "blind_02",
+      "tile": 1
+     }
+    ],
+    "hit": 338452,
+    "id": 13,
+    "modes": [
+     38,
+     38,
+     38
+    ],
+    "part": 1,
+    "preferred": 167,
+    "rank": 14,
+    "ref": 38,
+    "volume": 346272
+   },
+   {
+    "code": 5,
+    "color": "#ffb9ec",
+    "contacts": [
+     {
+      "count": 817,
+      "local": 15,
+      "name": "blind_12",
+      "tile": 0
+     },
+     {
+      "count": 973,
+      "local": 6,
+      "name": "blind_02",
+      "tile": 1
+     }
+    ],
+    "hit": 268620,
+    "id": 14,
+    "modes": [
+     37,
+     37,
+     37
+    ],
+    "part": 2,
+    "preferred": 138,
+    "rank": 15,
+    "ref": 37,
+    "volume": 295092
+   },
+   {
+    "code": 4,
+    "color": "#d2dfa7",
+    "contacts": [
+     {
+      "count": 711,
+      "local": 16,
+      "name": "blind_12",
+      "tile": 0
+     },
+     {
+      "count": 1671,
+      "local": 5,
+      "name": "blind_02",
+      "tile": 1
+     }
+    ],
+    "hit": 416216,
+    "id": 15,
+    "modes": [
+     36,
+     36,
+     36
+    ],
+    "part": 1,
+    "preferred": 115,
+    "rank": 16,
+    "ref": 36,
+    "volume": 426492
+   }
+  ],
+  "y": true,
+  "z": 216
+ },
+ "external_08-x": {
+  "base": [
+   3280,
+   4560,
+   10192
+  ],
+  "case": "external_08-x",
+  "hashes": {
+   "ct": "f5fe8355b23c251ce4d7bb626e4c45226ab72fdd2b82df9bf8b8d07036febb96",
+   "pred": "ad6b7e8caa438e45a795f15d1e3f4214425367d3f98d388ee598747b0ad26208",
+   "truth": "5451ee980ca49a4954cd4ccbc376e236675500901236a2028c9895b700085c80"
+  },
+  "order": [
+   "external_02",
+   "external_08",
+   "blind_14"
+  ],
+  "pitch": 7.91,
+  "run": "24368c16e3bb613c910ecd4b557aecd8a7c8749941a8fefb1fc32819f6c9732e",
+  "shape": [
+   256,
+   256,
+   768
+  ],
+  "study": "e4c6ee232aeddee64fe3360f835d663074921871d0df6adfe0e97831e79dab17",
+  "values": [
+   0,
+   25,
+   26,
+   27,
+   28,
+   29,
+   30,
+   38,
+   348,
+   349,
+   350,
+   351,
+   352,
+   381,
+   382,
+   469,
+   470,
+   471
+  ],
+  "volume": "PHercParis4-Scroll1A",
+  "witnesses": [
+   {
+    "code": 11,
+    "color": "#46dbc5",
+    "contacts": [
+     {
+      "count": 2547,
+      "local": 10,
+      "name": "external_02",
+      "tile": 0
+     },
+     {
+      "count": 625,
+      "local": 2,
+      "name": "blind_14",
+      "tile": 1
+     }
+    ],
+    "hit": 780588,
+    "id": 7,
+    "modes": [
+     351,
+     351,
+     351
+    ],
+    "part": 1,
+    "preferred": 168,
+    "rank": 9,
+    "ref": 351,
+    "volume": 782273
+   },
+   {
+    "code": 8,
+    "color": "#ffae58",
+    "contacts": [
+     {
+      "count": 1704,
+      "local": 11,
+      "name": "external_02",
+      "tile": 0
+     },
+     {
+      "count": 1502,
+      "local": 3,
+      "name": "blind_14",
+      "tile": 1
+     }
+    ],
+    "hit": 543296,
+    "id": 8,
+    "modes": [
+     348,
+     348,
+     348
+    ],
+    "part": 1,
+    "preferred": 192,
+    "rank": 10,
+    "ref": 348,
+    "volume": 544623
+   },
+   {
+    "code": 10,
+    "color": "#af9bff",
+    "contacts": [
+     {
+      "count": 924,
+      "local": 12,
+      "name": "external_02",
+      "tile": 0
+     },
+     {
+      "count": 2766,
+      "local": 4,
+      "name": "blind_14",
+      "tile": 1
+     }
+    ],
+    "hit": 513970,
+    "id": 9,
+    "modes": [
+     350,
+     350,
+     350
+    ],
+    "part": 2,
+    "preferred": 47,
+    "rank": 11,
+    "ref": 350,
+    "volume": 515182
+   },
+   {
+    "code": 9,
+    "color": "#f7779e",
+    "contacts": [
+     {
+      "count": 390,
+      "local": 14,
+      "name": "external_02",
+      "tile": 0
+     },
+     {
+      "count": 2229,
+      "local": 5,
+      "name": "blind_14",
+      "tile": 1
+     }
+    ],
+    "hit": 377238,
+    "id": 11,
+    "modes": [
+     349,
+     349,
+     349
+    ],
+    "part": 1,
+    "preferred": 62,
+    "rank": 12,
+    "ref": 349,
+    "volume": 381456
+   }
+  ],
+  "y": false,
+  "z": 67
+ }
+}

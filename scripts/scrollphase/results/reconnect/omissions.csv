@@ -1,0 +1,21 @@
+case,x,y,z,axis,low,high,all_neighbors,survivors
+blind_01,4560,2256,1744,x,blind_36,blind_20,blind_36 blind_20,866
+blind_02,3792,3792,10192,y,blind_26,blind_37,blind_18 blind_26 blind_37,870
+blind_08,2512,4048,10192,y,blind_22,blind_13,blind_22 blind_21 blind_13,864
+blind_11,3792,4304,10192,y,blind_37,blind_14,blind_37 blind_30 blind_14,869
+blind_12,3792,3280,10192,x,blind_24,blind_34,blind_24 blind_34 blind_26,865
+blind_18,3536,3792,10192,y,blind_27,blind_28,blind_27 blind_02 blind_28,869
+blind_21,2768,4048,10192,y,blind_19,fresh_01,blind_08 blind_19 fresh_01,867
+blind_25,4048,2256,1744,y,external_10,external_04,external_10 blind_36 external_04,864
+blind_26,3792,3536,10192,x,blind_27,blind_31,blind_27 blind_12 blind_31 blind_02,866
+blind_26,3792,3536,10192,y,blind_12,blind_02,blind_27 blind_12 blind_31 blind_02,866
+blind_27,3536,3536,10192,y,blind_24,blind_18,blind_24 blind_26 blind_18,867
+blind_28,3536,4048,10192,x,external_16,blind_37,external_16 blind_18 blind_37,871
+blind_36,4304,2256,1744,x,blind_25,blind_01,blind_25 external_12 blind_01 external_05,871
+blind_36,4304,2256,1744,y,external_12,external_05,blind_25 external_12 blind_01 external_05,871
+blind_37,3792,4048,10192,y,blind_02,blind_11,blind_28 blind_02 blind_11,868
+external_03,3024,4304,10192,x,fresh_01,relaxed_01,fresh_01 relaxed_01,870
+external_04,4048,2512,1744,y,blind_25,external_01,blind_25 external_05 external_01,868
+external_08,3536,4560,10192,x,external_02,blind_14,external_02 blind_14,871
+fresh_01,2768,4304,10192,x,blind_13,external_03,blind_13 blind_21 external_03,867
+relaxed_01,3280,4304,10192,y,external_16,external_02,external_03 external_16 external_02,870

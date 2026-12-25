@@ -40,38 +40,54 @@ A separate two-neighbor exercise used 20 opposing pairs from the same study. The
 
 The work targets a local interruption. We tested a larger extension across a 252-cube field and rejected it when identity Dice fell from 0.82085 to 0.77224. These are overlapping, exploratory omissions from a single historical scan. The results do not establish generalization across scrolls or an improvement in ink reading.
 
-
 ## Inspect the evidence
 
-Start with [the original CT](results/reconnect/images/ct.png), [the two disconnected sides](results/reconnect/images/before.png), [one proposed path](results/reconnect/images/path.png) and [the reference check](results/reconnect/images/score.png). These are captures from the study viewer on one real case. The installed tool exports NRRD data for a volume viewer.
+**PHerc. Paris 4, `external_08-x`, path 7.** Each row uses the same XY plane at global Z 10,393. The proposed connection crosses the 256-voxel gap between ID 10 in `external_02` and ID 2 in `blind_14`. The neighboring blocks determined which identity to score. We held the center labels out of the prediction.
 
-![The cyan path follows a layer across a masked block, with both neighbors visible](results/reconnect/images/path.png)
+![Same registered CT section shown alone, with the gap open, with the proposed path, with reference labels and with overlap errors](results/reconnect/images/comparison.png)
 
-- In `external_08-x`, path 7 touches 2,547 voxels on left ID 10 and 625 on right ID 2. The end-only assignment picked reference ID 351. Inside, 780,588 of the 782,273 proposed voxels matched it. We selected this example using the earlier field metric before scoring the interior.
+Open one panel at a time · [CT](results/reconnect/images/ct.png) · [Open gap](results/reconnect/images/before.png) · [Continuation](results/reconnect/images/path.png) · [Reference labels](results/reconnect/images/reference.png) · [Overlap](results/reconnect/images/score.png)
+
+| Measurement for path 7 | Display plane | Full volume |
+| --- | ---: | ---: |
+| Contact voxels, left / right | 15 / 15 | 2,547 / 625 |
+| Proposed center voxels | 3,304 | 782,273 |
+| Matching reference 351 | 3,304 | 780,588 |
+| All center voxels of reference 351 | 4,249 | 1,067,869 |
+
+Volume precision was **99.78%** and recall **73.10%** for this path. There were 1,685 incorrect proposed voxels. The plane shows one especially clear crossing. We selected this case using the earlier field result. To display both contacts, we searched the predicted path alone for a connected crossing in a single XY plane and maximized the smaller seam count. The [original opening plane](results/reconnect/images/opening.png) also shows why checking a single slice can miss a contact. These panels were regenerated from the registered volumes. [Recreate the views and count contacts](verification/README.md#one-real-example).
+
+The full field has 871 surviving IDs for this omission. The opposite-side F1 was 0 with the center missing and 0.8571 after reconnection. That measure concerns pairs in the two surviving neighbors. The path precision above measures proposed voxels **inside** the missing center. The pooled result at the top uses all 18 omissions.
+
+### Where the method fails
+
 - In `blind_21-y`, both proposed paths change their most frequent reference identity between ends. Path 11 runs from 137 to 140. Path 14 runs from 36 to 37. Opposing pair F1 was 0.0087. Withhold these connections.
 - In `blind_01-x`, there is no proposed crossing or shared reference. A blank F1 entry for this case means no positive pair on either side of the comparison.
 
 The [65 paths](results/reconnect/two-sides/witnesses.csv) have 62 matching modes and 61 strict majorities across the three blocks. A mode test allows two predictions to favor the same reference ID. The one-to-one assignment is stricter. For example, `blind_02-y` paths 15 and 14 both favor ID 36, but only 14 receives that identity. The voxel precision calculation counts path 15 against the proposal.
 
-## Build, run and recount
+## Reproduce the F1 improvement
 
-From the repository root in a fresh Python 3.12 environment with Python headers and a C++17 compiler, run these commands. No network or CT download is needed after installation. The executable example uses a simulated three-block field. The separate recount uses the measured partitions and contingency tables from the historical field.
+From `scripts/scrollphase`, start with the [20 opposed axes at 18 omissions](results/reconnect/omissions.csv), the [15,623 starting and resulting assignments](results/reconnect/assignments.csv) and the [measured contacts](verification/paris/contacts.json). After installing the dependencies, these checks run offline.
 
 ```sh
 sha256sum -c SCROLLPHASE.sha256
-python -m pip install ./ordered-surfaces
-python -m unittest discover -s ordered-surfaces/tests -v
-out=$(mktemp -d)
-python ordered-surfaces/examples/three_blocks.py "$out/synthetic"
-python -m scrollphase.reconnect propose "$out/synthetic/study.json" "$out/result"
-python -m scrollphase.reconnect check "$out/synthetic/study.json" "$out/result"
-python ordered-surfaces/results/reconnect/recount.py
+python -m pip install numpy scipy tifffile
+python verification/paris/rejoin.py
+python results/reconnect/recount.py
+python verification/contacts.py
 ```
 
-[Instructions for real inputs](reconnect.md) describe geometry, conflicts and what each output means. The installed suite has 113 tests. The [independent recount](results/reconnect/recount.py) checks all 975 whole-field rows, 78 summaries, 20 two-neighbor tests and the path totals. It reconstructs matched labels and pair counts from frozen assignments. The recount does not rerun segmentation on the raw scan or independently establish each component's connectivity.
+The first check reruns the guarded joins from the surviving assignments, then scores the resulting IDs. It must reproduce 107 joins without introducing new conflicts. The separate recount checks all 975 whole-field rows, 78 summaries and 20 two-neighbor cases. The last check traverses all four paths in the displayed example and measures their contacts.
+
+[Full replay instructions](verification/README.md) cover rebuilding the assignments from public CT and recomputing the contingency tables from the reference volumes. See the [operator guide](reconnect.md) for real inputs and the [synthetic example](examples/three_blocks.py) for a small local trial.
 
 ## Read the tables
 
 Use the [summary](results/reconnect/strand/summary.csv) rows with `dataset=nondev` and `category=opposed`. The other cohort includes calibration data. Some trials contribute to multiple summary groups. The key for the main table, in order, is `missing`, `straight`, `plane`, `turned`, `connected26`, `ct` and `intact`. The `open` method is a separate comparison. See [all per-omission results](results/reconnect/strand/metrics.csv) and [all two-neighbor cases](results/reconnect/two-sides/pairs.csv).
 
-**Source.** The CT and reference volumes come from the [Vesuvius Challenge PHerc. Paris 4 archive](https://dl.ash2txt.org/full-scrolls/Scroll1/PHercParis4.volpkg/). The research data and derivative views retain the source providers' terms.
+## Data and attribution
+
+The CT and reference masks come from the [PHerc. Paris 4 archive](https://dl.ash2txt.org/full-scrolls/Scroll1/PHercParis4.volpkg/). Data used in the preparation of this work were obtained from the EduceLab-Scrolls dataset, © EduceLab / The University of Kentucky. See the [data terms](https://dl.ash2txt.org/LICENSE.txt). The software license covers the software. All third-party data retain their own terms.
+
+Parsons, S., Parker, C. S., Chapman, C., Hayashida, M., & Seales, W. B. (2023). [EduceLab-Scrolls: Verifiable Recovery of Text from Herculaneum Papyri using X-ray CT](https://doi.org/10.48550/arXiv.2304.02084).

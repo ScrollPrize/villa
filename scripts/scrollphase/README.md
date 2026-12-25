@@ -2,7 +2,11 @@
 
 Grow a single local patch from a survey point or fit multiple surfaces together, then show a reviewer where several placements cost exactly the same. A choice at one crossing can narrow positions on other rays and neighboring sheets. Replay the decisions on the original evidence to export a set of mutually compatible tifxyz meshes.
 
-This private research branch contains the CPU fitters, offline editor, tests and a separate VC3D patch. The scans, prepared research cases, reading candidates and user decisions stay outside the repository.
+[Inspect the Paris 4 comparison](PROGRESS.md#inspect-the-evidence) · [Reproduce the benchmark](verification/README.md) · [Install](#install)
+
+On 18 Paris 4 omissions, pooled opposite-side pair F1 rose from **0.0515 to 0.6341**. The [omissions](results/reconnect/omissions.csv), [starting assignments](results/reconnect/assignments.csv) and [join replay](verification/paris/rejoin.py) let you check the result without downloading CT. The example below shows the same section before and after proposing a path, with reference labels for comparison.
+
+![Paris 4 example on one registered section, including the reference and overlap](results/reconnect/images/comparison.png)
 
 ## Repair a single missing block
 

@@ -99,4 +99,4 @@ The regional inspector requires a calibrated trace. Open the HTML locally, compa
 
 ## Reproducibility
 
-The tests cover exact and inconsistent user constraints, surface extraction, contact assignments, disconnected rank islands, micro-cases with exhaustive optima, collision checks, omitted inputs, changed evidence, replay and output preservation. Run `python -m unittest discover -s tests -v`. The example in this source tree is simulated. The separate private study bundle contains experimental CT cases, reference comparisons, failure examples, citations and full benchmark tables. No private letter-search data are required by the software.
+The tests cover exact and inconsistent user constraints, surface extraction, contact assignments, disconnected rank islands, micro-cases with exhaustive optima, collision checks, omitted inputs, changed evidence, replay and output preservation. Run `python -m unittest discover -s tests -v`. The three-block example is simulated. For the measured study, see the [Paris 4 comparison and failure cases](PROGRESS.md#inspect-the-evidence) and the [offline and CT replay instructions](verification/README.md).

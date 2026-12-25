@@ -1,0 +1,6056 @@
+{
+ "blind_01": [
+  {
+   "full": 931,
+   "local": 12,
+   "mass": 914,
+   "measured": 788,
+   "n_contacts": 2,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 4,
+   "rank": 2,
+   "tile": 51,
+   "xyz": [
+    255,
+    30,
+    52
+   ]
+  },
+  {
+   "full": 3003,
+   "local": 13,
+   "mass": 2314,
+   "measured": 789,
+   "n_contacts": 3,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 4,
+   "rank": 3,
+   "tile": 51,
+   "xyz": [
+    255,
+    75,
+    67
+   ]
+  },
+  {
+   "full": 7925,
+   "local": 14,
+   "mass": 7173,
+   "measured": 790,
+   "n_contacts": 2,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 17,
+   "rank": 4,
+   "tile": 51,
+   "xyz": [
+    255,
+    184,
+    56
+   ]
+  },
+  {
+   "full": 1829,
+   "local": 15,
+   "mass": 1829,
+   "measured": 791,
+   "n_contacts": 1,
+   "part": 4,
+   "pass_leg": true,
+   "pieces": 13,
+   "rank": 5,
+   "tile": 51,
+   "xyz": [
+    255,
+    97,
+    180
+   ]
+  },
+  {
+   "full": 787,
+   "local": 11,
+   "mass": 787,
+   "measured": 692,
+   "n_contacts": 1,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 19,
+   "rank": 11,
+   "tile": 44,
+   "xyz": [
+    0,
+    234,
+    193
+   ]
+  },
+  {
+   "full": 5830,
+   "local": 10,
+   "mass": 5785,
+   "measured": 691,
+   "n_contacts": 3,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 14,
+   "rank": 13,
+   "tile": 44,
+   "xyz": [
+    0,
+    114,
+    126
+   ]
+  },
+  {
+   "full": 4043,
+   "local": 9,
+   "mass": 3559,
+   "measured": 690,
+   "n_contacts": 3,
+   "part": 2,
+   "pass_leg": true,
+   "pieces": 7,
+   "rank": 15,
+   "tile": 44,
+   "xyz": [
+    0,
+    179,
+    45
+   ]
+  }
+ ],
+ "blind_02": [
+  {
+   "full": 4589,
+   "local": 14,
+   "mass": 4511,
+   "measured": 416,
+   "n_contacts": 3,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 8,
+   "rank": 3,
+   "tile": 26,
+   "xyz": [
+    0,
+    151,
+    62
+   ]
+  },
+  {
+   "full": 249,
+   "local": 18,
+   "mass": 249,
+   "measured": 479,
+   "n_contacts": 1,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 8,
+   "rank": 3,
+   "tile": 30,
+   "xyz": [
+    9,
+    0,
+    92
+   ]
+  },
+  {
+   "full": 2054,
+   "local": 15,
+   "mass": 2009,
+   "measured": 417,
+   "n_contacts": 6,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 34,
+   "rank": 5,
+   "tile": 26,
+   "xyz": [
+    0,
+    205,
+    190
+   ]
+  },
+  {
+   "full": 1454,
+   "local": 17,
+   "mass": 1454,
+   "measured": 478,
+   "n_contacts": 1,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 34,
+   "rank": 5,
+   "tile": 30,
+   "xyz": [
+    44,
+    0,
+    97
+   ]
+  },
+  {
+   "full": 883,
+   "local": 4,
+   "mass": 883,
+   "measured": 483,
+   "n_contacts": 1,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 34,
+   "rank": 5,
+   "tile": 31,
+   "xyz": [
+    26,
+    255,
+    61
+   ]
+  },
+  {
+   "full": 1549,
+   "local": 16,
+   "mass": 1546,
+   "measured": 477,
+   "n_contacts": 2,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 15,
+   "rank": 6,
+   "tile": 30,
+   "xyz": [
+    69,
+    0,
+    108
+   ]
+  },
+  {
+   "full": 2614,
+   "local": 5,
+   "mass": 2603,
+   "measured": 484,
+   "n_contacts": 2,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 15,
+   "rank": 6,
+   "tile": 31,
+   "xyz": [
+    33,
+    255,
+    104
+   ]
+  },
+  {
+   "full": 938,
+   "local": 15,
+   "mass": 938,
+   "measured": 476,
+   "n_contacts": 1,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 31,
+   "rank": 7,
+   "tile": 30,
+   "xyz": [
+    79,
+    0,
+    141
+   ]
+  },
+  {
+   "full": 1331,
+   "local": 6,
+   "mass": 1306,
+   "measured": 485,
+   "n_contacts": 3,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 31,
+   "rank": 7,
+   "tile": 31,
+   "xyz": [
+    51,
+    255,
+    110
+   ]
+  },
+  {
+   "full": 1201,
+   "local": 14,
+   "mass": 699,
+   "measured": 475,
+   "n_contacts": 12,
+   "part": 3,
+   "pass_leg": true,
+   "pieces": 87,
+   "rank": 8,
+   "tile": 30,
+   "xyz": [
+    95,
+    0,
+    177
+   ]
+  },
+  {
+   "full": 1010,
+   "local": 7,
+   "mass": 972,
+   "measured": 486,
+   "n_contacts": 4,
+   "part": 3,
+   "pass_leg": true,
+   "pieces": 87,
+   "rank": 8,
+   "tile": 31,
+   "xyz": [
+    70,
+    255,
+    117
+   ]
+  },
+  {
+   "full": 1125,
+   "local": 13,
+   "mass": 1098,
+   "measured": 474,
+   "n_contacts": 2,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 49,
+   "rank": 9,
+   "tile": 30,
+   "xyz": [
+    122,
+    0,
+    150
+   ]
+  },
+  {
+   "full": 1132,
+   "local": 8,
+   "mass": 757,
+   "measured": 487,
+   "n_contacts": 3,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 49,
+   "rank": 9,
+   "tile": 31,
+   "xyz": [
+    75,
+    255,
+    150
+   ]
+  },
+  {
+   "full": 1439,
+   "local": 12,
+   "mass": 1390,
+   "measured": 473,
+   "n_contacts": 3,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 15,
+   "rank": 10,
+   "tile": 30,
+   "xyz": [
+    167,
+    0,
+    132
+   ]
+  },
+  {
+   "full": 2229,
+   "local": 9,
+   "mass": 2225,
+   "measured": 488,
+   "n_contacts": 3,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 15,
+   "rank": 10,
+   "tile": 31,
+   "xyz": [
+    121,
+    255,
+    113
+   ]
+  },
+  {
+   "full": 1362,
+   "local": 11,
+   "mass": 1359,
+   "measured": 472,
+   "n_contacts": 2,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 18,
+   "rank": 11,
+   "tile": 30,
+   "xyz": [
+    183,
+    0,
+    93
+   ]
+  },
+  {
+   "full": 2677,
+   "local": 10,
+   "mass": 2677,
+   "measured": 489,
+   "n_contacts": 1,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 18,
+   "rank": 11,
+   "tile": 31,
+   "xyz": [
+    135,
+    255,
+    137
+   ]
+  },
+  {
+   "full": 1700,
+   "local": 10,
+   "mass": 1324,
+   "measured": 471,
+   "n_contacts": 2,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 58,
+   "rank": 12,
+   "tile": 30,
+   "xyz": [
+    205,
+    0,
+    104
+   ]
+  },
+  {
+   "full": 1355,
+   "local": 12,
+   "mass": 1347,
+   "measured": 491,
+   "n_contacts": 2,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 58,
+   "rank": 12,
+   "tile": 31,
+   "xyz": [
+    194,
+    255,
+    158
+   ]
+  },
+  {
+   "full": 563,
+   "local": 9,
+   "mass": 563,
+   "measured": 470,
+   "n_contacts": 1,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 32,
+   "rank": 13,
+   "tile": 30,
+   "xyz": [
+    225,
+    0,
+    67
+   ]
+  },
+  {
+   "full": 755,
+   "local": 13,
+   "mass": 753,
+   "measured": 492,
+   "n_contacts": 2,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 32,
+   "rank": 13,
+   "tile": 31,
+   "xyz": [
+    218,
+    255,
+    129
+   ]
+  },
+  {
+   "full": 252,
+   "local": 7,
+   "mass": 247,
+   "measured": 468,
+   "n_contacts": 2,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 41,
+   "rank": 14,
+   "tile": 30,
+   "xyz": [
+    243,
+    0,
+    47
+   ]
+  },
+  {
+   "full": 617,
+   "local": 14,
+   "mass": 616,
+   "measured": 493,
+   "n_contacts": 2,
+   "part": 7,
+   "pass_leg": true,
+   "pieces": 41,
+   "rank": 14,
+   "tile": 31,
+   "xyz": [
+    229,
+    255,
+    145
+   ]
+  },
+  {
+   "full": 228,
+   "local": 6,
+   "mass": 228,
+   "measured": 467,
+   "n_contacts": 1,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 18,
+   "rank": 15,
+   "tile": 30,
+   "xyz": [
+    249,
+    0,
+    10
+   ]
+  },
+  {
+   "full": 780,
+   "local": 15,
+   "mass": 404,
+   "measured": 494,
+   "n_contacts": 2,
+   "part": 3,
+   "pass_leg": true,
+   "pieces": 18,
+   "rank": 15,
+   "tile": 31,
+   "xyz": [
+    249,
+    255,
+    139
+   ]
+  },
+  {
+   "full": 191,
+   "local": 16,
+   "mass": 191,
+   "measured": 495,
+   "n_contacts": 1,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 1,
+   "rank": 16,
+   "tile": 31,
+   "xyz": [
+    249,
+    255,
+    244
+   ]
+  }
+ ],
+ "blind_08": [
+  {
+   "full": 632,
+   "local": 6,
+   "mass": 614,
+   "measured": 107,
+   "n_contacts": 2,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 5,
+   "rank": 3,
+   "tile": 7,
+   "xyz": [
+    242,
+    0,
+    60
+   ]
+  },
+  {
+   "full": 357,
+   "local": 11,
+   "mass": 265,
+   "measured": 227,
+   "n_contacts": 3,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 5,
+   "rank": 3,
+   "tile": 14,
+   "xyz": [
+    255,
+    15,
+    63
+   ]
+  },
+  {
+   "full": 719,
+   "local": 7,
+   "mass": 610,
+   "measured": 108,
+   "n_contacts": 4,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 10,
+   "rank": 4,
+   "tile": 7,
+   "xyz": [
+    229,
+    0,
+    80
+   ]
+  },
+  {
+   "full": 1816,
+   "local": 12,
+   "mass": 1453,
+   "measured": 228,
+   "n_contacts": 8,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 10,
+   "rank": 4,
+   "tile": 14,
+   "xyz": [
+    255,
+    54,
+    98
+   ]
+  },
+  {
+   "full": 2201,
+   "local": 8,
+   "mass": 2111,
+   "measured": 109,
+   "n_contacts": 5,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 13,
+   "rank": 5,
+   "tile": 7,
+   "xyz": [
+    211,
+    0,
+    120
+   ]
+  },
+  {
+   "full": 3104,
+   "local": 13,
+   "mass": 3016,
+   "measured": 229,
+   "n_contacts": 6,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 13,
+   "rank": 5,
+   "tile": 14,
+   "xyz": [
+    255,
+    66,
+    145
+   ]
+  },
+  {
+   "full": 1081,
+   "local": 9,
+   "mass": 1079,
+   "measured": 110,
+   "n_contacts": 2,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 19,
+   "rank": 6,
+   "tile": 7,
+   "xyz": [
+    194,
+    0,
+    151
+   ]
+  },
+  {
+   "full": 3329,
+   "local": 14,
+   "mass": 3136,
+   "measured": 230,
+   "n_contacts": 3,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 19,
+   "rank": 6,
+   "tile": 14,
+   "xyz": [
+    255,
+    135,
+    129
+   ]
+  },
+  {
+   "full": 879,
+   "local": 10,
+   "mass": 496,
+   "measured": 111,
+   "n_contacts": 5,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 66,
+   "rank": 7,
+   "tile": 7,
+   "xyz": [
+    162,
+    0,
+    76
+   ]
+  },
+  {
+   "full": 597,
+   "local": 15,
+   "mass": 385,
+   "measured": 231,
+   "n_contacts": 5,
+   "part": 35,
+   "pass_leg": true,
+   "pieces": 66,
+   "rank": 7,
+   "tile": 14,
+   "xyz": [
+    255,
+    200,
+    227
+   ]
+  },
+  {
+   "full": 1028,
+   "local": 11,
+   "mass": 985,
+   "measured": 112,
+   "n_contacts": 2,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 17,
+   "rank": 8,
+   "tile": 7,
+   "xyz": [
+    158,
+    0,
+    161
+   ]
+  },
+  {
+   "full": 1240,
+   "local": 16,
+   "mass": 1211,
+   "measured": 232,
+   "n_contacts": 4,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 17,
+   "rank": 8,
+   "tile": 14,
+   "xyz": [
+    255,
+    212,
+    82
+   ]
+  },
+  {
+   "full": 2085,
+   "local": 12,
+   "mass": 2065,
+   "measured": 113,
+   "n_contacts": 2,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 68,
+   "rank": 9,
+   "tile": 7,
+   "xyz": [
+    120,
+    0,
+    131
+   ]
+  },
+  {
+   "full": 775,
+   "local": 2,
+   "mass": 727,
+   "measured": 122,
+   "n_contacts": 4,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 68,
+   "rank": 9,
+   "tile": 8,
+   "xyz": [
+    255,
+    255,
+    86
+   ]
+  },
+  {
+   "full": 1675,
+   "local": 13,
+   "mass": 1675,
+   "measured": 114,
+   "n_contacts": 1,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 32,
+   "rank": 10,
+   "tile": 7,
+   "xyz": [
+    91,
+    0,
+    135
+   ]
+  },
+  {
+   "full": 1643,
+   "local": 3,
+   "mass": 1633,
+   "measured": 123,
+   "n_contacts": 3,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 32,
+   "rank": 10,
+   "tile": 8,
+   "xyz": [
+    235,
+    255,
+    125
+   ]
+  },
+  {
+   "full": 864,
+   "local": 14,
+   "mass": 697,
+   "measured": 115,
+   "n_contacts": 6,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 32,
+   "rank": 11,
+   "tile": 7,
+   "xyz": [
+    58,
+    0,
+    133
+   ]
+  },
+  {
+   "full": 1673,
+   "local": 4,
+   "mass": 1663,
+   "measured": 124,
+   "n_contacts": 5,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 32,
+   "rank": 11,
+   "tile": 8,
+   "xyz": [
+    212,
+    255,
+    110
+   ]
+  },
+  {
+   "full": 1182,
+   "local": 15,
+   "mass": 1154,
+   "measured": 116,
+   "n_contacts": 2,
+   "part": 6,
+   "pass_leg": true,
+   "pieces": 47,
+   "rank": 12,
+   "tile": 7,
+   "xyz": [
+    41,
+    0,
+    152
+   ]
+  },
+  {
+   "full": 1333,
+   "local": 5,
+   "mass": 1327,
+   "measured": 125,
+   "n_contacts": 2,
+   "part": 6,
+   "pass_leg": true,
+   "pieces": 47,
+   "rank": 12,
+   "tile": 8,
+   "xyz": [
+    185,
+    255,
+    149
+   ]
+  },
+  {
+   "full": 1880,
+   "local": 16,
+   "mass": 1869,
+   "measured": 117,
+   "n_contacts": 2,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 65,
+   "rank": 13,
+   "tile": 7,
+   "xyz": [
+    18,
+    0,
+    178
+   ]
+  },
+  {
+   "full": 1920,
+   "local": 6,
+   "mass": 1901,
+   "measured": 126,
+   "n_contacts": 4,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 65,
+   "rank": 13,
+   "tile": 8,
+   "xyz": [
+    150,
+    255,
+    141
+   ]
+  },
+  {
+   "full": 1237,
+   "local": 7,
+   "mass": 1237,
+   "measured": 127,
+   "n_contacts": 1,
+   "part": 5,
+   "pass_leg": true,
+   "pieces": 38,
+   "rank": 14,
+   "tile": 8,
+   "xyz": [
+    127,
+    255,
+    130
+   ]
+  },
+  {
+   "full": 2310,
+   "local": 8,
+   "mass": 2310,
+   "measured": 128,
+   "n_contacts": 1,
+   "part": 4,
+   "pass_leg": true,
+   "pieces": 35,
+   "rank": 15,
+   "tile": 8,
+   "xyz": [
+    94,
+    255,
+    126
+   ]
+  },
+  {
+   "full": 1102,
+   "local": 9,
+   "mass": 1102,
+   "measured": 129,
+   "n_contacts": 1,
+   "part": 2,
+   "pass_leg": true,
+   "pieces": 22,
+   "rank": 16,
+   "tile": 8,
+   "xyz": [
+    60,
+    255,
+    158
+   ]
+  },
+  {
+   "full": 1283,
+   "local": 10,
+   "mass": 1276,
+   "measured": 130,
+   "n_contacts": 2,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 17,
+   "rank": 17,
+   "tile": 8,
+   "xyz": [
+    46,
+    255,
+    105
+   ]
+  },
+  {
+   "full": 602,
+   "local": 11,
+   "mass": 602,
+   "measured": 131,
+   "n_contacts": 1,
+   "part": 2,
+   "pass_leg": true,
+   "pieces": 5,
+   "rank": 18,
+   "tile": 8,
+   "xyz": [
+    15,
+    255,
+    105
+   ]
+  }
+ ],
+ "blind_11": [
+  {
+   "full": 659,
+   "local": 8,
+   "mass": 659,
+   "measured": 501,
+   "n_contacts": 1,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 2,
+   "rank": 2,
+   "tile": 32,
+   "xyz": [
+    23,
+    0,
+    39
+   ]
+  },
+  {
+   "full": 1443,
+   "local": 9,
+   "mass": 1443,
+   "measured": 502,
+   "n_contacts": 1,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 13,
+   "rank": 3,
+   "tile": 32,
+   "xyz": [
+    38,
+    0,
+    119
+   ]
+  },
+  {
+   "full": 1095,
+   "local": 10,
+   "mass": 1091,
+   "measured": 503,
+   "n_contacts": 3,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 16,
+   "rank": 4,
+   "tile": 32,
+   "xyz": [
+    88,
+    0,
+    122
+   ]
+  },
+  {
+   "full": 1401,
+   "local": 12,
+   "mass": 1399,
+   "measured": 505,
+   "n_contacts": 2,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 15,
+   "rank": 5,
+   "tile": 32,
+   "xyz": [
+    124,
+    0,
+    169
+   ]
+  },
+  {
+   "full": 1183,
+   "local": 13,
+   "mass": 1064,
+   "measured": 506,
+   "n_contacts": 7,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 37,
+   "rank": 6,
+   "tile": 32,
+   "xyz": [
+    178,
+    0,
+    99
+   ]
+  },
+  {
+   "full": 626,
+   "local": 2,
+   "mass": 626,
+   "measured": 512,
+   "n_contacts": 1,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 37,
+   "rank": 6,
+   "tile": 33,
+   "xyz": [
+    8,
+    255,
+    172
+   ]
+  },
+  {
+   "full": 572,
+   "local": 14,
+   "mass": 554,
+   "measured": 507,
+   "n_contacts": 2,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 31,
+   "rank": 7,
+   "tile": 32,
+   "xyz": [
+    179,
+    0,
+    171
+   ]
+  },
+  {
+   "full": 1755,
+   "local": 3,
+   "mass": 1549,
+   "measured": 513,
+   "n_contacts": 4,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 31,
+   "rank": 7,
+   "tile": 33,
+   "xyz": [
+    27,
+    255,
+    109
+   ]
+  },
+  {
+   "full": 1144,
+   "local": 15,
+   "mass": 1133,
+   "measured": 508,
+   "n_contacts": 2,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 20,
+   "rank": 8,
+   "tile": 32,
+   "xyz": [
+    216,
+    0,
+    103
+   ]
+  },
+  {
+   "full": 1916,
+   "local": 4,
+   "mass": 1908,
+   "measured": 514,
+   "n_contacts": 2,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 20,
+   "rank": 8,
+   "tile": 33,
+   "xyz": [
+    67,
+    255,
+    105
+   ]
+  },
+  {
+   "full": 678,
+   "local": 16,
+   "mass": 678,
+   "measured": 509,
+   "n_contacts": 1,
+   "part": 2,
+   "pass_leg": true,
+   "pieces": 8,
+   "rank": 9,
+   "tile": 32,
+   "xyz": [
+    228,
+    0,
+    159
+   ]
+  },
+  {
+   "full": 1886,
+   "local": 5,
+   "mass": 1886,
+   "measured": 515,
+   "n_contacts": 1,
+   "part": 2,
+   "pass_leg": true,
+   "pieces": 8,
+   "rank": 9,
+   "tile": 33,
+   "xyz": [
+    115,
+    255,
+    106
+   ]
+  },
+  {
+   "full": 1150,
+   "local": 2,
+   "mass": 1078,
+   "measured": 639,
+   "n_contacts": 3,
+   "part": 2,
+   "pass_leg": true,
+   "pieces": 8,
+   "rank": 9,
+   "tile": 41,
+   "xyz": [
+    255,
+    34,
+    39
+   ]
+  },
+  {
+   "full": 1645,
+   "local": 6,
+   "mass": 1639,
+   "measured": 516,
+   "n_contacts": 2,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 36,
+   "rank": 10,
+   "tile": 33,
+   "xyz": [
+    158,
+    255,
+    106
+   ]
+  },
+  {
+   "full": 1855,
+   "local": 3,
+   "mass": 1855,
+   "measured": 640,
+   "n_contacts": 1,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 36,
+   "rank": 10,
+   "tile": 41,
+   "xyz": [
+    255,
+    67,
+    61
+   ]
+  },
+  {
+   "full": 351,
+   "local": 17,
+   "mass": 351,
+   "measured": 510,
+   "n_contacts": 1,
+   "part": 7,
+   "pass_leg": true,
+   "pieces": 46,
+   "rank": 11,
+   "tile": 32,
+   "xyz": [
+    245,
+    0,
+    212
+   ]
+  },
+  {
+   "full": 2387,
+   "local": 7,
+   "mass": 2387,
+   "measured": 517,
+   "n_contacts": 1,
+   "part": 7,
+   "pass_leg": true,
+   "pieces": 46,
+   "rank": 11,
+   "tile": 33,
+   "xyz": [
+    197,
+    255,
+    104
+   ]
+  },
+  {
+   "full": 3692,
+   "local": 4,
+   "mass": 3388,
+   "measured": 641,
+   "n_contacts": 4,
+   "part": 7,
+   "pass_leg": true,
+   "pieces": 46,
+   "rank": 11,
+   "tile": 41,
+   "xyz": [
+    255,
+    102,
+    121
+   ]
+  },
+  {
+   "full": 1981,
+   "local": 5,
+   "mass": 716,
+   "measured": 642,
+   "n_contacts": 16,
+   "part": 41,
+   "pass_leg": false,
+   "pieces": 71,
+   "rank": 12,
+   "tile": 41,
+   "xyz": [
+    255,
+    115,
+    231
+   ]
+  },
+  {
+   "full": 222,
+   "local": 9,
+   "mass": 146,
+   "measured": 519,
+   "n_contacts": 2,
+   "part": 11,
+   "pass_leg": true,
+   "pieces": 15,
+   "rank": 13,
+   "tile": 33,
+   "xyz": [
+    253,
+    255,
+    207
+   ]
+  },
+  {
+   "full": 1377,
+   "local": 6,
+   "mass": 1238,
+   "measured": 643,
+   "n_contacts": 6,
+   "part": 10,
+   "pass_leg": true,
+   "pieces": 15,
+   "rank": 13,
+   "tile": 41,
+   "xyz": [
+    255,
+    180,
+    203
+   ]
+  }
+ ],
+ "blind_12": [
+  {
+   "full": 4135,
+   "local": 10,
+   "mass": 4023,
+   "measured": 600,
+   "n_contacts": 3,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 3,
+   "rank": 3,
+   "tile": 38,
+   "xyz": [
+    255,
+    73,
+    74
+   ]
+  },
+  {
+   "full": 60,
+   "local": 2,
+   "mass": 60,
+   "measured": 445,
+   "n_contacts": 1,
+   "part": 2,
+   "pass_leg": true,
+   "pieces": 33,
+   "rank": 4,
+   "tile": 29,
+   "xyz": [
+    252,
+    255,
+    9
+   ]
+  },
+  {
+   "full": 555,
+   "local": 3,
+   "mass": 555,
+   "measured": 446,
+   "n_contacts": 1,
+   "part": 2,
+   "pass_leg": true,
+   "pieces": 49,
+   "rank": 5,
+   "tile": 29,
+   "xyz": [
+    242,
+    255,
+    40
+   ]
+  },
+  {
+   "full": 3399,
+   "local": 11,
+   "mass": 3358,
+   "measured": 601,
+   "n_contacts": 5,
+   "part": 2,
+   "pass_leg": true,
+   "pieces": 49,
+   "rank": 5,
+   "tile": 38,
+   "xyz": [
+    255,
+    124,
+    173
+   ]
+  },
+  {
+   "full": 737,
+   "local": 5,
+   "mass": 736,
+   "measured": 447,
+   "n_contacts": 2,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 43,
+   "rank": 6,
+   "tile": 29,
+   "xyz": [
+    211,
+    255,
+    57
+   ]
+  },
+  {
+   "full": 1316,
+   "local": 12,
+   "mass": 1109,
+   "measured": 602,
+   "n_contacts": 5,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 43,
+   "rank": 6,
+   "tile": 38,
+   "xyz": [
+    255,
+    179,
+    196
+   ]
+  },
+  {
+   "full": 1182,
+   "local": 6,
+   "mass": 1137,
+   "measured": 448,
+   "n_contacts": 3,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 33,
+   "rank": 7,
+   "tile": 29,
+   "xyz": [
+    211,
+    255,
+    109
+   ]
+  },
+  {
+   "full": 900,
+   "local": 7,
+   "mass": 886,
+   "measured": 449,
+   "n_contacts": 2,
+   "part": 2,
+   "pass_leg": true,
+   "pieces": 34,
+   "rank": 8,
+   "tile": 29,
+   "xyz": [
+    214,
+    255,
+    145
+   ]
+  },
+  {
+   "full": 867,
+   "local": 8,
+   "mass": 861,
+   "measured": 450,
+   "n_contacts": 3,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 25,
+   "rank": 9,
+   "tile": 29,
+   "xyz": [
+    162,
+    255,
+    107
+   ]
+  },
+  {
+   "full": 1269,
+   "local": 9,
+   "mass": 1090,
+   "measured": 451,
+   "n_contacts": 2,
+   "part": 3,
+   "pass_leg": true,
+   "pieces": 19,
+   "rank": 10,
+   "tile": 29,
+   "xyz": [
+    159,
+    255,
+    161
+   ]
+  },
+  {
+   "full": 285,
+   "local": 10,
+   "mass": 244,
+   "measured": 452,
+   "n_contacts": 4,
+   "part": 4,
+   "pass_leg": true,
+   "pieces": 53,
+   "rank": 11,
+   "tile": 29,
+   "xyz": [
+    134,
+    255,
+    129
+   ]
+  },
+  {
+   "full": 1340,
+   "local": 11,
+   "mass": 1340,
+   "measured": 453,
+   "n_contacts": 1,
+   "part": 2,
+   "pass_leg": true,
+   "pieces": 26,
+   "rank": 12,
+   "tile": 29,
+   "xyz": [
+    111,
+    255,
+    131
+   ]
+  },
+  {
+   "full": 1780,
+   "local": 3,
+   "mass": 1780,
+   "measured": 367,
+   "n_contacts": 1,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 39,
+   "rank": 13,
+   "tile": 24,
+   "xyz": [
+    0,
+    16,
+    52
+   ]
+  },
+  {
+   "full": 846,
+   "local": 12,
+   "mass": 828,
+   "measured": 454,
+   "n_contacts": 2,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 39,
+   "rank": 13,
+   "tile": 29,
+   "xyz": [
+    93,
+    255,
+    131
+   ]
+  },
+  {
+   "full": 2312,
+   "local": 4,
+   "mass": 2171,
+   "measured": 368,
+   "n_contacts": 3,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 34,
+   "rank": 14,
+   "tile": 24,
+   "xyz": [
+    0,
+    120,
+    181
+   ]
+  },
+  {
+   "full": 1045,
+   "local": 14,
+   "mass": 1045,
+   "measured": 456,
+   "n_contacts": 1,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 34,
+   "rank": 14,
+   "tile": 29,
+   "xyz": [
+    63,
+    255,
+    148
+   ]
+  },
+  {
+   "full": 2318,
+   "local": 5,
+   "mass": 1986,
+   "measured": 369,
+   "n_contacts": 2,
+   "part": 5,
+   "pass_leg": true,
+   "pieces": 9,
+   "rank": 15,
+   "tile": 24,
+   "xyz": [
+    0,
+    183,
+    171
+   ]
+  },
+  {
+   "full": 873,
+   "local": 15,
+   "mass": 734,
+   "measured": 457,
+   "n_contacts": 2,
+   "part": 5,
+   "pass_leg": true,
+   "pieces": 9,
+   "rank": 15,
+   "tile": 29,
+   "xyz": [
+    23,
+    255,
+    161
+   ]
+  },
+  {
+   "full": 1507,
+   "local": 6,
+   "mass": 1027,
+   "measured": 370,
+   "n_contacts": 5,
+   "part": 2,
+   "pass_leg": true,
+   "pieces": 9,
+   "rank": 16,
+   "tile": 24,
+   "xyz": [
+    0,
+    224,
+    119
+   ]
+  },
+  {
+   "full": 567,
+   "local": 16,
+   "mass": 440,
+   "measured": 458,
+   "n_contacts": 5,
+   "part": 2,
+   "pass_leg": true,
+   "pieces": 9,
+   "rank": 16,
+   "tile": 29,
+   "xyz": [
+    13,
+    255,
+    124
+   ]
+  }
+ ],
+ "blind_18": [
+  {
+   "full": 69,
+   "local": 15,
+   "mass": 64,
+   "measured": 400,
+   "n_contacts": 2,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 7,
+   "rank": 3,
+   "tile": 25,
+   "xyz": [
+    1,
+    0,
+    62
+   ]
+  },
+  {
+   "full": 941,
+   "local": 14,
+   "mass": 940,
+   "measured": 399,
+   "n_contacts": 2,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 10,
+   "rank": 4,
+   "tile": 25,
+   "xyz": [
+    18,
+    0,
+    72
+   ]
+  },
+  {
+   "full": 1385,
+   "local": 13,
+   "mass": 1373,
+   "measured": 398,
+   "n_contacts": 2,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 22,
+   "rank": 5,
+   "tile": 25,
+   "xyz": [
+    27,
+    0,
+    140
+   ]
+  },
+  {
+   "full": 1416,
+   "local": 12,
+   "mass": 1384,
+   "measured": 397,
+   "n_contacts": 3,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 25,
+   "rank": 6,
+   "tile": 25,
+   "xyz": [
+    43,
+    0,
+    154
+   ]
+  },
+  {
+   "full": 1717,
+   "local": 3,
+   "mass": 1717,
+   "measured": 405,
+   "n_contacts": 1,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 25,
+   "rank": 6,
+   "tile": 26,
+   "xyz": [
+    16,
+    255,
+    98
+   ]
+  },
+  {
+   "full": 589,
+   "local": 11,
+   "mass": 488,
+   "measured": 396,
+   "n_contacts": 4,
+   "part": 2,
+   "pass_leg": true,
+   "pieces": 30,
+   "rank": 7,
+   "tile": 25,
+   "xyz": [
+    70,
+    0,
+    186
+   ]
+  },
+  {
+   "full": 1825,
+   "local": 4,
+   "mass": 1811,
+   "measured": 406,
+   "n_contacts": 2,
+   "part": 2,
+   "pass_leg": true,
+   "pieces": 30,
+   "rank": 7,
+   "tile": 26,
+   "xyz": [
+    42,
+    255,
+    125
+   ]
+  },
+  {
+   "full": 1595,
+   "local": 10,
+   "mass": 1595,
+   "measured": 395,
+   "n_contacts": 1,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 38,
+   "rank": 8,
+   "tile": 25,
+   "xyz": [
+    97,
+    0,
+    134
+   ]
+  },
+  {
+   "full": 2125,
+   "local": 5,
+   "mass": 2082,
+   "measured": 407,
+   "n_contacts": 4,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 38,
+   "rank": 8,
+   "tile": 26,
+   "xyz": [
+    65,
+    255,
+    138
+   ]
+  },
+  {
+   "full": 2345,
+   "local": 9,
+   "mass": 2345,
+   "measured": 394,
+   "n_contacts": 1,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 24,
+   "rank": 9,
+   "tile": 25,
+   "xyz": [
+    127,
+    0,
+    136
+   ]
+  },
+  {
+   "full": 2543,
+   "local": 6,
+   "mass": 2543,
+   "measured": 408,
+   "n_contacts": 1,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 24,
+   "rank": 9,
+   "tile": 26,
+   "xyz": [
+    104,
+    255,
+    123
+   ]
+  },
+  {
+   "full": 1609,
+   "local": 8,
+   "mass": 1609,
+   "measured": 393,
+   "n_contacts": 1,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 21,
+   "rank": 10,
+   "tile": 25,
+   "xyz": [
+    155,
+    0,
+    149
+   ]
+  },
+  {
+   "full": 1801,
+   "local": 7,
+   "mass": 1797,
+   "measured": 409,
+   "n_contacts": 2,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 21,
+   "rank": 10,
+   "tile": 26,
+   "xyz": [
+    139,
+    255,
+    127
+   ]
+  },
+  {
+   "full": 1826,
+   "local": 7,
+   "mass": 1801,
+   "measured": 392,
+   "n_contacts": 2,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 40,
+   "rank": 11,
+   "tile": 25,
+   "xyz": [
+    188,
+    0,
+    122
+   ]
+  },
+  {
+   "full": 1536,
+   "local": 8,
+   "mass": 1536,
+   "measured": 410,
+   "n_contacts": 1,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 40,
+   "rank": 11,
+   "tile": 26,
+   "xyz": [
+    164,
+    255,
+    132
+   ]
+  },
+  {
+   "full": 878,
+   "local": 6,
+   "mass": 878,
+   "measured": 391,
+   "n_contacts": 1,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 37,
+   "rank": 12,
+   "tile": 25,
+   "xyz": [
+    225,
+    0,
+    133
+   ]
+  },
+  {
+   "full": 1823,
+   "local": 9,
+   "mass": 1823,
+   "measured": 411,
+   "n_contacts": 1,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 37,
+   "rank": 12,
+   "tile": 26,
+   "xyz": [
+    190,
+    255,
+    125
+   ]
+  },
+  {
+   "full": 972,
+   "local": 5,
+   "mass": 856,
+   "measured": 390,
+   "n_contacts": 2,
+   "part": 2,
+   "pass_leg": true,
+   "pieces": 24,
+   "rank": 13,
+   "tile": 25,
+   "xyz": [
+    244,
+    0,
+    202
+   ]
+  },
+  {
+   "full": 1485,
+   "local": 10,
+   "mass": 1366,
+   "measured": 412,
+   "n_contacts": 3,
+   "part": 2,
+   "pass_leg": true,
+   "pieces": 24,
+   "rank": 13,
+   "tile": 26,
+   "xyz": [
+    227,
+    255,
+    141
+   ]
+  },
+  {
+   "full": 5896,
+   "local": 3,
+   "mass": 4947,
+   "measured": 468,
+   "n_contacts": 6,
+   "part": 2,
+   "pass_leg": true,
+   "pieces": 24,
+   "rank": 13,
+   "tile": 30,
+   "xyz": [
+    255,
+    134,
+    74
+   ]
+  },
+  {
+   "full": 551,
+   "local": 11,
+   "mass": 551,
+   "measured": 413,
+   "n_contacts": 1,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 9,
+   "rank": 14,
+   "tile": 26,
+   "xyz": [
+    246,
+    255,
+    200
+   ]
+  },
+  {
+   "full": 3419,
+   "local": 4,
+   "mass": 2052,
+   "measured": 469,
+   "n_contacts": 7,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 9,
+   "rank": 14,
+   "tile": 30,
+   "xyz": [
+    255,
+    226,
+    189
+   ]
+  },
+  {
+   "full": 255,
+   "local": 5,
+   "mass": 255,
+   "measured": 470,
+   "n_contacts": 1,
+   "part": 3,
+   "pass_leg": true,
+   "pieces": 5,
+   "rank": 15,
+   "tile": 30,
+   "xyz": [
+    255,
+    249,
+    236
+   ]
+  }
+ ],
+ "blind_21": [
+  {
+   "full": 28,
+   "local": 6,
+   "mass": 28,
+   "measured": 224,
+   "n_contacts": 1,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 1,
+   "rank": 2,
+   "tile": 14,
+   "xyz": [
+    252,
+    0,
+    253
+   ]
+  },
+  {
+   "full": 344,
+   "local": 7,
+   "mass": 320,
+   "measured": 225,
+   "n_contacts": 2,
+   "part": 4,
+   "pass_leg": true,
+   "pieces": 5,
+   "rank": 3,
+   "tile": 14,
+   "xyz": [
+    245,
+    0,
+    233
+   ]
+  },
+  {
+   "full": 1323,
+   "local": 8,
+   "mass": 1036,
+   "measured": 226,
+   "n_contacts": 3,
+   "part": 5,
+   "pass_leg": true,
+   "pieces": 6,
+   "rank": 4,
+   "tile": 14,
+   "xyz": [
+    235,
+    0,
+    155
+   ]
+  },
+  {
+   "full": 2506,
+   "local": 9,
+   "mass": 2505,
+   "measured": 227,
+   "n_contacts": 2,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 26,
+   "rank": 5,
+   "tile": 14,
+   "xyz": [
+    209,
+    0,
+    122
+   ]
+  },
+  {
+   "full": 2254,
+   "local": 10,
+   "mass": 2254,
+   "measured": 228,
+   "n_contacts": 1,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 21,
+   "rank": 6,
+   "tile": 14,
+   "xyz": [
+    182,
+    0,
+    109
+   ]
+  },
+  {
+   "full": 2194,
+   "local": 11,
+   "mass": 2194,
+   "measured": 229,
+   "n_contacts": 1,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 53,
+   "rank": 8,
+   "tile": 14,
+   "xyz": [
+    128,
+    0,
+    115
+   ]
+  },
+  {
+   "full": 81,
+   "local": 2,
+   "mass": 81,
+   "measured": 122,
+   "n_contacts": 1,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 70,
+   "rank": 9,
+   "tile": 8,
+   "xyz": [
+    0,
+    6,
+    251
+   ]
+  },
+  {
+   "full": 2099,
+   "local": 12,
+   "mass": 2095,
+   "measured": 230,
+   "n_contacts": 3,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 70,
+   "rank": 9,
+   "tile": 14,
+   "xyz": [
+    84,
+    0,
+    116
+   ]
+  },
+  {
+   "full": 2082,
+   "local": 4,
+   "mass": 2063,
+   "measured": 240,
+   "n_contacts": 3,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 70,
+   "rank": 9,
+   "tile": 15,
+   "xyz": [
+    223,
+    255,
+    110
+   ]
+  },
+  {
+   "full": 4253,
+   "local": 4,
+   "mass": 4240,
+   "measured": 124,
+   "n_contacts": 2,
+   "part": 3,
+   "pass_leg": true,
+   "pieces": 53,
+   "rank": 10,
+   "tile": 8,
+   "xyz": [
+    0,
+    63,
+    172
+   ]
+  },
+  {
+   "full": 608,
+   "local": 15,
+   "mass": 608,
+   "measured": 233,
+   "n_contacts": 1,
+   "part": 3,
+   "pass_leg": true,
+   "pieces": 53,
+   "rank": 10,
+   "tile": 14,
+   "xyz": [
+    13,
+    0,
+    161
+   ]
+  },
+  {
+   "full": 1785,
+   "local": 7,
+   "mass": 1778,
+   "measured": 243,
+   "n_contacts": 2,
+   "part": 3,
+   "pass_leg": true,
+   "pieces": 53,
+   "rank": 10,
+   "tile": 15,
+   "xyz": [
+    102,
+    255,
+    108
+   ]
+  },
+  {
+   "full": 5095,
+   "local": 5,
+   "mass": 5047,
+   "measured": 125,
+   "n_contacts": 5,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 15,
+   "rank": 11,
+   "tile": 8,
+   "xyz": [
+    0,
+    149,
+    146
+   ]
+  },
+  {
+   "full": 1507,
+   "local": 8,
+   "mass": 1494,
+   "measured": 244,
+   "n_contacts": 2,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 15,
+   "rank": 11,
+   "tile": 15,
+   "xyz": [
+    62,
+    255,
+    101
+   ]
+  },
+  {
+   "full": 2002,
+   "local": 6,
+   "mass": 2002,
+   "measured": 126,
+   "n_contacts": 1,
+   "part": 2,
+   "pass_leg": true,
+   "pieces": 14,
+   "rank": 12,
+   "tile": 8,
+   "xyz": [
+    0,
+    208,
+    129
+   ]
+  },
+  {
+   "full": 802,
+   "local": 10,
+   "mass": 769,
+   "measured": 246,
+   "n_contacts": 2,
+   "part": 2,
+   "pass_leg": true,
+   "pieces": 14,
+   "rank": 12,
+   "tile": 15,
+   "xyz": [
+    26,
+    255,
+    75
+   ]
+  },
+  {
+   "full": 28,
+   "local": 24,
+   "mass": 28,
+   "measured": 237,
+   "n_contacts": 1,
+   "part": 2,
+   "pass_leg": true,
+   "pieces": 2,
+   "rank": 16,
+   "tile": 14,
+   "xyz": [
+    52,
+    0,
+    251
+   ]
+  }
+ ],
+ "blind_25": [
+  {
+   "full": 24,
+   "local": 10,
+   "mass": 24,
+   "measured": 549,
+   "n_contacts": 1,
+   "part": 7,
+   "pass_leg": true,
+   "pieces": 8,
+   "rank": 2,
+   "tile": 35,
+   "xyz": [
+    252,
+    0,
+    250
+   ]
+  },
+  {
+   "full": 2546,
+   "local": 11,
+   "mass": 2513,
+   "measured": 550,
+   "n_contacts": 2,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 5,
+   "rank": 3,
+   "tile": 35,
+   "xyz": [
+    240,
+    0,
+    128
+   ]
+  },
+  {
+   "full": 2908,
+   "local": 12,
+   "mass": 2848,
+   "measured": 551,
+   "n_contacts": 7,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 23,
+   "rank": 5,
+   "tile": 35,
+   "xyz": [
+    173,
+    0,
+    108
+   ]
+  },
+  {
+   "full": 1692,
+   "local": 14,
+   "mass": 1692,
+   "measured": 553,
+   "n_contacts": 1,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 27,
+   "rank": 6,
+   "tile": 35,
+   "xyz": [
+    116,
+    0,
+    122
+   ]
+  },
+  {
+   "full": 3796,
+   "local": 15,
+   "mass": 3699,
+   "measured": 554,
+   "n_contacts": 6,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 39,
+   "rank": 7,
+   "tile": 35,
+   "xyz": [
+    55,
+    0,
+    100
+   ]
+  },
+  {
+   "full": 812,
+   "local": 16,
+   "mass": 560,
+   "measured": 555,
+   "n_contacts": 3,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 28,
+   "rank": 8,
+   "tile": 35,
+   "xyz": [
+    18,
+    0,
+    216
+   ]
+  },
+  {
+   "full": 5459,
+   "local": 2,
+   "mass": 3979,
+   "measured": 663,
+   "n_contacts": 7,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 81,
+   "rank": 15,
+   "tile": 43,
+   "xyz": [
+    255,
+    135,
+    131
+   ]
+  },
+  {
+   "full": 1375,
+   "local": 3,
+   "mass": 1347,
+   "measured": 664,
+   "n_contacts": 2,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 49,
+   "rank": 16,
+   "tile": 43,
+   "xyz": [
+    255,
+    202,
+    103
+   ]
+  },
+  {
+   "full": 598,
+   "local": 4,
+   "mass": 523,
+   "measured": 665,
+   "n_contacts": 6,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 85,
+   "rank": 17,
+   "tile": 43,
+   "xyz": [
+    255,
+    220,
+    104
+   ]
+  },
+  {
+   "full": 5669,
+   "local": 3,
+   "mass": 5594,
+   "measured": 558,
+   "n_contacts": 7,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 63,
+   "rank": 18,
+   "tile": 36,
+   "xyz": [
+    167,
+    255,
+    51
+   ]
+  },
+  {
+   "full": 729,
+   "local": 5,
+   "mass": 581,
+   "measured": 666,
+   "n_contacts": 8,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 63,
+   "rank": 18,
+   "tile": 43,
+   "xyz": [
+    255,
+    240,
+    91
+   ]
+  }
+ ],
+ "blind_26": [
+  {
+   "full": 58,
+   "local": 3,
+   "mass": 49,
+   "measured": 446,
+   "n_contacts": 2,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 3,
+   "rank": 2,
+   "tile": 29,
+   "xyz": [
+    251,
+    0,
+    9
+   ]
+  },
+  {
+   "full": 287,
+   "local": 7,
+   "mass": 287,
+   "measured": 615,
+   "n_contacts": 1,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 3,
+   "rank": 2,
+   "tile": 39,
+   "xyz": [
+    255,
+    13,
+    7
+   ]
+  },
+  {
+   "full": 491,
+   "local": 4,
+   "mass": 334,
+   "measured": 447,
+   "n_contacts": 2,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 5,
+   "rank": 3,
+   "tile": 29,
+   "xyz": [
+    233,
+    0,
+    24
+   ]
+  },
+  {
+   "full": 665,
+   "local": 8,
+   "mass": 485,
+   "measured": 616,
+   "n_contacts": 3,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 5,
+   "rank": 3,
+   "tile": 39,
+   "xyz": [
+    255,
+    34,
+    27
+   ]
+  },
+  {
+   "full": 528,
+   "local": 5,
+   "mass": 476,
+   "measured": 448,
+   "n_contacts": 3,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 14,
+   "rank": 5,
+   "tile": 29,
+   "xyz": [
+    205,
+    0,
+    47
+   ]
+  },
+  {
+   "full": 1036,
+   "local": 9,
+   "mass": 979,
+   "measured": 617,
+   "n_contacts": 4,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 14,
+   "rank": 5,
+   "tile": 39,
+   "xyz": [
+    255,
+    88,
+    81
+   ]
+  },
+  {
+   "full": 1421,
+   "local": 6,
+   "mass": 1312,
+   "measured": 449,
+   "n_contacts": 2,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 10,
+   "rank": 6,
+   "tile": 29,
+   "xyz": [
+    210,
+    0,
+    100
+   ]
+  },
+  {
+   "full": 3370,
+   "local": 10,
+   "mass": 2604,
+   "measured": 618,
+   "n_contacts": 3,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 10,
+   "rank": 6,
+   "tile": 39,
+   "xyz": [
+    255,
+    124,
+    106
+   ]
+  },
+  {
+   "full": 957,
+   "local": 7,
+   "mass": 924,
+   "measured": 450,
+   "n_contacts": 5,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 28,
+   "rank": 7,
+   "tile": 29,
+   "xyz": [
+    219,
+    0,
+    149
+   ]
+  },
+  {
+   "full": 479,
+   "local": 13,
+   "mass": 479,
+   "measured": 475,
+   "n_contacts": 1,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 28,
+   "rank": 7,
+   "tile": 30,
+   "xyz": [
+    245,
+    255,
+    47
+   ]
+  },
+  {
+   "full": 2281,
+   "local": 11,
+   "mass": 1302,
+   "measured": 619,
+   "n_contacts": 15,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 28,
+   "rank": 7,
+   "tile": 39,
+   "xyz": [
+    255,
+    175,
+    118
+   ]
+  },
+  {
+   "full": 922,
+   "local": 8,
+   "mass": 880,
+   "measured": 451,
+   "n_contacts": 4,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 35,
+   "rank": 8,
+   "tile": 29,
+   "xyz": [
+    157,
+    0,
+    96
+   ]
+  },
+  {
+   "full": 1552,
+   "local": 12,
+   "mass": 1552,
+   "measured": 620,
+   "n_contacts": 1,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 35,
+   "rank": 8,
+   "tile": 39,
+   "xyz": [
+    255,
+    228,
+    165
+   ]
+  },
+  {
+   "full": 1360,
+   "local": 9,
+   "mass": 1360,
+   "measured": 452,
+   "n_contacts": 1,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 23,
+   "rank": 9,
+   "tile": 29,
+   "xyz": [
+    148,
+    0,
+    123
+   ]
+  },
+  {
+   "full": 560,
+   "local": 12,
+   "mass": 505,
+   "measured": 474,
+   "n_contacts": 3,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 23,
+   "rank": 9,
+   "tile": 30,
+   "xyz": [
+    232,
+    255,
+    100
+   ]
+  },
+  {
+   "full": 357,
+   "local": 10,
+   "mass": 350,
+   "measured": 453,
+   "n_contacts": 3,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 31,
+   "rank": 10,
+   "tile": 29,
+   "xyz": [
+    116,
+    0,
+    88
+   ]
+  },
+  {
+   "full": 1801,
+   "local": 11,
+   "mass": 1621,
+   "measured": 473,
+   "n_contacts": 2,
+   "part": 4,
+   "pass_leg": true,
+   "pieces": 31,
+   "rank": 10,
+   "tile": 30,
+   "xyz": [
+    210,
+    255,
+    113
+   ]
+  },
+  {
+   "full": 1533,
+   "local": 11,
+   "mass": 1533,
+   "measured": 454,
+   "n_contacts": 1,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 37,
+   "rank": 11,
+   "tile": 29,
+   "xyz": [
+    112,
+    0,
+    131
+   ]
+  },
+  {
+   "full": 1344,
+   "local": 10,
+   "mass": 1165,
+   "measured": 472,
+   "n_contacts": 2,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 37,
+   "rank": 11,
+   "tile": 30,
+   "xyz": [
+    183,
+    255,
+    94
+   ]
+  },
+  {
+   "full": 448,
+   "local": 12,
+   "mass": 433,
+   "measured": 455,
+   "n_contacts": 3,
+   "part": 8,
+   "pass_leg": true,
+   "pieces": 39,
+   "rank": 12,
+   "tile": 29,
+   "xyz": [
+    111,
+    0,
+    195
+   ]
+  },
+  {
+   "full": 1643,
+   "local": 9,
+   "mass": 1480,
+   "measured": 471,
+   "n_contacts": 3,
+   "part": 8,
+   "pass_leg": true,
+   "pieces": 39,
+   "rank": 12,
+   "tile": 30,
+   "xyz": [
+    163,
+    255,
+    111
+   ]
+  },
+  {
+   "full": 968,
+   "local": 13,
+   "mass": 965,
+   "measured": 456,
+   "n_contacts": 2,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 45,
+   "rank": 13,
+   "tile": 29,
+   "xyz": [
+    70,
+    0,
+    198
+   ]
+  },
+  {
+   "full": 1194,
+   "local": 8,
+   "mass": 905,
+   "measured": 470,
+   "n_contacts": 4,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 45,
+   "rank": 13,
+   "tile": 30,
+   "xyz": [
+    130,
+    255,
+    113
+   ]
+  },
+  {
+   "full": 1116,
+   "local": 14,
+   "mass": 1097,
+   "measured": 457,
+   "n_contacts": 5,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 53,
+   "rank": 14,
+   "tile": 29,
+   "xyz": [
+    56,
+    0,
+    164
+   ]
+  },
+  {
+   "full": 1569,
+   "local": 7,
+   "mass": 1184,
+   "measured": 469,
+   "n_contacts": 7,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 53,
+   "rank": 14,
+   "tile": 30,
+   "xyz": [
+    103,
+    255,
+    119
+   ]
+  },
+  {
+   "full": 817,
+   "local": 15,
+   "mass": 817,
+   "measured": 458,
+   "n_contacts": 1,
+   "part": 2,
+   "pass_leg": true,
+   "pieces": 25,
+   "rank": 15,
+   "tile": 29,
+   "xyz": [
+    24,
+    0,
+    159
+   ]
+  },
+  {
+   "full": 973,
+   "local": 6,
+   "mass": 973,
+   "measured": 468,
+   "n_contacts": 1,
+   "part": 2,
+   "pass_leg": true,
+   "pieces": 25,
+   "rank": 15,
+   "tile": 30,
+   "xyz": [
+    81,
+    255,
+    143
+   ]
+  },
+  {
+   "full": 2440,
+   "local": 3,
+   "mass": 2440,
+   "measured": 388,
+   "n_contacts": 1,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 17,
+   "rank": 16,
+   "tile": 25,
+   "xyz": [
+    0,
+    16,
+    60
+   ]
+  },
+  {
+   "full": 724,
+   "local": 16,
+   "mass": 711,
+   "measured": 459,
+   "n_contacts": 2,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 17,
+   "rank": 16,
+   "tile": 29,
+   "xyz": [
+    13,
+    0,
+    114
+   ]
+  },
+  {
+   "full": 1689,
+   "local": 5,
+   "mass": 1671,
+   "measured": 467,
+   "n_contacts": 2,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 17,
+   "rank": 16,
+   "tile": 30,
+   "xyz": [
+    69,
+    255,
+    114
+   ]
+  },
+  {
+   "full": 1539,
+   "local": 4,
+   "mass": 1524,
+   "measured": 466,
+   "n_contacts": 3,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 29,
+   "rank": 17,
+   "tile": 30,
+   "xyz": [
+    37,
+    255,
+    126
+   ]
+  },
+  {
+   "full": 6620,
+   "local": 4,
+   "mass": 6620,
+   "measured": 389,
+   "n_contacts": 1,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 16,
+   "rank": 18,
+   "tile": 25,
+   "xyz": [
+    0,
+    102,
+    111
+   ]
+  },
+  {
+   "full": 3016,
+   "local": 5,
+   "mass": 1584,
+   "measured": 390,
+   "n_contacts": 3,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 4,
+   "rank": 19,
+   "tile": 25,
+   "xyz": [
+    0,
+    206,
+    90
+   ]
+  },
+  {
+   "full": 274,
+   "local": 3,
+   "mass": 274,
+   "measured": 465,
+   "n_contacts": 1,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 4,
+   "rank": 19,
+   "tile": 30,
+   "xyz": [
+    9,
+    255,
+    93
+   ]
+  }
+ ],
+ "blind_27": [
+  {
+   "full": 774,
+   "local": 6,
+   "mass": 568,
+   "measured": 370,
+   "n_contacts": 4,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 18,
+   "rank": 2,
+   "tile": 24,
+   "xyz": [
+    246,
+    0,
+    32
+   ]
+  },
+  {
+   "full": 2490,
+   "local": 16,
+   "mass": 1657,
+   "measured": 460,
+   "n_contacts": 6,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 18,
+   "rank": 2,
+   "tile": 29,
+   "xyz": [
+    255,
+    43,
+    23
+   ]
+  },
+  {
+   "full": 1854,
+   "local": 7,
+   "mass": 1832,
+   "measured": 371,
+   "n_contacts": 2,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 9,
+   "rank": 3,
+   "tile": 24,
+   "xyz": [
+    234,
+    0,
+    136
+   ]
+  },
+  {
+   "full": 8131,
+   "local": 17,
+   "mass": 8125,
+   "measured": 461,
+   "n_contacts": 2,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 9,
+   "rank": 3,
+   "tile": 29,
+   "xyz": [
+    255,
+    110,
+    93
+   ]
+  },
+  {
+   "full": 1085,
+   "local": 8,
+   "mass": 1059,
+   "measured": 372,
+   "n_contacts": 4,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 21,
+   "rank": 4,
+   "tile": 24,
+   "xyz": [
+    191,
+    0,
+    185
+   ]
+  },
+  {
+   "full": 905,
+   "local": 14,
+   "mass": 905,
+   "measured": 399,
+   "n_contacts": 1,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 21,
+   "rank": 4,
+   "tile": 25,
+   "xyz": [
+    242,
+    255,
+    201
+   ]
+  },
+  {
+   "full": 3486,
+   "local": 18,
+   "mass": 3485,
+   "measured": 462,
+   "n_contacts": 2,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 21,
+   "rank": 4,
+   "tile": 29,
+   "xyz": [
+    255,
+    181,
+    139
+   ]
+  },
+  {
+   "full": 2045,
+   "local": 9,
+   "mass": 2045,
+   "measured": 373,
+   "n_contacts": 1,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 21,
+   "rank": 5,
+   "tile": 24,
+   "xyz": [
+    183,
+    0,
+    102
+   ]
+  },
+  {
+   "full": 1128,
+   "local": 13,
+   "mass": 1128,
+   "measured": 398,
+   "n_contacts": 1,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 21,
+   "rank": 5,
+   "tile": 25,
+   "xyz": [
+    229,
+    255,
+    110
+   ]
+  },
+  {
+   "full": 384,
+   "local": 12,
+   "mass": 384,
+   "measured": 397,
+   "n_contacts": 1,
+   "part": 2,
+   "pass_leg": true,
+   "pieces": 12,
+   "rank": 6,
+   "tile": 25,
+   "xyz": [
+    200,
+    255,
+    122
+   ]
+  },
+  {
+   "full": 1655,
+   "local": 11,
+   "mass": 1653,
+   "measured": 375,
+   "n_contacts": 3,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 36,
+   "rank": 7,
+   "tile": 24,
+   "xyz": [
+    138,
+    0,
+    119
+   ]
+  },
+  {
+   "full": 674,
+   "local": 11,
+   "mass": 481,
+   "measured": 396,
+   "n_contacts": 2,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 36,
+   "rank": 7,
+   "tile": 25,
+   "xyz": [
+    186,
+    255,
+    62
+   ]
+  },
+  {
+   "full": 2879,
+   "local": 12,
+   "mass": 2879,
+   "measured": 376,
+   "n_contacts": 1,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 21,
+   "rank": 8,
+   "tile": 24,
+   "xyz": [
+    93,
+    0,
+    128
+   ]
+  },
+  {
+   "full": 1763,
+   "local": 10,
+   "mass": 1763,
+   "measured": 395,
+   "n_contacts": 1,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 21,
+   "rank": 8,
+   "tile": 25,
+   "xyz": [
+    155,
+    255,
+    143
+   ]
+  },
+  {
+   "full": 1213,
+   "local": 13,
+   "mass": 1152,
+   "measured": 377,
+   "n_contacts": 4,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 18,
+   "rank": 9,
+   "tile": 24,
+   "xyz": [
+    74,
+    0,
+    124
+   ]
+  },
+  {
+   "full": 2244,
+   "local": 9,
+   "mass": 2243,
+   "measured": 394,
+   "n_contacts": 2,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 18,
+   "rank": 9,
+   "tile": 25,
+   "xyz": [
+    126,
+    255,
+    142
+   ]
+  },
+  {
+   "full": 1247,
+   "local": 14,
+   "mass": 1247,
+   "measured": 378,
+   "n_contacts": 1,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 34,
+   "rank": 10,
+   "tile": 24,
+   "xyz": [
+    47,
+    0,
+    114
+   ]
+  },
+  {
+   "full": 1740,
+   "local": 7,
+   "mass": 1719,
+   "measured": 392,
+   "n_contacts": 3,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 34,
+   "rank": 10,
+   "tile": 25,
+   "xyz": [
+    97,
+    255,
+    134
+   ]
+  },
+  {
+   "full": 1359,
+   "local": 15,
+   "mass": 1310,
+   "measured": 379,
+   "n_contacts": 4,
+   "part": 3,
+   "pass_leg": true,
+   "pieces": 42,
+   "rank": 11,
+   "tile": 24,
+   "xyz": [
+    15,
+    0,
+    167
+   ]
+  },
+  {
+   "full": 676,
+   "local": 6,
+   "mass": 599,
+   "measured": 391,
+   "n_contacts": 6,
+   "part": 3,
+   "pass_leg": true,
+   "pieces": 42,
+   "rank": 11,
+   "tile": 25,
+   "xyz": [
+    66,
+    255,
+    147
+   ]
+  },
+  {
+   "full": 1126,
+   "local": 16,
+   "mass": 1123,
+   "measured": 380,
+   "n_contacts": 2,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 21,
+   "rank": 12,
+   "tile": 24,
+   "xyz": [
+    8,
+    0,
+    83
+   ]
+  },
+  {
+   "full": 1609,
+   "local": 5,
+   "mass": 1412,
+   "measured": 390,
+   "n_contacts": 3,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 21,
+   "rank": 12,
+   "tile": 25,
+   "xyz": [
+    49,
+    255,
+    145
+   ]
+  },
+  {
+   "full": 1476,
+   "local": 4,
+   "mass": 1451,
+   "measured": 389,
+   "n_contacts": 3,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 37,
+   "rank": 13,
+   "tile": 25,
+   "xyz": [
+    27,
+    255,
+    140
+   ]
+  },
+  {
+   "full": 908,
+   "local": 3,
+   "mass": 878,
+   "measured": 388,
+   "n_contacts": 2,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 15,
+   "rank": 14,
+   "tile": 25,
+   "xyz": [
+    18,
+    255,
+    71
+   ]
+  },
+  {
+   "full": 70,
+   "local": 2,
+   "mass": 70,
+   "measured": 387,
+   "n_contacts": 1,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 3,
+   "rank": 15,
+   "tile": 25,
+   "xyz": [
+    1,
+    255,
+    71
+   ]
+  }
+ ],
+ "blind_28": [
+  {
+   "full": 1869,
+   "local": 9,
+   "mass": 1628,
+   "measured": 306,
+   "n_contacts": 3,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 5,
+   "rank": 3,
+   "tile": 19,
+   "xyz": [
+    0,
+    25,
+    121
+   ]
+  },
+  {
+   "full": 1455,
+   "local": 5,
+   "mass": 1441,
+   "measured": 407,
+   "n_contacts": 3,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 5,
+   "rank": 3,
+   "tile": 26,
+   "xyz": [
+    15,
+    0,
+    89
+   ]
+  },
+  {
+   "full": 2715,
+   "local": 10,
+   "mass": 2709,
+   "measured": 307,
+   "n_contacts": 2,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 20,
+   "rank": 4,
+   "tile": 19,
+   "xyz": [
+    0,
+    57,
+    127
+   ]
+  },
+  {
+   "full": 1524,
+   "local": 6,
+   "mass": 1511,
+   "measured": 408,
+   "n_contacts": 3,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 20,
+   "rank": 4,
+   "tile": 26,
+   "xyz": [
+    40,
+    0,
+    126
+   ]
+  },
+  {
+   "full": 3613,
+   "local": 11,
+   "mass": 3591,
+   "measured": 308,
+   "n_contacts": 3,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 26,
+   "rank": 5,
+   "tile": 19,
+   "xyz": [
+    0,
+    118,
+    124
+   ]
+  },
+  {
+   "full": 1373,
+   "local": 7,
+   "mass": 1181,
+   "measured": 409,
+   "n_contacts": 6,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 26,
+   "rank": 5,
+   "tile": 26,
+   "xyz": [
+    62,
+    0,
+    181
+   ]
+  },
+  {
+   "full": 2497,
+   "local": 12,
+   "mass": 2487,
+   "measured": 309,
+   "n_contacts": 3,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 34,
+   "rank": 6,
+   "tile": 19,
+   "xyz": [
+    0,
+    166,
+    140
+   ]
+  },
+  {
+   "full": 1922,
+   "local": 9,
+   "mass": 1830,
+   "measured": 411,
+   "n_contacts": 5,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 34,
+   "rank": 6,
+   "tile": 26,
+   "xyz": [
+    103,
+    0,
+    120
+   ]
+  },
+  {
+   "full": 2649,
+   "local": 13,
+   "mass": 2642,
+   "measured": 310,
+   "n_contacts": 2,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 28,
+   "rank": 7,
+   "tile": 19,
+   "xyz": [
+    0,
+    213,
+    116
+   ]
+  },
+  {
+   "full": 1830,
+   "local": 10,
+   "mass": 1830,
+   "measured": 412,
+   "n_contacts": 1,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 28,
+   "rank": 7,
+   "tile": 26,
+   "xyz": [
+    138,
+    0,
+    143
+   ]
+  },
+  {
+   "full": 206,
+   "local": 14,
+   "mass": 206,
+   "measured": 311,
+   "n_contacts": 1,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 34,
+   "rank": 8,
+   "tile": 19,
+   "xyz": [
+    0,
+    253,
+    192
+   ]
+  },
+  {
+   "full": 1144,
+   "local": 11,
+   "mass": 1055,
+   "measured": 413,
+   "n_contacts": 2,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 34,
+   "rank": 8,
+   "tile": 26,
+   "xyz": [
+    164,
+    0,
+    133
+   ]
+  },
+  {
+   "full": 1339,
+   "local": 13,
+   "mass": 1339,
+   "measured": 415,
+   "n_contacts": 1,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 23,
+   "rank": 9,
+   "tile": 26,
+   "xyz": [
+    189,
+    0,
+    125
+   ]
+  },
+  {
+   "full": 1410,
+   "local": 14,
+   "mass": 1410,
+   "measured": 416,
+   "n_contacts": 1,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 28,
+   "rank": 10,
+   "tile": 26,
+   "xyz": [
+    221,
+    0,
+    128
+   ]
+  },
+  {
+   "full": 29,
+   "local": 2,
+   "mass": 29,
+   "measured": 483,
+   "n_contacts": 1,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 28,
+   "rank": 10,
+   "tile": 31,
+   "xyz": [
+    255,
+    1,
+    42
+   ]
+  },
+  {
+   "full": 648,
+   "local": 15,
+   "mass": 613,
+   "measured": 417,
+   "n_contacts": 3,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 18,
+   "rank": 11,
+   "tile": 26,
+   "xyz": [
+    248,
+    0,
+    224
+   ]
+  },
+  {
+   "full": 2080,
+   "local": 4,
+   "mass": 2080,
+   "measured": 484,
+   "n_contacts": 1,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 18,
+   "rank": 11,
+   "tile": 31,
+   "xyz": [
+    255,
+    80,
+    55
+   ]
+  },
+  {
+   "full": 3945,
+   "local": 5,
+   "mass": 3823,
+   "measured": 485,
+   "n_contacts": 6,
+   "part": 2,
+   "pass_leg": true,
+   "pieces": 23,
+   "rank": 12,
+   "tile": 31,
+   "xyz": [
+    255,
+    44,
+    170
+   ]
+  },
+  {
+   "full": 2213,
+   "local": 6,
+   "mass": 2192,
+   "measured": 486,
+   "n_contacts": 3,
+   "part": 5,
+   "pass_leg": true,
+   "pieces": 28,
+   "rank": 13,
+   "tile": 31,
+   "xyz": [
+    255,
+    88,
+    171
+   ]
+  },
+  {
+   "full": 2258,
+   "local": 8,
+   "mass": 2226,
+   "measured": 488,
+   "n_contacts": 7,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 28,
+   "rank": 14,
+   "tile": 31,
+   "xyz": [
+    255,
+    199,
+    174
+   ]
+  }
+ ],
+ "blind_36": [
+  {
+   "full": 1202,
+   "local": 7,
+   "mass": 1155,
+   "measured": 688,
+   "n_contacts": 3,
+   "part": 3,
+   "pass_leg": true,
+   "pieces": 10,
+   "rank": 2,
+   "tile": 44,
+   "xyz": [
+    230,
+    255,
+    195
+   ]
+  },
+  {
+   "full": 735,
+   "local": 11,
+   "mass": 643,
+   "measured": 738,
+   "n_contacts": 3,
+   "part": 3,
+   "pass_leg": true,
+   "pieces": 10,
+   "rank": 2,
+   "tile": 47,
+   "xyz": [
+    255,
+    233,
+    186
+   ]
+  },
+  {
+   "full": 1836,
+   "local": 9,
+   "mass": 1822,
+   "measured": 675,
+   "n_contacts": 2,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 17,
+   "rank": 3,
+   "tile": 43,
+   "xyz": [
+    223,
+    0,
+    138
+   ]
+  },
+  {
+   "full": 2541,
+   "local": 6,
+   "mass": 2511,
+   "measured": 687,
+   "n_contacts": 3,
+   "part": 2,
+   "pass_leg": true,
+   "pieces": 17,
+   "rank": 3,
+   "tile": 44,
+   "xyz": [
+    215,
+    255,
+    147
+   ]
+  },
+  {
+   "full": 6843,
+   "local": 13,
+   "mass": 4454,
+   "measured": 739,
+   "n_contacts": 5,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 17,
+   "rank": 3,
+   "tile": 47,
+   "xyz": [
+    255,
+    67,
+    137
+   ]
+  },
+  {
+   "full": 1879,
+   "local": 10,
+   "mass": 1836,
+   "measured": 676,
+   "n_contacts": 2,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 24,
+   "rank": 4,
+   "tile": 43,
+   "xyz": [
+    188,
+    0,
+    124
+   ]
+  },
+  {
+   "full": 1640,
+   "local": 5,
+   "mass": 1483,
+   "measured": 686,
+   "n_contacts": 8,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 24,
+   "rank": 4,
+   "tile": 44,
+   "xyz": [
+    179,
+    255,
+    113
+   ]
+  },
+  {
+   "full": 5640,
+   "local": 15,
+   "mass": 5623,
+   "measured": 741,
+   "n_contacts": 2,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 24,
+   "rank": 4,
+   "tile": 47,
+   "xyz": [
+    255,
+    159,
+    61
+   ]
+  },
+  {
+   "full": 1687,
+   "local": 11,
+   "mass": 1687,
+   "measured": 677,
+   "n_contacts": 1,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 14,
+   "rank": 6,
+   "tile": 43,
+   "xyz": [
+    165,
+    0,
+    122
+   ]
+  },
+  {
+   "full": 3200,
+   "local": 4,
+   "mass": 2912,
+   "measured": 685,
+   "n_contacts": 6,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 14,
+   "rank": 6,
+   "tile": 44,
+   "xyz": [
+    131,
+    255,
+    135
+   ]
+  },
+  {
+   "full": 1544,
+   "local": 12,
+   "mass": 1544,
+   "measured": 678,
+   "n_contacts": 1,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 8,
+   "rank": 7,
+   "tile": 43,
+   "xyz": [
+    135,
+    0,
+    147
+   ]
+  },
+  {
+   "full": 2150,
+   "local": 3,
+   "mass": 2150,
+   "measured": 684,
+   "n_contacts": 1,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 8,
+   "rank": 7,
+   "tile": 44,
+   "xyz": [
+    75,
+    255,
+    108
+   ]
+  },
+  {
+   "full": 1624,
+   "local": 13,
+   "mass": 1624,
+   "measured": 679,
+   "n_contacts": 1,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 21,
+   "rank": 8,
+   "tile": 43,
+   "xyz": [
+    102,
+    0,
+    121
+   ]
+  },
+  {
+   "full": 3170,
+   "local": 2,
+   "mass": 3170,
+   "measured": 683,
+   "n_contacts": 1,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 21,
+   "rank": 8,
+   "tile": 44,
+   "xyz": [
+    26,
+    255,
+    118
+   ]
+  },
+  {
+   "full": 753,
+   "local": 17,
+   "mass": 701,
+   "measured": 571,
+   "n_contacts": 4,
+   "part": 2,
+   "pass_leg": true,
+   "pieces": 65,
+   "rank": 9,
+   "tile": 36,
+   "xyz": [
+    0,
+    233,
+    121
+   ]
+  },
+  {
+   "full": 1211,
+   "local": 14,
+   "mass": 1067,
+   "measured": 680,
+   "n_contacts": 4,
+   "part": 2,
+   "pass_leg": true,
+   "pieces": 65,
+   "rank": 9,
+   "tile": 43,
+   "xyz": [
+    58,
+    0,
+    165
+   ]
+  },
+  {
+   "full": 538,
+   "local": 16,
+   "mass": 473,
+   "measured": 570,
+   "n_contacts": 4,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 40,
+   "rank": 10,
+   "tile": 36,
+   "xyz": [
+    0,
+    221,
+    99
+   ]
+  },
+  {
+   "full": 482,
+   "local": 15,
+   "mass": 428,
+   "measured": 681,
+   "n_contacts": 4,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 40,
+   "rank": 10,
+   "tile": 43,
+   "xyz": [
+    40,
+    0,
+    75
+   ]
+  },
+  {
+   "full": 1237,
+   "local": 15,
+   "mass": 1237,
+   "measured": 569,
+   "n_contacts": 1,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 23,
+   "rank": 11,
+   "tile": 36,
+   "xyz": [
+    0,
+    200,
+    109
+   ]
+  },
+  {
+   "full": 912,
+   "local": 16,
+   "mass": 912,
+   "measured": 682,
+   "n_contacts": 1,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 23,
+   "rank": 11,
+   "tile": 43,
+   "xyz": [
+    11,
+    0,
+    84
+   ]
+  },
+  {
+   "full": 5917,
+   "local": 14,
+   "mass": 5909,
+   "measured": 568,
+   "n_contacts": 2,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 11,
+   "rank": 12,
+   "tile": 36,
+   "xyz": [
+    0,
+    124,
+    139
+   ]
+  }
+ ],
+ "blind_37": [
+  {
+   "full": 2294,
+   "local": 11,
+   "mass": 2185,
+   "measured": 428,
+   "n_contacts": 4,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 7,
+   "rank": 2,
+   "tile": 27,
+   "xyz": [
+    0,
+    73,
+    58
+   ]
+  },
+  {
+   "full": 799,
+   "local": 4,
+   "mass": 799,
+   "measured": 484,
+   "n_contacts": 1,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 7,
+   "rank": 2,
+   "tile": 31,
+   "xyz": [
+    26,
+    0,
+    60
+   ]
+  },
+  {
+   "full": 3879,
+   "local": 12,
+   "mass": 3747,
+   "measured": 429,
+   "n_contacts": 3,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 9,
+   "rank": 3,
+   "tile": 27,
+   "xyz": [
+    0,
+    41,
+    170
+   ]
+  },
+  {
+   "full": 2025,
+   "local": 5,
+   "mass": 2025,
+   "measured": 485,
+   "n_contacts": 1,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 9,
+   "rank": 3,
+   "tile": 31,
+   "xyz": [
+    29,
+    0,
+    99
+   ]
+  },
+  {
+   "full": 1172,
+   "local": 6,
+   "mass": 1172,
+   "measured": 486,
+   "n_contacts": 1,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 21,
+   "rank": 4,
+   "tile": 31,
+   "xyz": [
+    49,
+    0,
+    111
+   ]
+  },
+  {
+   "full": 2732,
+   "local": 13,
+   "mass": 2709,
+   "measured": 430,
+   "n_contacts": 2,
+   "part": 3,
+   "pass_leg": true,
+   "pieces": 26,
+   "rank": 5,
+   "tile": 27,
+   "xyz": [
+    0,
+    151,
+    122
+   ]
+  },
+  {
+   "full": 900,
+   "local": 7,
+   "mass": 848,
+   "measured": 487,
+   "n_contacts": 4,
+   "part": 3,
+   "pass_leg": true,
+   "pieces": 26,
+   "rank": 5,
+   "tile": 31,
+   "xyz": [
+    67,
+    0,
+    122
+   ]
+  },
+  {
+   "full": 1483,
+   "local": 14,
+   "mass": 1353,
+   "measured": 431,
+   "n_contacts": 6,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 29,
+   "rank": 6,
+   "tile": 27,
+   "xyz": [
+    0,
+    183,
+    148
+   ]
+  },
+  {
+   "full": 919,
+   "local": 8,
+   "mass": 919,
+   "measured": 488,
+   "n_contacts": 1,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 29,
+   "rank": 6,
+   "tile": 31,
+   "xyz": [
+    90,
+    0,
+    123
+   ]
+  },
+  {
+   "full": 704,
+   "local": 4,
+   "mass": 704,
+   "measured": 497,
+   "n_contacts": 1,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 29,
+   "rank": 6,
+   "tile": 32,
+   "xyz": [
+    24,
+    255,
+    39
+   ]
+  },
+  {
+   "full": 2110,
+   "local": 9,
+   "mass": 2067,
+   "measured": 489,
+   "n_contacts": 3,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 15,
+   "rank": 7,
+   "tile": 31,
+   "xyz": [
+    124,
+    0,
+    109
+   ]
+  },
+  {
+   "full": 1433,
+   "local": 5,
+   "mass": 1433,
+   "measured": 498,
+   "n_contacts": 1,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 15,
+   "rank": 7,
+   "tile": 32,
+   "xyz": [
+    38,
+    255,
+    119
+   ]
+  },
+  {
+   "full": 2439,
+   "local": 10,
+   "mass": 2412,
+   "measured": 490,
+   "n_contacts": 2,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 22,
+   "rank": 8,
+   "tile": 31,
+   "xyz": [
+    135,
+    0,
+    133
+   ]
+  },
+  {
+   "full": 1300,
+   "local": 6,
+   "mass": 1296,
+   "measured": 499,
+   "n_contacts": 3,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 22,
+   "rank": 8,
+   "tile": 32,
+   "xyz": [
+    87,
+    255,
+    124
+   ]
+  },
+  {
+   "full": 1233,
+   "local": 11,
+   "mass": 1165,
+   "measured": 491,
+   "n_contacts": 4,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 41,
+   "rank": 10,
+   "tile": 31,
+   "xyz": [
+    197,
+    0,
+    155
+   ]
+  },
+  {
+   "full": 1026,
+   "local": 7,
+   "mass": 824,
+   "measured": 500,
+   "n_contacts": 4,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 41,
+   "rank": 10,
+   "tile": 32,
+   "xyz": [
+    138,
+    255,
+    133
+   ]
+  },
+  {
+   "full": 632,
+   "local": 12,
+   "mass": 622,
+   "measured": 492,
+   "n_contacts": 2,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 47,
+   "rank": 11,
+   "tile": 31,
+   "xyz": [
+    220,
+    0,
+    127
+   ]
+  },
+  {
+   "full": 1169,
+   "local": 8,
+   "mass": 1124,
+   "measured": 501,
+   "n_contacts": 3,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 47,
+   "rank": 11,
+   "tile": 32,
+   "xyz": [
+    171,
+    255,
+    133
+   ]
+  },
+  {
+   "full": 570,
+   "local": 14,
+   "mass": 486,
+   "measured": 494,
+   "n_contacts": 2,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 79,
+   "rank": 12,
+   "tile": 31,
+   "xyz": [
+    253,
+    0,
+    158
+   ]
+  },
+  {
+   "full": 1077,
+   "local": 10,
+   "mass": 1077,
+   "measured": 503,
+   "n_contacts": 1,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 79,
+   "rank": 12,
+   "tile": 32,
+   "xyz": [
+    217,
+    255,
+    99
+   ]
+  },
+  {
+   "full": 596,
+   "local": 11,
+   "mass": 529,
+   "measured": 504,
+   "n_contacts": 3,
+   "part": 7,
+   "pass_leg": true,
+   "pieces": 38,
+   "rank": 13,
+   "tile": 32,
+   "xyz": [
+    233,
+    255,
+    149
+   ]
+  },
+  {
+   "full": 566,
+   "local": 13,
+   "mass": 549,
+   "measured": 506,
+   "n_contacts": 2,
+   "part": 2,
+   "pass_leg": true,
+   "pieces": 17,
+   "rank": 14,
+   "tile": 32,
+   "xyz": [
+    244,
+    255,
+    217
+   ]
+  }
+ ],
+ "external_03": [
+  {
+   "full": 298,
+   "local": 2,
+   "mass": 294,
+   "measured": 325,
+   "n_contacts": 2,
+   "part": 2,
+   "pass_leg": true,
+   "pieces": 5,
+   "rank": 3,
+   "tile": 21,
+   "xyz": [
+    255,
+    12,
+    215
+   ]
+  },
+  {
+   "full": 797,
+   "local": 3,
+   "mass": 788,
+   "measured": 326,
+   "n_contacts": 2,
+   "part": 6,
+   "pass_leg": true,
+   "pieces": 17,
+   "rank": 4,
+   "tile": 21,
+   "xyz": [
+    255,
+    16,
+    146
+   ]
+  },
+  {
+   "full": 1509,
+   "local": 4,
+   "mass": 1498,
+   "measured": 327,
+   "n_contacts": 3,
+   "part": 2,
+   "pass_leg": true,
+   "pieces": 31,
+   "rank": 5,
+   "tile": 21,
+   "xyz": [
+    255,
+    37,
+    135
+   ]
+  },
+  {
+   "full": 595,
+   "local": 2,
+   "mass": 595,
+   "measured": 255,
+   "n_contacts": 1,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 14,
+   "rank": 6,
+   "tile": 16,
+   "xyz": [
+    0,
+    9,
+    219
+   ]
+  },
+  {
+   "full": 1941,
+   "local": 5,
+   "mass": 1941,
+   "measured": 328,
+   "n_contacts": 1,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 14,
+   "rank": 6,
+   "tile": 21,
+   "xyz": [
+    255,
+    65,
+    125
+   ]
+  },
+  {
+   "full": 1048,
+   "local": 3,
+   "mass": 1048,
+   "measured": 256,
+   "n_contacts": 1,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 13,
+   "rank": 7,
+   "tile": 16,
+   "xyz": [
+    0,
+    36,
+    195
+   ]
+  },
+  {
+   "full": 2049,
+   "local": 6,
+   "mass": 2049,
+   "measured": 329,
+   "n_contacts": 1,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 13,
+   "rank": 7,
+   "tile": 21,
+   "xyz": [
+    255,
+    106,
+    161
+   ]
+  },
+  {
+   "full": 1541,
+   "local": 4,
+   "mass": 1497,
+   "measured": 257,
+   "n_contacts": 4,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 24,
+   "rank": 8,
+   "tile": 16,
+   "xyz": [
+    0,
+    43,
+    155
+   ]
+  },
+  {
+   "full": 1728,
+   "local": 7,
+   "mass": 1728,
+   "measured": 330,
+   "n_contacts": 1,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 24,
+   "rank": 8,
+   "tile": 21,
+   "xyz": [
+    255,
+    139,
+    126
+   ]
+  },
+  {
+   "full": 1897,
+   "local": 6,
+   "mass": 1897,
+   "measured": 259,
+   "n_contacts": 1,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 35,
+   "rank": 9,
+   "tile": 16,
+   "xyz": [
+    0,
+    106,
+    131
+   ]
+  },
+  {
+   "full": 1871,
+   "local": 9,
+   "mass": 1871,
+   "measured": 332,
+   "n_contacts": 1,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 35,
+   "rank": 9,
+   "tile": 21,
+   "xyz": [
+    255,
+    186,
+    123
+   ]
+  },
+  {
+   "full": 1843,
+   "local": 7,
+   "mass": 1838,
+   "measured": 260,
+   "n_contacts": 2,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 13,
+   "rank": 10,
+   "tile": 16,
+   "xyz": [
+    0,
+    135,
+    121
+   ]
+  },
+  {
+   "full": 2771,
+   "local": 10,
+   "mass": 2759,
+   "measured": 333,
+   "n_contacts": 2,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 13,
+   "rank": 10,
+   "tile": 21,
+   "xyz": [
+    255,
+    211,
+    123
+   ]
+  },
+  {
+   "full": 1744,
+   "local": 8,
+   "mass": 1744,
+   "measured": 261,
+   "n_contacts": 1,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 11,
+   "rank": 11,
+   "tile": 16,
+   "xyz": [
+    0,
+    172,
+    116
+   ]
+  },
+  {
+   "full": 941,
+   "local": 11,
+   "mass": 941,
+   "measured": 334,
+   "n_contacts": 1,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 11,
+   "rank": 11,
+   "tile": 21,
+   "xyz": [
+    255,
+    233,
+    67
+   ]
+  },
+  {
+   "full": 2178,
+   "local": 9,
+   "mass": 2167,
+   "measured": 262,
+   "n_contacts": 3,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 6,
+   "rank": 12,
+   "tile": 16,
+   "xyz": [
+    0,
+    201,
+    120
+   ]
+  },
+  {
+   "full": 1532,
+   "local": 10,
+   "mass": 886,
+   "measured": 263,
+   "n_contacts": 3,
+   "part": 3,
+   "pass_leg": true,
+   "pieces": 9,
+   "rank": 13,
+   "tile": 16,
+   "xyz": [
+    0,
+    236,
+    129
+   ]
+  }
+ ],
+ "external_04": [
+  {
+   "full": 6613,
+   "local": 17,
+   "mass": 2715,
+   "measured": 571,
+   "n_contacts": 33,
+   "part": 4,
+   "pass_leg": false,
+   "pieces": 40,
+   "rank": 3,
+   "tile": 36,
+   "xyz": [
+    188,
+    0,
+    17
+   ]
+  },
+  {
+   "full": 1498,
+   "local": 18,
+   "mass": 1329,
+   "measured": 572,
+   "n_contacts": 3,
+   "part": 2,
+   "pass_leg": true,
+   "pieces": 34,
+   "rank": 4,
+   "tile": 36,
+   "xyz": [
+    202,
+    0,
+    167
+   ]
+  },
+  {
+   "full": 696,
+   "local": 2,
+   "mass": 690,
+   "measured": 680,
+   "n_contacts": 2,
+   "part": 2,
+   "pass_leg": true,
+   "pieces": 34,
+   "rank": 4,
+   "tile": 44,
+   "xyz": [
+    255,
+    6,
+    128
+   ]
+  },
+  {
+   "full": 997,
+   "local": 3,
+   "mass": 997,
+   "measured": 681,
+   "n_contacts": 1,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 30,
+   "rank": 5,
+   "tile": 44,
+   "xyz": [
+    255,
+    23,
+    100
+   ]
+  },
+  {
+   "full": 952,
+   "local": 4,
+   "mass": 937,
+   "measured": 682,
+   "n_contacts": 2,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 36,
+   "rank": 6,
+   "tile": 44,
+   "xyz": [
+    255,
+    37,
+    143
+   ]
+  },
+  {
+   "full": 1470,
+   "local": 5,
+   "mass": 1324,
+   "measured": 683,
+   "n_contacts": 7,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 59,
+   "rank": 7,
+   "tile": 44,
+   "xyz": [
+    255,
+    56,
+    133
+   ]
+  },
+  {
+   "full": 2624,
+   "local": 6,
+   "mass": 2624,
+   "measured": 684,
+   "n_contacts": 1,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 47,
+   "rank": 8,
+   "tile": 44,
+   "xyz": [
+    255,
+    86,
+    121
+   ]
+  },
+  {
+   "full": 1383,
+   "local": 7,
+   "mass": 1383,
+   "measured": 685,
+   "n_contacts": 1,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 24,
+   "rank": 9,
+   "tile": 44,
+   "xyz": [
+    255,
+    105,
+    117
+   ]
+  },
+  {
+   "full": 370,
+   "local": 8,
+   "mass": 226,
+   "measured": 686,
+   "n_contacts": 5,
+   "part": 45,
+   "pass_leg": true,
+   "pieces": 63,
+   "rank": 10,
+   "tile": 44,
+   "xyz": [
+    255,
+    115,
+    205
+   ]
+  },
+  {
+   "full": 1668,
+   "local": 9,
+   "mass": 1668,
+   "measured": 687,
+   "n_contacts": 1,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 57,
+   "rank": 11,
+   "tile": 44,
+   "xyz": [
+    255,
+    145,
+    118
+   ]
+  },
+  {
+   "full": 964,
+   "local": 10,
+   "mass": 858,
+   "measured": 688,
+   "n_contacts": 3,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 40,
+   "rank": 12,
+   "tile": 44,
+   "xyz": [
+    255,
+    167,
+    106
+   ]
+  },
+  {
+   "full": 1204,
+   "local": 11,
+   "mass": 1124,
+   "measured": 689,
+   "n_contacts": 4,
+   "part": 2,
+   "pass_leg": true,
+   "pieces": 70,
+   "rank": 13,
+   "tile": 44,
+   "xyz": [
+    255,
+    183,
+    165
+   ]
+  },
+  {
+   "full": 1692,
+   "local": 12,
+   "mass": 1692,
+   "measured": 690,
+   "n_contacts": 1,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 40,
+   "rank": 14,
+   "tile": 44,
+   "xyz": [
+    255,
+    205,
+    121
+   ]
+  },
+  {
+   "full": 806,
+   "local": 2,
+   "mass": 806,
+   "measured": 577,
+   "n_contacts": 1,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 50,
+   "rank": 15,
+   "tile": 37,
+   "xyz": [
+    130,
+    255,
+    14
+   ]
+  },
+  {
+   "full": 762,
+   "local": 13,
+   "mass": 716,
+   "measured": 691,
+   "n_contacts": 5,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 50,
+   "rank": 15,
+   "tile": 44,
+   "xyz": [
+    255,
+    234,
+    80
+   ]
+  },
+  {
+   "full": 6104,
+   "local": 3,
+   "mass": 5037,
+   "measured": 578,
+   "n_contacts": 13,
+   "part": 12,
+   "pass_leg": true,
+   "pieces": 49,
+   "rank": 16,
+   "tile": 37,
+   "xyz": [
+    100,
+    255,
+    180
+   ]
+  },
+  {
+   "full": 473,
+   "local": 14,
+   "mass": 250,
+   "measured": 692,
+   "n_contacts": 5,
+   "part": 12,
+   "pass_leg": true,
+   "pieces": 49,
+   "rank": 16,
+   "tile": 44,
+   "xyz": [
+    255,
+    227,
+    163
+   ]
+  }
+ ],
+ "external_08": [
+  {
+   "full": 142,
+   "local": 5,
+   "mass": 142,
+   "measured": 355,
+   "n_contacts": 1,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 2,
+   "rank": 2,
+   "tile": 23,
+   "xyz": [
+    0,
+    1,
+    234
+   ]
+  },
+  {
+   "full": 1803,
+   "local": 6,
+   "mass": 1803,
+   "measured": 356,
+   "n_contacts": 1,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 2,
+   "rank": 3,
+   "tile": 23,
+   "xyz": [
+    0,
+    23,
+    161
+   ]
+  },
+  {
+   "full": 1899,
+   "local": 8,
+   "mass": 1899,
+   "measured": 357,
+   "n_contacts": 1,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 8,
+   "rank": 5,
+   "tile": 23,
+   "xyz": [
+    0,
+    54,
+    116
+   ]
+  },
+  {
+   "full": 2249,
+   "local": 9,
+   "mass": 2249,
+   "measured": 358,
+   "n_contacts": 1,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 5,
+   "rank": 8,
+   "tile": 23,
+   "xyz": [
+    0,
+    124,
+    92
+   ]
+  },
+  {
+   "full": 2547,
+   "local": 10,
+   "mass": 2547,
+   "measured": 359,
+   "n_contacts": 1,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 8,
+   "rank": 9,
+   "tile": 23,
+   "xyz": [
+    0,
+    165,
+    138
+   ]
+  },
+  {
+   "full": 625,
+   "local": 2,
+   "mass": 625,
+   "measured": 514,
+   "n_contacts": 1,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 8,
+   "rank": 9,
+   "tile": 33,
+   "xyz": [
+    255,
+    10,
+    170
+   ]
+  },
+  {
+   "full": 1765,
+   "local": 11,
+   "mass": 1704,
+   "measured": 360,
+   "n_contacts": 4,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 20,
+   "rank": 10,
+   "tile": 23,
+   "xyz": [
+    0,
+    212,
+    124
+   ]
+  },
+  {
+   "full": 1758,
+   "local": 3,
+   "mass": 1502,
+   "measured": 515,
+   "n_contacts": 3,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 20,
+   "rank": 10,
+   "tile": 33,
+   "xyz": [
+    255,
+    34,
+    157
+   ]
+  },
+  {
+   "full": 928,
+   "local": 12,
+   "mass": 924,
+   "measured": 361,
+   "n_contacts": 2,
+   "part": 2,
+   "pass_leg": true,
+   "pieces": 35,
+   "rank": 11,
+   "tile": 23,
+   "xyz": [
+    0,
+    230,
+    101
+   ]
+  },
+  {
+   "full": 2793,
+   "local": 4,
+   "mass": 2766,
+   "measured": 516,
+   "n_contacts": 3,
+   "part": 2,
+   "pass_leg": true,
+   "pieces": 35,
+   "rank": 11,
+   "tile": 33,
+   "xyz": [
+    255,
+    61,
+    132
+   ]
+  },
+  {
+   "full": 390,
+   "local": 14,
+   "mass": 390,
+   "measured": 363,
+   "n_contacts": 1,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 21,
+   "rank": 12,
+   "tile": 23,
+   "xyz": [
+    0,
+    251,
+    38
+   ]
+  },
+  {
+   "full": 2229,
+   "local": 5,
+   "mass": 2229,
+   "measured": 517,
+   "n_contacts": 1,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 21,
+   "rank": 12,
+   "tile": 33,
+   "xyz": [
+    255,
+    129,
+    124
+   ]
+  },
+  {
+   "full": 1805,
+   "local": 6,
+   "mass": 1705,
+   "measured": 518,
+   "n_contacts": 3,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 39,
+   "rank": 13,
+   "tile": 33,
+   "xyz": [
+    255,
+    187,
+    115
+   ]
+  },
+  {
+   "full": 2478,
+   "local": 7,
+   "mass": 1349,
+   "measured": 519,
+   "n_contacts": 5,
+   "part": 26,
+   "pass_leg": true,
+   "pieces": 29,
+   "rank": 14,
+   "tile": 33,
+   "xyz": [
+    255,
+    228,
+    212
+   ]
+  }
+ ],
+ "fresh_01": [
+  {
+   "full": 568,
+   "local": 8,
+   "mass": 522,
+   "measured": 244,
+   "n_contacts": 3,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 3,
+   "rank": 2,
+   "tile": 15,
+   "xyz": [
+    249,
+    0,
+    210
+   ]
+  },
+  {
+   "full": 580,
+   "local": 6,
+   "mass": 580,
+   "measured": 274,
+   "n_contacts": 1,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 3,
+   "rank": 2,
+   "tile": 17,
+   "xyz": [
+    255,
+    11,
+    223
+   ]
+  },
+  {
+   "full": 1184,
+   "local": 9,
+   "mass": 918,
+   "measured": 245,
+   "n_contacts": 6,
+   "part": 8,
+   "pass_leg": true,
+   "pieces": 19,
+   "rank": 3,
+   "tile": 15,
+   "xyz": [
+    214,
+    0,
+    208
+   ]
+  },
+  {
+   "full": 1092,
+   "local": 7,
+   "mass": 870,
+   "measured": 275,
+   "n_contacts": 6,
+   "part": 8,
+   "pass_leg": true,
+   "pieces": 19,
+   "rank": 3,
+   "tile": 17,
+   "xyz": [
+    255,
+    41,
+    206
+   ]
+  },
+  {
+   "full": 2196,
+   "local": 11,
+   "mass": 2196,
+   "measured": 247,
+   "n_contacts": 1,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 77,
+   "rank": 4,
+   "tile": 15,
+   "xyz": [
+    183,
+    0,
+    108
+   ]
+  },
+  {
+   "full": 715,
+   "local": 16,
+   "mass": 638,
+   "measured": 252,
+   "n_contacts": 4,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 48,
+   "rank": 5,
+   "tile": 15,
+   "xyz": [
+    28,
+    0,
+    55
+   ]
+  },
+  {
+   "full": 1530,
+   "local": 14,
+   "mass": 1530,
+   "measured": 282,
+   "n_contacts": 1,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 48,
+   "rank": 5,
+   "tile": 17,
+   "xyz": [
+    255,
+    248,
+    91
+   ]
+  },
+  {
+   "full": 1811,
+   "local": 2,
+   "mass": 1777,
+   "measured": 142,
+   "n_contacts": 3,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 49,
+   "rank": 6,
+   "tile": 9,
+   "xyz": [
+    0,
+    49,
+    195
+   ]
+  },
+  {
+   "full": 2401,
+   "local": 3,
+   "mass": 2355,
+   "measured": 143,
+   "n_contacts": 6,
+   "part": 2,
+   "pass_leg": true,
+   "pieces": 12,
+   "rank": 7,
+   "tile": 9,
+   "xyz": [
+    0,
+    56,
+    109
+   ]
+  },
+  {
+   "full": 3273,
+   "local": 5,
+   "mass": 3165,
+   "measured": 145,
+   "n_contacts": 5,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 24,
+   "rank": 8,
+   "tile": 9,
+   "xyz": [
+    0,
+    185,
+    119
+   ]
+  },
+  {
+   "full": 791,
+   "local": 6,
+   "mass": 459,
+   "measured": 146,
+   "n_contacts": 3,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 5,
+   "rank": 9,
+   "tile": 9,
+   "xyz": [
+    0,
+    211,
+    48
+   ]
+  },
+  {
+   "full": 476,
+   "local": 7,
+   "mass": 450,
+   "measured": 147,
+   "n_contacts": 3,
+   "part": 4,
+   "pass_leg": true,
+   "pieces": 7,
+   "rank": 10,
+   "tile": 9,
+   "xyz": [
+    0,
+    234,
+    41
+   ]
+  },
+  {
+   "full": 42,
+   "local": 8,
+   "mass": 42,
+   "measured": 148,
+   "n_contacts": 1,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 2,
+   "rank": 11,
+   "tile": 9,
+   "xyz": [
+    0,
+    254,
+    7
+   ]
+  }
+ ],
+ "relaxed_01": [
+  {
+   "full": 303,
+   "local": 3,
+   "mass": 291,
+   "measured": 288,
+   "n_contacts": 3,
+   "part": 2,
+   "pass_leg": true,
+   "pieces": 11,
+   "rank": 3,
+   "tile": 18,
+   "xyz": [
+    0,
+    11,
+    213
+   ]
+  },
+  {
+   "full": 2600,
+   "local": 12,
+   "mass": 2575,
+   "measured": 309,
+   "n_contacts": 3,
+   "part": 2,
+   "pass_leg": true,
+   "pieces": 11,
+   "rank": 3,
+   "tile": 19,
+   "xyz": [
+    70,
+    0,
+    209
+   ]
+  },
+  {
+   "full": 934,
+   "local": 4,
+   "mass": 916,
+   "measured": 289,
+   "n_contacts": 2,
+   "part": 11,
+   "pass_leg": true,
+   "pieces": 30,
+   "rank": 4,
+   "tile": 18,
+   "xyz": [
+    0,
+    15,
+    140
+   ]
+  },
+  {
+   "full": 5633,
+   "local": 13,
+   "mass": 5059,
+   "measured": 310,
+   "n_contacts": 10,
+   "part": 11,
+   "pass_leg": true,
+   "pieces": 30,
+   "rank": 4,
+   "tile": 19,
+   "xyz": [
+    170,
+    0,
+    124
+   ]
+  },
+  {
+   "full": 1442,
+   "local": 5,
+   "mass": 1434,
+   "measured": 290,
+   "n_contacts": 3,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 32,
+   "rank": 5,
+   "tile": 18,
+   "xyz": [
+    0,
+    37,
+    136
+   ]
+  },
+  {
+   "full": 1254,
+   "local": 14,
+   "mass": 1224,
+   "measured": 311,
+   "n_contacts": 2,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 32,
+   "rank": 5,
+   "tile": 19,
+   "xyz": [
+    31,
+    0,
+    26
+   ]
+  },
+  {
+   "full": 1731,
+   "local": 6,
+   "mass": 1731,
+   "measured": 291,
+   "n_contacts": 1,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 13,
+   "rank": 6,
+   "tile": 18,
+   "xyz": [
+    0,
+    63,
+    115
+   ]
+  },
+  {
+   "full": 90,
+   "local": 15,
+   "mass": 90,
+   "measured": 312,
+   "n_contacts": 1,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 13,
+   "rank": 6,
+   "tile": 19,
+   "xyz": [
+    249,
+    0,
+    5
+   ]
+  },
+  {
+   "full": 1964,
+   "local": 7,
+   "mass": 1964,
+   "measured": 292,
+   "n_contacts": 1,
+   "part": 4,
+   "pass_leg": true,
+   "pieces": 20,
+   "rank": 7,
+   "tile": 18,
+   "xyz": [
+    0,
+    104,
+    159
+   ]
+  },
+  {
+   "full": 1501,
+   "local": 8,
+   "mass": 1501,
+   "measured": 293,
+   "n_contacts": 1,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 17,
+   "rank": 8,
+   "tile": 18,
+   "xyz": [
+    0,
+    135,
+    108
+   ]
+  },
+  {
+   "full": 1100,
+   "local": 9,
+   "mass": 969,
+   "measured": 294,
+   "n_contacts": 3,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 22,
+   "rank": 9,
+   "tile": 18,
+   "xyz": [
+    0,
+    151,
+    76
+   ]
+  },
+  {
+   "full": 1914,
+   "local": 10,
+   "mass": 1914,
+   "measured": 295,
+   "n_contacts": 1,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 12,
+   "rank": 10,
+   "tile": 18,
+   "xyz": [
+    0,
+    187,
+    124
+   ]
+  },
+  {
+   "full": 2776,
+   "local": 11,
+   "mass": 2776,
+   "measured": 296,
+   "n_contacts": 1,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 5,
+   "rank": 11,
+   "tile": 18,
+   "xyz": [
+    0,
+    211,
+    122
+   ]
+  },
+  {
+   "full": 75,
+   "local": 2,
+   "mass": 75,
+   "measured": 339,
+   "n_contacts": 1,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 5,
+   "rank": 11,
+   "tile": 22,
+   "xyz": [
+    6,
+    255,
+    253
+   ]
+  },
+  {
+   "full": 894,
+   "local": 12,
+   "mass": 894,
+   "measured": 297,
+   "n_contacts": 1,
+   "part": 2,
+   "pass_leg": true,
+   "pieces": 17,
+   "rank": 12,
+   "tile": 18,
+   "xyz": [
+    0,
+    230,
+    56
+   ]
+  },
+  {
+   "full": 5758,
+   "local": 4,
+   "mass": 5748,
+   "measured": 340,
+   "n_contacts": 2,
+   "part": 2,
+   "pass_leg": true,
+   "pieces": 17,
+   "rank": 12,
+   "tile": 22,
+   "xyz": [
+    146,
+    255,
+    189
+   ]
+  },
+  {
+   "full": 2796,
+   "local": 5,
+   "mass": 2714,
+   "measured": 341,
+   "n_contacts": 2,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 10,
+   "rank": 13,
+   "tile": 22,
+   "xyz": [
+    205,
+    255,
+    130
+   ]
+  },
+  {
+   "full": 2584,
+   "local": 6,
+   "mass": 2582,
+   "measured": 342,
+   "n_contacts": 2,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 4,
+   "rank": 14,
+   "tile": 22,
+   "xyz": [
+    126,
+    255,
+    52
+   ]
+  },
+  {
+   "full": 839,
+   "local": 8,
+   "mass": 839,
+   "measured": 343,
+   "n_contacts": 1,
+   "part": 1,
+   "pass_leg": true,
+   "pieces": 1,
+   "rank": 15,
+   "tile": 22,
+   "xyz": [
+    221,
+    255,
+    23
+   ]
+  }
+ ]
+}
