@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "growpatch-retrace"
+version = "0.1.0"
+description = "Trace one local papyrus sheet from a GrowPatch anchor"
+requires-python = ">=3.10"
+dependencies = ["numpy>=1.26", "scipy>=1.11", "tifffile>=2023.12.9"]
+
+[project.optional-dependencies]
+zarr = ["numcodecs>=0.12"]
+figures = ["Pillow>=10.3"]
+[project.scripts]
+growpatch-retrace = "growpatch_retrace.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

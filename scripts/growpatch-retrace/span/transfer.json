@@ -1,0 +1,191 @@
+{
+  "20230422213203": {
+    "bytes": 1844683,
+    "level": "54keV_7.91um_Scroll2A.zarr",
+    "origin": [
+      384,
+      576
+    ],
+    "planned_chunks": 122,
+    "root": "https://dl.ash2txt.org/full-scrolls/Scroll2/PHercParis3.volpkg/",
+    "scale": [
+      1854,
+      1893
+    ],
+    "scroll": 2,
+    "sha256": "e75e6b1b21b350a9de7785e405e3fd31e0e00fdb823bc23d1a8eb9eeac41be8f",
+    "span": [
+      1024,
+      640
+    ],
+    "volume": "20230210143520"
+  },
+  "20230515151114": {
+    "bytes": 2346252,
+    "level": "54keV_7.91um_Scroll2A.zarr",
+    "origin": [
+      448,
+      896
+    ],
+    "planned_chunks": 116,
+    "root": "https://dl.ash2txt.org/full-scrolls/Scroll2/PHercParis3.volpkg/",
+    "scale": [
+      2040,
+      2433
+    ],
+    "scroll": 2,
+    "sha256": "8d504534384a32d33406a64be9095a13010b2d456a00fff307c5f56a996c94b2",
+    "span": [
+      1024,
+      640
+    ],
+    "volume": "20230210143520"
+  },
+  "20230518210035": {
+    "bytes": 2039452,
+    "level": "54keV_7.91um_Scroll2A.zarr",
+    "origin": [
+      320,
+      832
+    ],
+    "planned_chunks": 115,
+    "root": "https://dl.ash2txt.org/full-scrolls/Scroll2/PHercParis3.volpkg/",
+    "scale": [
+      1745,
+      2356
+    ],
+    "scroll": 2,
+    "sha256": "774bb427ec9295c657253da1e15e94dc3fd11abe1981fcc02a1f81931fed0490",
+    "span": [
+      1024,
+      640
+    ],
+    "volume": "20230210143520"
+  },
+  "20230522182853": {
+    "bytes": 3596291,
+    "level": "54keV_7.91um_Scroll2A.zarr",
+    "origin": [
+      320,
+      2240
+    ],
+    "planned_chunks": 105,
+    "root": "https://dl.ash2txt.org/full-scrolls/Scroll2/PHercParis3.volpkg/",
+    "scale": [
+      1844,
+      5121
+    ],
+    "scroll": 2,
+    "sha256": "d2f64c87ba17926727cdd3a8036dea587d66343ac16e684868c731a82471075b",
+    "span": [
+      1024,
+      640
+    ],
+    "volume": "20230210143520"
+  },
+  "20230709155141": {
+    "bytes": 13346428,
+    "level": "54keV_7.91um_Scroll2A.zarr",
+    "origin": [
+      3712,
+      1024
+    ],
+    "planned_chunks": 94,
+    "root": "https://dl.ash2txt.org/full-scrolls/Scroll2/PHercParis3.volpkg/",
+    "scale": [
+      8475,
+      2798
+    ],
+    "scroll": 2,
+    "sha256": "dfda2c5ee28bbaf5e9b0451adcc7dc9af032ecdd18b91921993d886bf3181fa0",
+    "span": [
+      1024,
+      640
+    ],
+    "volume": "20230210143520"
+  },
+  "20240516205750": {
+    "bytes": 26290080,
+    "level": "54keV_7.91um_Scroll2A.zarr",
+    "origin": [
+      9472,
+      1216
+    ],
+    "planned_chunks": 125,
+    "root": "https://dl.ash2txt.org/full-scrolls/Scroll2/PHercParis3.volpkg/",
+    "scale": [
+      20075,
+      3100
+    ],
+    "scroll": 2,
+    "sha256": "6f64348478c2a6acbebaa08914d07c688f1a2d5d53619713c6af37464df22a9b",
+    "span": [
+      1024,
+      640
+    ],
+    "volume": "20230210143520"
+  },
+  "20240618142020": {
+    "bytes": 33796029,
+    "level": "53keV_7.91um_Scroll3.zarr",
+    "origin": [
+      12288,
+      896
+    ],
+    "planned_chunks": 107,
+    "root": "https://dl.ash2txt.org/full-scrolls/Scroll3/PHerc332.volpkg/",
+    "scale": [
+      25684,
+      2489
+    ],
+    "scroll": 3,
+    "sha256": "cdd1374a06cd1167f2d46d7a9acee7568daa581d7020e2f453d99b3446857f46",
+    "span": [
+      1024,
+      640
+    ],
+    "volume": "20231117143551"
+  },
+  "20240712064330": {
+    "bytes": 1388304,
+    "level": "53keV_7.91um_Scroll3.zarr",
+    "origin": [
+      832,
+      128
+    ],
+    "planned_chunks": 105,
+    "root": "https://dl.ash2txt.org/full-scrolls/Scroll3/PHerc332.volpkg/",
+    "scale": [
+      2751,
+      993
+    ],
+    "scroll": 3,
+    "sha256": "309d36f5e8f6ea2f2df4a8a11ce5c09ab1562f5ca6d645c6d66a318e8c9d4230",
+    "span": [
+      1024,
+      640
+    ],
+    "volume": "20231117143551"
+  },
+  "20240715203740": {
+    "bytes": 771018,
+    "level": "53keV_7.91um_Scroll3.zarr",
+    "origin": [
+      256,
+      128
+    ],
+    "planned_chunks": 98,
+    "root": "https://dl.ash2txt.org/full-scrolls/Scroll3/PHerc332.volpkg/",
+    "scale": [
+      1579,
+      972
+    ],
+    "scroll": 3,
+    "sha256": "f50af7597490f662647b86ba52284a066f164bf0d354f087146ea13f92328dba",
+    "span": [
+      1024,
+      640
+    ],
+    "volume": "20231117143551"
+  }
+}
