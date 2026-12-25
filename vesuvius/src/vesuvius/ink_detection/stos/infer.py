@@ -9,8 +9,40 @@ from torch.nn import functional as F
 
 from vesuvius.ink_detection.stos.data import MASK_TILE, normalize_raw_ct, tile_validity, try_open_raw_zarr
 from vesuvius.ink_detection.stos.model import ink_logits, load_checkpoint, sample_field
-from vesuvius.ink_detection.volume_io import open_volume, read_bboxes_with_padding
+from vesuvius.ink_detection.volume_io import normalized_source_path, open_volume, read_bboxes_with_padding
 
+
+
+def _positive_um(text: str) -> float:
+    """argparse type for --checkpoint-um: a finite voxel size > 0 (a clear CLI error instead of a later ZeroDivisionError)."""
+    import math
+
+    try:
+        value = float(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"expected a voxel size in um, got {text!r}") from None
+    if not math.isfinite(value) or value <= 0:
+        raise argparse.ArgumentTypeError(f"must be a finite voxel size > 0 um, got {text!r}")
+    return value
+
+
+def resolution_mismatch(volume: str, resolution: int, checkpoint_um: float) -> str | None:
+    """Warning text when CT level ``resolution`` of ``volume`` is not within ±1/6 of ``checkpoint_um``, else None.
+
+    The voxel size is read from the volume name (e.g. ``...-9.362um-...``); a name without one gives no warning."""
+    import re
+
+    um = re.search(r"(\d+(?:\.\d+)?)um", volume)
+    if not um:
+        return None
+    level_um = float(um.group(1)) * 2**resolution
+    if 5 / 6 <= level_um / checkpoint_um <= 7 / 6:
+        return None
+    return (
+        f"stos: warning: --checkpoint-um is {checkpoint_um:g} um, but --resolution {resolution} of this volume is "
+        f"{level_um:.2f} um per voxel (use the level closest to {checkpoint_um:g} um, or pass --checkpoint-um for "
+        f"weights trained at another resolution)"
+    )
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser()
@@ -31,6 +63,56 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--auth-json", type=Path, default=None)
     parser.add_argument("--overwrite", action="store_true")
     parser.add_argument("--device", type=str, default=None)
+    parser.add_argument(
+        "--resume",
+        action="store_true",
+        help="With --max-ram-gb: continue an interrupted run into the same --out (same command otherwise); slabs already "
+        "written are kept, the rest is computed exactly as in an uninterrupted run.",
+    )
+    parser.add_argument("--retries", type=int, default=5, help="With --max-ram-gb: attempts per read after network errors.")
+    parser.add_argument(
+        "--read-workers",
+        type=int,
+        default=1,
+        help="With --max-ram-gb: parallel requests per chunk row (helps on slow remote stores; values unchanged).",
+    )
+    parser.add_argument(
+        "--prefetch-rows",
+        type=int,
+        default=1,
+        help="With --max-ram-gb: chunk rows read ahead (each costs 128 x tile height x tile width bytes of RAM).",
+    )
+    parser.add_argument(
+        "--frame",
+        choices=("box", "volume"),
+        default="box",
+        help="With --max-ram-gb: 'box' writes an array of the box size with an OME translation; 'volume' writes the shape of "
+        "the CT level the output lies on (sparse, no translation) so vc_render_tifxyz and render_ink.py read it in place.",
+    )
+    parser.add_argument(
+        "--skip-empty",
+        action="store_true",
+        help="With --max-ram-gb and an s3:// --volume: list which input chunks the bucket holds and do not request the "
+        "absent ones; they read as the fill value either way, so the output is unchanged. Other stores are read in full.",
+    )
+    parser.add_argument(
+        "--checkpoint-um",
+        type=_positive_um,
+        default=2.4,
+        help="With --max-ram-gb: voxel size (um) of the CT the checkpoint was trained on (default 2.4, the released stos "
+        "checkpoints). Only used to warn when --resolution of --volume does not match it, e.g. pass 9.36 for weights "
+        "fine-tuned on 9 um CT.",
+    )
+    parser.add_argument(
+        "--max-ram-gb",
+        type=float,
+        default=None,
+        help="With --bbox (voxels of --resolution, as without this option) and an OME-Zarr --out: stream the result slab by "
+        "slab (stos/tiled.py) instead of holding the whole box in RAM; the run is refused before anything is written when "
+        "its planned buffers (open slabs, input rows, plus a fixed 1.5 GB for model and runtime) exceed this budget. Not a "
+        "cap on process memory: batch activations beyond the fixed share are not counted. The output lies on CT level "
+        "--resolution + log2(--output-stride).",
+    )
     return parser.parse_args(argv)
 
 
@@ -408,6 +490,44 @@ def main(argv: list[str] | None = None) -> None:
             cache_dir=args.cache_dir,
             cache_max_gb=args.cache_max_gb,
         )
+
+    if args.bbox is not None and args.max_ram_gb is not None:
+        if args.out.suffix == ".npz":
+            raise ValueError("--max-ram-gb writes an OME-Zarr; pass a directory --out, not .npz")
+        from vesuvius.ink_detection.stos.tiled import StoredChunks, infer_bbox_tiled, read_ct_multiscales
+
+        import sys
+
+        warning = resolution_mismatch(str(args.volume), int(args.resolution), float(args.checkpoint_um))
+        if warning:
+            print(warning, file=sys.stderr)
+        bbox_in = tuple(int(v) for v in args.bbox)  # voxels of --resolution, as without --max-ram-gb
+        infer_bbox_tiled(
+            model,
+            volume,
+            bbox_in,
+            args.out,
+            batch_size=args.batch_size,
+            step=step,
+            device=device,
+            use_autocast=use_autocast,
+            output_stride=args.output_stride,
+            max_ram_gb=args.max_ram_gb,
+            overwrite=args.overwrite,
+            input_level=int(args.resolution),
+            ct_multiscales=read_ct_multiscales(args.volume, auth_json_path=args.auth_json),
+            stored=StoredChunks.open(f"{str(args.volume).rstrip('/')}/{int(args.resolution)}") if args.skip_empty else None,
+            frame=args.frame,
+            resume=args.resume,
+            input_id={"url": normalized_source_path(args.volume), "level": int(args.resolution)},
+            retries=args.retries,
+            read_workers=args.read_workers,
+            prefetch_rows=args.prefetch_rows,
+            volume_shape_out=(
+                tuple(-(-int(n) // args.output_stride) for n in volume.shape[:3]) if args.frame == "volume" else None
+            ),
+        )
+        return
 
     if args.bbox is not None:
         prob_DHW = infer_bbox(
