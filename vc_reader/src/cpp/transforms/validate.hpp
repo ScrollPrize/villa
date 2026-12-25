@@ -28,7 +28,7 @@ inline void check(const ReferenceVolume& reference) {
     require(product(reference.shape) > 0, "reference must be nonempty");
     const auto& values = reference.values;
     require(values.shape == reference.shape && values.kind == 'f' && reference.wide == (values.bytes == 8), "reference must be float32 or float64");
-    values.typed([&](const auto* data) { for (std::size_t i = 0; i < values.size(); ++i) require(std::isfinite(data[i]), "reference must be finite"); });
+    values.typed([&](const auto* data) { for (std::size_t i = 0; i < values.size(); ++i) require(std::isfinite(static_cast<double>(data[i])), "reference must be finite"); });
 }
 // A reference holding its own copy of the values.
 inline ReferenceVolume reference_volume(const Array& values) {
