@@ -46,11 +46,19 @@ The historical `vesuvius.voxelize_obj` command now accepts a tifxyz directory
 Use `--recursive` to include nested directories. It reads geometry and optional
 masks with `vc_reader.tifxyz`, sampling bicubic patches without triangulation.
 Use a current `vc_reader` build with `Surface.points_at(..., tangents=True)`.
+The CPU install below is enough with `pip install numba tqdm`; PyTorch is not needed.
+
+`--spatial-shape` is the Z, Y, X shape of the scan level that the labels are for.
+Surfaces are usually stored in voxels of the full-resolution scan, so labels for a
+coarser level also need an affine. For level 2 (a quarter) of a 20974 x 6621 x 6621 scan:
 
 ```bash
-python -m vesuvius.label_processing.voxelize_objs /data/surfaces \
-  --spatial-shape 1000 2000 2000 --output_path labels.zarr --num_workers 4
+echo '{"transformation_matrix": [[0.25,0,0,0],[0,0.25,0,0],[0,0,0.25,0]]}' > quarter.json
+python -m vesuvius.label_processing.voxelize_objs /data/surfaces --transform quarter.json \
+  --spatial-shape 5244 1656 1656 --output_path labels.zarr --num_workers 4
 ```
+
+`--fast` makes a draft sooner and leaves out some voxels that a surface barely touches.
 
 `--format tifs` writes a complete TIFF stack. Existing affine, normals, surface
 frame, dtype and chunk options remain available; output filename defaults retain
@@ -66,8 +74,9 @@ nearest voxel, with half ties upward. Sampling density is estimated from the
 longest transformed grid edge along each axis, targeting quarter-voxel spacing.
 This approximates coverage and can miss small corner intersections; it is not an
 exact patch/voxel intersection. Invalid patches and out-of-volume points are
-discarded. UV metadata scale does not rescale XYZ coordinates. Surface grids and
-sparse voxel results must fit in memory; interpolation queries are batched.
+discarded. UV metadata scale does not rescale XYZ coordinates. All surfaces are
+held in memory: 73 million grid vertices took 3 GB at the peak. TIFF stacks, normals and frames
+also hold the sparse voxels.
 
 Regression checks use synthetic planes, curved patches, masks and affines:
 `python -m pytest tests/test_voxelize_tifxyz.py` from `vesuvius/`.
