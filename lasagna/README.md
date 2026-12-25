@@ -173,9 +173,9 @@ and managed Lasagna inference write portable provenance.
 
 New Fiber and Lasagna outputs default to the [compact schema v3](docs/volume_schema_v3.md):
 one Zarr store, an embedded manifest, and resolution-based full-channel chunks.
-Existing sidecar outputs remain resumable; Fiber outputs written before stores
-recorded their tiling resume only with `--adopt-unrecorded-tiling`, to be passed
-only when they were predicted with the same tiling. Fiber output declares
+Existing sidecar outputs remain resumable. For both Fiber and Lasagna, if any
+populated store lacks a tiling marker, verify the original tile settings before
+passing `--adopt-unrecorded-tiling` to resume. Fiber output declares
 `validity_channel: chunks` (every stored chunk is a complete prediction; the
 input region is widened to the output chunk grid) and rounds/clamps width to
 uint8 base-volume voxels; `--blank-invalid` additionally zeroes the other
@@ -425,11 +425,11 @@ the inputs yourself before resuming.
 Keep the same `--tile-size`, `--overlap` and `--border` when resuming,
 even for a different crop. Overlap must cover both discarded borders
 and be smaller than the tile size. For example, a border of 16 needs
-at least 32 voxels of overlap. Each populated store must match. Older
-stores can use the tiling from a matching `inference.json`. If neither
-record exists, use a new output path or pass `--adopt-unrecorded-tiling`
-only if you know the original settings match. This flag cannot override
-a recorded mismatch.
+at least 32 voxels of overlap. If any populated store lacks a tiling
+marker, use a new output path or pass `--adopt-unrecorded-tiling` only
+after verifying the original settings. A later run can replace
+`inference.json` without writing chunks, so a match there is insufficient.
+The flag cannot override a recorded mismatch.
 
 Keep the original base dimensions when resuming. If you change
 `--base-ref` or `--base-scale`, the resulting base shape and the shapes

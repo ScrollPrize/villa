@@ -1821,7 +1821,10 @@ def run_preprocess_3d(
 	if None in stored_inputs or None in stored_tilings or (checkpoint_sha256 is not None and None in stored_checkpoints):
 		with read_resume_metadata(output_location.parent / "inference.json"):
 			old_checkpoint, old_input, old_tiling = _sidecar_identities(output_location)
-		stored_tilings = [old_tiling if t is None else t for t in stored_tilings]
+		if None in stored_tilings:
+			# A later attempt can replace inference.json before it writes any chunks.
+			# Keep the missing marker and check the sidecar only for conflicts.
+			stored_tilings.append(old_tiling)
 		if None in stored_checkpoints:
 			stored_checkpoints.append(old_checkpoint)
 		if None in stored_inputs:
@@ -1838,7 +1841,7 @@ def run_preprocess_3d(
 		if owned_input_level:
 			input_level.close()
 		raise _ResumeMismatch(
-			f"{output_path}: existing prediction chunks have no recorded tiling. "
+			f"{output_path}: at least one populated prediction store has no recorded tiling. "
 			"Use a new output path or pass --adopt-unrecorded-tiling only if these chunks "
 			"were predicted with the same --tile-size, --overlap and --border."
 		)
@@ -2924,7 +2927,7 @@ def main_predict3d(argv: list[str] | None = None) -> int:
 		help="Inference tile size (default: checkpoint patch_size).")
 	p.add_argument("--overlap", type=int, default=64, help="Tile overlap in voxels (>= twice the border and < tile size).")
 	p.add_argument("--adopt-unrecorded-tiling", action="store_true",
-		help="Resume chunks without a tiling record only if predicted with these tile settings.")
+		help="Confirm the original tile settings for populated stores without a tiling marker, even if inference.json matches.")
 	p.add_argument("--border", type=int, default=16, help="Hard discard border at tile edges.")
 	p.add_argument("--cos-scaledown", type=int, default=2, help="Downsample factor for cos channel.")
 	p.add_argument("--scaledown", type=int, default=4, help="Downsample factor for other channels.")

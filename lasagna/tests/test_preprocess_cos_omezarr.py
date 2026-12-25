@@ -1239,6 +1239,9 @@ class PreprocessCosOmezarrTests(unittest.TestCase):
 					reject_tiling(["--adopt-unrecorded-tiling"], "recorded tiling")
 					del attrs[key]
 					reject_tiling(["--tile-size", "16"])
+					# A later attempt can replace inference.json without writing any chunks.
+					reject_tiling([], "--adopt-unrecorded-tiling")
+					reject_tiling(["--tile-size", "16", "--adopt-unrecorded-tiling"])
 					sidecar.unlink()
 					reject_tiling([], "no recorded tiling")
 					self.assertEqual(cli_main(args + [str(original), "--input", str(scan), "--ome-chunk", "8",
