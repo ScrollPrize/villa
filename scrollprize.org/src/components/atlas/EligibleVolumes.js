@@ -10,7 +10,7 @@ import eligibility from "@site/src/data/prizeEligibility.json";
 //
 // src/data/prizeEligibility.json is the source of truth: a map from prize slug
 // (the `id` in docs/34_prizes.md's `prizes:` frontmatter) to `{scroll, volume}`
-// pairs, where both ids match the data browser's. `scroll` is redundant given
+// pairs with optional vctomo volume IDs for the same scan. `scroll` is redundant given
 // the volume id but keeps the file human-readable and lets consumers detect a
 // mismatched pair. Display names, scan names, and neuroglancer links are all
 // resolved against the same index the data catalog uses (live
@@ -30,34 +30,35 @@ export default function EligibleVolumes({ prize, summary = "Eligible scroll volu
     <Details
       summary={
         <summary>
-          {summary} ({entries.length})
+          {summary} ({entries.length}{entries.some(e => e.vctomo) ? " scrolls" : ""})
         </summary>
       }
     >
       <ol>
-        {entries.map(({ scroll, volume }) => {
+        {entries.map(({ scroll, volume, vctomo = [] }) => {
           const s = byId.get(scroll);
-          let scanName = null;
-          let ng = null;
-          for (const scan of (s && s.scans) || []) {
-            for (const v of scan.volumes || []) {
-              if (v.id === volume) {
-                scanName = scan.name || scan.id;
-                ng = neuroglancerUrl(v.zarr, `${s.display} ${v.id}`);
-              }
-            }
-          }
+          const scans = s?.scans || [];
+          const scan = scans.find(scan => scan.volumes?.some(v => v.id === volume));
           return (
             <li key={`${scroll}/${volume}`}>
-              <Link to={`/data_browser/${scroll}`}>{(s && s.label) || scroll}</Link>
-              {" — "}
-              {ng ? (
-                <a href={ng} target="_blank" rel="noopener noreferrer">
-                  {scanName}
-                </a>
-              ) : (
-                <code>{volume}</code>
-              )}
+              <Link to={`/data_browser/${scroll}`}>{s?.label || scroll}</Link>
+              {[volume, ...vctomo].map(id => {
+                const v = scan?.volumes.find(v => v.id === id);
+                const ng = v && neuroglancerUrl(v.zarr, `${s.display} ${id}`);
+                const original = id === volume;
+                return (
+                  <React.Fragment key={id}>
+                    {original ? " — " : " · "}
+                    {ng ? (
+                      <a href={ng} target="_blank" rel="noopener noreferrer">
+                        {original ? scan.name || scan.id : id}
+                      </a>
+                    ) : (
+                      <code>{id}</code>
+                    )}
+                  </React.Fragment>
+                );
+              })}
             </li>
           );
         })}

@@ -206,7 +206,7 @@ This is a big prize, and it breaks into two stages: first **segmentation** (unro
 
 Ink detection is often run on 2D renders of segmented surfaces, but detecting ink directly in the 3D volume has real advantages. It only has to run once per scroll, not again for every new segment. It sidesteps the many choices that go into making a render. And a 3D ink prediction can in turn help guide segmentation. Your model is given a small cube of the scan, up to 2.5 mm across, and predicts where the ink is inside it, using only the voxels in that cube. We're looking for a method that works across many scrolls, not one tuned to each, and we'll reward readable lines, sentences and columns over scattered letters.
 
-We evaluate submissions on the highest-z third of each 8–9 µm scroll volume listed under the [2027 Grand Prize](#2027-grand-prize) (the highest 1/3 of that listed volume's z-voxel range), so these regions may not be used for training in any form. The method that recovers the most readable text there wins.
+Your method may use any volume listed for each scroll under the [2027 Grand Prize](#2027-grand-prize). We evaluate submissions on the highest-z third of the **original volume** (listed first for each scroll). The same physical region is reserved for evaluation in every reconstruction and may not be used for training. The method that recovers the most readable text there wins.
 
 <details>
 <summary>Submission criteria and requirements</summary>
@@ -223,7 +223,7 @@ We evaluate submissions on the highest-z third of each 8–9 µm scroll volume l
 
 **Judging**
 
-The reserved evaluation regions are the highest-z third of each 8–9 µm scroll volume listed under the [2027 Grand Prize](#2027-grand-prize) (the highest 1/3 of that listed volume's z-voxel range), plus any other scan, at any resolution, covering the same physical region. No data from them may be used for training in any form: supervised training or fine-tuning, self-supervised pretraining, distillation, pseudo-labels or manual labels. Nor may you use any model trained on them, whether as a teacher, an initialisation or a component. The following are specific exceptions, which you may use in any of these ways. They were trained or produced partly using reserved data, but without information about ink:
+For each scroll, the reserved region is the highest third of the original 8–9 µm volume’s z-voxel range. If you use another reconstruction, use the corresponding physical region even if its z coordinates differ. The training restriction applies to that same region in all scans and reconstructions at any resolution. No data from these regions may be used for training in any form: supervised training or fine-tuning, self-supervised pretraining, distillation, pseudo-labels or manual labels. Nor may you use any model trained on them, whether as a teacher, an initialisation or a component. The following are specific exceptions, which you may use in any of these ways. They were trained or produced partly using reserved data, but without information about ink:
 
 * the [DINOVOL](https://github.com/ScrollPrize/villa/tree/main/dinovol) checkpoints released by the Vesuvius Challenge team on [Hugging Face](https://huggingface.co/scrollprize);
 * the [ATLAS-15k dataset](https://huggingface.co/datasets/Qualzz20/ATLAS-15k) (revision `fabd0c5`), restricted to its patches outside the reserved regions. It contains surface geometry only.
