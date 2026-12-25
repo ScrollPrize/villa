@@ -466,7 +466,7 @@ the second output.
 | `--tta-mirror` | Average valid mirror variants. |
 | `--tta-batch-size` | Maximum mirror variants evaluated together. |
 | `--gpus` | Unique comma-separated CUDA IDs, for example `0,1`; omit for automatic CUDA/CPU selection. |
-| `--device` | `auto` (default), `cpu`, `mps` or `cuda`. `auto` picks CUDA, then MPS, then CPU; `--gpus` selects CUDA devices and cannot be combined with `cpu` or `mps`. |
+| `--device` | `auto` (default), `cpu`, `mps`, `cuda` or `directml`. `auto` picks CUDA, then MPS, then CPU; `--gpus` selects CUDA devices and cannot be combined with `cpu` or `mps`. `directml` is described [below](#windows-gpus-without-cuda). |
 | `--compile-mode` | `torch.compile` mode, default `reduce-overhead`. |
 | `--no-compile` | Use eager inference. Multiple selected GPUs also disable compilation. |
 
@@ -479,6 +479,20 @@ Flat inference has a narrower preprocessing contract than training. It accepts
 `robust_mad` only with the default 1st and 99th percentiles, and `divide` only
 with `divisor: 255`. Other normalization modes are rejected rather than being
 silently replaced with robust normalization.
+
+### Windows GPUs without CUDA
+
+`--device directml` runs the model forward on any DirectX 12 GPU through ONNX
+Runtime's DirectML provider. That covers AMD and Intel graphics, integrated
+ones included, which torch has no device for on Windows. It needs two extra
+packages in the environment: `uv pip install onnx onnxruntime-directml`.
+
+The model is exported to ONNX in memory on the first batch and runs in fp32.
+Everything around the forward (reading, normalization, mirror TTA, blending)
+is the `--device cpu` path, so output matches it to within one uint8 level.
+`torch.compile` is not used. `--gpus N` picks the DirectX adapter index when
+the PC has more than one; the default is adapter 0. Ensembles export one graph
+per member.
 
 ## Native 3D inference
 
