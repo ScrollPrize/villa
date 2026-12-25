@@ -1,5 +1,6 @@
 """Local compact v3 stores resolve channel paths from the .zarr root."""
 import numpy as np
+import pytest
 import torch
 from vc_reader.reader import ZarrWriter, create_group
 
@@ -67,21 +68,26 @@ def test_compact_local_readers_and_streaming_resolve_inside_store(tmp_path):
         torch.testing.assert_close(getattr(out_s, ch), getattr(out_d, ch), atol=1e-5, rtol=0.0)
 
 
-def test_compact_get_preprocessed_params_fallback_uses_store_root(tmp_path, monkeypatch):
+@pytest.mark.parametrize("catalog", [True, False])
+def test_compact_readers_reject_remote_cache(tmp_path, catalog):
     root = tmp_path / "vol.zarr"
     sd1, _ = _write_compact_fixture(root)
+    if catalog:
+        (tmp_path / "lasagna-remote.json").write_text(
+            '{"manifest_file":"vol.zarr/.zattrs","artifact_url":"https://example.test/artifact"}'
+        )
+    else:
+        (root / sd1.zarr_path / ".zattrs").write_text(
+            '{"vc_reader":{"source_url":"https://example.test/artifact/vol.zarr/sd1/1"}}'
+        )
 
-    # A distractor beside vol.zarr with shape (1, 12, 12, 12) would yield base_shape (24, 24, 24).
-    bad1 = ZarrWriter.create(tmp_path / sd1.zarr_path, shape=(1, 12, 12, 12), chunks=(1, 12, 12, 12), dtype="uint8")
-    bad1[:] = np.zeros((1, 12, 12, 12), dtype=np.uint8)
-
-    loaded = LasagnaVolume.load(root)
-    loaded.base_shape_zyx = None
-    monkeypatch.setattr(LasagnaVolume, "load", staticmethod(lambda *a, **kw: loaded))
-
-    params = fit_data.get_preprocessed_params(str(root))
-    assert params["base_shape_zyx"] == (16, 16, 16)
-    assert params["volume_extent_fullres"] == (16, 16, 16)
+    device = torch.device("cpu")
+    with pytest.raises(ValueError, match="remote cache"):
+        fit_data.load_single_channel(path=str(root), device=device, channel="cos")
+    with pytest.raises(ValueError, match="remote cache"):
+        fit_data.load_3d(path=str(root), device=device)
+    with pytest.raises(ValueError, match="remote cache"):
+        fit_data.load_3d_streaming(path=str(root), device=device)
 
 
 def test_legacy_v2_manifest_still_resolves_beside_manifest(tmp_path):
@@ -93,7 +99,6 @@ def test_legacy_v2_manifest_still_resolves_beside_manifest(tmp_path):
     LasagnaVolume(
         path=manifest,
         version=2,
-        base_shape_zyx=(16, 16, 16),
         groups={"cos": cos, "grad_mag": gm, "nx": nx, "ny": ny},
     ).save()
     for group, shape, val in (
@@ -105,6 +110,7 @@ def test_legacy_v2_manifest_still_resolves_beside_manifest(tmp_path):
         arr = ZarrWriter.create(tmp_path / group.zarr_path, shape=shape, chunks=shape, dtype="uint8")
         arr[:] = np.full(shape, val, dtype=np.uint8)
 
+    assert fit_data.get_preprocessed_params(str(manifest))["base_shape_zyx"] == (16, 16, 16)
     vol = LasagnaVolume.load(manifest)
     source = fit_data.resolve_streaming_zarr_source(vol, cos)
     assert not source.remote

@@ -81,22 +81,31 @@ def _join_remote_artifact_url(artifact_url: str, key_parts: tuple[str, ...]) -> 
 	return urlunsplit((parsed.scheme, parsed.netloc, path, parsed.query, parsed.fragment))
 
 
+def _local_group_path(vol: LasagnaVolume, group: ChannelGroup) -> Path:
+	path = vol.base_directory / group.zarr_path
+	if vol.version != 3:
+		return path
+
+	# Missing chunks in a decoded remote cache would read as local fill values.
+	if any((directory / "lasagna-remote.json").is_file() for directory in (vol.path.parent, vol.path)):
+		raise ValueError(f"cannot read compact remote cache as a local volume: {vol.path}")
+	attrs = path / ".zattrs"
+	if attrs.is_file():
+		reader = json.loads(attrs.read_text(encoding="utf-8")).get("vc_reader")
+		if isinstance(reader, dict) and reader.get("source_url"):
+			raise ValueError(f"cannot read decoded remote cache as a local array: {path}")
+	return path
+
+
 def resolve_streaming_zarr_source(
 	vol: LasagnaVolume, group: ChannelGroup
 ) -> StreamingZarrSource:
-	"""Resolve a group without ever accepting VC3D's incomplete sparse cache.
+	"""Use the authoritative remote artifact for legacy VC3D split caches."""
 
-	VC3D deliberately keeps Zarr metadata under ``.lasagna-zarr-metadata`` while
-	chunk objects live in the visible sibling tree.  Opening that visible tree
-	locally would turn every not-yet-cached chunk into Zarr's fill value.  For a
-	split cache, use the marker's authoritative remote artifact instead.
-	"""
-
+	local_path = _local_group_path(vol, group)
 	group_path = str(group.zarr_path)
 	marker_path = vol.path.parent / "lasagna-remote.json"
 	if marker_path.is_file():
-		# A VC3D marker means the artifact is authoritative.  A copied .zarray
-		# beside incomplete cached chunks would otherwise make Zarr return fills.
 		key_parts = _safe_relative_zarr_key(group_path)
 		artifact_url = _read_validated_lasagna_remote_marker(vol)
 		return StreamingZarrSource(
@@ -104,7 +113,6 @@ def resolve_streaming_zarr_source(
 			remote=True,
 		)
 
-	local_path = vol.base_directory / group_path
 	if any((local_path / name).is_file() for name in (".zarray", "zarr.json")):
 		return StreamingZarrSource(str(local_path), remote=False)
 
@@ -919,7 +927,7 @@ def load_single_channel(
 	if channel not in vol.all_channels():
 		raise ValueError(f"channel '{channel}' not in volume (available: {vol.all_channels()})")
 	group, ch_idx = vol.channel_group(channel)
-	zarr_path = str(vol.base_directory / group.zarr_path)
+	zarr_path = str(_local_group_path(vol, group))
 	zsrc = open_zarr(zarr_path)
 	shape = tuple(int(v) for v in zsrc.shape)
 	Z_all, Y_all, X_all, is_3d = _validate_group_zarr_shape(
@@ -1223,7 +1231,7 @@ def get_preprocessed_params(path: str) -> dict:
 	# This is a fallback only; modern manifests do not validate data at startup.
 	last_exc: Exception | None = None
 	for group_name, g in sorted(vol.groups.items(), key=lambda item: item[1].sd_fac):
-		zarr_path = str(vol.base_directory / g.zarr_path)
+		zarr_path = str(_local_group_path(vol, g))
 		try:
 			zsrc = open_zarr(zarr_path)
 			shape = tuple(int(v) for v in zsrc.shape)
@@ -1285,7 +1293,7 @@ def load_3d(
 		4D (C,Z,Y,X) zarr arrays.
 		"""
 		group, ch_idx = vol.channel_group(name)
-		zarr_path = str(vol.base_directory / group.zarr_path)
+		zarr_path = str(_local_group_path(vol, group))
 		zsrc = open_zarr(zarr_path)
 		shape = tuple(int(v) for v in zsrc.shape)
 		Z_all, Y_all, X_all, is_3d = _validate_group_zarr_shape(
