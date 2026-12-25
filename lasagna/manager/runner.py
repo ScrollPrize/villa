@@ -62,6 +62,8 @@ def _load_completed_provenance(
         return [], None, f"portable provenance is unreadable: {error}"
     if not isinstance(value, dict):
         return [], None, "portable provenance must contain a JSON object"
+    if run_uuid is not None and value.get("run_uuid") != run_uuid:
+        return [], None, f"run UUID differs between durable record and {path.name}"
     artifacts = value.get("artifacts")
     inventory = list(artifacts) if isinstance(artifacts, list) else []
     inference = value.get("inference")
@@ -69,8 +71,6 @@ def _load_completed_provenance(
     input_record = dict(input_record) if isinstance(input_record, dict) else None
     if value.get("status") != "completed":
         return inventory, input_record, f"portable provenance status is {value.get('status')!r}, expected 'completed'"
-    if run_uuid is not None and value.get("run_uuid") != run_uuid:
-        return [], None, f"run UUID differs between durable record and {path.name}"
     try:
         portable_artifact_paths(artifacts, provenance_name=path.name)
     except ValueError as error:

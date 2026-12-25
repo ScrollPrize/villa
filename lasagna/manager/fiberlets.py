@@ -1097,6 +1097,8 @@ def resume_fiberlet(
     if session and client.has_session(session):
         raise ValueError(f"Fiberlet run {record.get('run_name')!r} still has a live tmux session")
     record.update(status="created", started_at=None, ended_at=None, exit_code=None, pid=None, process_start_time=None, tmux_window_id=None)
+    record.pop("completion_error", None)
+    record.pop("provenance_error", None)
     record.setdefault("lifecycle", {})["fiberlet_preprocess"] = "created"
     command_record = _load_json(run_dir / "command.json", "recorded command")
     return launch_recorded_job(

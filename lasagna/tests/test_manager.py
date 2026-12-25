@@ -1092,11 +1092,17 @@ def test_fiberlet_launch_uses_shared_runner_and_portable_source_identity(tmp_pat
     }]
     assert str(tmp_path) not in json.dumps(portable)
 
-    record.update(status="interrupted", ended_at="2026-08-23T01:00:00Z")
-    record["lifecycle"]["fiberlet_preprocess"] = "interrupted"
+    record.update(
+        status="failed", ended_at="2026-08-23T01:00:00Z",
+        completion_error="invalid dataset", provenance_error="missing provenance",
+    )
+    record["lifecycle"]["fiberlet_preprocess"] = "failed"
     atomic_json(run_dir / "metadata.json", record)
     resumed_tmux = FakeTmux()
     assert resume_fiberlet(config, record["run_name"], tmux=resumed_tmux) == run_dir
+    resumed = json.loads((run_dir / "metadata.json").read_text())
+    assert "completion_error" not in resumed
+    assert "provenance_error" not in resumed
     resumed_command = json.loads((run_dir / "command.json").read_text())
     assert resumed_command == command
     assert resumed_tmux.created[0][2][1:3] == ["-m", "lasagna.manager.runner"]
@@ -1796,15 +1802,16 @@ def test_runner_rejects_invalid_inventory(tmp_path, artifacts, exit_code):
 
 
 @pytest.mark.parametrize("run_uuid", ["current", "previous", None])
-def test_runner_checks_managed_run_identity(tmp_path, run_uuid):
+@pytest.mark.parametrize("status, exit_code", [("completed", 0), ("running", 0), ("failed", 37)])
+def test_runner_checks_managed_run_identity(tmp_path, run_uuid, status, exit_code):
     atomic_json(tmp_path / "metadata.json", {
         "status": "created", "lifecycle": {"inference": "created"}, "run_uuid": "current",
     })
     atomic_json(tmp_path / "command.json", {
-        "resolved_argv": [sys.executable, "-c", "raise SystemExit(0)"],
+        "resolved_argv": [sys.executable, "-c", f"raise SystemExit({exit_code})"],
     })
     provenance = {
-        "status": "completed", "artifacts": [{"path": "x.json"}],
+        "status": status, "artifacts": [{"path": "x.json"}],
         "inference": {"input": {"remote": True}},
     }
     if run_uuid is not None:
@@ -1812,14 +1819,17 @@ def test_runner_checks_managed_run_identity(tmp_path, run_uuid):
     atomic_json(tmp_path / "artifacts" / "inference.json", provenance)
 
     matched = run_uuid == "current"
-    assert runner_main([str(tmp_path)]) == (0 if matched else 1)
+    success = matched and status == "completed"
+    assert runner_main([str(tmp_path)]) == (0 if success else exit_code or 1)
     metadata = json.loads((tmp_path / "metadata.json").read_text())
+    assert metadata["status"] == ("completed" if success else "failed")
+    if not success:
+        error = metadata["provenance_error" if exit_code else "completion_error"]
+        assert ("status" if matched else "run UUID") in error
     if matched:
-        assert metadata["status"] == "completed"
         assert metadata["artifacts"]["inventory"] == provenance["artifacts"]
+        assert metadata["input"] == provenance["inference"]["input"]
     else:
-        assert metadata["status"] == "failed"
-        assert "run UUID" in metadata["completion_error"]
         assert metadata["artifacts"]["inventory"] == []
         assert "input" not in metadata
 
