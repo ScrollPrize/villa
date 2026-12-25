@@ -14,6 +14,7 @@
 #include <unordered_map>
 #include <limits>
 #include <map>
+#include <mutex>
 #include <numeric>
 #include <set>
 #include <sstream>
@@ -25,6 +26,7 @@
 #include <vc_object_store/geometry/SurfaceIndex.hpp>
 #include "vc_object_store/Uuid.hpp"
 #include "vc_object_store/CtSheetNormal.hpp"
+#include "vc_object_store/ParallelFor.hpp"
 
 namespace vc::object_links::detail {
 namespace {
@@ -71,6 +73,11 @@ public:
         if (pooled_) return {{"normal_pool", pool_.string()}};
         return nullptr;
     }
+    // Threads worth sampling from. A CT normal takes milliseconds; a lasagna
+    // normal is one voxel read under the sampler's lock.
+    size_t workers() const {
+        return ct_ ? std::min<size_t>(8, std::max(1u, std::thread::hardware_concurrency())) : 1;
+    }
     // Strip-cache identity for the selected volume(s); none without normals.
     std::optional<nlohmann::json> identity() const;
     vc::CtSheetNormal sampleNormal(const cv::Vec3d& point, const std::atomic_bool* cancel) const {
@@ -93,6 +100,7 @@ public:
             throw vc::SheetNormalSourceError(std::string("normal source ") + location().dump() + ": " + e.what());
         }
         if (profile_) {
+            std::lock_guard lock(profileMutex_);
             seconds_ += std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count();
             ++queries_;
             invalid_ += !result.valid;
@@ -111,6 +119,7 @@ private:
     std::unique_ptr<vc::LasagnaSheetNormalSampler> lasagna_;
     std::unique_ptr<vc::PooledLasagnaSheetNormalSampler> pooled_;
     bool profile_ = std::getenv("VC_FIBER_SURFACE_PROFILE") != nullptr;
+    mutable std::mutex profileMutex_;
     mutable size_t queries_ = 0, invalid_ = 0;
     mutable double seconds_ = 0;
 };
@@ -170,6 +179,24 @@ std::vector<cv::Vec3d> gaussianAlong(const std::vector<cv::Vec3d>& values, doubl
     return out;
 }
 
+// Runs work(column) for every column on the sampler's workers. Progress is
+// reported between blocks, from the calling thread.
+template<class F>
+void forEachColumn(int cols, const SheetNormalSource& sampler, const LineSurfaceParams& params,
+                   const char* stage, const std::atomic_bool* cancel, const F& work)
+{
+    const size_t workers = sampler.workers();
+    const int block = workers == 1 ? 1 : int(8 * workers);
+    for (int first = 0; first < cols; first += block) {
+        objects::util::reportProgress(params.progress, stage, first, cols);
+        objects::parallelFor(size_t(std::min(block, cols - first)), workers, [&](size_t i) {
+            checkCancelled(cancel);
+            work(first + int(i));
+        });
+    }
+    objects::util::reportProgress(params.progress, stage, cols, cols);
+}
+
 // The reduced fast strip: centerline resampled every stripSpacing,
 // marched stripRowsEachSide rows out along the in-sheet cross direction
 // while following the selected sheet normals (CT structure tensor or lasagna).
@@ -204,18 +231,12 @@ std::shared_ptr<SurfaceGrid> buildStrip(const LineData& fiber, const SheetNormal
     for (int c = 0; c < cols; ++c) center[c] = atArc(columns[c]);
     for (int c = 0; c < cols; ++c)
         tangent[c] = unit(center[std::min(c + 1, cols - 1)] - center[std::max(c - 1, 0)]);
-    objects::util::reportProgress(params.progress, "sampling centerline normals", 0, cols);
-    bool anyNormal = false;
-    for (int c = 0; c < cols; ++c) {
-        checkCancelled(cancel);
-        objects::util::reportProgress(params.progress, "sampling centerline normals", c, cols);
+    forEachColumn(cols, sampler, params, "sampling centerline normals", cancel, [&](int c) {
         const auto sample = sampler.sampleNormal(center[c], cancel);
         badNormal[c] = !sample.valid || cv::norm(sample.normal) < 1e-6;
         normal[c] = badNormal[c] ? cv::Vec3d{0, 0, 0} : unit(sample.normal);
-        anyNormal |= !badNormal[c];
-    }
-    objects::util::reportProgress(params.progress, "sampling centerline normals", cols, cols);
-    if (!anyNormal)
+    });
+    if (std::all_of(badNormal.begin(), badNormal.end(), [](char b) { return b; }))
         throw std::runtime_error("no valid sheet normals along fiber " + fiber.uuid);
     int previous = -1;
     for (int c = 0; c < cols; ++c) {
@@ -249,11 +270,9 @@ std::shared_ptr<SurfaceGrid> buildStrip(const LineData& fiber, const SheetNormal
     std::vector<cv::Vec3d> xyz(size_t(rows) * cols);
     for (int c = 0; c < cols; ++c) xyz[size_t(middle) * cols + c] = center[c];
     // Columns march independently. Start where the centerline pass finished
-    // so its most recent CT gradient tiles can be reused before eviction.
-    objects::util::reportProgress(params.progress, "marching normal strips", 0, cols);
-    for (int c = cols; c-- > 0;) {
-        objects::util::reportProgress(params.progress, "marching normal strips", cols - c - 1, cols);
-        checkCancelled(cancel);
+    // so its most recent CT normals can be reused before eviction.
+    forEachColumn(cols, sampler, params, "marching normal strips", cancel, [&](int marched) {
+        const int c = cols - 1 - marched;
         for (int side : {-1, 1}) {
             if (rowsEachSide == 0) break;
             cv::Vec3d p = center[c], direction = cross[c] * double(side), n = normal[c];
@@ -274,11 +293,10 @@ std::shared_ptr<SurfaceGrid> buildStrip(const LineData& fiber, const SheetNormal
                 xyz[size_t(middle + side * r) * cols + c] = p;
             }
         }
-    }
+    });
     // Contract inner-bend rows before they can fold across the centerline.
     std::vector<double> radius(cols, std::numeric_limits<double>::infinity());
     std::vector<cv::Vec3d> curvatureDir(cols, cv::Vec3d{0, 0, 0});
-    objects::util::reportProgress(params.progress, "marching normal strips", cols, cols);
     for (int c = 1; c + 1 < cols; ++c) {
         const auto dt = tangent[c + 1] - tangent[c - 1];
         const double angle = std::asin(std::clamp(cv::norm(tangent[c + 1].cross(tangent[c - 1])), 0.0, 1.0));
