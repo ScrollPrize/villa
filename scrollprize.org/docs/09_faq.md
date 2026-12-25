@@ -172,7 +172,7 @@ Here are some other excellent books we recommend:
 
 Yes, in fact we encourage you to share your progress. Be sure to also post in our Discord, to get feedback from the community.
 
-The only exception: if you are competing for a prize that involves reading new text (the [Grand Prize](prizes#2027-grand-prize) or [PHerc. Paris. 4’s Title](prizes#first-title-prize)), do not make your discovery public — e.g., entire words or passages — until the prize is officially announced. We will work with you to announce your findings.
+If you uncover new text while competing for the [Grand Prize](prizes#2027-grand-prize), [3D Ink Detection Prize](prizes#3d-ink-detection-prize), or [PHerc. Paris. 4’s Title Prize](prizes#first-title-prize), do not share the newly readable words or passages publicly until the prize is officially announced. We will work with you to announce your findings.
 
 ### I’m outside the United States, can I participate and win prizes?
 
