@@ -66,7 +66,7 @@ Many of the team first arrived as contestants, won prizes, and [were then recrui
 
 ### What dates do I need to know?
 
-The [2027 Grand Prize](prizes#2027-grand-prize), [First Letters](prizes#first-letters-prizes), and [PHerc. Paris. 4's Title](prizes#first-title-prize) prizes all close on **June 25th, 2027 (11:59pm Pacific)**. [Progress Prizes](prizes#progress-prizes) are awarded every month — including \$20,000 guaranteed for the best submission. See [Open Prizes](prizes) for everything in one place, and [join the community](get_started) to stay tuned!
+The [2027 Grand Prize](prizes#2027-grand-prize) and [PHerc. Paris. 4's Title](prizes#first-title-prize) prizes both close on **June 25th, 2027 (11:59pm Pacific)**. [Progress Prizes](prizes#progress-prizes) are awarded every month — including \$20,000 guaranteed for the best submission. See [Open Prizes](prizes) for everything in one place, and [join the community](get_started) to stay tuned!
 
 ### What's the historical background of Herculaneum and the scrolls?
 
@@ -172,7 +172,7 @@ Here are some other excellent books we recommend:
 
 Yes, in fact we encourage you to share your progress. Be sure to also post in our Discord, to get feedback from the community.
 
-The only exception: if you are competing for a prize that involves reading new text (the [Grand Prize](prizes#2027-grand-prize), [First Letters](prizes#first-letters-prizes), or [PHerc. Paris. 4’s Title](prizes#first-title-prize)), do not make your discovery public — e.g., entire words or passages — until the prize is officially announced. We will work with you to announce your findings.
+If you uncover new text while competing for the [Grand Prize](prizes#2027-grand-prize), [3D Ink Detection Prize](prizes#3d-ink-detection-prize), or [PHerc. Paris. 4’s Title Prize](prizes#first-title-prize), do not share the newly readable words or passages publicly until the prize is officially announced. We will work with you to announce your findings.
 
 ### I’m outside the United States, can I participate and win prizes?
 
