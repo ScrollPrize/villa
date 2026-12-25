@@ -797,7 +797,8 @@ def _pred_dt_marker(source, shape, level, scale, chunk, gpu):
 	# Do not embed private paths or signed URLs in published metadata.
 	location = source if is_remote(source) else str(Path(source).resolve())
 	backend = "cupy-main-u8" if gpu else "edt"
-	return dict(version=2, source=hashlib.sha256(location.encode()).hexdigest(),
+	# CPU version 2 discarded distances in unstored fill chunks.
+	return dict(version=2 if gpu else 3, source=hashlib.sha256(location.encode()).hexdigest(),
 				shape=list(shape), level=level, scale=scale, chunk=chunk, backend=backend)
 
 
@@ -833,7 +834,7 @@ def _cpu_pred_dt_block(pred, start, stop, scale, threads):
 	return _downsample_pred_dt((128 + core_dt - mask[core]).astype(np.uint8), scale)
 
 
-def _cpu_pred_dt_slab(pred, pred_path, out, out_path, level, n_levels,
+def _cpu_pred_dt_slab(pred, out, out_path, level, n_levels,
 					  start, stop, origin, scale, edt_chunk, progress):
 	"""One atomic output chunk at a time, with bounded single-tile EDT scratch."""
 	if scale < 1 or edt_chunk < 1:
@@ -841,7 +842,6 @@ def _cpu_pred_dt_slab(pred, pred_path, out, out_path, level, n_levels,
 	for a, b, o, n, c in zip(start, stop, origin, pred.shape, out.chunks):
 		if o % c or a % (c * scale) or (b != n and b % (c * scale)):
 			raise ValueError("CPU pred-dt requires chunk-aligned bounds")
-	source = ZarrWriter.open(pred_path)
 	coarser = {lv: ZarrWriter.open(os.path.join(out_path, str(lv))) for lv in range(level + 1, n_levels)}
 	threads = min(4, os.cpu_count() or 1)
 	side = max(1, min(128, edt_chunk) // scale)
@@ -856,26 +856,12 @@ def _cpu_pred_dt_slab(pred, pred_path, out, out_path, level, n_levels,
 		size = tuple(min(c, b - p) for p, b, c in zip(pos, end, out.chunks))
 		first = tuple(a + (p - o) * scale for a, p, o in zip(start, pos, origin))
 		last = tuple(min(b, a + n * scale) for a, b, n in zip(first, stop, size))
-		# Absent chunks mean no data (0), not measured background (80).
-		keys = [range(a // c, _ds_end(b, c)) for a, b, c in zip(first, last, source.chunks)]
-		valid = None
-		for key in itertools.product(*keys):
-			if not source.chunk_exists(key):
-				if valid is None:
-					valid = np.ones(size, dtype=bool)
-				valid[tuple(slice(_ds_end(k*c-a, scale), _ds_end((k+1)*c-a, scale))
-							for k, c, a in zip(key, source.chunks, first))] = False
-		if valid is not None and not valid.any():
-			skipped += 1
-			continue
 		block = np.empty(size, dtype=np.uint8)
 		for offset in itertools.product(*(range(0, n, side) for n in size)):
 			lo = tuple(a + i * scale for a, i in zip(first, offset))
 			hi = tuple(min(b, a + side * scale) for a, b in zip(lo, last))
 			dest = tuple(slice(i, i + side) for i in offset)
 			block[dest] = _cpu_pred_dt_block(pred, lo, hi, scale, threads)
-		if valid is not None:
-			block[~valid] = 0
 		invalidate_coarser_chunks(coarser, level, index)
 		out[tuple(slice(p, p + n) for p, n in zip(pos, size))] = block
 		done += 1
@@ -921,7 +907,7 @@ def _compute_pred_dt_slab(
 		use_gpu = _pred_dt_gpu("cuda" if torch.cuda.is_available() else "cpu")
 	if not use_gpu:
 		return _cpu_pred_dt_slab(
-			pred_zarr, pred_path, output_level_arr, output_omezarr_path, int(output_level_key), n_levels,
+			pred_zarr, output_level_arr, output_omezarr_path, int(output_level_key), n_levels,
 			(pred_z0, pred_y0, pred_x0), (pred_z1, pred_y1, pred_x1),
 			(out_z0, out_y0, out_x0), scaledown, edt_chunk, progress,
 		)

@@ -71,12 +71,14 @@ def test_uniform_stored_chunks(tmp_path, value, code):
     assert np.all(out[:] == code)
 
 
-def test_sparse_and_absent_chunks(tmp_path):
-    a = ZarrWriter.create(tmp_path/"pred", shape=(8, 8, 24), chunks=(8, 8, 4), dtype="uint8")
-    a[:, :, :4] = 0
-    out, _, run = slab(tmp_path, a)
-    assert np.all(out[:, :, :4] == 80) and not out[:, :, 4:].any()
-    assert run()["edt_processed"] == 0 and out.stored_chunks() == [(0, 0, 0)]
+def test_distances_across_omitted_background_chunks(tmp_path):
+    x = np.zeros((8, 8, 24), dtype="uint8")
+    x[:, :, 3] = 255
+    a = ZarrWriter.create(tmp_path/"pred", shape=x.shape, chunks=(8, 8, 4), dtype="uint8", skip_empty=True)
+    a[:] = x
+    assert a.stored_chunks() == [(0, 0, 0)]
+    out, _, _ = slab(tmp_path, a)
+    np.testing.assert_array_equal(out[:], reference(x))
 
 
 def test_context_outside_crop_and_saturation(tmp_path):
@@ -117,6 +119,6 @@ def test_backend_dispatch_and_guard(monkeypatch, tmp_path):
     marker = prep._pred_dt_marker(str(tmp_path / "pred"), (9, 9, 9), 1, 2, 8, False)
     (tmp_path / ".zattrs").write_text(json.dumps({"pred_dt_builder": marker}))
     prep._check_pred_dt_resume(tmp_path, marker)
-    for key, val in dict(backend="cupy", version=0, scale=1, source="other").items():
+    for key, val in dict(backend="cupy", version=2, scale=1, source="other").items():
         with pytest.raises(ValueError, match="incompatible pred_dt"):
             prep._check_pred_dt_resume(tmp_path, {**marker, key: val})
