@@ -458,3 +458,68 @@ def test_real_training_entry_preserves_prepare_sync_and_ema_numerics(
     torch.testing.assert_close(checkpoint["ema_model"]["value"], torch.tensor(0.9))
     assert checkpoint["model"]["counter"].item() == 2
     assert checkpoint["ema_model"]["counter"].item() == 2
+
+
+def test_training_without_validation_patches_still_writes_train_previews(
+    tmp_path: Path, monkeypatch
+):
+    import vesuvius.ink_detection.data.dataset as dataset_module
+    import vesuvius.ink_detection.models.model as model_module
+    import vesuvius.ink_detection.training.losses as losses_module
+    import vesuvius.ink_detection.training.optimizers as optimizers_module
+    import vesuvius.ink_detection.training.samplers as samplers_module
+
+    authored = _training_mapping()
+    authored.update(
+        {
+            "num_iterations": 3,
+            "out_dir": str(tmp_path / "output"),
+            "grad_acc_steps": 1,
+            "mixed_precision": "no",
+            "dataloader_workers": 0,
+            "pin_memory": False,
+            "val_every": 1,
+            "save_every": 99,
+            "log_every": 99,
+        }
+    )
+    authored["model_config"]["pretrained_backbone"] = "synthetic"
+    config_path = tmp_path / "training.json"
+    config_path.write_text(json.dumps(authored), encoding="utf-8")
+
+    monkeypatch.setattr(dataset_module, "InkDataset", _SyntheticTrainingDataset)
+    monkeypatch.setattr(
+        model_module, "make_model", lambda config: _SyntheticTrainingModel()
+    )
+    monkeypatch.setattr(
+        losses_module, "create_loss", lambda config: _SyntheticTrainingLoss()
+    )
+    monkeypatch.setattr(
+        optimizers_module,
+        "create_training_optimizer",
+        lambda model, config: torch.optim.SGD(model.parameters(), lr=0.1),
+    )
+    monkeypatch.setattr(
+        samplers_module,
+        "build_sampling_policy",
+        lambda patches, config, batch_size: SimpleNamespace(
+            batch_sampler=None,
+            shuffle=False,
+            sampler=None,
+            generator=None,
+            audit={},
+        ),
+    )
+    monkeypatch.setattr(
+        train_module,
+        "create_training_scheduler",
+        lambda optimizer, config: _RecordingScheduler(),
+    )
+
+    assert train_module._run_training(stage_training_request(config_path)) == 0
+
+    # Steps are zero-based and step 0 is skipped, so 3 iterations preview at 1 and 2.
+    previews = sorted(
+        path.name for path in (tmp_path / "output" / "train_previews").iterdir()
+    )
+    assert previews == ["train_preview_000001.tif", "train_preview_000002.tif"]
