@@ -1,5 +1,6 @@
 """Ingest of sources without canonical UUIDs, using uuid5 identities from a namespace."""
 import json
+import sys
 import uuid
 
 import pytest
@@ -62,6 +63,194 @@ def test_legacy_fibers_without_uuids(tmp_path, version):
         assert again["ingested"] == 0 and "already exists" in " ".join(again["problems"])
         # One clash rejects the whole batch, and every clash is reported.
         assert again["uuids"] == [] and sorted(again["existing"]) == sorted(ids)
+
+
+def rewrite_fibers(directory, **fields):
+    """Set the same top-level fields in every fiber file; None removes one."""
+    for path in directory.glob("*.json"):
+        document = json.loads(path.read_text())
+        document.update(fields)
+        path.write_text(json.dumps({k: v for k, v in document.items() if v is not None}))
+
+
+def ingest_fibers(tmp_path, source, **options):
+    """Ingest into a fresh store: the report, the fiber UUIDs and each edge's endpoints."""
+    with ObjectStore.create(str(tmp_path / (uuid.uuid4().hex + ".vcobj")), author="test") as store:
+        report = store.ingest_geometry_source("fiber", source, **options)
+        edges = [{e["a"], e["b"]} for e in store.edges_by_kind("fiber_branch")]
+        assert store.object_count("fiber") == report["ingested"]
+        return report, set(report["uuids"]), edges
+
+
+@pytest.mark.parametrize("namespace", [None, NAMESPACE])
+@pytest.mark.parametrize("kept_uuid", [None, str(uuid.uuid4())])
+@pytest.mark.parametrize("field", ["branches", "adjacent_branches"])
+def test_version4_branches_named_only_by_file(tmp_path, namespace, kept_uuid, field):
+    """VC3D's version-4 files from before the store, as in the published PHerc0139 and PHerc0332 fibers."""
+    directory = tmp_path / "fibers"
+    names = write_v3_fibers(directory, kept_uuid=kept_uuid)
+    if field == "adjacent_branches":
+        for name in names:
+            path = directory / (name + ".json")
+            document = json.loads(path.read_text())
+            document["adjacent_branches"] = document.pop("branches")
+            path.write_text(json.dumps(document))
+    options = {} if namespace is None else dict(uuid_namespace=namespace)
+    _, version3_ids, version3_edges = ingest_fibers(tmp_path, directory, **options)
+    rewrite_fibers(directory, version=4)
+    # The folder, or either file on its own, gives the fibers and link that version 3 gives.
+    for source in (directory, *(directory / (name + ".json") for name in names)):
+        report, ids, edges = ingest_fibers(tmp_path, source, **options)
+        assert report["problems"] == [] and report["ingested"] == 2 and report["edges_imported"] == 1
+        assert ids == version3_ids and edges == version3_edges == [ids]
+        assert kept_uuid is None or kept_uuid in ids
+
+
+def test_version4_branch_resolution_is_per_branch(tmp_path):
+    """One file can hold a branch with a target UUID next to one that names only a file."""
+    directory = tmp_path / "fibers"
+    names = write_v3_fibers(directory, kept_uuid=str(uuid.uuid4()))
+    rewrite_fibers(directory, version=4)
+    path = directory / (names[0] + ".json")
+    document = json.loads(path.read_text())
+    peer = json.loads((directory / (names[1] + ".json")).read_text())["uuid"]
+    document["branches"].append({**document["branches"][0], "target_uuid": peer, "branch_file": "not-needed.json"})
+    path.write_text(json.dumps(document))
+    report, ids, edges = ingest_fibers(tmp_path, directory)
+    assert report["problems"] == [] and report["ingested"] == 2 and edges == [ids]
+    # A target UUID that is present is never replaced by what branch_file names.
+    document["branches"][1].update(target_uuid=str(uuid.uuid4()), branch_file=names[1] + ".json")
+    path.write_text(json.dumps(document))
+    report, ids, _ = ingest_fibers(tmp_path, directory)
+    assert ids == set() and "does not match its artifact" in " ".join(report["problems"])
+
+
+def test_version4_branch_without_uuid_or_file_is_refused(tmp_path):
+    directory = tmp_path / "fibers"
+    names = write_v3_fibers(directory)
+    rewrite_fibers(directory, version=4)
+    path = directory / (names[0] + ".json")
+    document = json.loads(path.read_text())
+    del document["branches"][0]["branch_file"]
+    path.write_text(json.dumps(document))
+    report, ids, _ = ingest_fibers(tmp_path, directory)
+    assert ids == set() and "target_uuid" in " ".join(report["problems"])
+
+
+def test_version4_level0_frame_binds_like_version3(tmp_path):
+    """Pre-store version-4 files name their frame as version 3 does; only level 0 is exactly a store frame."""
+    directory = tmp_path / "fibers"
+    write_v3_fibers(directory, kept_uuid=str(uuid.uuid4()))
+    bound = dict(volume_uuid="20260102150214", scale_factor=1)
+    unbound = dict(volume_uuid=None, scale_factor=None)
+
+    def coordinates(**options):
+        with ObjectStore.create(str(tmp_path / (uuid.uuid4().hex + ".vcobj")), author="test") as store:
+            report = store.ingest_geometry_source("fiber", directory, **options)
+            assert report["problems"] == [] and report["ingested"] == 2 and report["edges_imported"] == 1
+            metas = [store.object(uid)["meta"] for uid in report["uuids"]]
+            return [meta["coordinates"] for meta in metas], [meta["source"] for meta in metas]
+
+    level0 = "PHerc0139/20260102150214@L0"
+    rewrite_fibers(directory, version=3, vc_open_data_coordinate_space=level0)
+    assert coordinates()[0] == [bound, bound]
+    rewrite_fibers(directory, version=4)
+    frames, sources = coordinates()
+    assert frames == [bound, bound]
+    # The file's own fields stay with a version-4 fiber.
+    assert all(source["vc_open_data_coordinate_space"] == level0 for source in sources)
+    # Anything but level 0 at scale 1 imports as it did before: unbound, or in the frame the import names.
+    context = dict(volume_uuid="20260102150214", scale_factor=0.5)
+    for fields in (dict(vc_open_data_coordinate_space="PHerc0139/20260102150214@L1"),
+                   dict(vc_open_data_source_coordinate_scale_factor=2),
+                   dict(vc_open_data_coordinate_space="no frame"), dict(vc_open_data_coordinate_space=7),
+                   dict(vc_open_data_coordinate_space=None)):
+        rewrite_fibers(directory, **fields)
+        assert coordinates()[0] == [unbound, unbound], fields
+        assert coordinates(coordinate_context=context)[0] == [context, context], fields
+        rewrite_fibers(directory, vc_open_data_coordinate_space=level0,
+                       vc_open_data_source_coordinate_scale_factor=None)
+    # A file that states its coordinates keeps them.
+    rewrite_fibers(directory, coordinates=dict(volume_uuid="other", scale_factor=2))
+    assert coordinates()[0] == [dict(volume_uuid="other", scale_factor=2)] * 2
+
+
+@pytest.fixture()
+def folds_case(tmp_path):
+    (tmp_path / "Probe").touch()
+    return (tmp_path / "pROBE").exists()
+
+
+@pytest.mark.parametrize("version", [3, 4])
+@pytest.mark.parametrize("namespace", [None, NAMESPACE])
+def test_fiber_opened_by_another_spelling_keeps_one_identity(tmp_path, folds_case, version, namespace):
+    if not folds_case:
+        pytest.skip("needs a case-insensitive volume (macOS default, or pytest --basetemp on one)")
+    directory = tmp_path / "fibers"
+    names = write_v3_fibers(directory)
+    rewrite_fibers(directory, version=version)
+    options = {} if namespace is None else dict(uuid_namespace=namespace)
+    _, exact_ids, _ = ingest_fibers(tmp_path, directory, **options)
+    # The path given, whose peer links back to the real name.
+    report, ids, edges = ingest_fibers(tmp_path, directory / "ANON_0.JSON", **options)
+    assert report["problems"] == [] and ids == exact_ids and edges == [ids]
+    # The branch_file, from the folder and from each file.
+    path = directory / (names[0] + ".json")
+    document = json.loads(path.read_text())
+    document["branches"][0]["branch_file"] = "Anon_1.json"
+    path.write_text(json.dumps(document))
+    for source in (directory, path, directory / "aNON_0.json", directory / "ANON_1.json"):
+        report, ids, edges = ingest_fibers(tmp_path, source, **options)
+        assert report["problems"] == [] and ids == exact_ids and edges == [ids]
+
+
+@pytest.mark.parametrize("version", [3, 4])
+@pytest.mark.parametrize("namespace", [None, NAMESPACE])
+def test_fibers_whose_names_differ_only_in_case_stay_distinct(tmp_path, folds_case, version, namespace):
+    if folds_case:
+        pytest.skip("needs a case-sensitive volume")
+    directory = tmp_path / "fibers"
+    names = write_v3_fibers(directory)
+    rewrite_fibers(directory, version=version)
+    options = {} if namespace is None else dict(uuid_namespace=namespace)
+    # A spelling that names no file is an absent peer, not a guess at a similar one.
+    path = directory / (names[0] + ".json")
+    exact = path.read_text()
+    path.write_text(exact.replace("anon_1.json", "ANON_1.json"))
+    report, ids, _ = ingest_fibers(tmp_path, directory, **options)
+    assert ids == set() and "branch target file is absent" in " ".join(report["problems"])
+    path.write_text(exact)
+    # A third file is its own fiber, linked to nothing, though its name differs only in case.
+    other = json.loads(exact)
+    other["branches"] = []
+    (directory / "ANON_0.json").write_text(json.dumps(other))
+    report, ids, edges = ingest_fibers(tmp_path, directory, **options)
+    key = (lambda n: derived("fiber:" + n)) if namespace else (
+        lambda n: str(uuid.uuid5(uuid.UUID("e14f6968-9145-494d-8b06-ab2f2fac7f3b"), "vc3d_fiber/" + n + ".json")))
+    assert report["problems"] == [] and ids == {key(n) for n in ("ANON_0", *names)}
+    assert edges == [{key(n) for n in names}]
+    report, ids, _ = ingest_fibers(tmp_path, directory / "ANON_0.json", **options)
+    assert ids == {key("ANON_0")}
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="symlinks need privileges on Windows")
+def test_linked_fiber_files_are_named_by_the_link(tmp_path):
+    """A link is a directory entry of its own, so its name is exact; a broken one is an absent file."""
+    directory = tmp_path / "fibers"
+    write_v3_fibers(directory)
+    rewrite_fibers(directory, version=4)
+    links = tmp_path / "links"
+    links.mkdir()
+    for name in ("anon_0.json", "anon_1.json"):
+        (links / name).symlink_to(directory / name)
+    report, ids, edges = ingest_fibers(tmp_path, links / "anon_0.json")
+    assert report["problems"] == [] and ids == ingest_fibers(tmp_path, directory)[1] and edges == [ids]
+    (links / "anon_1.json").unlink()
+    (links / "anon_1.json").symlink_to(tmp_path / "nowhere.json")
+    report, ids, _ = ingest_fibers(tmp_path, links / "anon_0.json")
+    assert ids == set() and "branch target file is absent" in " ".join(report["problems"])
+    report, ids, edges = ingest_fibers(tmp_path, links / "anon_0.json", drop_dangling_branches=True)
+    assert report["problems"] == [] and len(ids) == 1 and edges == [] and "anon_1.json" in report["notices"][0]
 
 
 def test_canonical_fiber_uuids_are_kept_and_branches_resolve_to_them(tmp_path):

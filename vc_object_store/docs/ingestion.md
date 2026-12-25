@@ -89,13 +89,18 @@ Fiber JSON version 4 is the transfer format. File import also accepts VC3D
 version 1 and 3 fibers and version 1 fiber collections, storing them as
 version 4:
 
-- Version-4 branch endpoints require `target_uuid`; `branch_file` only
+- A version-4 branch endpoint is its `target_uuid`; `branch_file` then only
   locates a missing peer's transport file. Version-3 links resolve by
-  `branch_file`. There is no filename-based endpoint repair.
+  `branch_file`, and so do version-4 branches without a `target_uuid` in fiber
+  files, which is how VC3D saved them before the store and how the published
+  fiber annotations are written. In a collection `target_uuid` is required.
+- Files are identified by their name on disk. On a case-insensitive volume,
+  another spelling of a path or `branch_file` gives the same fiber.
 - A link declared from both ends imports once. Reciprocal declarations that
   disagree roll back the whole batch.
 - A level-0 open-data coordinate space becomes the volume binding
-  (`meta.coordinates`), checked against `coordinate_context` when given.
+  (`meta.coordinates`), checked against `coordinate_context` when given. This
+  holds for versions 1 and 3, and for a version-4 file without `coordinates`.
 - Version 1 control points are bare XYZ arrays; a missing `optimization_mode`
   reads as `lasagna`.
 - A fiber without a `uuid` gets a name-based (version 5) UUID derived from

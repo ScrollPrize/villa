@@ -55,6 +55,21 @@ void version3Coordinates(Json& root)
         if (key.starts_with("vc_open_data_")) openData.push_back(key);
     for (const auto& key : openData) root.erase(key);
 }
+
+// VC3D's version-4 files from before the store name their frame the version-3 way and carry no
+// "coordinates". A level-0 frame binds as in version 3. Anything else is left as it was read:
+// the fiber imports unbound, or takes the coordinate context of the import.
+void legacyVersion4Coordinates(Json& root)
+{
+    if (root.contains("coordinates") || !root.value("vc_open_data_coordinate_space", Json()).is_string()) return;
+    const auto space = root.at("vc_open_data_coordinate_space").get<std::string>();
+    const auto slash = space.find('/'), level = space.rfind("@L");
+    const auto factor = root.value("vc_open_data_source_coordinate_scale_factor", Json(1.0));
+    if (slash == std::string::npos || level == std::string::npos || level <= slash + 1 ||
+        space.substr(level) != "@L0" || !factor.is_number() || factor.get<double>() != 1.0) return;
+    root["coordinates"] = mergeGeometryCoordinates(Json::object(),
+        {{"volume_uuid", space.substr(slash + 1, level - slash - 1)}, {"scale_factor", 1}});
+}
 }
 
 GeometrySource decodeFiberJson(const std::string& text)
@@ -66,6 +81,7 @@ GeometrySource decodeFiberJson(const std::string& text)
         throw std::runtime_error("Fiber transfer requires version 1, 3 or 4");
     if (version == 1) version1Fields(root);
     if (version < 4) version3Coordinates(root);
+    else legacyVersion4Coordinates(root);
     detail::validateSourceTopology("fiber", root);
     GeometrySource p;
     p.object.uuid = util::canonicalUuid(root.at("uuid").get<std::string>());
