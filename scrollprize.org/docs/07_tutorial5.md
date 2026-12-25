@@ -522,7 +522,7 @@ vc_render_tifxyz \
 ```
 
 * `--volume` takes the S3 volume directly and streams it; fetched chunks persist in VC3D's shared remote cache (`~/.VC3D/remote_cache` by default), so only the parts of the scroll your segment touches ever get downloaded, and a second render of the same area reuses them. `--voxel-size` and `--voxel-unit` record the physical metadata the remote volume can't provide.
-* `--flip-normals` reproduces the depth orientation of the published renders and the training labels; for your own segment the orientation is unknown, which is what `--direction both` at inference time is for.
+* `--flip-normals` reproduces the depth orientation of the published renders and the training labels; for your own segment the orientation is unknown, which is what `--direction both` at inference time is for. Alternatively, `--auto-flip-normals` makes the choice per segment from how it bends around the scroll's axis, so that layer numbers grow toward the scroll centre as in the published renders; it stops with an error when the segment is too flat or folded to tell.
 
 For w035 this takes about five minutes and writes a ~900&nbsp;MB Zarr:
 
