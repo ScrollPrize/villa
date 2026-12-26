@@ -30,6 +30,7 @@
 #include "SessionDrafts.hpp"
 #include "Keybinds.hpp"
 #include "CommandCatalog.hpp"
+#include "OpenDataCatalogGate.hpp"
 #include "OpenDataNormalGrids.hpp"
 #include "viewer_controls/panels/ViewerCompositePanel.hpp"
 #include "viewer_controls/panels/ViewerInkDetectionPanel.hpp"
@@ -4328,7 +4329,22 @@ bool CWindow::OpenVolume(const QString& path,
     try {
         vc::project::LoadOptions options;
         options.catalog = vcr::catalog::cachedManifest(vcr::catalog::catalogCacheFile(std::string(vcr::catalog::kDefaultManifestUrl)));
+        // Read the entries first: Open Data volumes open only once the catalog
+        // names them, so it is loaded (cached, else downloaded) before they resolve.
+        options.deferResolution = true;
         package = VolumePkg::open(aVpkgPath.toStdString(), options);
+        // A cancelled or failed load leaves those volumes unopened, listed below.
+        if (const auto catalog = vc3d::opendata::catalogForOpenDataLocations(
+                this, tr("Open Project"), package->openDataVolumeLocations(), package->catalog(), interactive))
+            package->adoptCatalog(*catalog);
+        package->resolveDeferredEntries();
+        if (const auto unopened = vc3d::opendata::unopenedOpenDataVolumesMessage(*package); !unopened.isEmpty()) {
+            Logger()->warn("Open Data volumes not opened: {}", unopened.toStdString());
+            if (interactive)
+                QMessageBox::warning(this, tr("Open Data volumes not opened"),
+                                     tr("These volumes were left unopened; their project entries are unchanged.\n\n%1")
+                                         .arg(unopened));
+        }
     } catch (const std::exception& e) {
         Logger()->error("Failed to open project: {}", e.what());
         loadError = QString::fromUtf8(e.what());

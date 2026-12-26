@@ -720,17 +720,20 @@ const OpenDataSample* OpenDataManifest::findSample(std::string_view id) const no
 
 std::optional<OpenDataVolumeView> OpenDataManifest::volumeAt(std::string_view url, int baseLevel) const
 {
-    const auto trimmed = [](std::string value) {
-        value = withoutTrailingSlashes(std::move(value));
-        return value;
+    // A public location in any spelling (s3://, s3+REGION://, the regional or the
+    // region-less https:// endpoint) is one store: both sides compare as resolved.
+    const auto key = [](std::string value) {
+        value = resolveOpenDataUrl(withoutTrailingSlashes(std::move(value)));
+        if (auto s3 = openDataS3Url(value)) value = resolveOpenDataUrl(std::move(*s3));
+        return withoutTrailingSlashes(std::move(value));
     };
-    const auto wanted = trimmed(std::string(url));
+    const auto wanted = key(std::string(url));
     if (wanted.empty()) return std::nullopt;
     for (const auto& sample : samples)
         for (const auto& volume : sample.volumes) {
             const auto* source = preferredVolumeArtifact(volume);
             for (const auto& artifact : volume.artifacts) {
-                if (artifact.url() != wanted && trimmed(artifact.sourcePath) != wanted) continue;
+                if (key(artifact.url()) != wanted && key(artifact.sourcePath) != wanted) continue;
                 if (&artifact == source) return OpenDataVolumeView{sample.id, volume.id, baseLevel, true, &artifact};
                 if (!classifyDerivedRepresentation(artifact) || !artifact.sourceCoordinateLevel) continue;
                 return OpenDataVolumeView{sample.id, volume.id, baseLevel + *artifact.sourceCoordinateLevel, false, &artifact};
