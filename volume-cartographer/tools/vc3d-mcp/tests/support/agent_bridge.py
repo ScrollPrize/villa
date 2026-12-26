@@ -44,6 +44,8 @@ class FakeAgentBridgeServer:
         # segmentation.save: when True, model the "nothing to flush" idle response
         # (jobId:null); when False, model a running "autosave" job that succeeds.
         self.save_idle: bool = False
+        # When False, rpc.describe models a bridge without GrowPatch rngSeed.
+        self.grow_rng_seed_supported: bool = True
         # Count of accepted client connections (for the connect-race test).
         self.connections: int = 0
         # When False, jobs stay "running" forever (never terminal), so a
@@ -141,12 +143,22 @@ class FakeAgentBridgeServer:
                     "protocolVersion": 2,
                 },
             )
+        elif method == "rpc.describe":
+            properties = {"seed": {"type": "object"}}
+            if self.grow_rng_seed_supported:
+                properties["rngSeed"] = {"type": "integer"}
+            methods = {
+                "segmentation.grow_surface_from_seed": {
+                    "params": {"type": "object", "properties": properties}
+                }
+            }
+            await self._reply(writer, req_id, result={"methods": methods})
         elif method == "state.get":
             await self._reply(writer, req_id, result={"vpkg": None, "volume": None})
-        elif method == "segmentation.grow":
+        elif method in ("segmentation.grow", "segmentation.grow_surface_from_seed"):
             job_id = "job-1"
-            self._job_kinds[job_id] = "segmentation.grow"
-            await self._reply(writer, req_id, result={"jobId": job_id, "kind": "segmentation.grow"})
+            self._job_kinds[job_id] = method
+            await self._reply(writer, req_id, result={"jobId": job_id, "kind": method})
             self._start_job(job_id)
         elif method == "segmentation.save":
             if self.save_idle:

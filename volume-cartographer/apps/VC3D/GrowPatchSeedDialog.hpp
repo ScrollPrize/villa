@@ -2,6 +2,7 @@
 
 #include "elements/VolumeSelector.hpp"
 #include <QString>
+#include <optional>
 
 class QWidget;
 
@@ -15,6 +16,7 @@ struct GrowPatchSeedParams {
     QString integrator{QStringLiteral("midpoint")};
     int workers{1};
     QString outputTag{QStringLiteral("paths")};  // tag of the new surface
+    std::optional<quint32> rngSeed;
 };
 
 bool selectGrowPatchSeedParams(QWidget* parent,

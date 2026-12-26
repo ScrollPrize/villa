@@ -2315,6 +2315,7 @@
         "paramRenames": {
           "minAreaCm": "min_area_cm",
           "outputTag": "output_tag",
+          "rngSeed": "rng_seed",
           "volumeId": "volume_id"
         },
         "tool": "vc3d_grow_surface_from_seed"
@@ -2335,6 +2336,11 @@
           "outputTag": {
             "default": "paths",
             "type": "string"
+          },
+          "rngSeed": {
+            "maximum": 4294967295,
+            "minimum": 0,
+            "type": "integer"
           },
           "seed": {
             "properties": {
