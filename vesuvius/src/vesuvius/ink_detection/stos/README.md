@@ -113,15 +113,15 @@ uv run --extra models python -m vesuvius.ink_detection.stos.infer \
 	--out /path/to/pred.tif
 ```
 
-Add `--output-stride 4` to predict the 3D ink around that surface instead, as a sparse OME-Zarr over the whole volume (only cells within `--margin` voxels of the surface, default 32, are computed and stored):
+Add `--output-stride 4` to predict the 3D ink around that surface instead, as a sparse OME-Zarr over the whole volume (`--surface-margin`, default 32, selects the cells of `--step` voxels that come within that many voxels, along each axis, of a surface vertex; they are computed and stored whole, so the ink ends unevenly, at the margin or beyond it):
 
 ```bash
 uv run --extra models python -m vesuvius.ink_detection.stos.infer \
 	--checkpoint /path/to/checkpoint.pt \
 	--volume /path/to/volume.zarr \
 	--tifxyz /path/to/segment \
-	--output-stride 4 --margin 32 \
+	--output-stride 4 --surface-margin 32 \
 	--out /path/to/ink.zarr
 ```
 
-Opened as an overlay volume in VC3D, the ink follows the surface while it is edited, as long as it stays within the margin. The CT must declare OME transforms, as the open data does, and the overlay sampling should be trilinear. With `--resolution` above 0, `--scale` and `--margin` are in voxels of that level. Voxels hold logits, not probabilities: `128` is probability 0.5, `12.7` levels are one logit, `0` is no CT. Voxel `j` lies on CT voxel `4j`, the model's own lattice.
+Opened as an overlay volume in VC3D, the ink follows the surface while it is edited, as long as it stays within the margin. The CT must declare OME transforms, as the open data does, and the overlay sampling should be trilinear. With `--resolution` above 0, `--scale` and `--surface-margin` are in voxels of that level. Voxels hold logits, not probabilities: `128` is probability 0.5, `12.7` levels are one logit, `0` is no CT. Voxel `j` lies on CT voxel `4j`, the model's own lattice.

@@ -26,10 +26,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--tifxyz", type=Path, default=None)
     parser.add_argument("--scale", type=float, default=1.0)
     parser.add_argument(
-        "--margin",
+        "--surface-margin",
         type=float,
         default=32.0,
-        help="with --tifxyz and --output-stride: voxels kept on every side of the surface, so it can still be edited",
+        help="with --tifxyz and --output-stride: compute every cell of --step voxels that comes within this many voxels, "
+        "along each axis, of a surface vertex. Cells are whole, so the ink reaches further in places (default: 32)",
     )
     parser.add_argument("--batch-size", type=int, default=8)
     parser.add_argument("--step", type=int, default=None)
@@ -638,7 +639,7 @@ def main(argv: list[str] | None = None) -> None:
             model,
             volume,
             pts_zyx_P3,
-            margin=args.margin,
+            margin=args.surface_margin,
             batch_size=args.batch_size,
             step=step,
             device=device,
