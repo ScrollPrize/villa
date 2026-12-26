@@ -654,7 +654,23 @@ class FlatBlockDataset(Dataset):
         # maps an all-zero patch to nonzero values.
         nonempty = int(patch_HWZ.any())
         patch_ZYX = np.moveaxis(patch_HWZ, -1, 0)
-        patch_ZYX = normalize_flat_patch(patch_ZYX, self.preprocessing)
+        if self.preprocessing == "tifxyz_robust" and patch_ZYX.shape != (
+            self.reader.layer_indices.size,
+            block.valid_h,
+            block.valid_w,
+        ):
+            depth_start = self.reader.output_depth_start
+            depth_stop = depth_start + self.reader.layer_indices.size
+            valid = (
+                slice(depth_start, depth_stop),
+                slice(0, block.valid_h),
+                slice(0, block.valid_w),
+            )
+            normalized = normalize_flat_patch(patch_ZYX[valid], self.preprocessing)
+            patch_ZYX = np.zeros(patch_ZYX.shape, dtype=np.float32)
+            patch_ZYX[valid] = normalized
+        else:
+            patch_ZYX = normalize_flat_patch(patch_ZYX, self.preprocessing)
         image_CZYX = torch.from_numpy(patch_ZYX).unsqueeze(0)
         metadata = torch.tensor(
             [block.y0, block.x0, block.valid_h, block.valid_w, nonempty],
