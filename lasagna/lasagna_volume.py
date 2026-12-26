@@ -10,6 +10,7 @@ import json
 import math
 import os
 import shutil
+import stat
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -111,6 +112,16 @@ class LasagnaVolume:
 
 	# --- persistence ---
 
+	@staticmethod
+	def manifest_exists(path: Path) -> bool:
+		# Path.exists() can hide I/O errors on Python 3.14. A dangling
+		# symlink also occupies a name, especially when choosing a backup.
+		try:
+			os.stat(path, follow_symlinks=False)
+		except FileNotFoundError:
+			return False
+		return True
+
 	def _backup_path(self, backup_suffix: str | None) -> Path:
 		suffix = backup_suffix or datetime.now().strftime("%Y%m%d_%H%M%S")
 		stem = self.path.name
@@ -120,10 +131,25 @@ class LasagnaVolume:
 			stem = self.path.stem
 		candidate = self.path.with_name(f"{stem}_old.{suffix}.lasagna.json")
 		i = 1
-		while candidate.exists():
+		while self.manifest_exists(candidate):
 			candidate = self.path.with_name(f"{stem}_old.{suffix}.{i}.lasagna.json")
 			i += 1
 		return candidate
+
+	def _write_backup(self, backup_suffix: str | None) -> None:
+		# Unlike copy2, opening a FIFO directly would wait for a writer.
+		if not stat.S_ISREG(self.path.stat().st_mode):
+			raise shutil.SpecialFileError(f"expected a regular manifest file: {self.path}")
+		backup = self._backup_path(backup_suffix)
+		# copy2 can leave a readable copy behind if copying permissions fails.
+		fd = os.open(backup, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+		try:
+			with os.fdopen(fd, "wb") as dst, self.path.open("rb") as src:
+				shutil.copyfileobj(src, dst)
+			shutil.copystat(self.path, backup)
+		except BaseException:
+			backup.unlink(missing_ok=True)
+			raise
 
 	def save(self, *, backup_existing: bool = False, backup_suffix: str | None = None) -> None:
 		"""Write JSON to self.path atomically."""
@@ -153,14 +179,18 @@ class LasagnaVolume:
 			d["base_shape_zyx"] = list(self.base_shape_zyx)
 		self.path.parent.mkdir(parents=True, exist_ok=True)
 		payload = json.dumps(d, indent=2) + "\n"
+		existing = self.manifest_exists(self.path)
+		# Keep existing data private until its permissions have been copied.
+		mode = 0o600 if existing else 0o666
 		tmp_path: Path | None = None
 		try:
 			for _ in range(100):
-				tmp_path = self.path.with_name(
+				candidate = self.path.with_name(
 					f".{self.path.name}.tmp.{os.getpid()}.{uuid.uuid4().hex}"
 				)
 				try:
-					fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
+					fd = os.open(candidate, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
+					tmp_path = candidate
 					break
 				except FileExistsError:
 					continue
@@ -170,13 +200,10 @@ class LasagnaVolume:
 				f.write(payload)
 				f.flush()
 				os.fsync(f.fileno())
-			if self.path.exists():
-				try:
-					shutil.copymode(self.path, tmp_path)
-				except OSError:
-					pass
-			if backup_existing and self.path.exists():
-				shutil.copy2(self.path, self._backup_path(backup_suffix))
+			if existing:
+				shutil.copymode(self.path, tmp_path)
+				if backup_existing:
+					self._write_backup(backup_suffix)
 			tmp_path.replace(self.path)
 		finally:
 			if tmp_path is not None:
@@ -303,7 +330,7 @@ class LasagnaVolume:
 		self.validate_compact(d)
 		self.path.mkdir(parents=True, exist_ok=True)
 		attrs_path = self.path / ".zattrs"
-		attrs = json.loads(attrs_path.read_text()) if attrs_path.exists() else {}
+		attrs = json.loads(attrs_path.read_text(encoding="utf-8")) if self.manifest_exists(attrs_path) else {}
 		attrs["lasagna"] = d
 		atomic_write(attrs_path, attrs)
 

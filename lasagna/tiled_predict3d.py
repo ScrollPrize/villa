@@ -1536,7 +1536,7 @@ def write_lasagna_product_manifest(
 		from lasagna.lasagna_volume import ChannelGroup, LasagnaVolume
 
 	manifest_path = Path(output_path)
-	preexisting = manifest_path.exists()
+	preexisting = LasagnaVolume.manifest_exists(manifest_path)
 	if preexisting:
 		vol = LasagnaVolume.load(manifest_path)
 		vol.base_shape_zyx = tuple(int(v) for v in base_shape_zyx)

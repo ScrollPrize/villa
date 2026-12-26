@@ -825,6 +825,28 @@ class PreprocessCosOmezarrTests(unittest.TestCase):
 				chunk_size=32,
 			)
 
+	def test_product_manifest_stat_error_preserves_existing_crops(self):
+		with tempfile.TemporaryDirectory() as td:
+			path = Path(td) / "vol.lasagna.json"
+			original = b'{"version": 2, "groups": {}, "crops": [[0, 0, 0, 8, 8, 8]]}'
+			path.write_bytes(original)
+			real_stat = os.stat
+			failed = False
+
+			def fail_stat(p, *args, **kwargs):
+				nonlocal failed
+				if not failed and p in (path, str(path)):
+					failed = True
+					raise PermissionError("cannot inspect manifest")
+				return real_stat(p, *args, **kwargs)
+
+			with mock.patch("os.stat", side_effect=fail_stat), self.assertRaises(PermissionError):
+				shared_predict3d.write_lasagna_product_manifest(
+					output_path=path, products=(), base_shape_zyx=(16, 16, 16),
+					crop_xyzwhd_base=(8, 0, 0, 8, 8, 8),
+				)
+			self.assertEqual(path.read_bytes(), original)
+
 	def test_product_manifest_does_not_write_trace_scale_aliases(self):
 		with tempfile.TemporaryDirectory() as td:
 			root = Path(td)

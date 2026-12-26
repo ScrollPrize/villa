@@ -1,4 +1,5 @@
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -10,6 +11,17 @@ from vc_reader.reader import ZarrWriter
 
 import fit_data
 from lasagna_volume import ChannelGroup, LasagnaVolume
+
+
+def _deny_stat(target: Path):
+	real_stat = os.stat
+
+	def fail_stat(p, *args, **kwargs):
+		if p in (target, str(target)):
+			raise PermissionError("cannot inspect path")
+		return real_stat(p, *args, **kwargs)
+
+	return mock.patch("os.stat", side_effect=fail_stat)
 
 
 def _write_manifest(
@@ -173,6 +185,91 @@ class FitDataManifestLazyTests(unittest.TestCase):
 
 			self.assertTrue((root / "saved_old.fixed.1.lasagna.json").exists())
 			self.assertEqual((root / "saved_old.fixed.lasagna.json").read_text(encoding="utf-8"), "occupied\n")
+
+	def test_lasagna_volume_save_preserves_compact_root_attributes(self) -> None:
+		with tempfile.TemporaryDirectory() as td:
+			root = Path(td) / "prediction.zarr"
+			volume = LasagnaVolume(
+				path=root, version=3, base_shape_zyx=(8, 8, 8), validity_channel="presence",
+				groups={"sd0": ChannelGroup("sd0/0", 0, ["presence"])},
+			)
+			volume.save()
+			attrs = root / ".zattrs"
+			data = json.loads(attrs.read_bytes())
+			data["conv3d_2d_kernels"] = True
+			original = json.dumps(data).encode("utf-8")
+			attrs.write_bytes(original)
+			volume.add_crop((0, 0, 0, 4, 4, 4))
+
+			with _deny_stat(attrs), self.assertRaises(PermissionError):
+				volume.save()
+			self.assertEqual(attrs.read_bytes(), original)
+
+			volume.save()
+			data["lasagna"]["crops"] = [[0, 0, 0, 4, 4, 4]]
+			self.assertEqual(json.loads(attrs.read_bytes()), data)
+
+	def test_lasagna_volume_save_aborts_on_backup_stat_error(self) -> None:
+		for name in ("vol.lasagna.json", "vol_old.fixed.lasagna.json"):
+			with self.subTest(name=name), tempfile.TemporaryDirectory() as td:
+				root = Path(td)
+				manifest = root / "vol.lasagna.json"
+				manifest.write_bytes(b'{"version": 1, "groups": {}}')
+				(root / "vol_old.fixed.lasagna.json").write_bytes(b"previous backup")
+				original = {p: p.read_bytes() for p in root.iterdir()}
+				with _deny_stat(root / name), self.assertRaises(PermissionError):
+					LasagnaVolume(path=manifest).save(backup_existing=True, backup_suffix="fixed")
+				self.assertEqual({p: p.read_bytes() for p in root.iterdir()}, original)
+
+	def test_lasagna_volume_save_aborts_on_permission_copy_error(self) -> None:
+		for operation in ("copymode", "copystat"):
+			with self.subTest(operation=operation), tempfile.TemporaryDirectory() as td:
+				root = Path(td)
+				manifest = root / "vol.lasagna.json"
+				manifest.write_bytes(b"original")
+				manifest.chmod(0o640)
+				with mock.patch(f"shutil.{operation}", side_effect=PermissionError), self.assertRaises(PermissionError):
+					LasagnaVolume(path=manifest).save(backup_existing=True, backup_suffix="fixed")
+				self.assertEqual(list(root.iterdir()), [manifest])
+				self.assertEqual(manifest.read_bytes(), b"original")
+				self.assertEqual(manifest.stat().st_mode & 0o777, 0o640)
+
+	@unittest.skipUnless(hasattr(os, "mkfifo"), "requires named pipes")
+	def test_lasagna_volume_backup_rejects_fifo_before_open(self) -> None:
+		with tempfile.TemporaryDirectory() as td:
+			root = Path(td)
+			manifest = root / "vol.lasagna.json"
+			os.mkfifo(manifest)
+			with mock.patch.object(Path, "open", side_effect=AssertionError("attempted FIFO read")):
+				with self.assertRaises(OSError):
+					LasagnaVolume(path=manifest).save(backup_existing=True)
+			self.assertTrue(manifest.is_fifo())
+			self.assertEqual(list(root.iterdir()), [manifest])
+
+	def test_lasagna_volume_save_preserves_restricted_permissions(self) -> None:
+		with tempfile.TemporaryDirectory() as td:
+			root = Path(td)
+			manifest = root / "vol.lasagna.json"
+			manifest.write_bytes(b"original")
+			manifest.chmod(0o640)
+			LasagnaVolume(path=manifest).save(backup_existing=True, backup_suffix="fixed")
+			backup = root / "vol_old.fixed.lasagna.json"
+			self.assertEqual(backup.read_bytes(), b"original")
+			for path in (manifest, backup):
+				self.assertEqual(path.stat().st_mode & 0o777, 0o640)
+
+	def test_lasagna_volume_backup_skips_dangling_link(self) -> None:
+		with tempfile.TemporaryDirectory() as td:
+			root = Path(td)
+			manifest = root / "vol.lasagna.json"
+			manifest.write_bytes(b'{"version": 1, "groups": {}}')
+			target = root / "missing"
+			(root / "vol_old.fixed.lasagna.json").symlink_to(target)
+
+			LasagnaVolume(path=manifest).save(backup_existing=True, backup_suffix="fixed")
+
+			self.assertFalse(target.exists())
+			self.assertEqual((root / "vol_old.fixed.1.lasagna.json").read_bytes(), b'{"version": 1, "groups": {}}')
 
 	def test_lasagna_volume_save_skips_backup_for_new_manifest(self) -> None:
 		with tempfile.TemporaryDirectory() as td:
