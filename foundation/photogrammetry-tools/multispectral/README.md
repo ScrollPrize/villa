@@ -13,6 +13,7 @@ photogrammetry mesh, puts the 1050 nm frame on the mesh, and renders the fragmen
 | `fine_mosaic_roi.py ID... --msi MSI --cases CASES --roi ROIS.json` | which columns of a fine mosaic cover the regions of interest, with the case left where the plan above puts it | `fine_mosaic_roi/<id>_fine_mosaic_roi95.{json,png,log}`, `case_views_ir/stacked_fine_mosaic_views_roi95.jpg` |
 | `mosaic_face.py ID... --msi MSI [--coarse]` | which part of the IR face each column of that fine mosaic, or each tile of the coarse plan, captures | `fine_mosaic_roi/<id>_fine_mosaic_roi95_face.{png,txt}`, `case_views_ir/<id>_coarse_mosaic_face.{png,txt}` |
 | `mosaic_sections.py ID... --cases CASES --out OUT [--fine NAME]` | xy cross-sections of case and fragment at heights up the sample, with the coarse plan's tiles and optionally the fine columns | `case_views_ir/<id>_mosaic_sections.png`, `case_views_ir/<id>_mosaic_sections_fine_<NAME>.png` |
+| `ct/run_fragment.sh ID MSI [OUT]` | carries the multispectral frames into the fragment's CT volume: for each multispectral pixel, the voxel it shows ([below](#alignment-to-the-ct-volume-ct)) | `ct/aligned/<id>/`, and `ct/hull/`, `ct/render/`, `ct/ct_poses/`, `ct/qa/`, `ct/logs/` |
 
 `MSI` holds one capture folder per fragment (`Raw/*.dng`, `Processed/*.jpg`, named
 `<folder>+<band code>_<sequence no.>`); `WORK` is the photogrammetry work folder; `CASES` holds the
@@ -221,3 +222,76 @@ important surface at that height, the mosaic origin and the case axis:
   heights as fractions of the columns' z range instead. The result must have been made with the same
   coarse plan, which the script checks by the mosaic origin.
 - **`--roi`** draws each cuboid's rectangle, dashed, on the panels whose height is within its z range.
+
+## Alignment to the CT volume (`ct/`)
+
+Finds the multispectral camera in the frame of the fragment's CT volume, so every multispectral pixel
+gets the voxel of the papyrus surface it shows. It starts from the two results above: the camera in
+the mesh frame (`poses/`) and the mesh in the case frame (`case_poses/`).
+
+```bash
+# PY_CT: a Python with vc_reader, scipy, scikit-image, trimesh and opencv; PY_IR: the .venv above
+PY_CT=/path/to/python ct/run_fragment.sh 1592 MSI            # everything, into MSI/registration/ct
+PY_CT=/path/to/python ct/run_fragment.sh 1592 MSI OUT from-r1   # keep the hull fit and the outline pose
+.venv/bin/python ct/check_mesh_relief.py 1592 --tag r2 --msi MSI
+```
+
+`VOLUMES` at the top of `ct/dump_ct_level.py` maps each id to its volume (the 2026-12 session's seven,
+8.139 um, in the Open Data bucket): edit it for others. The steps `run_fragment.sh` runs:
+
+| Step | Script | Does |
+|---|---|---|
+| 1 | `dump_ct_level.py`, `hull_register.py` | fits the mesh rigidly to the outer CT surface at pyramid level 3 (trimmed ICP started from the case pose; scale kept at 1; both handednesses tried, a mirrored volume is refused later) |
+| 2 | `render_ct_view.py` | marches each multispectral pixel's ray through the CT at level 1 to the first papyrus surface; saves its depth and the CT values in 17 steps of 0.03 mm beneath |
+| 3 | `match_ct_ir.py --method outline` | moves the CT outline onto the multispectral outline in the image plane; coarse, to within a few pixels |
+| 4 | `match_ct_ir.py --method patches` | the fine fit, below; steps 2 and 4 repeat (up to four times) until a fit moves the image by under half a pixel |
+| 5 | `export_alignment.py`, `write_tifxyz.py` | the products |
+
+- **Products** (`ct/aligned/<id>/`):
+  - `<id>_xyz_voxels.npy`: float32 (H, W, 3), the level-0 voxel (x, y, z) of the surface each
+    multispectral pixel of a box round the fragment shows; NaN off the fragment;
+  - `<id>_ir_face.tifxyz/`: the same surface as a tifxyz in the volume, one vertex per multispectral
+    pixel, so `<id>_ir1050.tif` (linear raw counts), `<id>_ir940.png` and `<id>_vis.png` are its
+    textures pixel for pixel; `<id>_mask.png` marks the valid pixels;
+  - `<id>_alignment.json`: the box, the camera in the CT frame (`x_cam = R X_ct_mm + t`, `X_ct_mm` =
+    level-0 voxel (x, y, z) times the voxel size), and the figures of every fit;
+  - `<id>_overlay.jpg`: IR, CT relief and a blend.
+- **Patch fit:** 192 px patches of the render, every 32 px, are compared with the 1050, 730, 530 and
+  365 nm frames at every shift within 10 px. Five score maps per patch are scaled and added:
+  - mutual information (joint histogram) of render channels with the frame, and the share of the
+    frame's local contrast that a free linear mix of render channels explains, each for two sets of
+    channels: the surface's shape (relief, crack depth, slope, CT value at the first surface) and the
+    CT value in six layers 0 to 0.24 mm under a smoothed surface (the fibre weave, which is all a flat
+    face has);
+  - the correlation, with its sign, of the frame with the surface shaded as the frames are lit.
+
+  The camera is then moved in the image plane, about its axis and along it (four numbers) to the pose
+  at which the patches' maps, each read at the shift that pose gives it, add up highest.
+- **Why not plain correlation, or one best shift per patch:** correlation of relief with the frames
+  locks one fibre period (6 to 8 px) off on flat faces. A patch on a flat written face fixes its
+  position across the fibre lines only, so its single best shift is arbitrary along them; summing
+  whole maps uses what each patch does know.
+- **Lighting:** `LIGHT_ELEVATION_DEG` in `ct_channels.py` and the two shaded channels (lit from +x and
+  from -x in the image) describe the 2026-12 session's lights, found by shading the CT from a grid of
+  directions: the 365 nm frame is lit from +x only, the visible and infrared frames from both sides,
+  35 to 50 degrees above the image plane. Find them again for another set-up.
+- **Plastic film:** the fragments were scanned wrapped in a film about 0.08 mm thick. The hull fit
+  drops structures thinner than about 0.2 mm, and the ray march passes over runs thinner than 0.2 mm
+  of even value. Film that touches the papyrus, or is seen edge-on at the rim, is not removed.
+- **Scale:** the hull fit keeps the mesh's scale. The camera sees angles only, so a CT that is s
+  times the size of the mesh shows as a camera s times as far away; that ratio is
+  `ct_over_photogrammetry_scale_from_images` in the alignment file. Tilt is the hull fit's and is not
+  fitted to the images.
+- **Figures to read** (`quality` in each `ct_poses/<id>_ct_pose_rN.json`, repeated in the alignment
+  file): how many patches have a clear peak and how many of those sit on it, the rms offset to the
+  patches' own peaks, the median offset per quarter of the fragment (what a non-rigid correction would
+  remove), and how far the fit moved the image.
+- **`check_mesh_relief.py`** is a check that uses no image: relief of the mesh from the multispectral
+  camera against relief of the CT render, by signed correlation of depth. Lighting cannot bias it;
+  single patches scatter 3 to 5 px, so read the medians.
+- **Accuracy** on the 2026-12 session (one multispectral pixel is 0.070 mm): about 1 px where the face
+  has relief or the fit has many clear patches (four fragments), 1 to 1.5 px with quarters that
+  disagree (two), and about 3 px across the fibre lines on one flat written face with few clear
+  patches. No lens distortion and no local (non-rigid) correction are modelled.
+- **Intermediate files** (`ct/volumes`: the dumped levels and a chunk cache, several GB per fragment;
+  `ct/render`; `ct/hull`) can be deleted and are rebuilt.
