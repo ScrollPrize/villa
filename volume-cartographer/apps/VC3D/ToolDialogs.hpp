@@ -51,6 +51,7 @@ public:
     int cropHeight() const;
     double rotateDegrees() const;
     int flipAxis() const; // -1 none, 0 vertical, 1 horizontal, 2 both
+    QString renderVolumeRevision() const;
     bool includeTifs() const; // when output is .zarr
 
 private:
@@ -81,6 +82,7 @@ private:
     QSpinBox* spCropH_{nullptr};
     QDoubleSpinBox* spRotate_{nullptr};
     QComboBox* cmbFlip_{nullptr};
+    QLineEdit* volumeRevision_{};
     QCheckBox* chkIncludeTifs_{nullptr};
 };
 

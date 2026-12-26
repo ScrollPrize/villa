@@ -99,6 +99,7 @@ public:
         double  rotateDegrees{0.0};
         int     flipAxis{-1};         // -1 => no flip
         bool    includeTifs{false};   // also write TIFF slices (Zarr output)
+        QString renderVolumeRevision;
     };
 
     // Arguments accepted by startSlimFlatten. keepPercent defaults to full
