@@ -95,9 +95,6 @@ To add Qt to an otherwise prepared build environment:
 ```bash
 # Ubuntu / Debian
 sudo apt-get install qt6-base-dev
-
-# macOS (Homebrew)
-brew install qt
 ```
 
 These commands install Qt, not the complete native dependency set. The existing
@@ -106,6 +103,35 @@ find `Qt6Config.cmake` after installation, add the Qt installation prefix to
 `CMAKE_PREFIX_PATH` before running `uv sync`. Keep the Qt Core runtime libraries
 installed when using the compiled bindings. See [SFTP access](docs/sftp_remote_access.md)
 for the OpenSSH runtime and authentication requirements.
+
+**macOS (Apple Silicon or Intel):** Apple Clang cannot compile the bindings.
+Configure stops with `Could NOT find OpenMP_C` because AppleClang is not the
+`Clang` compiler id the OpenMP stub/Homebrew path keys on; forcing that stub
+then fails on `std::jthread`. `CC`/`CXX` pointing at Homebrew LLVM is not
+enough either: Apple's `ranlib` cannot read ThinLTO objects. Install the
+formulae (including `llvm` and `nlohmann-json`) without building VC3D, then
+point CMake at Homebrew LLVM's compiler *and* binutils:
+
+```bash
+scripts/build_macos.sh --install-deps --deps-only
+eval "$(scripts/macos_python_env.sh)"
+uv pip install .
+```
+
+The `vesuvius` `models` environment locks a PyTorch with macOS wheels for
+Apple Silicon only. On Apple Silicon, run
+`eval "$(../volume-cartographer/scripts/macos_python_env.sh)"` and then
+`uv sync --extra models` from `vesuvius/`. A default `uv sync` with Apple
+Clang now fails at the start of configure with this recipe instead of the
+OpenMP error.
+
+`vc.grid_raycast` stays serial on macOS so it can load next to torch.
+`vc.volume`, `NormalSampler`, and `vc.fiber_trace` still pull Homebrew
+`libomp` through OpenCV/Ceres; importing them in the same process as a
+PyPI torch wheel aborts with `OMP: Error #15` unless that process sees a
+single runtime, for example
+`DYLD_LIBRARY_PATH="$(brew --prefix libomp)/lib"`. Flat ink inference does
+not import those modules.
 
 #### Windows
 

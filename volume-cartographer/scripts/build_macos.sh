@@ -4,12 +4,15 @@ set -euo pipefail
 usage() {
   cat <<'USAGE'
 Usage:
-  scripts/build_macos.sh [--install-deps] [--ccache|--sccache] [--quickbuild] [--build-dir DIR] [--jobs N]
+  scripts/build_macos.sh [--install-deps] [--deps-only] [--ccache|--sccache] [--quickbuild] [--build-dir DIR] [--jobs N]
 
 Build VC3D natively on macOS with Homebrew LLVM/Clang.
 
 Options:
   --install-deps   Install missing Homebrew formulae before configuring.
+  --deps-only      Install/check formulae, then stop. Use this before a
+                   Python bindings build (`uv pip install` / `uv sync`);
+                   Apple Clang cannot compile that tree.
   --ccache         Enable ccache (installed when combined with --install-deps).
   --sccache        Enable sccache (installed when combined with --install-deps).
   --quickbuild     Use QuickBuild (O1, PCH, no LTO) for compile checks.
@@ -30,6 +33,7 @@ script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$script_dir/.."
 
 install_deps=0
+deps_only=0
 use_ccache=0
 use_sccache=0
 quickbuild=0
@@ -40,6 +44,10 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --install-deps)
       install_deps=1
+      shift
+      ;;
+    --deps-only)
+      deps_only=1
       shift
       ;;
     --ccache)
@@ -165,6 +173,14 @@ llvm_bin="$brew_prefix/opt/llvm/bin"
 if [[ ! -x "$llvm_bin/clang++" ]]; then
   echo "Homebrew LLVM compiler not found at $llvm_bin/clang++." >&2
   exit 1
+fi
+if (( deps_only )); then
+  echo "macOS build: --deps-only, skipping configure and ninja."
+  echo "For Python bindings, from this directory:"
+  echo "  eval \"\$(scripts/macos_python_env.sh)\""
+  echo "  uv pip install ."
+  echo "Or from vesuvius/: eval the same script, then uv sync --extra models."
+  exit 0
 fi
 # Put llvm_bin first so llvm-strip / llvm-nm / llvm-install-name-tool are found
 # without falling back to Apple's /usr/bin/*.
