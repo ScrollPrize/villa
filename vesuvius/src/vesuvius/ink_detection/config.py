@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 import math
 from pathlib import Path
 from typing import Any, Literal, Mapping
+import warnings
 
 
 InkMode = Literal["flat", "full_3d", "full_3d_single_wrap"]
@@ -1139,6 +1140,21 @@ def _normalize_model_config(canonical: dict[str, Any]) -> dict[str, Any]:
     return model_config
 
 
+def _loss_for(canonical: Mapping[str, Any], *, for_inference: bool) -> LossConfig:
+    try:
+        return LossConfig.from_mapping(canonical)
+    except ValueError as error:
+        if not for_inference:
+            raise
+        warnings.warn(
+            f"{error}; the loss is not used at inference, so the default "
+            "loss term is used to load this checkpoint",
+            stacklevel=4,
+        )
+        stripped = {key: value for key, value in canonical.items() if key != "loss"}
+        return LossConfig.from_mapping(stripped)
+
+
 @dataclass(frozen=True)
 class InkConfig:
     """Canonical checkpoint mapping with typed data, model, target, and loss views."""
@@ -1151,14 +1167,27 @@ class InkConfig:
     _canonical: Mapping[str, Any] = field(repr=False)
 
     @classmethod
-    def from_mapping(cls, authored: Mapping[str, Any]) -> "InkConfig":
+    def from_mapping(
+        cls, authored: Mapping[str, Any], *, for_inference: bool = False
+    ) -> "InkConfig":
+        """Parse an authored or checkpoint-stored config.
+
+        ``for_inference=True`` is for loading a trained checkpoint to predict:
+        the training loss is never built at inference, so a loss term this
+        version cannot train with (for example ``BrierNNPULoss`` in
+        reader-v4) is replaced by the default term with a warning instead of
+        refusing the checkpoint. The stored mapping is kept unchanged.
+        """
+
         if not isinstance(authored, Mapping):
             raise TypeError("ink config must be an object")
-        return cls._from_canonical_mapping(deepcopy(dict(authored)))
+        return cls._from_canonical_mapping(
+            deepcopy(dict(authored)), for_inference=for_inference
+        )
 
     @classmethod
     def _from_canonical_mapping(
-        cls, canonical: Mapping[str, Any]
+        cls, canonical: Mapping[str, Any], *, for_inference: bool = False
     ) -> "InkConfig":
         data = InkDataConfig.from_mapping(canonical)
         model = InkModelConfig.from_mapping(canonical)
@@ -1182,7 +1211,7 @@ class InkConfig:
             data=data,
             model=model,
             targets=targets,
-            loss=LossConfig.from_mapping(canonical),
+            loss=_loss_for(canonical, for_inference=for_inference),
             checkpoint=CheckpointConfig.from_mapping(canonical),
             _canonical=_FrozenMapping(
                 {

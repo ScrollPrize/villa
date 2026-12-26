@@ -1012,7 +1012,9 @@ def _open_shared_volume(
 
 def _load_checkpoint_config(checkpoint_path: Path):
     payload = load_checkpoint(checkpoint_path)
-    return payload, config_from_checkpoint(payload, source=checkpoint_path)
+    return payload, config_from_checkpoint(
+        payload, source=checkpoint_path, for_inference=True
+    )
 
 
 def _plan_from_args(args):

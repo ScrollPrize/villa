@@ -193,3 +193,29 @@ def test_unsupported_loss_names_fail_factually(name):
 
     with pytest.raises(ValueError, match="Unsupported loss term"):
         InkConfig.from_mapping(authored)
+
+
+def test_inference_loading_tolerates_a_training_only_loss_term():
+    # reader-v4 stores a ScribblePU loss term this version cannot train with.
+    authored = config_mapping()
+    authored["loss"] = {"terms": [{"name": "BrierNNPULoss", "weight": 1.0}]}
+
+    with pytest.raises(ValueError, match="Unsupported loss term"):
+        InkConfig.from_mapping(authored)
+
+    with pytest.warns(UserWarning, match="not used at inference"):
+        config = InkConfig.from_mapping(authored, for_inference=True)
+
+    assert [term.name for term in config.loss.terms] == ["LabelSmoothedDCAndBCELoss"]
+    assert config.to_mapping()["loss"] == authored["loss"]
+    reference = InkConfig.from_mapping(config_mapping())
+    assert config.data == reference.data
+    assert config.model == reference.model
+
+
+def test_inference_loading_still_rejects_malformed_loss():
+    authored = config_mapping()
+    authored["loss"] = "not-a-mapping"
+
+    with pytest.raises(TypeError, match="loss must be an object"):
+        InkConfig.from_mapping(authored, for_inference=True)

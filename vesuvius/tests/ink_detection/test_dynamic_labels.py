@@ -10,7 +10,11 @@ import pytest
 import torch
 from torch import nn
 
+from vesuvius.ink_detection.config import InkConfig
+from vesuvius.ink_detection.models.model import make_model
 from vesuvius.ink_detection.training import dynamic_labels as labels
+
+from .helpers import config_mapping
 
 
 class _ZeroInkModel(nn.Module):
@@ -367,6 +371,27 @@ def test_dynamic_label_factory_accepts_typed_config_objects(monkeypatch):
             device="cpu",
             dtype=torch.float32,
         )
+
+
+def test_frozen_ink_teacher_loads_a_checkpoint_with_a_training_only_loss(tmp_path):
+    # reader-v4 stores a ScribblePU loss term this version cannot train with;
+    # the frozen teacher never builds the loss, so it must still load.
+    mapping = config_mapping()
+    reference = make_model(InkConfig.from_mapping(mapping))
+    stored = dict(mapping)
+    stored["loss"] = {"terms": [{"name": "BrierNNPULoss", "weight": 1.0}]}
+    checkpoint = tmp_path / "teacher.pth"
+    torch.save({"config": stored, "model": reference.state_dict()}, checkpoint)
+
+    with pytest.warns(UserWarning, match="not used at inference"):
+        model = labels.load_frozen_ink_model(
+            checkpoint, device="cpu", dtype=torch.float32
+        )
+
+    assert all(not parameter.requires_grad for parameter in model.parameters())
+    loaded = model.state_dict()
+    for name, value in reference.state_dict().items():
+        assert torch.equal(loaded[name], value), name
 
 
 def test_real_ink_teacher_strict_loads_when_configured():
