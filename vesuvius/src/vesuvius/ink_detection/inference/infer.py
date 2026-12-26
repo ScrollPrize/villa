@@ -399,13 +399,21 @@ def compute_nonempty_mask_from_lowres_array(array: Any) -> np.ndarray:
     """Collapse a 2D/3D low-resolution array to a 2D occupancy mask."""
 
     shape = tuple(int(value) for value in array.shape)
-    values = np.asarray(array[:])
     if len(shape) == 2:
-        return values != 0
+        return np.asarray(array[:]) != 0
     if len(shape) != 3:
         raise ValueError(f"Occupancy array must be rank 2 or 3, got {shape!r}")
     depth_axis = 0 if int(np.argmin(shape)) == 0 else 2
-    return np.any(values != 0, axis=depth_axis)
+    row_axis = 1 if depth_axis == 0 else 0
+    # This can be the full-resolution volume when the group has no pyramid, so
+    # hold only one row of chunks in memory at a time.
+    step = int(array.chunks[row_axis])
+    occupancy = np.empty((shape[row_axis], shape[row_axis + 1]), dtype=bool)
+    for start in range(0, shape[row_axis], step):
+        rows = slice(start, min(start + step, shape[row_axis]))
+        strip = array[:, rows] if depth_axis == 0 else array[rows]
+        occupancy[rows] = np.any(np.asarray(strip) != 0, axis=depth_axis)
+    return occupancy
 
 
 def build_lowres_block_mask(
