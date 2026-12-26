@@ -1,0 +1,384 @@
+diff --git a/volume-cartographer/core/src/GrowPatch.cpp b/volume-cartographer/core/src/GrowPatch.cpp
+--- a/volume-cartographer/core/src/GrowPatch.cpp
++++ b/volume-cartographer/core/src/GrowPatch.cpp
+@@ -2,8 +2,9 @@
+ #include <stdexcept>
+ #include <utility>
+ #include "vc/tracer/SheetGrowth.hpp"
+ #include "GrowPatchStraightLoss.hpp"
++#include "GrowPatchInpaintWindow.hpp"
+ #include <opencv2/core.hpp>
+ #include <opencv2/imgproc.hpp>
+ 
+ 
+@@ -649,8 +650,10 @@
+     PointCorrection point_correction;
+     vc::tracer::SeedAnchor seed_anchor;
+     const vc::core::util::NormalGridVolume *ngv = nullptr;
+     cv::Mat_<uchar> allowed_growth_mask;
++    // Set once during import, then read concurrently by the local solves.
++    cv::Mat_<uchar> fixed_resume;
+ 
+     vcr::Array* raw_volume = nullptr;
+ };
+ 
+@@ -2046,9 +2049,10 @@
+             cv::Vec2i op = {oy, ox};
+             if (!problem.HasParameterBlock(&params.dpoints(op)[0])) {
+                 continue;
+             }
+-            if (cv::norm(p-op) > radius) {
++            if (cv::norm(p-op) > radius ||
++                (!trace_data.fixed_resume.empty() && trace_data.fixed_resume(op))) {
+                 problem.SetParameterBlockConstant(&params.dpoints(op)[0]);
+             }
+         }
+ 
+@@ -2109,8 +2113,18 @@
+             g_rng_seed_active.store(false, std::memory_order_release);
+         }
+     }
+     const auto growthMethod = params.value("growth_method", std::string("default"));
++    const bool fix_resume = params.value("lock_resume_points", false);
++    // Only unscaled growth has a one-to-one map back to the supplied cells.
++    // Correction, inpainting and rewind intentionally replace old data.
++    if (fix_resume && (!resume_surf || scale != 1.0f || growthMethod != "default" ||
++            params.value("growth_scale", 0) != 0 || params.value("rewind_gen", -1) != -1 ||
++            params.value("inpaint", false) || params.value("cell_reopt_mode", false) ||
++            params.contains("neural_socket") || !corrections.getAllCollections().empty() ||
++            params.value("resume_opt", std::string("skip")) != "skip"))
++        throw std::invalid_argument("lock_resume_points needs unscaled level-0 default resume growth with resume_opt=skip, without edits");
++
+     if (growthMethod != "default") {
+         if (growthMethod != "projection" && growthMethod != "streamline")
+             throw std::invalid_argument("growth_method must be default, projection or streamline");
+         if (params.value("merger_lock_enable", false))
+@@ -2577,15 +2591,16 @@
+         constexpr int margin = 4;
+ 
+         // Holes are solved independently and in parallel. Every hole reads the
+         // surface as it was before inpainting (a hole's ROI never sees another
+-        // hole's fill), and the results are written back in contour order, so
+-        // the output does not depend on thread count or scheduling.
++        // hole's fill). The merge preserves the previous contour precedence
++        // for overlapping holes, independent of the parallel schedule.
+         const cv::Mat_<cv::Vec3f> source_points = result_points.clone();
+         struct HoleResult {
+             cv::Rect roi;
+             cv::Mat_<uchar> mask;
+             TraceParameters params;
++            bool prior = false;
+             bool filled = false;
+             bool skipped = false;
+             std::string message;
+         };
+@@ -2604,25 +2619,26 @@
+                 out.skipped = true;
+                 continue;
+             }
+ 
+-            cv::Rect roi = cv::boundingRect(contours[i]);
+-            roi.x = std::max(0, roi.x - margin);
+-            roi.y = std::max(0, roi.y - margin);
+-            roi.width = std::min(source_points.cols - roi.x, roi.width + 2 * margin);
+-            roi.height = std::min(source_points.rows - roi.y, roi.height + 2 * margin);
+-            out.roi = roi;
+-
+-            if (roi.width <= 4 || roi.height <= 4 ||
+-                roi.x < 2 || roi.y < 2 ||
+-                roi.x + roi.width > source_points.cols - 2 ||
+-                roi.y + roi.height > source_points.rows - 2) {
++            const cv::Rect rim = cv::boundingRect(contours[i]);
++            // inpaint() checks its locked border inside the local copy. Cells
++            // beyond the complete expanded ROI play no part in this solve.
++            if (!vc::detail::inpaintSpanFits(rim.x, rim.width, source_points.cols, margin) ||
++                !vc::detail::inpaintSpanFits(rim.y, rim.height, source_points.rows, margin)) {
+                 out.skipped = true;
+                 std::ostringstream msg;
+-                msg << "skip ROI inpaint: insufficient margin around roi " << roi;
++                msg << "skip ROI inpaint: insufficient margin around contour " << rim;
+                 out.message = msg.str();
+                 continue;
+             }
++            const cv::Rect roi(rim.x - margin, rim.y - margin,
++                               rim.width + 2 * margin, rim.height + 2 * margin);
++            out.roi = roi;
++            // Previously these two unused rows outside the copy were
++            // required. Preserve precedence for every such result.
++            out.prior = vc::detail::inpaintSpanFits(rim.x, rim.width, source_points.cols, margin + 2) &&
++                        vc::detail::inpaintSpanFits(rim.y, rim.height, source_points.rows, margin + 2);
+ 
+             cv::Mat_<uchar> inpaint_mask(roi.size(), static_cast<uchar>(1));
+             std::vector<cv::Point> hole_contour_roi;
+             hole_contour_roi.reserve(contours[i].size());
+@@ -2686,29 +2702,33 @@
+         for (const HoleResult& res : hole_results) {
+             if (!res.message.empty()) {
+                 std::cout << res.message << std::endl;
+             }
+-            if (res.skipped) {
++            if (res.skipped)
+                 ++inpaint_skip;
+-                continue;
+-            }
++        }
++        // Reuse the original occupancy mask. Discovery is complete and
++        // all workers are finished. A vertex can be committed only once.
++        vc::detail::mergeInpaintResults(hole_results, [&](const HoleResult& res) {
+             const cv::Rect& roi = res.roi;
+             for (int y = 0; y < roi.height; ++y) {
+                 for (int x = 0; x < roi.width; ++x) {
+                     if (res.mask(y, x) != 0 || !(res.params.state(y, x) & STATE_LOC_VALID)) {
+                         continue;
+                     }
++                    auto& occupied = active_area_mask.at<uchar>(roi.y + y, roi.x + x);
+                     const cv::Vec3d& p = res.params.dpoints(y, x);
+-                    if (p[0] != -1.0) {
++                    if (!occupied && p[0] != -1.0) {
++                        occupied = 255;
+                         result_points(roi.y + y, roi.x + x) =
+                             cv::Vec3f(static_cast<float>(p[0]), static_cast<float>(p[1]), static_cast<float>(p[2]));
+                         if (vc::geometry::validSurfacePoint(result_points(roi.y + y, roi.x + x)))
+                             inpaint_repairs(roi.y + y, roi.x + x) = 255;
+                     }
+                 }
+             }
+             ++inpaint_count;
+-        }
++        });
+ 
+         std::cout << "ROI inpaint completed: " << inpaint_count
+                   << " holes, " << inpaint_skip << " skipped" << std::endl;
+ 
+@@ -2797,8 +2817,9 @@
+     int generation = 1;
+ 
+     int succ = 0;  // number of quads successfully added to the patch (each of size approx. step**2)
+ 
++    int fixed_resume_count = 0;
+     int resume_pad_y = 0;
+     int resume_pad_x = 0;
+ 
+     auto create_surface_from_state = [&, &f_timer = *timer]() {
+@@ -2918,11 +2939,35 @@
+ 
+         if (!resume_surf) return surf;
+ 
+         const cv::Point offset(resume_pad_x - used_area_safe.x, resume_pad_y - used_area_safe.y);
+-        return finish_resume_surface(surf, output_surface_scale, growth_scale_factor,
+-                                     exact_growth_output_size_for_fill(surf), offset,
+-                                     input_exclusions, corrected_resume, repair_cells, working_repair_cells);
++        auto* result = finish_resume_surface(surf, output_surface_scale, growth_scale_factor,
++                                            exact_growth_output_size_for_fill(surf), offset,
++                                            input_exclusions, corrected_resume, repair_cells, working_repair_cells);
++        if (!fix_resume) return result;
++
++        // Check the actual float32 export, including the crop offset and any
++        // final mask processing. A displaced import must never be published.
++        std::unique_ptr<QuadSurface> checked(result);
++        if (!checked || fixed_resume_count == 0)
++            throw std::runtime_error("lock_resume_points has no exported anchors");
++        const auto& input = *std::as_const(*resume_surf).rawPointsPtr();
++        const auto& output = *std::as_const(*checked).rawPointsPtr();
++        int matched = 0;
++        for (int row = 0; row < input.rows; ++row) {
++            for (int col = 0; col < input.cols; ++col) {
++                if (!trace_data.fixed_resume(row + resume_pad_y, col + resume_pad_x)) continue;
++                const cv::Point target(col + offset.x, row + offset.y);
++                if (target.x < 0 || target.y < 0 || target.x >= output.cols || target.y >= output.rows ||
++                        output(target) != input(row, col))
++                    throw std::runtime_error("lock_resume_points detected displacement or lost input");
++                ++matched;
++            }
++        }
++        if (matched != fixed_resume_count)
++            throw std::runtime_error("lock_resume_points changed import count");
++        checked->meta["resume_points_fixed"] = matched;
++        return checked.release();
+     };
+ 
+     cv::Vec3f vx = {1,0,0};
+     cv::Vec3f vy = {0,1,0};
+@@ -2981,8 +3026,10 @@
+         }
+  
+         generation = start_gen;
+ 
++        if (fix_resume)
++            trace_data.fixed_resume = cv::Mat_<uchar>(trace_params.state.size(), uchar(0));
+         const bool preserve_all_resume_points = rewind_gen == -1;
+         const uint16_t fallback_resume_gen = static_cast<uint16_t>(std::max(1, start_gen));
+         int imported_zero_generation_points = 0;
+         int skipped_rewind_points = 0;
+@@ -3012,8 +3059,15 @@
+                     }
+                     gen = fallback_resume_gen;
+                 }
+ 
++                if (fix_resume) {
++                    for (int d = 0; d < 3; ++d)
++                        if (!std::isfinite(resume_points(j, i)[d]))
++                            throw std::invalid_argument("lock_resume_points needs finite input");
++                    trace_data.fixed_resume(target_y, target_x) = 1;
++                    ++fixed_resume_count;
++                }
+                 trace_params.dpoints(target_y, target_x) = resume_points(j, i);
+                 generations(target_y, target_x) = gen;
+                 succ++;
+                 trace_params.state(target_y, target_x) = STATE_LOC_VALID | STATE_COORD_VALID;
+diff --git a/volume-cartographer/core/src/GrowPatchInpaintWindow.hpp b/volume-cartographer/core/src/GrowPatchInpaintWindow.hpp
+new file mode 100644
+index 0000000..ae4f6d9
+--- /dev/null
++++ b/volume-cartographer/core/src/GrowPatchInpaintWindow.hpp
+@@ -0,0 +1,30 @@
++#pragma once
++
++#include <initializer_list>
++
++namespace vc::detail {
++
++// The rim includes one valid cell around the hole. Require the full margin
++// on both sides, including the case where it fits exactly. Subtract only
++// after checking bounds so no intermediate sum can overflow.
++constexpr bool inpaintSpanFits(int first, int length, int extent, int margin)
++{
++    return margin >= 2 && length > 0 && first >= margin && first <= extent &&
++           length <= extent - first && extent - first - length >= margin;
++}
++
++// A filled contour can contain another hole. Preserve the last successful
++// proposal in the previous contour order, then accept new proposals only
++// for still-unclaimed cells. The caller claims cells as it writes them.
++template<class Results, class Merge>
++void mergeInpaintResults(const Results& results, Merge merge)
++{
++    for (bool prior : {true, false}) {
++        for (auto it = results.rbegin(); it != results.rend(); ++it) {
++            if (it->filled && it->prior == prior)
++                merge(*it);
++        }
++    }
++}
++
++} // namespace vc::detail
+diff --git a/volume-cartographer/core/test/CMakeLists.txt b/volume-cartographer/core/test/CMakeLists.txt
+index 0d32269..28d5040 100644
+--- a/volume-cartographer/core/test/CMakeLists.txt
++++ b/volume-cartographer/core/test/CMakeLists.txt
+@@ -582,6 +582,8 @@ vc_add_test(NAME test_growth_config
+     LIBS doctest::doctest vc_tracer
+     INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}/..)
+ 
++vc_add_test(NAME test_growpatch_inpaint_window LIBS doctest::doctest)
++
+ vc_add_test(NAME test_growpatch_straight_loss
+     LIBS doctest::doctest opencv_core OpenMP::OpenMP_CXX
+     INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}/..)
+diff --git a/volume-cartographer/core/test/test_growpatch_inpaint_window.cpp b/volume-cartographer/core/test/test_growpatch_inpaint_window.cpp
+new file mode 100644
+index 0000000..6c71dba
+--- /dev/null
++++ b/volume-cartographer/core/test/test_growpatch_inpaint_window.cpp
+@@ -0,0 +1,101 @@
++#define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
++#include <doctest/doctest.h>
++
++#include "../src/GrowPatchInpaintWindow.hpp"
++
++#include <limits>
++#include <array>
++
++using vc::detail::inpaintSpanFits;
++
++TEST_CASE("a complete local copy may touch either edge of the matrix")
++{
++    CHECK(inpaintSpanFits(4, 11, 19, 4));
++    CHECK(inpaintSpanFits(4, 11, 72, 4));
++    CHECK(inpaintSpanFits(5, 11, 72, 4));
++    CHECK(inpaintSpanFits(56, 11, 72, 4));
++    CHECK(inpaintSpanFits(57, 11, 72, 4));
++    CHECK(inpaintSpanFits(12, 11, 72, 4));
++}
++
++TEST_CASE("clipped, undersized and invalid requests still fail")
++{
++    CHECK_FALSE(inpaintSpanFits(3, 11, 72, 4));
++    CHECK_FALSE(inpaintSpanFits(58, 11, 72, 4));
++    CHECK_FALSE(inpaintSpanFits(4, 11, 18, 4));
++    CHECK_FALSE(inpaintSpanFits(4, 0, 72, 4));
++    CHECK_FALSE(inpaintSpanFits(4, 11, 72, 1));
++    CHECK_FALSE(inpaintSpanFits(-1, 11, 72, 4));
++    const int limit = std::numeric_limits<int>::max();
++    CHECK(inpaintSpanFits(4, limit - 8, limit, 4));
++    CHECK_FALSE(inpaintSpanFits(4, limit - 7, limit, 4));
++    CHECK_FALSE(inpaintSpanFits(limit, limit, limit, 4));
++}
++
++TEST_CASE("admission equals complete context with two unused empty cells outside")
++{
++    for (int extent = 1; extent <= 96; ++extent) {
++        for (int first = 0; first < extent; ++first) {
++            for (int length = 1; length <= extent - first; ++length) {
++                const int left = first + 2 - 4;
++                const int end = left + length + 8;
++                const bool oldWithEmptyBorder = left >= 2 && end <= extent + 4 - 2;
++                REQUIRE(inpaintSpanFits(first, length, extent, 4) == oldWithEmptyBorder);
++            }
++        }
++    }
++}
++
++TEST_CASE("exactly the original unpadded read window determines priority")
++{
++    for (int extent = 1; extent <= 100; ++extent) {
++        for (int first = 0; first < extent; ++first) {
++            for (int length = 1; length <= extent - first; ++length) {
++                int left = first - 4;
++                if (left < 0)
++                    left = 0;
++                const int width = (length + 8 < extent - left) ? length + 8 : extent - left;
++                const bool old = width > 4 && left >= 2 && left + width <= extent - 2;
++                REQUIRE(inpaintSpanFits(first, length, extent, 6) == old);
++            }
++        }
++    }
++}
++
++TEST_CASE("overlaps keep earlier eligibility, last contour, and one commit")
++{
++    struct Result {
++        bool filled, prior;
++        int value;
++        bool targets;
++    };
++    // Four arbitrary outcomes on one cell. The bits encode proposal
++    // availability, previous eligibility and membership for each contour.
++    for (int bits = 0; bits < (1 << 12); ++bits) {
++        std::array<Result, 4> candidates{};
++        int old = 0;
++        int expanded = 0;
++        for (int i = 0; i < 4; ++i) {
++            const auto f = bits >> (i * 3);
++            candidates[i] = {bool(f & 1), bool(f & 2), i + 1, bool(f & 4)};
++            const auto& item = candidates[i];
++            if (item.filled && item.targets) {
++                expanded = i + 1;
++                if (item.prior)
++                    old = i + 1;
++            }
++        }
++        for (bool measured : {false, true}) {
++            int written = measured ? 42 : 0;
++            int commits = 0;
++            vc::detail::mergeInpaintResults(candidates, [&](const Result& result) {
++                if (!written && result.targets) {
++                    written = result.value;
++                    ++commits;
++                }
++            });
++            REQUIRE(written == (measured ? 42 : (old ? old : expanded)));
++            REQUIRE(commits == int(!measured && expanded != 0));
++        }
++    }
++}
