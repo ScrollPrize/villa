@@ -342,10 +342,11 @@ def _tile_overlap_slices(
     shape_i: tuple[int, int, int],
     orig_j: tuple[int, int, int],
     shape_j: tuple[int, int, int],
+    min_size: int = 4,
 ) -> tuple[tuple[slice, slice, slice], tuple[slice, slice, slice]] | None:
     lo = [max(orig_i[a], orig_j[a]) for a in range(3)]
     hi = [min(orig_i[a] + shape_i[a], orig_j[a] + shape_j[a]) for a in range(3)]
-    if any(hi[a] - lo[a] < 4 for a in range(3)):
+    if any(hi[a] - lo[a] < min_size for a in range(3)):
         return None
     si = tuple(slice(lo[a] - orig_i[a], hi[a] - orig_i[a]) for a in range(3))
     sj = tuple(slice(lo[a] - orig_j[a], hi[a] - orig_j[a]) for a in range(3))
@@ -579,6 +580,55 @@ def solve_tile_phase_offsets(
     }
 
 
+# Mean cosine between a tile set's phase gradient and the direction away from the umbilicus that decides its flip.
+_ORIENT_MIN_COSINE = 0.25
+
+
+def _linked_tiles(n: int, pairs: list[tuple[int, int]]) -> np.ndarray:
+    """Label per tile of the set it belongs to when the tile ``pairs`` are the links."""
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.csgraph import connected_components
+
+    ij = np.asarray(pairs, dtype=np.int64).reshape(-1, 2)
+    graph = coo_matrix((np.ones(len(ij)), (ij[:, 0], ij[:, 1])), shape=(n, n))
+    return connected_components(graph, directed=False)[1]
+
+
+def _tile_set_flips(
+    signs: np.ndarray,
+    sets: np.ndarray,
+    radial: tuple[np.ndarray, np.ndarray] | None = None,
+) -> tuple[np.ndarray, dict]:
+    """Flip (+1 or -1) per tile that orients every linked set of tiles (``sets``, see _linked_tiles) as a whole.
+
+    The sign and offset solves leave each set one free flip, which they take from the tile the set starts at. Here the
+    phase of a set is made to grow towards the umbilicus, the way the model writes most tiles, when its radial vote
+    is clear (_ORIENT_MIN_COSINE or more). Otherwise the set takes the direction most of its tiles were written in,
+    and a tie keeps the flip of the solve.
+
+    ``radial`` holds, per tile, the outward component of its phase gradient as written and the weight behind it
+    (see _tile_radial_votes in infer_volume). Their ratio over a set is its radial vote.
+    """
+    k = int(sets.max()) + 1 if len(sets) else 0
+    size = np.bincount(sets, minlength=k)
+    lead = np.bincount(sets, weights=signs, minlength=k)
+    flip = np.where(lead < 0, -1, 1)
+    vote = np.zeros(k)
+    if radial is not None:
+        weight = np.bincount(sets, weights=radial[1], minlength=k)
+        vote = np.bincount(sets, weights=signs * radial[0], minlength=k) / np.maximum(weight, 1e-12)
+        flip = np.where(np.abs(vote) >= _ORIENT_MIN_COSINE, np.where(vote > 0, -1, 1), flip)
+    flips = flip[sets].astype(np.int8)
+    stats: dict = {"tile_sets": k, "majority_frac": float((signs * flips > 0).mean()) if len(signs) else 1.0}
+    if k:
+        big = int(size.argmax())
+        by_vote = abs(vote[big]) >= _ORIENT_MIN_COSINE
+        stats["orientation_rule"] = "umbilicus" if by_vote else "tile_majority"
+        if radial is not None:
+            stats["radial_vote"] = float(vote[big] * flip[big])
+    return flips, stats
+
+
 def stitch_tiles_volume(
     tiles: list[dict],
     *,
@@ -589,6 +639,8 @@ def stitch_tiles_volume(
     branch_cut_angle_rad: float = 0.0,
 ) -> dict[str, object]:
     """End-to-end tiled stitching: Z_2 sign-sync -> continuous offset sync -> taper blend -> ONE global align.
+
+    Last, whole sets of connected tiles are mirrored to the direction most of their tiles were written in.
 
     Each tile dict contains `origin_96_zyx`, `phi_96`, `band_96`, and optional `Q_96` `(5, D, H, W)`.
     Returns stitched `phi_96_aligned`, `band_96`, optional `Q_96`, `origin_96_zyx`, `signs`, `offsets`, and stats.
@@ -604,6 +656,16 @@ def stitch_tiles_volume(
         umbilicus_96_yx=umbilicus_96_yx,
         branch_cut_angle_rad=branch_cut_angle_rad,
     )
+    # Every voxel of a tile is written, so tiles that overlap or only touch have to turn together
+    boxes = [(tuple(int(v) for v in t["origin_96_zyx"]), t["phi_96"].shape) for t in tiles]
+    links = [
+        (i, j)
+        for i in range(len(tiles))
+        for j in range(i + 1, len(tiles))
+        if _tile_overlap_slices(*boxes[i], *boxes[j], min_size=0) is not None
+    ]
+    flips, orient_stats = _tile_set_flips(signs, _linked_tiles(len(tiles), links))
+    z2_stats.update(orient_stats)
 
     mins = np.min([t["origin_96_zyx"] for t in tiles], axis=0).astype(np.int64)
     maxs = np.max(
@@ -617,6 +679,7 @@ def stitch_tiles_volume(
     has_Q = all("Q_96" in t for t in tiles)
     Q_num = np.zeros((5, *out_shape), dtype=np.float64) if has_Q else None
     w_den = np.zeros(out_shape, dtype=np.float64)
+    turn = np.ones(out_shape, dtype=np.int8)  # the flip that all tiles blended at a voxel share
 
     for i, t in enumerate(tiles):
         o = np.asarray(t["origin_96_zyx"], dtype=np.int64) - mins
@@ -629,6 +692,7 @@ def stitch_tiles_volume(
         if has_Q and Q_num is not None:
             Q_num[(slice(None), *sl)] += w[None] * np.asarray(t["Q_96"], dtype=np.float64)
         w_den[sl] += w
+        turn[sl] = flips[i]
 
     valid = w_den > 0.0
     phi_raw = np.zeros(out_shape, dtype=np.float32)
@@ -646,15 +710,23 @@ def stitch_tiles_volume(
         torch.from_numpy(band_out)[None, None],
         band_thresh=align_band_thresh,
     )
+    # Mirror the sets only now, so every voxel holds the phase aligned above or its exact mirror image and the integer
+    # levels of all sets stay where the alignment put them.
+    c_global = float(c_glob[0].item())
+    phi_aligned = phi_al_t[0, 0].numpy()
+    mirrored = turn < 0
+    phi_aligned[mirrored] *= -1.0
+    phi_raw[mirrored] = phi_aligned[mirrored] + c_global
+    signs, offsets = signs * flips, np.where(flips < 0, 2.0 * c_global - offsets, offsets)
     return {
         "origin_96_zyx": tuple(int(v) for v in mins.tolist()),
         "phi_96_raw": phi_raw,
-        "phi_96_aligned": phi_al_t[0, 0].numpy(),
+        "phi_96_aligned": phi_aligned,
         "band_96": band_out,
         "Q_96": Q_out,
         "signs": signs,
         "offsets": offsets,
-        "c_global": float(c_glob[0].item()),
+        "c_global": c_global,
         "circ_R": float(circ_r[0].item()),
         "z2_stats": z2_stats,
         "offset_stats": off_stats,

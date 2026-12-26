@@ -1049,7 +1049,8 @@ def reconstruct_sheet_graph_phase_zarr(
     else:
         uy_arr = ux_arr = uy_i_arr = ux_i_arr = None
 
-    signs_map = sync.get("signs", {})
+    # the branch cut seams and the verso fibers depend on the sign, so the graph runs before any set is turned
+    signs_map = sync.get("solved_signs", sync.get("signs", {}))
     active_ids = set(int(x) for x in sync.get("active_tile_ids", []))
     active_specs = [
         sp_i for sp_i in specs
