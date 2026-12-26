@@ -54,9 +54,14 @@ class SampleInfo:
     original_coords: Optional[Dict[str, Union[str, int]]]
     split: Optional[str]
     shape: Tuple[int, ...]
+    original_shape: Optional[Tuple[int, ...]] = None
     # Label validation (computed during discovery)
     has_labels: bool = True
     labeled_ratio: float = 0.0
+
+    def __post_init__(self) -> None:
+        if self.original_shape is None:
+            self.original_shape = self.shape
 
 
 @dataclass
@@ -72,22 +77,40 @@ class LayoutConfig:
     is_2d: bool
 
 
+_NNUNET_CHANNEL_SUFFIX_RE = re.compile(r'^(?P<base>.+)_(?P<channel>\d{4})$')
+
+
+def strip_nnunet_channel_suffix(stem: str) -> Tuple[str, Optional[str]]:
+    """Strip an optional 4-digit nnU-Net channel suffix (e.g. '_0000') from a stem."""
+    match = _NNUNET_CHANNEL_SUFFIX_RE.match(stem)
+    if match:
+        return match.group('base'), match.group('channel')
+    return stem, None
+
+
 def parse_vesuvius_filename(filename: str) -> Optional[Dict[str, Union[str, int]]]:
     """
-    Parse Vesuvius-style filename: '{segment}_z{z}_y{y}_x{x}.tif'.
+    Parse Vesuvius-style filename: '{segment}_z{z}_y{y}_x{x}[_{channel}][.ome].tif'.
 
-    Returns None if filename doesn't match the pattern.
+    Supports both bare coordinate stems, OME-TIFF double suffixes, and nnU-Net
+    4-digit channel suffixes (such as '_0000'). Returns None if filename doesn't match.
     """
     stem = Path(filename).stem
+    if stem.lower().endswith('.ome'):
+        stem = stem[:-4]
+    base_stem, channel = strip_nnunet_channel_suffix(stem)
     pattern = r'^(.+?)_z(\d+)_y(\d+)_x(\d+)$'
-    match = re.match(pattern, stem)
+    match = re.match(pattern, base_stem)
     if match:
-        return {
+        parsed: Dict[str, Union[str, int]] = {
             'segment': match.group(1),
             'z': int(match.group(2)),
             'y': int(match.group(3)),
             'x': int(match.group(4)),
         }
+        if channel is not None:
+            parsed['channel'] = channel
+        return parsed
     return None
 
 
@@ -116,13 +139,22 @@ def _process_single_sample(
     SampleInfo or None
         Sample metadata, or None if label not found
     """
-    # Try both .tif and .tiff extensions for labels
-    label_path = labels_dir / img_path.name
-    if not label_path.exists():
-        alt_ext = ".tiff" if img_path.suffix == ".tif" else ".tif"
-        label_path = labels_dir / (img_path.stem + alt_ext)
+    # Try exact image basename first (.tif/.tiff), then nnU-Net channel-stripped basename
+    stem = img_path.stem
+    base_stem, _ = strip_nnunet_channel_suffix(stem)
+    alt_ext = ".tiff" if img_path.suffix == ".tif" else ".tif"
+    candidate_paths = [
+        labels_dir / img_path.name,
+        labels_dir / (stem + alt_ext),
+    ]
+    if base_stem != stem:
+        candidate_paths.extend([
+            labels_dir / (base_stem + img_path.suffix),
+            labels_dir / (base_stem + alt_ext),
+        ])
+    label_path = next((p for p in candidate_paths if p.exists()), None)
 
-    if not label_path.exists():
+    if label_path is None:
         logger.warning(f"No label found for {img_path.name}, skipping")
         return None
 
@@ -137,15 +169,15 @@ def _process_single_sample(
     has_labels = non_zero_count > 0
     labeled_ratio = float(non_zero_count / total_voxels) if total_voxels > 0 else 0.0
 
-    stem = img_path.stem
     return SampleInfo(
         index=idx,
         filename=img_path.name,
         image_path=img_path,
         label_path=label_path,
         original_coords=parse_vesuvius_filename(img_path.name),
-        split=split_lookup.get(stem),
+        split=split_lookup.get(stem) or split_lookup.get(base_stem),
         shape=shape,
+        original_shape=shape,
         has_labels=has_labels,
         labeled_ratio=labeled_ratio,
     )
@@ -643,11 +675,13 @@ def save_mapping(
 
     for sample in samples:
         pos = sample_to_position(sample.index, layout)
+        orig_shape = sample.original_shape if sample.original_shape is not None else sample.shape
         sample_entry = {
             'index': sample.index,
             'filename': sample.filename,
             'zarr_position': list(pos),
             'sample_shape': list(sample.shape),
+            'original_shape': list(orig_shape),
             'has_labels': sample.has_labels,
             'labeled_ratio': sample.labeled_ratio,
         }
@@ -746,7 +780,7 @@ def main():
 
     # Determine target shape for resizing (if needed)
     target_shape = None
-    if len(shapes) > 1:
+    if len(shapes) > 1 or (args.resize and args.resize_shape):
         if args.resize:
             # Determine target shape
             if args.resize_shape:
@@ -767,8 +801,10 @@ def main():
             logger.info(f"Found {len(shapes)} different shapes: {dict(shape_counts)}")
             logger.info(f"Resizing all samples to target shape: {target_shape}")
 
-            # Update sample shapes for layout calculation
+            # Preserve pre-resize original extent before updating packed layout shape
             for s in samples:
+                if s.original_shape is None:
+                    s.original_shape = s.shape
                 s.shape = target_shape
         else:
             raise ValueError(

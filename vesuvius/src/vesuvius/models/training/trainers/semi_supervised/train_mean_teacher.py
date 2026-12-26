@@ -1,3 +1,4 @@
+import sys
 import numpy as np
 import torch
 import torch.nn.functional as F
@@ -10,6 +11,12 @@ from vesuvius.models.training.trainers.semi_supervised.two_stream_batch_sampler 
     split_labeled_indices,
 )
 from vesuvius.models.training.trainers.semi_supervised import ramps
+
+_SAMPLER_MODULE = sys.modules.get(
+    "vesuvius.models.training.trainers.semi_supervised.two_stream_batch_sampler"
+)
+_FILTER_EXTERNAL_VAL_OVERLAP = getattr(_SAMPLER_MODULE, "filter_external_val_overlap", None)
+_IS_SAME_DATA_PATH = getattr(_SAMPLER_MODULE, "is_same_data_path", None)
 
 
 class TrainMeanTeacher(BaseTrainer):
@@ -123,39 +130,87 @@ class TrainMeanTeacher(BaseTrainer):
                 "get_labeled_unlabeled_patch_indices() on your dataset."
             )
 
-        if self.num_labeled is not None:
-            num_labeled = min(self.num_labeled, len(labeled_idx))
-        else:
-            num_labeled = int(self.labeled_ratio * max(1, len(labeled_idx)))
-        num_labeled = max(num_labeled, self.labeled_batch_size) if labeled_idx else 0
-
-        # Build final ordered indices list: labeled first, then unlabeled
-        self.labeled_indices = labeled_idx[:num_labeled]
-        self.unlabeled_indices = unlabeled_idx
-
-        # If we still need more samples to fill the batch composition, draw extra from remaining labeled
-        if len(self.labeled_indices) < self.labeled_batch_size and len(labeled_idx) > len(self.labeled_indices):
-            extra = self.labeled_batch_size - len(self.labeled_indices)
-            self.labeled_indices += labeled_idx[len(self.labeled_indices):len(self.labeled_indices)+extra]
-
         unlabeled_batch_size = self.mgr.train_batch_size - self.labeled_batch_size
-        if len(self.unlabeled_indices) < unlabeled_batch_size:
+        if len(unlabeled_idx) < unlabeled_batch_size:
             raise ValueError(
-                f"Insufficient unlabeled data: need at least {unlabeled_batch_size}, have {len(self.unlabeled_indices)}."
+                f"Insufficient unlabeled data: need at least {unlabeled_batch_size}, have {len(unlabeled_idx)}."
             )
 
         # --- choose validation indices ---
         # If an external validation dataset is provided (e.g., via --val-dir),
-        # its indices are independent from the training dataset. In that case
-        # evaluate over the full validation set (or a sampler can downselect later).
+        # filter overlapping source regions from BOTH streams BEFORE subsampling
+        # num_labeled / labeled_ratio so disjoint labeled patches are not starved.
         train_path = getattr(train_dataset, 'data_path', None)
         val_path = getattr(val_dataset, 'data_path', None)
-        same_source = (train_path == val_path) if (train_path and val_path) else False
+        same_path_fn = _IS_SAME_DATA_PATH
+        if same_path_fn is not None:
+            same_source = same_path_fn(train_path, val_path)
+        else:
+            same_source = (train_path == val_path) if (train_path and val_path) else False
+
         if val_dataset is not train_dataset and not same_source:
             if self.mgr.verbose:
                 print("Using external validation dataset for mean teacher; evaluating on full validation set")
+            filter_fn = _FILTER_EXTERNAL_VAL_OVERLAP
+            if filter_fn is None:
+                from vesuvius.models.training.trainers.semi_supervised.two_stream_batch_sampler import (
+                    filter_external_val_overlap as filter_fn,
+                )
+            policy = getattr(self.mgr, 'external_val_policy', 'strict')
+            require_identity = getattr(self.mgr, 'require_source_identity', False)
+            isolation_report = filter_fn(
+                train_dataset,
+                val_dataset,
+                labeled_idx,
+                unlabeled_idx,
+                policy=policy,
+                min_labeled=self.labeled_batch_size,
+                min_unlabeled=unlabeled_batch_size,
+                require_source_identity=require_identity,
+            )
+            self.external_val_isolation_report = isolation_report
+            labeled_pool = isolation_report.kept_labeled_indices
+            self.unlabeled_indices = isolation_report.kept_unlabeled_indices
+            if isolation_report.excluded_labeled_indices or isolation_report.excluded_unlabeled_indices:
+                print(
+                    f"External validation isolation ({policy}): excluded "
+                    f"{len(isolation_report.excluded_labeled_indices)} labeled and "
+                    f"{len(isolation_report.excluded_unlabeled_indices)} unlabeled overlapping patches"
+                )
+            if isolation_report.transductive_unlabeled_overlap_indices:
+                print(
+                    f"Transductive SSL mode: retained "
+                    f"{len(isolation_report.transductive_unlabeled_overlap_indices)} "
+                    "unlabeled patches overlapping external validation (not an independent holdout)"
+                )
+
+            if self.num_labeled is not None:
+                num_labeled = min(self.num_labeled, len(labeled_pool))
+            else:
+                num_labeled = int(self.labeled_ratio * max(1, len(labeled_pool)))
+            num_labeled = max(num_labeled, self.labeled_batch_size) if labeled_pool else 0
+            self.labeled_indices = labeled_pool[:num_labeled]
+            if len(self.labeled_indices) < self.labeled_batch_size and len(labeled_pool) > len(self.labeled_indices):
+                extra = self.labeled_batch_size - len(self.labeled_indices)
+                self.labeled_indices += labeled_pool[len(self.labeled_indices):len(self.labeled_indices)+extra]
             val_indices = list(range(len(val_dataset)))
         else:
+            self.external_val_isolation_report = None
+            if self.num_labeled is not None:
+                num_labeled = min(self.num_labeled, len(labeled_idx))
+            else:
+                num_labeled = int(self.labeled_ratio * max(1, len(labeled_idx)))
+            num_labeled = max(num_labeled, self.labeled_batch_size) if labeled_idx else 0
+
+            # Build final ordered indices list: labeled first, then unlabeled
+            self.labeled_indices = labeled_idx[:num_labeled]
+            self.unlabeled_indices = unlabeled_idx
+
+            # If we still need more samples to fill the batch composition, draw extra from remaining labeled
+            if len(self.labeled_indices) < self.labeled_batch_size and len(labeled_idx) > len(self.labeled_indices):
+                extra = self.labeled_batch_size - len(self.labeled_indices)
+                self.labeled_indices += labeled_idx[len(self.labeled_indices):len(self.labeled_indices)+extra]
+
             self.labeled_indices, val_indices = split_labeled_indices(
                 self.labeled_indices,
                 self.mgr.tr_val_split,
