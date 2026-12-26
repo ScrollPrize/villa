@@ -103,7 +103,8 @@ def test_interactive_runtime_impacts_match_resident_capabilities():
         if key.startswith("dense_"):
             expected = (
                 "new_fit"
-                if key == "dense_spacing_mode" else "run_boundary")
+                if key in ("dense_spacing_mode", "dense_spacing_project_on_normal")
+                else "run_boundary")
             assert field["runtime_impact"] == expected
         if key.startswith("dt_"):
             assert field["runtime_impact"] == "run_boundary"
