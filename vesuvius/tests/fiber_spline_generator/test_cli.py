@@ -1,4 +1,8 @@
 import json
+import threading
+from collections import Counter
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+
 from vc_object_store import ObjectStore
 
 import numpy as np
@@ -139,15 +143,40 @@ def test_standalone_array_does_not_accept_a_group_level(tmp_path):
         cli.open_volume(str(path), 1)
 
 
-@pytest.mark.parametrize("spilled", [False, True])
-def test_region_reader_matches_the_volume(volume, tmp_path, spilled):
+def test_region_reader_matches_the_volume(volume):
     array = cli.open_volume(str(volume), 0)
-    read = cli.RegionReader(array, budget=3 * 16**3, spill=tmp_path if spilled else None)
+    read = cli.RegionReader(array, budget=3 * 16**3)
     for _ in range(2):
         for low, high in (([0, 0, 0], [96, 64, 48]), ([5, 17, 31], [70, 40, 33]), ([90, 60, 40], [96, 64, 48])):
             assert np.array_equal(read(low, high), array[low[2]:high[2], low[1]:high[1], low[0]:high[0]])
     assert len(read.cache) <= 3
-    assert len(list(tmp_path.glob("*.npy"))) == (len(list(np.ndindex(*np.ceil(np.asarray(array.shape) / array.chunks).astype(int)))) if spilled else 0)
+
+
+def test_extending_downloads_each_chunk_of_a_remote_volume_once(monkeypatch, capsys, volume, tmp_path):
+    requests = Counter()
+
+    class Handler(SimpleHTTPRequestHandler):
+        def __init__(self, *args):
+            super().__init__(*args, directory=str(volume.parent))
+
+        def do_GET(self):
+            requests[self.path] += 1
+            super().do_GET()
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        url = f"http://127.0.0.1:{server.server_port}/{volume.name}"
+        code, events = run(monkeypatch, capsys, url, tmp_path / "remote.vcobj", "--block-size", "48", "--extend")
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert code == 0 and events[-1]["event"] == "done"
+    chunks = {path: n for path, n in requests.items() if path.rsplit("/", 1)[-1][0].isdigit()}
+    assert len(chunks) == 3 * 4 * 6 and set(chunks.values()) == {1}
 
 
 def test_reports_errors_as_json_and_writes_nothing(monkeypatch, capsys, volume, tmp_path):
