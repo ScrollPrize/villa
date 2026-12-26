@@ -1985,6 +1985,7 @@ dependencies = [
     { name = "connected-components-3d" },
     { name = "crackle-codec" },
     { name = "einops" },
+    { name = "google-crc32c" },
     { name = "imageio" },
     { name = "kimimaro", extra = ["all"], marker = "platform_machine != 'x86_64' or sys_platform != 'linux'" },
     { name = "kornia" },
@@ -2039,6 +2040,7 @@ requires-dist = [
     { name = "connected-components-3d", specifier = ">=4.0.0" },
     { name = "crackle-codec", specifier = ">=0.42.0" },
     { name = "einops", specifier = ">=0.8.2" },
+    { name = "google-crc32c", specifier = ">=1.5" },
     { name = "imageio", specifier = ">=2.37.3" },
     { name = "kimimaro", extras = ["all"], marker = "platform_machine != 'x86_64' or sys_platform != 'linux'", specifier = ">=5.8.1" },
     { name = "kimimaro", extras = ["all"], marker = "extra == 'cpu'", specifier = ">=5.8.1" },
@@ -2066,7 +2068,7 @@ requires-dist = [
     { name = "tqdm", specifier = ">=4.68.3" },
     { name = "trimesh", specifier = ">=4.12.2" },
     { name = "triton-windows", marker = "sys_platform == 'win32'", specifier = ">=3.6,<3.7" },
-    { name = "vc-delta3d", specifier = ">=0.2.0,<0.3" },
+    { name = "vc-delta3d", specifier = ">=0.3.2,<0.4" },
     { name = "vc-object-store", editable = "../vc_object_store" },
     { name = "vc-reader", editable = "../vc_reader" },
     { name = "wandb", specifier = ">=0.28.0" },
@@ -2279,18 +2281,18 @@ wheels = [
 
 [[package]]
 name = "vc-delta3d"
-version = "0.2.0"
+version = "0.3.2"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "numcodecs" },
     { name = "numpy" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/b8/8c/2652137ca2b2c132735db2d2e7530cb2433023b4fc5dcc0f6da64e097bfc/vc_delta3d-0.2.0.tar.gz", hash = "sha256:6a9af20ed68a92d9d8cfffe4f72bfc820acd5eb3c50c7c79db0594186b3d3c87", size = 51032, upload-time = "2026-10-22T10:12:16.544Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/a7/71/dc6f8fd1063f40e2b856857b49d84c6d53f94ba8ef8732764af2e7a7e2f5/vc_delta3d-0.3.2.tar.gz", hash = "sha256:172ddcb4b34d0b917f2d9bf892b67275de921deafeeaafe8217c9f39b31f9834", size = 177910, upload-time = "2026-11-12T14:58:00.093Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/7a/86/06db18bf8ccb357d63d10343e91862509649cf02c979d0668422e0ec5627/vc_delta3d-0.2.0-cp314-cp314-macosx_11_0_arm64.whl", hash = "sha256:b02e1f82ae6fa740da81907fd9124b98115c95e566a0a2bc90f0664a04e83ba2", size = 81854, upload-time = "2026-10-22T10:12:11.872Z" },
-    { url = "https://files.pythonhosted.org/packages/c6/05/7551aba065b5db53f323c39b71eb7af49bfd4e411c5fd0a306a7f2ee6bd1/vc_delta3d-0.2.0-cp314-cp314-manylinux_2_26_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:24bef4e1b563af7eb4e32023d6442748a89f3b79432e2b78e73aa0d46dd5e3ce", size = 92157, upload-time = "2026-10-22T10:12:12.867Z" },
-    { url = "https://files.pythonhosted.org/packages/00/2c/c86aac08a7d4eaaed727e36f834d6e2b75d9ed643d9174f9d7d59265d4f6/vc_delta3d-0.2.0-cp314-cp314-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:10014635b4ae0a8cabe2fc2f6aedea98f5dc1ba2652824d716f1c3f733308f17", size = 97803, upload-time = "2026-10-22T10:12:14.277Z" },
-    { url = "https://files.pythonhosted.org/packages/f5/60/a758d3c654f23bbe5cd289b6bb9fadd52a690bc9b0f16699e7a1e68e6210/vc_delta3d-0.2.0-cp314-cp314-win_amd64.whl", hash = "sha256:072880e96db7e5dc02b9ce645ffa902bf9f7c07ed1668fd97587e8d5faf6bb38", size = 307719, upload-time = "2026-10-22T10:12:15.369Z" },
+    { url = "https://files.pythonhosted.org/packages/b0/8f/a78fa014bac051ceecdf5c3d145f7084aae82b7329327149c5f98e4aaf38/vc_delta3d-0.3.2-cp314-cp314-macosx_11_0_arm64.whl", hash = "sha256:ecd59cd450244d69be9fe20c9598f12a6dceed11f58d5ada84504d5703cefd72", size = 398658, upload-time = "2026-11-12T14:57:53.619Z" },
+    { url = "https://files.pythonhosted.org/packages/b4/d3/d7ce1f7c52c5e44dc50885f3f69c43b7f474245ebeed8dba435ae47d732a/vc_delta3d-0.3.2-cp314-cp314-manylinux_2_26_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:5197bfccc3c00466e16dc49220adeb670c7400ba43feacb0d8946e146412bfc3", size = 458331, upload-time = "2026-11-12T14:57:55.34Z" },
+    { url = "https://files.pythonhosted.org/packages/91/f3/3d0b51750a444878f055b312ec44640aa109d4a93bad14ea22a821ed9b5d/vc_delta3d-0.3.2-cp314-cp314-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:94683e683881deb29d5d5210e8ae381146dc73132730be08ce52f9fe38a4dad9", size = 657817, upload-time = "2026-11-12T14:57:57.024Z" },
+    { url = "https://files.pythonhosted.org/packages/57/58/ed8378ce404d08576ef91543279b47116d45732b268cf746ec78d3fef471/vc_delta3d-0.3.2-cp314-cp314-win_amd64.whl", hash = "sha256:459f566067bad8a20f12ace821462a034dfff1d311832e252617d7abd131162a", size = 803710, upload-time = "2026-11-12T14:57:58.57Z" },
 ]
 
 [[package]]
