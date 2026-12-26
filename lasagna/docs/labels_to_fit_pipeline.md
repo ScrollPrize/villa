@@ -4,6 +4,26 @@
 
 A label TIFF (ZYX, uint8): 0=background, 1=prediction, 2=ignore.
 
+## Before you start: two native tools
+
+Steps 1, 3 and 4 need only the Lasagna Python environment (see `lasagna/README.md`).
+Step 2 also calls two programs from volume-cartographer, `vc_gen_normalgrids` and
+`vc_ngrids`, and finds them on `PATH`. The Python environment does not build them.
+On Debian/Ubuntu, from the repository root:
+
+```bash
+(cd volume-cartographer && sudo ./scripts/install_build_deps.sh minimal-build)
+cmake -S volume-cartographer -B build-vc -G Ninja -DCMAKE_BUILD_TYPE=Release \
+    -DVC_BUILD_APPS=ON -DVC_BUILD_FLATBOI=OFF -DVC_BUILD_PYTHON=OFF -DVC_TESTING=OFF
+ninja -C build-vc vc_gen_normalgrids vc_ngrids
+export PATH="$PWD/build-vc/bin:$PATH"
+```
+
+Run Step 2 in the same shell, or repeat the `export` line first.
+
+Building only these two targets takes about 10 minutes on 8 cores. Without them, Step 2
+stops with `FileNotFoundError: ... 'vc_gen_normalgrids'`.
+
 ## Step 1 — Winding volume
 
 ```bash
@@ -30,8 +50,7 @@ Optional flags: `--step` (default 4), `--connectivity` (6 or 26), `--min-voxels`
 python lasagna/labels_to_lasagna_normals.py \
     --input labels.tif \
     --work-dir work \
-    --output normals.zarr \
-    --winding-volume winding.zarr
+    --output normals.zarr
 ```
 
 This runs five substeps internally:
@@ -50,7 +69,7 @@ OME-Zarr volumes before attaching the data to a VC3D project.
 | Channel | Name     | Value                                              |
 |---------|----------|----------------------------------------------------|
 | 0       | cos      | 255 where binary pred at step resolution, 0 elsewhere |
-| 1       | grad_mag | density (default 128) where valid, 0 where ignore or outside winding volume |
+| 1       | grad_mag | density (default 128) at every voxel             |
 | 2       | nx       | ngrids `x/0` (hemisphere-encoded)                  |
 | 3       | ny       | ngrids `y/0` (hemisphere-encoded)                  |
 | 4       | pred_dt  | distance to nearest foreground surface in voxels, clamped to 255 |
@@ -71,7 +90,7 @@ records its channel order in the array's `preprocess_params.channels`, and both 
 manifest against it: a manifest that is that list or a leading part of it loads, and any other
 declaration stops before fitting with the list to put in the manifest.
 
-Optional flags: `--step` (default 4), `--density` (default 128), `--skip-gen-normalgrids`, `--skip-fit-normals`, `--no-pred-dt`, `--export-normal-valid`, `--winding-volume` (path to winding zarr at `--step` resolution; zeroes grad_mag where wv < 1).
+Optional flags: `--step` (default 4), `--density` (default 128), `--skip-gen-normalgrids`, `--skip-fit-normals`, `--no-pred-dt`, `--export-normal-valid`. The converter has no `--winding-volume` option; the winding volume from Step 1 is passed to `fit.py` and the visualizer below.
 
 ### Fitting the converter output with `normal_valid`
 
@@ -106,8 +125,8 @@ python lasagna/labels_to_lasagna_normals.py \
 - `grad_mag_encode_scale` is the converter's `--density`, so `grad_mag` reads as 1 inside the prediction.
 - `channels` is the array's `preprocess_params.channels`; with `--no-pred-dt`, drop `"pred_dt"`.
 
-Then refit a model already placed on this region (for example the `--model-output` checkpoint of an
-earlier `fit.py` run) against the labels, with masking on. `normal_fit.json` is a single stage
+Then refit a model already placed on this region against the labels, with masking on. Copy the model to
+refit to `model.pt`, for example `work/fit_output/model.pt` from Step 3. `normal_fit.json` is a single stage
 driven by the normal loss:
 
 ```json
@@ -123,8 +142,8 @@ driven by the normal loss:
 ```bash
 python lasagna/fit.py normal_fit.json \
     --input normals.lasagna.json --normal-mask-zero 1 \
-    --model-input model.pt --model-output work/fit_output/model_masked.pt \
-    --out-dir work/fit_output --device cpu
+    --model-input model.pt --model-output work/fit_masked/model_masked.pt \
+    --out-dir work/fit_masked --device cpu
 ```
 
 Use `--device cuda` on a GPU. With `--normal-mask-zero 0` the same command fits without reading
@@ -134,42 +153,107 @@ The other examples on this page that pass `--input normals.zarr` need the same m
 
 ## Step 3 — Fitting
 
-```bash
-python lasagna/fit.py \
-    lasagna/vc3d_configs/vc3d_labels_3d_straight.json \
-    --input normals.zarr \
-    --winding-volume winding.zarr \
-    --seed <cx> <cy> <cz> \
-    --model-w <width> --model-h <height> \
-    --depth <n> \
-    --out-dir work/fit_output \
-    --model-output work/fit_output/model.pt
+This fits one sheet. It starts from a small flat surface placed on the labels, which
+`--model-init ext` reads as a tifxyz directory. Save this as `make_plane.py` and run it next to
+`labels.tif`; it fits a plane to the labelled piece nearest `seed`:
+
+```python
+import json
+from pathlib import Path
+
+import numpy as np
+import tifffile
+from scipy import ndimage
+
+seed = (96, 96, 96)  # x, y, z of a point on or near the sheet, in label voxels
+size, step, radius = 128, 16, 24  # plane width, vertex spacing, radius of the labels used
+
+pieces, _ = ndimage.label(tifffile.imread("labels.tif") == 1)
+labelled = np.argwhere(pieces > 0)  # z, y, x
+near = labelled[np.argmin(((labelled - seed[::-1]) ** 2).sum(1))]
+patch = np.argwhere(pieces == pieces[tuple(near)])
+patch = patch[((patch - near) ** 2).sum(1) <= radius**2].astype(float)
+center = patch.mean(0)
+_, s, vt = np.linalg.svd(patch - center, full_matrices=False)
+if len(s) < 3 or s[1] < 0.1 * s[0]:
+    raise SystemExit(f"the labels nearest seed {seed} do not span a sheet; choose another seed")
+v, u = vt[:2]  # the two in-sheet directions
+t = np.arange(-size / 2, size / 2 + 1, step)
+plane = center + t[:, None, None] * v + t[None, :, None] * u
+
+out = Path("start.tifxyz")
+out.mkdir(exist_ok=True)
+for name, axis in (("x", 2), ("y", 1), ("z", 0)):
+    tifffile.imwrite(out / f"{name}.tif", plane[..., axis].astype(np.float32))
+(out / "meta.json").write_text(json.dumps(
+    {"type": "seg", "format": "tifxyz", "uuid": "start", "scale": [1 / step, 1 / step]}))
 ```
 
-The `winding_vol` loss (weight 1.0 in the config) penalizes deviation of each mesh depth layer from its expected winding number (depth d → winding d+1). The weight can be adjusted in the stages JSON `base` or per-stage `w_fac`.
+Choose `seed` and `size` so that the plane stays inside the label volume.
 
-The straight config models the sheet as a line in XY (center + angle + half-width) with perpendicular winding offsets — appropriate for small or flat regions. It runs two stages:
-1. **straight_only** (100 steps) — fits straight parameters (cx, cy, angle, half_w).
-2. **opt** (2000 steps) — optimizes mesh and connectivity offsets.
+`labels_fit.json`:
 
-The straight representation is baked into the mesh on save, so downstream steps are identical regardless of init mode.
+```json
+{
+  "args": {"model-init": "ext"},
+  "base": {"normal": 1.0, "step": 10.0, "smooth": 10.0, "winding_vol": 1.0},
+  "stages": [
+    {"name": "normal", "steps": 500, "lr": 0.1, "params": ["mesh_ms"], "w_fac": {"winding_vol": 0.0}},
+    {"name": "winding", "steps": 1000, "lr": 0.01, "params": ["mesh_ms"],
+     "args": {"winding_offset_autocrop": true}}
+  ]
+}
+```
 
-For scroll-like geometry with significant curvature, use `vc3d_labels_3d.json` instead (arc init).
+```bash
+python make_plane.py && \
+python lasagna/fit.py labels_fit.json \
+    --input normals.lasagna.json \
+    --winding-volume winding.zarr \
+    --tifxyz-init start.tifxyz \
+    --out-dir work/fit_output \
+    --model-output work/fit_output/model.pt \
+    --device cpu
+```
+
+`normals.lasagna.json` is the manifest from Step 2. If the converter ran without
+`--export-normal-valid`, leave `"normal_valid"` out of its `channels`.
+
+1. **normal** (500 steps) turns and bends the plane to follow the label normals.
+2. **winding** (1000 steps) adds the `winding_vol` loss, which pulls the sheet to one whole winding
+   number. `winding_offset_autocrop` picks the number closest to where the sheet already is.
+
+Step 1 numbers the components by chaining each to its nearest unused one, so the numbers follow the
+sheets only when each sheet is exactly one component. Its `--step` must equal Step 2's, because the fit
+samples the winding volume on the grid of `normals.zarr`.
+
+To fit without winding numbers, skip Step 1, drop the `winding` stage and leave out `--winding-volume`.
+Do this when the labels are one connected piece (Step 1 stops with `need at least 2 components`) or
+when the sheets are broken into many pieces.
+
+The result is `work/fit_output/model.pt`, which the refit in Step 2 can start from, and a tifxyz surface
+in `work/fit_output/tifxyz/`.
 
 ## Step 4 — Visualization (model → OBJ for MeshLab)
 
 ```bash
 python lasagna/lasagna_analyze.py \
     --model work/fit_output/model.pt \
-    --input normals.zarr \
+    --input normals.lasagna.json \
     --output-dir work/vis \
-    --winding-volume winding.zarr
+    --winding-volume winding.zarr \
+    --losses normal step
 ```
+
+`--input` takes the manifest from Step 2. `--losses normal step` leaves out the `pred_dt` loss map,
+which the default list includes and which currently stops with
+`TypeError: pred_dt_loss() got an unexpected keyword argument 'sqrt'`.
 
 This writes to `work/vis/`:
 - `mesh.obj` — fitted surface mesh
-- `connections.obj` — inter-winding connection lines
-- `slice_xy_cos.obj` + `.png`, `slice_xz_cos.obj` + `.png` — volume cross-sections
+- `connections.obj` — inter-winding connection lines (only if the model has more than one winding)
+- `slice_xy_cos.obj` + `.png`, `slice_xz_cos.obj` + `.png` — volume cross-sections (not written
+  when the data is read through a manifest, as here: the log says `skipping slice xy/cos (not in data)`)
 - `loss_normal.obj` + `.png`, `loss_step.obj` + `.png` — loss heatmaps on mesh
 
 When `--winding-volume` is provided, additional diagnostic layers are generated:
@@ -180,12 +264,11 @@ When `--winding-volume` is provided, additional diagnostic layers are generated:
 
 Open all `.obj` files as layers in MeshLab. Textured slices and loss maps use accompanying `.mtl`/`.png` files (loaded automatically).
 
-Optional flags: `--slices` (default: xy xz yz), `--channels` (default: cos pred_dt), `--losses` (default: normal step), `--winding-volume` (path to winding zarr), `--no-mesh`, `--no-connections`, `--device` (default: cpu).
+Optional flags: `--slices` (default: xy xz yz), `--channels` (default: cos pred_dt), `--losses` (default: normal step pred_dt), `--winding-volume` (path to winding zarr), `--no-mesh`, `--no-connections`, `--device` (default: cpu).
 
 ## Arguments
 
-- `--seed`: center of the region to fit, in full-resolution voxel coordinates.
-- `--model-w`, `--model-h`: mesh dimensions in fullres voxels.
-- `--depth`: number of sheet windings / model depth layers to model.
+- `--tifxyz-init`: starting surface for `--model-init ext`, in full-resolution voxel coordinates.
+- `--seed`, `--model-w`, `--model-h`, `--depth`: position and size of a new model with `--model-init seed`; not used in Step 3.
 - `--device`: compute device (default cpu, use `cuda` for GPU).
 - `--downscale`: should match `--step` from preprocessing (default 4).

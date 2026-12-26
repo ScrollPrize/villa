@@ -1242,7 +1242,9 @@ def get_preprocessed_params(path: str) -> dict:
 		except Exception as exc:
 			last_exc = exc
 			continue
-	raise ValueError(f"could not open any zarr group from {path}") from last_exc
+	# Name the last group's error here too: when this is printed as the final
+	# traceback line, the layout or shape mismatch that caused it stays visible.
+	raise ValueError(f"could not open any zarr group from {path}: {last_exc}") from last_exc
 
 
 def load_3d(
