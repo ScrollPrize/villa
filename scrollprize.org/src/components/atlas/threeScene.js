@@ -15,6 +15,9 @@ const MESH_ROUGHNESS = 0.62;
 const MESH_METALNESS = 0.18;
 const MESH_EMISSIVE = 0x0d0b09;
 
+// Photogrammetry textures already carry the colour, so the material stays neutral.
+const TEXTURED_ROUGHNESS = 0.85;
+
 const HEMI_SKY = 0xfff2d8;
 const HEMI_GROUND = 0x202028;
 const HEMI_INTENSITY = 1.15;
@@ -36,9 +39,11 @@ const POINTS_COLOR_NONE = 0x6a6056; // used when the cloud has no per-vertex col
  * @param {object} geom  - a THREE.BufferGeometry from PLYLoader.
  * @param {object} mesh  - manifest entry, e.g. { file, kind }. `kind === 'mesh'`
  *                         renders a solid Mesh; anything else renders a Points cloud.
+ * @param {object} [texture] - optional THREE.Texture for a solid Mesh whose
+ *                         geometry has UVs; without it the mesh is plain brown.
  * @returns {{ scene: object, group: object, camera: object }}
  */
-export function buildScene(THREE, geom, mesh) {
+export function buildScene(THREE, geom, mesh, texture = null) {
   const scene = new THREE.Scene();
 
   // Lights.
@@ -64,12 +69,18 @@ export function buildScene(THREE, geom, mesh) {
     if (!geom.attributes.normal) geom.computeVertexNormals();
     obj = new THREE.Mesh(
       geom,
-      new THREE.MeshStandardMaterial({
-        color: MESH_COLOR,
-        roughness: MESH_ROUGHNESS,
-        metalness: MESH_METALNESS,
-        emissive: MESH_EMISSIVE,
-      })
+      texture && geom.attributes.uv
+        ? new THREE.MeshStandardMaterial({
+            map: texture,
+            roughness: TEXTURED_ROUGHNESS,
+            metalness: 0,
+          })
+        : new THREE.MeshStandardMaterial({
+            color: MESH_COLOR,
+            roughness: MESH_ROUGHNESS,
+            metalness: MESH_METALNESS,
+            emissive: MESH_EMISSIVE,
+          })
     );
   } else {
     const hasColor = !!geom.attributes.color;
@@ -107,7 +118,27 @@ export function meshUrl(file) {
 }
 
 /**
- * Dispose every geometry and material reachable from a scene, freeing GPU
+ * Load a manifest entry's texture, mapped through its PLY's s/t coordinates.
+ * Resolves to null when there is none or it fails, leaving the plain material.
+ * @param {object} THREE - the dynamically imported three module namespace.
+ * @param {{ texture?: string }} mesh - manifest entry.
+ * @param {object} renderer - the THREE.WebGLRenderer that will draw it.
+ * @returns {Promise<object|null>}
+ */
+export function loadMeshTexture(THREE, mesh, renderer) {
+  if (!mesh || !mesh.texture) return Promise.resolve(null);
+  return new THREE.TextureLoader().loadAsync(meshUrl(mesh.texture)).then(
+    (t) => {
+      t.colorSpace = THREE.SRGBColorSpace;
+      t.anisotropy = renderer.capabilities.getMaxAnisotropy();
+      return t;
+    },
+    () => null
+  );
+}
+
+/**
+ * Dispose every geometry, material and texture reachable from a scene, freeing GPU
  * resources. Safe to call on a scene built by `buildScene`.
  * @param {object} scene - a THREE.Scene (or null/undefined, in which case it is a no-op).
  */
@@ -119,6 +150,7 @@ export function disposeScene(scene) {
     }
     const mat = obj.material;
     if (!mat) return;
+    if (mat.map) mat.map.dispose();
     if (Array.isArray(mat)) {
       mat.forEach((m) => m && typeof m.dispose === 'function' && m.dispose());
     } else if (typeof mat.dispose === 'function') {

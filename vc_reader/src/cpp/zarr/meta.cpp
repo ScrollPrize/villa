@@ -69,10 +69,23 @@ Json ArrayMeta::decodedZarray() const
     return out;
 }
 
+std::string ArrayMeta::delta3dChannelAxis() const
+{
+    if (shape.size() != 4 || !compressor.is_object() || compressor.value("id", std::string()) != "vc-delta3d")
+        return {};
+    const auto it = compressor.find("channel_axis");
+    return it != compressor.end() && it->is_string() ? it->get<std::string>() : std::string();
+}
+
 Json ArrayMeta::delta3dZarray() const
 {
     Json out = decodedZarray();
     out["compressor"] = {{"id", "vc-delta3d"}, {"quant", 1}};
+    // The decoded chunks are in the source's byte order; 4-D ones keep its channel axis and dtype.
+    if (const auto axis = delta3dChannelAxis(); !axis.empty()) {
+        out["compressor"]["channel_axis"] = axis;
+        return out;
+    }
     auto dt = out.value("dtype", std::string());
     if (!dt.empty() && dt[0] != '|')
         out["dtype"] = std::string(std::endian::native == std::endian::little ? "<" : ">") + dt.substr(1);

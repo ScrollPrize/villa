@@ -74,8 +74,8 @@ function deriveFacts(sample) {
 
   // Distinct data licenses across the item's volumes (varies: EduceLab vs
   // CC BY-NC), plus the raw-CT OME-Zarr volumes for Neuroglancer links:
-  // `ctVolumes` lists every volume carrying a strict `ome-zarr` (the raw CT —
-  // NOT prediction/layers zarrs) with its id + resolution/energy, feeding the
+  // `ctVolumes` lists every volume carrying a raw-CT `ome-zarr` or
+  // `ome-zarr-vcd3d` (NOT prediction/layers zarrs) with its id + resolution/energy, feeding the
   // Data & access "CT in Neuroglancer" picker.
   const licenses = [];
   const seenLic = new Set();
@@ -86,7 +86,11 @@ function deriveFacts(sample) {
       seenLic.add(lic.url);
       licenses.push({ name: lic.name || "License", url: lic.url });
     }
-    const ct = (v.data || []).find((d) => d.type === "ome-zarr");
+    // Newer volumes are published only as the vc-delta3d copy
+    // (`ome-zarr-vcd3d`); the plain store is preferred when both exist.
+    const ct =
+      (v.data || []).find((d) => d.type === "ome-zarr") ||
+      (v.data || []).find((d) => d.type === "ome-zarr-vcd3d");
     const co = ct && (ct.origins || [])[0];
     if (co && co.path) {
       const props = v.properties || {};

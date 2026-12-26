@@ -102,8 +102,8 @@ export function GetStarted() {
           <nav className="vc-gs-next" aria-label="Go deeper: ink detection">
             <span className="vc-gs-dim">Go deeper:</span>
             <a href="/tutorial5">Ink detection tutorial: train the model</a>
-            <a href="/prizes#first-letters-prizes">
-              First Letters: up to $500,000
+            <a href="/prizes#3d-ink-detection-prize">
+              3D Ink Detection: $150,000
             </a>
             <a href="/2026_open_problems#3-ink-recovery-reading-the-scrolls">
               The open problem
@@ -230,7 +230,7 @@ export function GetStarted() {
                 and uncover more unseen text.
               </p>
               <p className="vc-gs-path__prize">
-                First Letters · up to $500,000
+                3D Ink Detection · $150,000
               </p>
               <a className="vc-gs-path__cta" href="/tutorial5">Ink detection tutorial →</a>
             </div>

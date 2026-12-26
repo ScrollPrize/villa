@@ -15,7 +15,7 @@
 // touches window/document/three during render.
 
 import React, { createContext, useEffect, useRef, useState } from 'react';
-import { buildScene, meshUrl, disposeScene } from './threeScene';
+import { buildScene, meshUrl, loadMeshTexture, disposeScene } from './threeScene';
 
 // Context exposes a STABLE imperative API (see below). Default null so that
 // consumers rendered outside a provider (or during SSR) can no-op gracefully.
@@ -76,15 +76,19 @@ export default function AtlasRendererProvider({ children }) {
       if (!gl || !gl.loader || !gl.THREE) return; // renderer not ready yet
       if (entry.loading || entry.scene || !entry.mesh) return;
       entry.loading = true;
+      const texturePromise = loadMeshTexture(gl.THREE, entry.mesh, gl.renderer);
       gl.loader.load(
         meshUrl(entry.mesh.file),
-        (geom) => {
-          // Guard: card may have unregistered while the PLY was downloading.
-          if (!registryRef.current.has(entry.id)) {
+        async (geom) => {
+          const texture = await texturePromise;
+          // Guard: card may have unregistered (or been replaced by a new
+          // registration) while the files were downloading.
+          if (registryRef.current.get(entry.id) !== entry) {
             geom.dispose && geom.dispose();
+            if (texture) texture.dispose();
             return;
           }
-          const { scene, group, camera } = buildScene(gl.THREE, geom, entry.mesh);
+          const { scene, group, camera } = buildScene(gl.THREE, geom, entry.mesh, texture);
           Object.assign(entry, { scene, group, camera });
           // Remove the "loading 3D…" placeholder once the model is ready.
           const ph = entry.el && entry.el.querySelector('.ph');

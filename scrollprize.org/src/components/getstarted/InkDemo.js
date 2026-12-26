@@ -2348,12 +2348,7 @@ export default function InkDemo() {
                   two students who found it won the{" "}
                   <a href="/firstletters">First Letters prize</a>. You just
                   retraced their steps on the real data. You can do it for
-                  real. Most scanned scrolls have never been read, and
-                  finding ten letters inside one of them{" "}
-                  <a href="/prizes#first-letters-prizes">
-                    pays $50,000
-                  </a>
-                  .
+                  real. Most scanned scrolls have never been read.
                 </p>
               </div>
             ) : (

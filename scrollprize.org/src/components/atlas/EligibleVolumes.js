@@ -8,15 +8,9 @@ import eligibility from "@site/src/data/prizeEligibility.json";
 // EligibleVolumes — the prize-eligible volume list for one prize, rendered as
 // a collapsed <details> block on the prizes page.
 //
-// src/data/prizeEligibility.json is the source of truth: a map from prize slug
-// (the `id` in docs/34_prizes.md's `prizes:` frontmatter) to `{scroll, volume}`
-// pairs, where both ids match the data browser's. `scroll` is redundant given
-// the volume id but keeps the file human-readable and lets consumers detect a
-// mismatched pair. Display names, scan names, and neuroglancer links are all
-// resolved against the same index the data catalog uses (live
-// metadata.min.json, falling back to the bundled build-time snapshot), so this
-// list can never drift from the catalog. Until the index loads (or for a pair
-// the index doesn't know), each entry falls back to its raw ids.
+// Each scroll lists eligible volume IDs in display order. The original comes
+// first because it defines the 3D Ink Detection evaluation region.
+// Fall back to raw IDs until the data catalog resolves the links.
 
 export default function EligibleVolumes({ prize, summary = "Eligible scroll volumes" }) {
   const { index } = useAtlasData();
@@ -30,34 +24,35 @@ export default function EligibleVolumes({ prize, summary = "Eligible scroll volu
     <Details
       summary={
         <summary>
-          {summary} ({entries.length})
+          {summary} ({entries.length}{entries.some(e => e.volumes.length > 1) ? " scrolls" : ""})
         </summary>
       }
     >
       <ol>
-        {entries.map(({ scroll, volume }) => {
+        {entries.map(({ scroll, volumes }) => {
           const s = byId.get(scroll);
-          let scanName = null;
-          let ng = null;
-          for (const scan of (s && s.scans) || []) {
-            for (const v of scan.volumes || []) {
-              if (v.id === volume) {
-                scanName = scan.name || scan.id;
-                ng = neuroglancerUrl(v.zarr, `${s.display} ${v.id}`);
-              }
-            }
-          }
+          const scans = s?.scans || [];
           return (
-            <li key={`${scroll}/${volume}`}>
-              <Link to={`/data_browser/${scroll}`}>{(s && s.label) || scroll}</Link>
-              {" — "}
-              {ng ? (
-                <a href={ng} target="_blank" rel="noopener noreferrer">
-                  {scanName}
-                </a>
-              ) : (
-                <code>{volume}</code>
-              )}
+            <li key={scroll}>
+              <Link to={`/data_browser/${scroll}`}>{s?.label || scroll}</Link>
+              {volumes.map((id, i) => {
+                const scan = scans.find(scan => scan.volumes?.some(v => v.id === id));
+                const v = scan?.volumes.find(v => v.id === id);
+                const ng = v && neuroglancerUrl(v.zarr, `${s.display} ${id}`);
+                const original = i === 0;
+                return (
+                  <React.Fragment key={id}>
+                    {original ? " — " : " · "}
+                    {ng ? (
+                      <a href={ng} target="_blank" rel="noopener noreferrer">
+                        {original ? scan.name || scan.id : id}
+                      </a>
+                    ) : (
+                      <code>{id}</code>
+                    )}
+                  </React.Fragment>
+                );
+              })}
             </li>
           );
         })}
