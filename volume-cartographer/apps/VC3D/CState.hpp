@@ -240,6 +240,10 @@ private:
     std::vector<vc::objects::AttachmentIdentity> _attachedStores;
     std::map<std::string, vc::objects::AttachmentIdentity> _storeReferences;
     QString _objectStoreObservationError;
+    // Posts a poll after this session's own writes (see setWriteListener);
+    // cleared when the state goes away.
+    struct WriteRelay;
+    std::shared_ptr<WriteRelay> _writeRelay;
     std::shared_ptr<VolumePkg> _vpkg;
     std::shared_ptr<Volume> _currentVolume;
 

@@ -5,7 +5,10 @@
 #include "vc_object_store/objects/ObjectCollection.hpp"
 #include "vc_object_store/geometry/Geometry.hpp"
 #include <nlohmann/json.hpp>
+#include <atomic>
 #include <future>
+#include <map>
+#include <mutex>
 #include <thread>
 #include <iostream>
 #include <cstring>
@@ -52,6 +55,93 @@ void referencedArtifacts(HistoryMode sourceMode, HistoryMode overlayMode)
     mustFail([&]{session.artifacts(attachment,util::newUuid(),{}, {},original);});
     mustFail([&]{session.artifacts(attachment,uuid,original.version,{},original);});
     auto wrong=original;wrong.storeUuid=util::newUuid();mustFail([&]{session.artifacts(attachment,uuid,{}, {},wrong);});
+}
+
+// The write listener runs once per write the session admits, never for reads,
+// and its commit is already observable through takeEvents().
+void writeListener()
+{
+    TemporaryDirectory directory;
+    OpenOptions options; options.author = "listener-test";
+    const auto path = directory.path / "listener.vcobj";
+    const auto uuid = util::newUuid();
+    { auto db = ObjectStore::create(path, options); auto txn = db.write();
+      ObjectRecord record; record.uuid = uuid; record.kind = "surface"; db.upsertObject(txn, record); txn.commit(); }
+    ObjectStoreSession session;
+    const auto attachment = session.attach(path, options);
+    session.takeEvents();
+    int calls = 0;
+    std::vector<StoreSessionEvent> seen;
+    session.setWriteListener([&] { ++calls; });
+    (void)session.currentObject(attachment, uuid);
+    require(calls == 0, "reads do not call the write listener");
+    session.editRecords(attachment, {uuid}, [](ObjectRecord& record) { record.name = "renamed"; });
+    require(calls == 1, "a write calls the write listener once");
+    seen = session.takeEvents();
+    require(std::any_of(seen.begin(), seen.end(), [&](const auto& event) {
+        return event.kind == StoreSessionEvent::Kind::Committed &&
+               std::any_of(event.changes.begin(), event.changes.end(),
+                           [&](const auto& change) { return change.recordUuid == uuid; });
+    }), "the write is observable when the listener runs");
+    session.setWriteListener({});
+    session.editRecords(attachment, {uuid}, [](ObjectRecord& record) { record.name = "again"; });
+    require(calls == 1, "a cleared listener is not called");
+}
+
+// Writers on several threads, an event-loop thread taking events and a
+// listener replaced while they run: every write is reported once to
+// whichever listener is set, and every commit still arrives.
+void writeListenerConcurrency()
+{
+    TemporaryDirectory directory;
+    OpenOptions options; options.author = "listener-threads";
+    const auto path = directory.path / "threads.vcobj";
+    constexpr int kThreads = 4, kEdits = 25;
+    std::vector<std::string> uuids;
+    { auto db = ObjectStore::create(path, options); auto txn = db.write();
+      for (int i = 0; i < kThreads; ++i) {
+          ObjectRecord record; record.uuid = util::newUuid(); record.kind = "surface";
+          db.upsertObject(txn, record); uuids.push_back(record.uuid);
+      }
+      txn.commit(); }
+    ObjectStoreSession session;
+    const auto attachment = session.attach(path, options);
+    session.takeEvents();
+    std::atomic_int first{0}, second{0};
+    std::atomic_bool done{false};
+    session.setWriteListener([&] { ++first; });
+    std::map<std::string, int> renames;
+    std::mutex seenMutex;
+    std::thread events([&] {
+        while (true) {
+            const bool last = done.load();
+            for (const auto& event : session.takeEvents())
+                for (const auto& change : event.changes) {
+                    std::lock_guard lock(seenMutex); ++renames[change.recordUuid];
+                }
+            if (last) break;
+            std::this_thread::yield();
+        }
+    });
+    std::vector<std::thread> writers;
+    for (int t = 0; t < kThreads; ++t)
+        writers.emplace_back([&, t] {
+            for (int i = 0; i < kEdits; ++i)
+                session.editRecords(attachment, {uuids[static_cast<std::size_t>(t)]}, [&](ObjectRecord& record) {
+                    record.name = std::to_string(t) + "-" + std::to_string(i);
+                });
+        });
+    for (int i = 0; i < 20; ++i) {
+        session.setWriteListener([&] { ++second; });
+        session.setWriteListener([&] { ++first; });
+    }
+    for (auto& writer : writers) writer.join();
+    session.setWriteListener({});
+    done = true;
+    events.join();
+    require(first + second == kThreads * kEdits, "each write calls exactly one listener");
+    for (const auto& uuid : uuids)
+        require(renames[uuid] >= 1, "every writer's commits arrive through takeEvents");
 }
 
 void editCurrentLifecycle(HistoryMode history)
@@ -155,6 +245,8 @@ int main() try
         referencedArtifacts(source,overlay);
     editCurrentLifecycle(HistoryMode::On);
     editCurrentLifecycle(HistoryMode::Off);
+    writeListener();
+    writeListenerConcurrency();
     TemporaryDirectory directory;
     OpenOptions options; options.author = "session-test";
     // Older formats are rejected before the new journal is queried; the ones

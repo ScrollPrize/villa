@@ -119,7 +119,10 @@ int main() try
             target.putGeometry(txn,uuid,vc::geometry::encode(data));
         });
     });
+    int writes=0;session.setWriteListener([&]{++writes;});
     session.ensureGeometry(attached,remote);
+    session.setWriteListener({});
+    require(writes==1,"a fetched geometry write calls the write listener");
     session.readStore(attached,[&](const StoreReader& reader,const auto&){
         require(GeometrySnapshot(reader).fiber(remote).linePoints(0,2).back()[0]==7,"current-only async fetch uses ordinary version checks");
     });

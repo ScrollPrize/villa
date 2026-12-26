@@ -541,9 +541,28 @@ std::shared_ptr<ObjectStoreSession::Attachment> ObjectStoreSession::acquire(
 
 void ObjectStoreSession::release(Attachment& attachment, bool write)
 {
+    {
+        std::lock_guard lock(mutex_);
+        --(write ? attachment.writers : attachment.readers);
+        idle_.notify_all();
+    }
+    if (write) wrote();
+}
+
+void ObjectStoreSession::wrote()
+{
+    std::function<void()> listener;
+    {
+        std::lock_guard lock(mutex_);
+        listener = writeListener_;
+    }
+    if (listener) listener();
+}
+
+void ObjectStoreSession::setWriteListener(std::function<void()> listener)
+{
     std::lock_guard lock(mutex_);
-    --(write ? attachment.writers : attachment.readers);
-    idle_.notify_all();
+    writeListener_ = std::move(listener);
 }
 
 std::shared_ptr<ObjectPrefetchJob> ObjectStoreSession::objectPrefetch(const AttachmentIdentity& identity) const
@@ -730,6 +749,7 @@ TransactionReceipt ObjectStoreSession::fetchWrite(const AttachmentIdentity& iden
         committed = *txn.receipt();
     } catch (...) { release(*attachment, false); throw; }
     release(*attachment, false);
+    wrote();
     return committed;
 }
 
