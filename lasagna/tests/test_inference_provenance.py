@@ -131,3 +131,38 @@ def test_atomic_json_durability_failure_keeps_previous_file(tmp_path, monkeypatc
         provenance.atomic_write(path, {"complete": True})
     assert json.loads(path.read_text()) == {"old": True}
     assert sorted(p.name for p in tmp_path.iterdir()) == ["control.json"]
+
+
+@pytest.mark.parametrize("error_type, status", [(RuntimeError, "failed"), (KeyboardInterrupt, "interrupted")])
+def test_record_failure_preserves_status_and_error_type(tmp_path, error_type, status):
+    from lasagna.inference_provenance import record_failure
+
+    path = tmp_path / "inference.json"
+    error = error_type("private detail")
+    record_failure({}, path=path, manifest_path=None, error=error)
+
+    record = json.loads(path.read_text())
+    assert record["status"] == status
+    assert record["error"] == error_type.__name__
+    assert "private detail" not in path.read_text()
+
+
+@pytest.mark.parametrize("error_type", [RuntimeError, KeyboardInterrupt])
+def test_failure_write_error_is_a_note_on_the_original_error(tmp_path, monkeypatch, error_type):
+    import lasagna.inference_provenance as provenance
+
+    def fail_replace(src, dst):
+        raise OSError("cannot replace file")
+
+    path = tmp_path / "inference.json"
+    path.write_text('{"status": "running"}')
+    monkeypatch.setattr(provenance.os, "replace", fail_replace)
+    error = error_type("inference stopped")
+    provenance.record_failure({}, path=path, manifest_path=None, error=error)
+
+    note, = error.__notes__
+    assert "inference.json" in note and "cannot replace file" in note
+    assert json.loads(path.read_text()) == {"status": "running"}
+    assert list(tmp_path.iterdir()) == [path]
+    with pytest.raises(OSError, match="cannot replace file"):
+        finalize_document({}, path=path, status="completed")

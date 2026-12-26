@@ -2750,6 +2750,7 @@ def main_predict3d(argv: list[str] | None = None) -> int:
 			code_commit,
 			finalize_document,
 			load_context,
+			record_failure,
 			sha256_file,
 		)
 	except ImportError:  # pragma: no cover - monorepo package import mode.
@@ -2759,6 +2760,7 @@ def main_predict3d(argv: list[str] | None = None) -> int:
 			code_commit,
 			finalize_document,
 			load_context,
+			record_failure,
 			sha256_file,
 		)
 	from lasagna.compact_zarr import resolve_output
@@ -2895,11 +2897,8 @@ def main_predict3d(argv: list[str] | None = None) -> int:
 		if input_level is not None:
 			input_level.close()
 			provenance["inference"]["input"]["final_stats"] = input_level.snapshot()
-		finalize_document(
-			provenance, path=provenance_path,
-			status="interrupted" if isinstance(error, KeyboardInterrupt) else "failed",
-			manifest_path=output_manifest,
-			error=type(error).__name__,
+		record_failure(
+			provenance, path=provenance_path, manifest_path=output_manifest, error=error,
 		)
 		raise
 	finally:
