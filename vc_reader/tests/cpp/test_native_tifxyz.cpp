@@ -240,13 +240,20 @@ int main()
         CHECK(tifxyz::list((root / "tree").string(), true, std::array<double, 2>{0, 29}).empty());
         CHECK(tifxyz::list((root / "tree").string(), true, std::array<double, 2>{29, 31}).size() == 2);
     }
-    // Retarget.
     {
-        const auto half = plane(4, 5, 0.5, "r").retargeted(2);
+        auto source = plane(4, 5, 0.5, "r");
+        source.metadata().extra["isometry"] = {{"step_vx", {2, 2}}};
+        const auto half = source.retargeted(2);
+        CHECK(!half.metadata().extra.contains("isometry"));
         CHECK(half.xyz()[0] == 5.f && half.xyz()[1] == 10.f && half.xyz()[2] == 15.f);
         CHECK(half.metadata().scale[0] == 1.0);
         CHECK(half.metadata().bbox);
         CHECK(!half.metadata().area);
+
+        auto resized = plane(3, 4, 0.5, "resized");
+        resized.metadata().extra = source.metadata().extra;
+        tifxyz::write(root / "resized", resized);
+        CHECK(!tifxyz::readMetadata((root / "resized").string()).extra.contains("isometry"));
     }
     // Points between vertices on a plane, in both modes; none outside the grid; normals are unit, column x row.
     {
