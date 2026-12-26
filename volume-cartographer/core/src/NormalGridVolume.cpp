@@ -204,6 +204,10 @@
         
          mutable std::atomic<uint64_t> cache_hits{0};
          mutable std::atomic<uint64_t> cache_misses{0};
+         // Evictions by the limit that forced them, for the hit-rate warning.
+         mutable std::atomic<uint64_t> entry_evictions{0};
+         mutable std::atomic<uint64_t> byte_evictions{0};
+         mutable std::atomic<uint64_t> range_evictions{0};
          mutable std::chrono::steady_clock::time_point last_stat_time = std::chrono::steady_clock::now();
 
          std::vector<std::string> plane_dirs = {"xy", "xz", "yz"};
@@ -888,6 +892,7 @@
                     if (it == grid_cache.end()) continue;
                     freeable += it->second.grid_store->remoteResidentBytes();
                     erase_locked(it);
+                    range_evictions++;
                 }
             }
             drop_unheld_files();
@@ -1146,9 +1151,11 @@
                      && grid_cache.size() > budget_floor_entries)
                     || grid_cache.size() > max_cache_entries)
                    && grid_cache.size() > 1) {
+                const bool over_entries = grid_cache.size() > max_cache_entries;
                 if (!evict_one_locked()) {
                     break;
                 }
+                (over_entries ? entry_evictions : byte_evictions)++;
             }
         }
 
@@ -1184,6 +1191,9 @@
         void resetCacheStats() const {
             cache_hits.store(0, std::memory_order_relaxed);
             cache_misses.store(0, std::memory_order_relaxed);
+            entry_evictions.store(0, std::memory_order_relaxed);
+            byte_evictions.store(0, std::memory_order_relaxed);
+            range_evictions.store(0, std::memory_order_relaxed);
             last_stat_time = std::chrono::steady_clock::now();
 
             std::shared_lock<std::shared_mutex> lock(mutex);
@@ -1204,8 +1214,15 @@
                     uint64_t misses = cache_misses.load();
                     uint64_t total = hits + misses;
                     double hit_rate = (total == 0) ? 0.0 : (static_cast<double>(hits) / total) * 100.0;
-                    if (hit_rate < 99.0)
-                        std::cout << "[GridStore Cache] Hitrate Warning Triggered: Hits: " << hits << ", Misses: " << misses << ", Total: " << total << ", Hit Rate: " << std::fixed << std::setprecision(2) << hit_rate << "%" << std::endl;
+                    if (hit_rate < 99.0) {
+                        std::cout << "[GridStore Cache] Hitrate Warning Triggered: Hits: " << hits << ", Misses: " << misses << ", Total: " << total << ", Hit Rate: " << std::fixed << std::setprecision(2) << hit_rate << "%"
+                                  << " (cache " << grid_cache.size() << " slices";
+                        if (byte_budget) std::cout << ", " << cache_bytes << " bytes";
+                        std::cout << "; evictions: " << entry_evictions.load() << " by VC_GRID_CACHE_ENTRIES=" << max_cache_entries
+                                  << ", " << byte_evictions.load() << " by VC_GRID_CACHE_BYTES=" << max_cache_bytes;
+                        if (range_reads) std::cout << ", " << range_evictions.load() << " by VC_NORMAL_GRID_RANGE_MEMORY_BYTES=" << range_memory_cap;
+                        std::cout << "; misses include first reads, raising a limit that evicts can save repeat reads)" << std::endl;
+                    }
                     last_stat_time = now;
                 }
             }
