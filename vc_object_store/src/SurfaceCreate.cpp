@@ -6,6 +6,15 @@
 #include "internal/Database.hpp"
 
 namespace vc::objects {
+nlohmann::json surfaceInpaintSupport(const nlohmann::json& metadata)
+{
+    if (const auto current = metadata.find("inpaint_support"); current != metadata.end())
+        return *current;
+    if (const auto source = metadata.find("source"); source != metadata.end() && source->is_object())
+        return source->value("inpaint_support", nlohmann::json(nullptr));
+    return nullptr;
+}
+
 const std::vector<std::string>& tifxyzFileKeys()
 {
     // The area keys too: the store keeps the surface's area itself (SurfaceDetail::area).

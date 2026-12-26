@@ -18,6 +18,7 @@
 #include "vc/core/util/StoreToolOptions.hpp"
 #include "vc/core/util/StreamOperators.hpp"
 #include "vc/core/util/Surface.hpp"
+#include "vc/tracer/Tracer.hpp"
 
 #include <atomic>
 #include <exception>
@@ -445,6 +446,8 @@ int process_stored(StoreSurfaces& store, const StoreToolOptions& options, const 
         if (!options.name) {
             std::cout << "version: " << store.update(surf->id, *refined) << std::endl;
         } else {
+            // The copy carries no Inpaint flags; null masks a summary imported in meta.source.
+            refined->meta[INPAINT_SUPPORT_CHANNEL] = nullptr;
             const auto created = store.create(*refined, *options.name, parameters, {surf->id}, options.tags);
             std::cout << "surface_uuid: " << created << std::endl;
         }

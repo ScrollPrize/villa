@@ -20,6 +20,9 @@ struct SurfaceProvenance {
 // surface (identity, grid layout and area); an object's record and geometry
 // hold them.
 const std::vector<std::string>& tifxyzFileKeys();
+// The summary for this surface record. A top-level null explicitly clears a
+// summary that may still exist in the original TIFXYZ metadata.
+nlohmann::json surfaceInpaintSupport(const nlohmann::json& metadata);
 // A new surface `uuid` named `name` holding `geometry`, bound by `coordinates`
 // ({volume_uuid, scale_factor}), with `tags`, meta.provenance, and the rest of
 // `meta` without the tifxyz file keys, tags, provenance or coordinates (status
