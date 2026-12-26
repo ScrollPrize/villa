@@ -1,0 +1,5 @@
+include README.md METHOD.md LICENSE
+include src/scrollphase_repair/review.html
+recursive-include tests *.py
+include examples/curved.py
+include examples/benchmark.py

@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=77.0.3"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "scrollphase-repair"
+version = "1.0.0"
+description = "Propose and verify local repairs to tifxyz meshes using M7 surface profiles"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.10"
+dependencies = ["numpy>=1.26", "scipy>=1.11", "tifffile>=2023.12.9", "numcodecs>=0.12", "pillow>=10"]
+
+[project.scripts]
+scrollphase-repair = "scrollphase_repair.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+scrollphase_repair = ["review.html"]
