@@ -418,18 +418,21 @@ To resume, use the same input location and checkpoint. The CLI checks the
 resolved local path or remote URL and the checkpoint file digest before
 reusing prediction chunks. A symlink to the original input works. Use a
 new output path if the input data changes in place, since the location
-check cannot detect that. Older stores without these markers rely on the
-matching `inference.json` when available. If neither record exists, verify
-the inputs yourself before resuming.
+check cannot detect that. If any populated store lacks a checkpoint or
+input marker, use a new output path or pass `--adopt-unrecorded-identity`
+only after verifying both the original checkpoint and input location.
 
 Keep the same `--tile-size`, `--overlap` and `--border` when resuming,
 even for a different crop. Overlap must cover both discarded borders
 and be smaller than the tile size. For example, a border of 16 needs
 at least 32 voxels of overlap. If any populated store lacks a tiling
 marker, use a new output path or pass `--adopt-unrecorded-tiling` only
-after verifying the original settings. A later run can replace
-`inference.json` without writing chunks, so a match there is insufficient.
-The flag cannot override a recorded mismatch.
+after verifying the original settings.
+
+If both the identity and tiling markers are missing, both flags are
+required. A later run can replace `inference.json` without writing
+chunks, so a match there is insufficient. Neither flag overrides a
+recorded mismatch.
 
 Keep the original base dimensions when resuming. If you change
 `--base-ref` or `--base-scale`, the resulting base shape and the shapes

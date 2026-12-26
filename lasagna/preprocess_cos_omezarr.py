@@ -1505,6 +1505,7 @@ def run_preprocess_3d(
 	output_format: str = "compact",
 	checkpoint_sha256: str | None = None,
 	adopt_unrecorded_tiling: bool = False,
+	adopt_unrecorded_identity: bool = False,
 	on_output_start: Callable[[], None] | None = None,
 ) -> None:
 	"""Run 3D UNet inference and write .lasagna.json with OME-Zarr pyramids.
@@ -1818,12 +1819,13 @@ def run_preprocess_3d(
 				stored_checkpoints.append(attrs.get("checkpoint_sha256"))
 				stored_inputs.append(attrs.get("input_location_sha256"))
 				stored_tilings.append(_recorded_tiling(attrs[TILING_MARKER]) if TILING_MARKER in attrs else None)
-	if None in stored_inputs or None in stored_tilings or (checkpoint_sha256 is not None and None in stored_checkpoints):
+	missing_identity = None in stored_inputs or (checkpoint_sha256 is not None and None in stored_checkpoints)
+	if missing_identity or None in stored_tilings:
+		# A later attempt can replace inference.json before it writes any chunks.
+		# Check for conflicts without filling in missing store markers.
 		with read_resume_metadata(output_location.parent / "inference.json"):
 			old_checkpoint, old_input, old_tiling = _sidecar_identities(output_location)
 		if None in stored_tilings:
-			# A later attempt can replace inference.json before it writes any chunks.
-			# Keep the missing marker and check the sidecar only for conflicts.
 			stored_tilings.append(old_tiling)
 		if None in stored_checkpoints:
 			stored_checkpoints.append(old_checkpoint)
@@ -1844,6 +1846,14 @@ def run_preprocess_3d(
 			f"{output_path}: at least one populated prediction store has no recorded tiling. "
 			"Use a new output path or pass --adopt-unrecorded-tiling only if these chunks "
 			"were predicted with the same --tile-size, --overlap and --border."
+		)
+	elif missing_identity and not adopt_unrecorded_identity:
+		if owned_input_level:
+			input_level.close()
+		raise _ResumeMismatch(
+			f"{output_path}: at least one populated prediction store lacks a checkpoint or input marker. "
+			"Use a new output path or pass --adopt-unrecorded-identity only if these chunks "
+			"were predicted with the same checkpoint and input location."
 		)
 	elif stored_kernels:
 		with read_resume_metadata(output_location):
@@ -2926,6 +2936,8 @@ def main_predict3d(argv: list[str] | None = None) -> int:
 	p.add_argument("--tile-size", type=int, default=None,
 		help="Inference tile size (default: checkpoint patch_size).")
 	p.add_argument("--overlap", type=int, default=64, help="Tile overlap in voxels (>= twice the border and < tile size).")
+	p.add_argument("--adopt-unrecorded-identity", action="store_true",
+		help="Confirm the original checkpoint and input location for populated stores missing either marker.")
 	p.add_argument("--adopt-unrecorded-tiling", action="store_true",
 		help="Confirm the original tile settings for populated stores without a tiling marker, even if inference.json matches.")
 	p.add_argument("--border", type=int, default=16, help="Hard discard border at tile edges.")
@@ -3149,6 +3161,7 @@ def main_predict3d(argv: list[str] | None = None) -> int:
 		input_level=input_level,
 		checkpoint_sha256=checkpoint_sha256,
 		adopt_unrecorded_tiling=args.adopt_unrecorded_tiling,
+		adopt_unrecorded_identity=args.adopt_unrecorded_identity,
 		on_output_start=lambda: write_provenance(provenance_path, provenance),
 		)
 		input_level.close()

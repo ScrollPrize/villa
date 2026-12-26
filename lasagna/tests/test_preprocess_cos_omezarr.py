@@ -1190,13 +1190,13 @@ class PreprocessCosOmezarrTests(unittest.TestCase):
 				def snapshot():
 					return {p.relative_to(bundle): p.read_bytes() for p in bundle.rglob("*") if p.is_file()}
 
-				def predict(source, checkpoint, chunk=8):
-					return cli_main(args + [str(checkpoint), "--input", str(source), "--ome-chunk", str(chunk)])
+				def predict(source, checkpoint, chunk=8, *, options=()):
+					return cli_main(args + [str(checkpoint), "--input", str(source), "--ome-chunk", str(chunk), *options])
 
-				def reject_change(source, checkpoint, reason, chunk=8):
+				def reject_change(source, checkpoint, reason, chunk=8, *, options=()):
 					before = snapshot()
 					with self.assertRaisesRegex(ValueError, "different " + reason):
-						predict(source, checkpoint, chunk)
+						predict(source, checkpoint, chunk, options=options)
 					self.assertEqual(snapshot(), before)
 
 				pause = types.ModuleType("gpu_pause")
@@ -1296,12 +1296,24 @@ class PreprocessCosOmezarrTests(unittest.TestCase):
 								predict(scan, original)
 						self.assertEqual(snapshot(), before)
 
+					# A matching sidecar cannot identify chunks in even one unmarked store.
+					attrs = create_group(store).attrs
+					for field in ("checkpoint_sha256", "input_location_sha256"):
+						value = attrs[field]
+						del attrs[field]
+						before = snapshot()
+						with self.assertRaisesRegex(ValueError, "--adopt-unrecorded-identity"):
+							predict(scan, original, options=["--adopt-unrecorded-tiling"])
+						self.assertEqual(snapshot(), before)
+						attrs[field] = value
+
 					for store in bundle.glob("*.zarr"):
 						attrs = create_group(store).attrs
 						del attrs["checkpoint_sha256"]
 						del attrs["input_location_sha256"]
-					reject_change(scan, model, "checkpoint")
-					reject_change(other, original, "input")  # Older outputs have only the sidecar.
+					adopt = ["--adopt-unrecorded-identity"]
+					reject_change(scan, model, "checkpoint", options=adopt)
+					reject_change(other, original, "input", options=adopt)
 					# An unreadable fallback must not become a new running or failed record.
 					for broken in (
 						b"{", b"null", b'{"manifest": []}', json.dumps({"manifest": name, "checkpoint": []}).encode(),
@@ -1329,7 +1341,11 @@ class PreprocessCosOmezarrTests(unittest.TestCase):
 						"manifest": "other.zarr", "checkpoint": {"sha256": "0" * 64},
 						"inference": {"input": {"location": str(other)}},
 					}))
-					self.assertEqual(predict(alias, original), 0)
+					before = snapshot()
+					with self.assertRaisesRegex(ValueError, "--adopt-unrecorded-identity"):
+						predict(alias, original)
+					self.assertEqual(snapshot(), before)
+					self.assertEqual(predict(alias, original, options=adopt), 0)
 					reject_change(scan, model, "checkpoint")
 					reject_change(other, original, "input")
 					alias.unlink()
