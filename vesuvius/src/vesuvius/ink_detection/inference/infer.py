@@ -1729,7 +1729,7 @@ def parse_args(argv: Sequence[str] | None = None):
     parser.add_argument(
         "--loader-threads",
         type=int,
-        default=0,
+        default=None,
         help="Read patches with this many threads instead of spawned "
         "--num-workers processes (avoids per-worker import cost on Windows)",
     )
@@ -1787,7 +1787,9 @@ def parse_args(argv: Sequence[str] | None = None):
     if args.resident_mib < 0:
         parser.error("--resident-mib must be nonnegative")
     # Only a command that leaves the loader open may get another one.
-    args.auto_loader = args.num_workers is None and not args.loader_threads
+    args.auto_loader = args.num_workers is None and args.loader_threads is None
+    if args.loader_threads is None:
+        args.loader_threads = 0
     if args.num_workers is None:
         args.num_workers = 4
     if args.num_workers < 0:

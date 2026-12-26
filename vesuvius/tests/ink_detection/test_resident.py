@@ -7,6 +7,12 @@ import torch
 from vesuvius.ink_detection.inference import infer, resident
 
 
+def test_explicit_zero_loader_threads_disables_automatic_loader():
+    args = infer.parse_args(["v", "m", "out.tif", "--loader-threads", "0"])
+    assert args.loader_threads == 0
+    assert not args.auto_loader
+
+
 @pytest.mark.parametrize("axis", [0, 2])
 def test_occupancy_reduces_the_input_directly(axis):
     a = np.zeros((3, 5, 6), dtype=np.uint8)
