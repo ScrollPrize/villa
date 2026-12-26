@@ -77,6 +77,9 @@ vc_add_test(NAME test_thread_pool_lifecycle)
 
 vc_add_test(NAME test_surface_area_units)
 
+vc_add_test(NAME test_reference_ray_occlusion_cost
+    LIBS doctest::doctest)
+
 
 vc_add_test(NAME test_segmentation_autosave_state
     LIBS doctest::doctest
