@@ -6,6 +6,7 @@
 #include <cerrno>
 #include <chrono>
 #include <cstring>
+#include <exception>
 #include <filesystem>
 #include <iostream>
 #include <memory>
@@ -194,6 +195,21 @@ std::vector<std::pair<uint64_t, uint64_t>> mergeSpans(std::vector<std::pair<uint
             out.push_back(s);
     }
     return out;
+}
+
+// The parts of [a, b) not in `ranges`. Two with at most kPathGap bytes between
+// them are one: those bytes cost less than another request.
+std::vector<std::pair<uint64_t, uint64_t>> notIn(const std::map<uint64_t, uint64_t>& ranges, uint64_t a, uint64_t b)
+{
+    std::vector<std::pair<uint64_t, uint64_t>> parts;
+    auto it = ranges.upper_bound(a);
+    if (it != ranges.begin()) --it;
+    for (; it != ranges.end() && it->first < b; ++it) {
+        if (it->first > a) parts.push_back({a, it->first});
+        a = std::max(a, it->second);
+    }
+    if (a < b) parts.push_back({a, b});
+    return mergeSpans(std::move(parts), kPathGap);
 }
 
 bool belowFloor(const fs::path& dir, uint64_t min_free_bytes, uint64_t needed)
@@ -650,6 +666,49 @@ void RemoteGridFile::writeAt(uint64_t offset, std::string bytes, Pieces* log)
     if (log && !in_memory_) log->push_back({offset, std::move(bytes)});
 }
 
+// Makes `ranges` (offset, length) readable. Neighbouring tiles name many of the
+// same paths, so only what the mirror lacks is fetched, and what another thread
+// is fetching is waited for. All of `ranges` goes to `log`, whoever fetched it:
+// a tile's record never reaches the pack before the bytes it needs (commit()
+// appends only those the pack lacks).
+void RemoteGridFile::readMissing(const std::vector<std::pair<uint64_t, uint64_t>>& ranges, Pieces& log)
+{
+    std::unique_lock lock(held_mutex_);
+    for (;;) {
+        std::map<uint64_t, uint64_t> coming;
+        for (const auto& others : coming_)
+            for (const auto& [offset, length] : others) addRange(coming, offset, offset + length);
+        bool all_held = true;
+        std::vector<std::pair<uint64_t, uint64_t>> mine;
+        for (const auto& [offset, length] : ranges)
+            for (const auto& [a, b] : notIn(held_, offset, offset + length)) {
+                all_held = false;
+                for (const auto& [from, to] : notIn(coming, a, b)) mine.push_back({from, to - from});
+            }
+        if (all_held) break;
+        if (mine.empty()) {
+            arrived_.wait(lock);
+            continue;
+        }
+        const auto fetching = coming_.insert(coming_.end(), mine);
+        lock.unlock();
+        std::exception_ptr failure;
+        try {
+            auto fetched = fetch(mine);
+            for (size_t i = 0; i < mine.size(); ++i) writeAt(mine[i].first, std::move(fetched.parts[i]), nullptr);
+        } catch (...) {
+            failure = std::current_exception();
+        }
+        lock.lock();
+        coming_.erase(fetching);
+        arrived_.notify_all();  // after a failure, whoever waited for these bytes fetches them itself
+        if (failure) std::rethrow_exception(failure);
+    }
+    lock.unlock();
+    if (in_memory_) return;
+    for (const auto& [offset, length] : ranges) log.push_back({offset, std::string(data() + offset, length)});
+}
+
 // Copies in the bytes memory does not hold yet. Bytes already held are never
 // written again, so queries reading them race with nothing; and the copy is
 // made under the lock, so once any writer of a range returns, it is in place.
@@ -866,9 +925,8 @@ void RemoteGridFile::loadTiles(const std::vector<std::pair<int, int>>& tiles, Pi
         ranges.push_back({buckets_offset_ + a * 4, (b - a) * 4});
     if (need_total) ranges.push_back({buckets_offset_ + uint64_t(num_buckets_) * 4, 4});
     if (!ranges.empty()) {
-        auto fetched = fetch(ranges);
         Pieces rows;
-        for (size_t i = 0; i < ranges.size(); ++i) writeAt(ranges[i].first, std::move(fetched.parts[i]), &rows);
+        readMissing(ranges, rows);
         // Other tiles of these rows skip this step once they count as loaded,
         // and their tile records rely on the rows being in the pack: so the
         // rows go into it first (if that fails, nothing more is appended).
@@ -898,10 +956,7 @@ void RemoteGridFile::loadTiles(const std::vector<std::pair<int, int>>& tiles, Pi
     ranges.clear();
     for (const auto& [a, b] : mergeSpans(flat, kFlatGapEntries))
         ranges.push_back({flat_offset_ + a * 4, (b - a) * 4});
-    {
-        auto fetched = fetch(ranges);
-        for (size_t i = 0; i < ranges.size(); ++i) writeAt(ranges[i].first, std::move(fetched.parts[i]), &log);
-    }
+    readMissing(ranges, log);
 
     // C: the path records those offsets name.
     std::vector<uint64_t> offsets;
@@ -927,11 +982,7 @@ void RemoteGridFile::loadTiles(const std::vector<std::pair<int, int>>& tiles, Pi
         ranges.push_back({start, end - start});
         covered.push_back({start, end});
     }
-    auto readAndWrite = [&](const std::vector<std::pair<uint64_t, uint64_t>>& rs) {
-        auto fetched = fetch(rs);
-        for (size_t i = 0; i < rs.size(); ++i) writeAt(rs[i].first, std::move(fetched.parts[i]), &log);
-    };
-    readAndWrite(ranges);
+    readMissing(ranges, log);
     // A record longer than the padding: read what is missing, until every record is whole.
     auto missing = [&](uint64_t a, uint64_t b) {
         // The part of [a, b) not in `covered`, as one range from the first gap.
@@ -964,7 +1015,7 @@ void RemoteGridFile::loadTiles(const std::vector<std::pair<int, int>>& tiles, Pi
             ranges.push_back({a, b - a});
             covered.push_back({a, b});
         }
-        readAndWrite(ranges);
+        readMissing(ranges, log);
     }
     throw std::runtime_error("path records of " + url_ + " still incomplete after four reads");
 }

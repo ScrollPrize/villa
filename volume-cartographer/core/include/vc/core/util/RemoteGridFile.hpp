@@ -4,6 +4,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <functional>
+#include <list>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -150,6 +151,7 @@ private:
     bool reuse();
     void create(const Options& options);
     void loadTiles(const std::vector<std::pair<int, int>>& tiles, Pieces& log);
+    void readMissing(const std::vector<std::pair<uint64_t, uint64_t>>& ranges, Pieces& log);
     void writeAt(uint64_t offset, std::string bytes, Pieces* log);
     Fetched fetch(const std::vector<std::pair<uint64_t, uint64_t>>& ranges);
     uint32_t u32(uint64_t offset) const;  // bounds-checked
@@ -191,6 +193,10 @@ private:
     std::mutex held_mutex_;
     std::map<uint64_t, uint64_t> held_;
     std::atomic<uint64_t> resident_{0};
+    // What each thread in readMissing() is fetching (offset, length), under
+    // held_mutex_; arrived_ tells when one of them is done.
+    std::list<std::vector<std::pair<uint64_t, uint64_t>>> coming_;
+    std::condition_variable arrived_;
 
     Layout layout_;
     // Bucket-index rows (and the total count) already in the mirror; under mutex_.

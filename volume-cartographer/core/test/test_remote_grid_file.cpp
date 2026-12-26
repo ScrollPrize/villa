@@ -63,7 +63,7 @@ struct Remote {
     std::mutex mutex;
     std::string bytes, version = "v1";
     std::atomic<uint64_t> requests{0}, served{0};
-    std::atomic<int> failNext{0};
+    std::atomic<int> failNext{0}, delay{0};  // delay: ms each fetch takes
     bool missing = false;
     // A query still in flight when the slice changes: requests from `spared`
     // for bytes from `holdFrom` on (tile data, not the index) wait while
@@ -79,6 +79,7 @@ struct Remote {
             RemoteGridFile::Fetched out;
             const bool isSpared = std::this_thread::get_id() == spared;
             if (failOthers && !isSpared) throw std::runtime_error("connection reset");
+            if (delay) std::this_thread::sleep_for(std::chrono::milliseconds(delay));
             bool tiles = false;
             for (const auto& [offset, length] : ranges) tiles |= holdFrom && offset >= holdFrom;
             if (isSpared && tiles && hold) {
@@ -198,6 +199,36 @@ TEST_CASE("Remote grid: every query matches the whole file, from a small part of
     for (const auto& rect : randomRects(2, 300)) CHECK(points(fresh.get(rect)) == points(whole.get(rect)));
     CHECK(points(fresh.get_all()) == points(whole.get_all()));
     CHECK(fresh.numSegments() == whole.numSegments());
+}
+
+TEST_CASE("Remote grid: neighbouring regions fetch each byte once, one after another or at the same time")
+{
+    Scratch s;
+    Remote remote;
+    remote.bytes = makeGrid(s.dir / "whole.grid", 2);
+    GridStore whole((s.dir / "whole.grid").string());
+    std::vector<cv::Rect> rects;
+    for (int y = 0; y < 3000; y += 500)
+        for (int x = 0; x < 4000; x += 500) rects.emplace_back(x, y, 500, 500);
+
+    for (const int workers : {1, 8}) {
+        remote.served = 0;
+        remote.delay = workers > 1 ? 2 : 0;
+        const auto file = open(remote, s.dir / std::to_string(workers) / "g.grid");
+        GridStore store(file);
+        remote.failNext = workers > 1 ? 1 : 0;  // whoever waits for the fetch that fails makes it itself
+        std::atomic<int> mismatches{0};
+        std::vector<std::thread> threads;
+        for (int t = 0; t < workers; ++t)
+            threads.emplace_back([&, t] {
+                for (std::size_t i = t; i < rects.size(); i += workers)
+                    if (points(store.get(rects[i])) != points(whole.get(rects[i]))) ++mismatches;
+            });
+        for (auto& thread : threads) thread.join();
+        CHECK(mismatches == 0);
+        MESSAGE(workers << " threads: served " << remote.served.load() << " to hold " << file->residentBytes());
+        CHECK(remote.served < file->residentBytes() * 11 / 10);
+    }
 }
 
 TEST_CASE("Remote grid: the plane's layout fetches the first region with the header")
