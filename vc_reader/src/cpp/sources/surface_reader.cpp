@@ -410,13 +410,29 @@ TargetResult renderVolume(AlignedEngine::Impl& s, Target& target, const grid::Su
 {
     const std::vector<std::string> zyx{"z", "y", "x"};
     Array* array = target.reader->directArray();
-    if (!array || target.reader->spatialAxes() != zyx || target.field) bad(target.source.id + ": render_surface samples single-channel 3-D Zarr volumes");
+    // A Zarr array with every channel in stored order (c first or last) is sampled one
+    // channel at a time through the stored chunks, on the CPU.
+    std::int64_t channels = 1;
+    bool channelLast = false, perChannel = false;
+    if (!array && !target.field && target.reader->wholeChannels()) {
+        const auto& raw = target.reader->rawAxes();
+        if (raw.size() == 4 && (raw.front() == "c" || raw.back() == "c")) {
+            array = target.reader->zarrArray()->array.get();
+            channelLast = raw.back() == "c";
+            channels = array->spec().shape[channelLast ? 3 : 0];
+            perChannel = true;
+        }
+    }
+    if (!array || target.reader->spatialAxes() != zyx || target.field)
+        bad(target.source.id + ": render_surface samples 3-D Zarr volumes, single-channel or with every channel selected in stored order");
     const auto& dtype = target.reader->zarrArray()->meta.dtype;
     if (!target.order && itemOf(dtype) > 2)
         throw DeclarationTypeError(target.source.id + ": render_surface samples labels through float32, exact for integers up to 16 bits");
-    if (s.backend == "cuda" && dtype != "|u1") throw DeclarationTypeError(target.source.id + ": CUDA render_surface samples uint8 volumes");
+    const bool device = s.backend == "cuda" && !perChannel;
+    if (device && dtype != "|u1") throw DeclarationTypeError(target.source.id + ": CUDA render_surface samples uint8 volumes");
     const auto n = std::size_t(size[0] * size[1]);
-    std::vector<float> values(layers.size() * n, std::numeric_limits<float>::quiet_NaN());
+    const auto plane = layers.size() * n;
+    std::vector<float> values(std::size_t(channels) * plane, std::numeric_limits<float>::quiet_NaN());
     std::vector<std::int8_t> level(n, std::int8_t(-2));
     if (surface) {
         const auto mapping = target.mapping.forward * toReference;
@@ -427,28 +443,36 @@ TargetResult renderVolume(AlignedEngine::Impl& s, Target& target, const grid::Su
         request.levels = {grid::levelFromMap(*array, elementOf(dtype), map)};
         request.order = target.order;
         request.offsets = layers;
-        grid::Result result;
+        for (std::int64_t c = 0; c < channels; ++c) {
+            if (perChannel) {
+                request.levels.front().channel = c;
+                request.levels.front().channelLast = channelLast;
+            }
+            grid::Result result;
 #ifdef VC_READER_CUDA
-        if (s.backend == "cuda") {
-            if (!target.cuda) target.cuda = std::make_shared<reader_cuda::Reader>(*array, s.tiles.limit(), s.device);
-            result = grid::cuda::sample(*surface, raster, request, {static_cast<reader_cuda::Reader*>(target.cuda.get())});
-        } else
+            if (device) {
+                if (!target.cuda) target.cuda = std::make_shared<reader_cuda::Reader>(*array, s.tiles.limit(), s.device);
+                result = grid::cuda::sample(*surface, raster, request, {static_cast<reader_cuda::Reader*>(target.cuda.get())});
+            } else
 #endif
-            result = grid::sample(*surface, raster, request);
-        std::copy(result.values.begin(), result.values.end(), values.begin());
-        std::copy(result.level.begin(), result.level.end(), level.begin());
+                result = grid::sample(*surface, raster, request);
+            std::copy(result.values.begin(), result.values.end(), values.begin() + std::ptrdiff_t(std::size_t(c) * plane));
+            // Every channel shares the surface points and the array's chunks: the first
+            // channel's levels are every channel's.
+            if (c == 0) std::copy(result.level.begin(), result.level.end(), level.begin());
+        }
     }
-    const std::vector<std::int64_t> shape{1, std::int64_t(layers.size()), size[0], size[1]};
-    Block valid = Block::allocate(shape, "|b1");
+    const std::vector<std::int64_t> validShape{1, std::int64_t(layers.size()), size[0], size[1]};
+    Block valid = Block::allocate(validShape, "|b1");
     for (std::size_t k = 0; k < layers.size(); ++k)
         for (std::size_t i = 0; i < n; ++i) valid.data[k * n + i] = level[i] >= 0;
-    Block data = Block::allocate(shape, "<f4");
+    Block data = Block::allocate({channels, std::int64_t(layers.size()), size[0], size[1]}, "<f4");
     std::memcpy(data.data.get(), values.data(), values.size() * 4);
     if (!target.order) {
         const float fill = float(target.reader->fillValue().get<double>());
         auto* floats = reinterpret_cast<float*>(data.data.get());
         for (std::size_t i = 0; i < values.size(); ++i)
-            if (!valid.data[i]) floats[i] = fill;
+            if (!valid.data[i % plane]) floats[i] = fill;
         data = convertBlock(data, s.backend == "cpu" ? target.dtype : target.nativeDtype);
     }
     TargetResult out;

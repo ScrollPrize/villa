@@ -352,7 +352,10 @@ struct ChunkLookup {
     std::int64_t shape[3], block[3], stride[3], grid[3];
     int shift[3];
     std::optional<std::int64_t> channelChunk;
-    std::int64_t channelOffset = 0, keyOffset = 0;
+    bool channelLast = false;
+    // A chunk's key is its C-order flattened index over the array's full chunk grid:
+    // keyOffset + keyScale * (its ZYX index flattened over the spatial chunk grid).
+    std::int64_t channelOffset = 0, keyOffset = 0, keyScale = 1;
 
     struct Slot {
         std::int64_t key = -1;
@@ -368,17 +371,24 @@ struct ChunkLookup {
     {
         const auto& spec = array->spec();
         fill = float(L.type.load(spec.fill.data()));
-        const std::size_t first = L.channel ? 1 : 0;
+        channelLast = L.channel && L.channelLast;
+        const std::size_t first = L.channel && !channelLast ? 1 : 0;
         for (std::size_t a = 0; a < 3; ++a) {
             shape[a] = spec.shape[first + a];
             block[a] = spec.chunks[first + a];
             grid[a] = (shape[a] + block[a] - 1) / block[a];
             shift[a] = std::has_single_bit(std::uint64_t(block[a])) ? std::countr_zero(std::uint64_t(block[a])) : -1;
         }
-        stride[2] = std::int64_t(spec.itemsize);
+        // ZYXC chunks interleave their channels: one voxel is a run of chunks[3] elements.
+        stride[2] = std::int64_t(spec.itemsize) * (channelLast ? spec.chunks[3] : 1);
         stride[1] = block[2] * stride[2];
         stride[0] = block[1] * stride[1];
-        if (L.channel) {
+        if (channelLast) {
+            channelChunk = *L.channel / spec.chunks[3];
+            channelOffset = (*L.channel % spec.chunks[3]) * std::int64_t(spec.itemsize);
+            keyScale = (spec.shape[3] + spec.chunks[3] - 1) / spec.chunks[3];
+            keyOffset = *channelChunk;
+        } else if (L.channel) {
             channelChunk = *L.channel / spec.chunks[0];
             channelOffset = (*L.channel % spec.chunks[0]) * block[0] * stride[0];
             keyOffset = *channelChunk * grid[0] * grid[1] * grid[2];
@@ -392,7 +402,7 @@ struct ChunkLookup {
     [[gnu::always_inline]] const unsigned char* voxel(const std::int64_t* v, bool& available)
     {
         const std::int64_t c[3]{chunkOf(v[0], 0), chunkOf(v[1], 1), chunkOf(v[2], 2)};
-        const std::int64_t key = keyOffset + (c[0] * grid[1] + c[1]) * grid[2] + c[2];
+        const std::int64_t key = keyOffset + ((c[0] * grid[1] + c[1]) * grid[2] + c[2]) * keyScale;
         const Slot& slot = slots[last].key == key ? slots[last] : find(key, c);
         available = slot.available;
         if (!available || !slot.chunk)
@@ -410,8 +420,12 @@ struct ChunkLookup {
         next = (next + 1) % slots.size();
         slot.key = key;
         Index idx{c[0], c[1], c[2]};
-        if (channelChunk)
-            idx.insert(idx.begin(), *channelChunk);
+        if (channelChunk) {
+            if (channelLast)
+                idx.push_back(*channelChunk);
+            else
+                idx.insert(idx.begin(), *channelChunk);
+        }
         if (cachedOnly) {
             auto [found, data] = array->cached_chunk(idx);
             slot.available = found;
@@ -490,7 +504,7 @@ __attribute__((target("avx2"))) inline unsigned sampleEightAt(ChunkLookup<Load>&
         same = _mm256_and_si256(same, _mm256_cmpeq_epi32(chunk[2], _mm256_set1_epi32(chunks[2][l])));
         unsigned lanes = unsigned(_mm256_movemask_ps(_mm256_castsi256_ps(same))) & left;
         left &= ~lanes;
-        const std::int64_t key = L.keyOffset + (c[0] * L.grid[1] + c[1]) * L.grid[2] + c[2];
+        const std::int64_t key = L.keyOffset + ((c[0] * L.grid[1] + c[1]) * L.grid[2] + c[2]) * L.keyScale;
         const auto& slot = L.slots[L.last].key == key ? L.slots[L.last] : L.find(key, c);
         if (!slot.available || !slot.chunk)
             continue;
@@ -762,8 +776,8 @@ void checkRequest(const Request& request, int width, int height)
         throw std::invalid_argument("a sample request takes at most 127 levels");
     for (const auto& L : request.levels) {
         if (!L.array || L.array->ndim() != (L.channel ? 4 : 3))
-            throw std::invalid_argument("sample levels must be ZYX arrays or selected CZYX channels");
-        if (L.channel && (*L.channel < 0 || *L.channel >= L.array->spec().shape[0]))
+            throw std::invalid_argument("sample levels must be ZYX arrays or selected CZYX or ZYXC channels");
+        if (L.channel && (*L.channel < 0 || *L.channel >= L.array->spec().shape[L.channelLast ? 3 : 0]))
             throw std::invalid_argument("sample channel is outside the array");
     }
     if (request.offsets.empty())
@@ -967,7 +981,7 @@ Result sampleDevice(int width, int height, const Request& request, const std::ve
         if (!r || r->device_id() != readers.front()->device_id())
             throw std::invalid_argument("CUDA readers must share one device");
     for (std::size_t i = 0; i < readers.size(); ++i)
-        if (readers[i]->channel() != request.levels[i].channel ||
+        if (request.levels[i].channelLast || readers[i]->channel() != request.levels[i].channel ||
             readers[i]->array().spec().identity != request.levels[i].array->spec().identity)
             throw std::invalid_argument("CUDA reader must match the level's array and channel");
     const int deviceId = readers.front()->device_id();
