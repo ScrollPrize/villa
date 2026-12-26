@@ -239,11 +239,13 @@ class Join(nn.Module):
 
 def cell_encoding(sides: tuple[int, ...], width: int, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
     freq_count = width // 6
-    frequency_F = 10_000.0 ** (-torch.arange(freq_count, device=device, dtype=torch.float64) / freq_count)
-    axes = torch.meshgrid(*[torch.arange(n, device=device, dtype=torch.float64) for n in sides], indexing="ij")
+    # MPS cannot construct float64 tensors. Keep CUDA's calculation on CUDA.
+    encoding_device = device if device.type == "cuda" else torch.device("cpu")
+    frequency_F = 10_000.0 ** (-torch.arange(freq_count, device=encoding_device, dtype=torch.float64) / freq_count)
+    axes = torch.meshgrid(*[torch.arange(n, device=encoding_device, dtype=torch.float64) for n in sides], indexing="ij")
     angle_N3F = torch.stack([axis.flatten() for axis in axes], dim=1)[:, :, None] * frequency_F
     encoding_NC = torch.cat([angle_N3F.sin().flatten(1), angle_N3F.cos().flatten(1)], dim=1)
-    return F.pad(encoding_NC, (0, width - 6 * freq_count)).to(dtype)
+    return F.pad(encoding_NC, (0, width - 6 * freq_count)).to(device=device, dtype=dtype)
 
 
 class AttentionBlock(nn.Module):
@@ -343,7 +345,7 @@ class stos(nn.Module):
         if valid_VDHW.dtype != torch.bool or valid_VDHW.shape != ct_VDHW.shape:
             raise ValueError(f"valid {valid_VDHW.dtype} {tuple(valid_VDHW.shape)}: expected bool matching CT")
         if spacing_V is None:
-            spacing_V = torch.ones(V, dtype=torch.float64, device=ct_VDHW.device)
+            spacing_V = torch.ones(V, dtype=torch.float32 if ct_VDHW.device.type == "mps" else torch.float64, device=ct_VDHW.device)
         maps = self.encoder(ct_VDHW, valid_VDHW, spacing_V)
         if len(self.attention) > 0:
             deep_VCDHW = maps[-1]
