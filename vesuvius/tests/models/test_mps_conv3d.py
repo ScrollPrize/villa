@@ -6,7 +6,10 @@ import pytest
 import torch
 from torch import nn
 
+from vesuvius.models.utilities import mps_conv3d
 from vesuvius.models.utilities.mps_conv3d import (
+    AUTOTUNE_MAX_SHAPES,
+    ENV_AUTOTUNE,
     ENV_KEEP_NATIVE,
     MPSConv3d,
     MPSConvTranspose3d,
@@ -201,3 +204,129 @@ def test_rewritten_output_is_contiguous_for_losses_that_view_it(stack_limit_byte
     got.backward()
     torch.testing.assert_close(got, want)
     assert xr.grad is not None and torch.isfinite(xr.grad).all()
+
+
+def _fake_timer(monkeypatch, native_s, two_d_s):
+    """Make ``_timed`` report fixed times: the native path is the one that calls ``nn.Conv3d.forward``."""
+    calls = []
+    native_fwd = nn.Conv3d.forward
+
+    def timed(fn, x):
+        hit = []
+
+        def spy(self, t):
+            hit.append(1)
+            return native_fwd(self, t)
+
+        monkeypatch.setattr(nn.Conv3d, "forward", spy)
+        try:
+            y = fn(x)
+        finally:
+            monkeypatch.setattr(nn.Conv3d, "forward", native_fwd)
+        calls.append("native" if hit else "2d")
+        return y, native_s if hit else two_d_s
+
+    monkeypatch.setattr(mps_conv3d, "_timed", timed)
+    return calls
+
+
+def _swapped_conv(**kwargs):
+    torch.manual_seed(0)
+    conv = nn.Conv3d(4, 6, 3, padding=1, **kwargs)
+    ref = copy.deepcopy(conv)
+    speed_up_3d_convs(conv)
+    return conv.to("mps"), ref
+
+
+@requires_mps
+@pytest.mark.parametrize("native_wins", [True, False])
+def test_inference_keeps_the_faster_form_per_shape(monkeypatch, native_wins):
+    calls = _fake_timer(monkeypatch, *((0.1, 1.0) if native_wins else (1.0, 0.1)))
+    conv, ref = _swapped_conv()
+    x = torch.randn(2, 4, 6, 8, 8)
+    with torch.no_grad():
+        first = conv(x.to("mps")).cpu()
+        assert calls == ["2d", "native"]  # timed once each
+        second = conv(x.to("mps")).cpu()
+        assert calls == ["2d", "native"]  # the choice is reused
+        conv(torch.randn(1, 4, 6, 8, 8, device="mps"))
+        assert calls == ["2d", "native"] * 2  # a new shape is timed again
+        want = ref(x)
+    choice = "native" if native_wins else "2d"
+    assert set(conv._mps_conv3d_choice.values()) == {choice}
+    torch.testing.assert_close(first, want, rtol=1e-4, atol=1e-4)
+    torch.testing.assert_close(second, want, rtol=1e-4, atol=1e-4)
+
+
+@requires_mps
+def test_autotune_keys_on_autocast_dtype(monkeypatch):
+    _fake_timer(monkeypatch, 1.0, 0.1)
+    conv, _ = _swapped_conv()
+    x = torch.randn(1, 4, 6, 8, 8, device="mps")
+    with torch.no_grad():
+        conv(x)
+        with torch.autocast("mps", dtype=torch.float16):
+            conv(x)
+    assert sorted(str(k[2]) for k in conv._mps_conv3d_choice) == ["None", "torch.float16"]
+
+
+@requires_mps
+def test_no_autotune_in_training_or_when_disabled(monkeypatch):
+    calls = _fake_timer(monkeypatch, 0.1, 1.0)
+    conv, _ = _swapped_conv()
+    x = torch.randn(1, 4, 6, 8, 8, device="mps")
+    conv(x)  # gradients on: always the 2-D form
+    monkeypatch.setenv(ENV_AUTOTUNE, "0")
+    with torch.no_grad():
+        conv(x)
+    assert calls == [] and not getattr(conv, "_mps_conv3d_choice", {})
+
+
+@requires_mps
+def test_autotune_keeps_2d_when_native_fails(monkeypatch):
+    def boom(self, t):
+        raise RuntimeError("MPS backend out of memory")
+
+    conv, ref = _swapped_conv()
+    monkeypatch.setattr(nn.Conv3d, "forward", boom)
+    x = torch.randn(1, 4, 6, 8, 8)
+    with torch.no_grad():
+        got = conv(x.to("mps")).cpu()
+    monkeypatch.undo()
+    assert list(conv._mps_conv3d_choice.values()) == ["2d"]
+    torch.testing.assert_close(got, ref(x), rtol=1e-4, atol=1e-4)
+
+
+@requires_mps
+def test_autotune_stops_timing_after_max_shapes(monkeypatch):
+    calls = _fake_timer(monkeypatch, 0.1, 1.0)
+    conv, _ = _swapped_conv()
+    with torch.no_grad():
+        for d in range(4, 4 + AUTOTUNE_MAX_SHAPES + 2):
+            conv(torch.randn(1, 4, d, 8, 8, device="mps"))
+    assert len(conv._mps_conv3d_choice) == AUTOTUNE_MAX_SHAPES
+    assert len(calls) == 2 * AUTOTUNE_MAX_SHAPES
+
+
+@requires_mps
+def test_real_autotune_on_mps_matches_cpu():
+    torch.manual_seed(0)
+    net = _Net()
+    x = torch.randn(2, 1, 8, 8, 8)
+    with torch.no_grad():
+        want = net(x)
+        speed_up_3d_convs(net)
+        net.to("mps")
+        got = [net(x.to("mps")).cpu() for _ in range(2)]
+    for g in got:
+        torch.testing.assert_close(g, want, rtol=1e-4, atol=1e-4)
+    for m in (net.enc[0], net.enc[3], net.head):
+        assert set(m._mps_conv3d_choice.values()) <= {"native", "2d"} and len(m._mps_conv3d_choice) == 1
+
+
+def test_no_autotune_off_mps():
+    conv = nn.Conv3d(4, 6, 3, padding=1)
+    speed_up_3d_convs(conv)
+    with torch.no_grad():
+        conv(torch.randn(1, 4, 6, 8, 8))
+    assert not hasattr(conv, "_mps_conv3d_choice")
