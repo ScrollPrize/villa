@@ -40,9 +40,23 @@ public:
             db_ = nullptr;
             throw std::runtime_error(error);
         }
-        sqlite3_busy_timeout(db_, 60000);
         try {
-            exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;"
+            // Switching a new index to WAL takes a write lock while holding a read lock, and SQLite
+            // returns SQLITE_BUSY without calling the busy handler when another connection is
+            // switching it too. Retry: the next attempt finds the index already in WAL mode.
+            // One 60 s budget covers both the retries and the busy handler.
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+            for (int delay = 1;; delay = std::min(2 * delay, 100)) {
+                const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    deadline - std::chrono::steady_clock::now()).count();
+                sqlite3_busy_timeout(db_, static_cast<int>(std::max<std::int64_t>(left, 0)));
+                const int rc = sqlite3_exec(db_, "PRAGMA journal_mode=WAL", nullptr, nullptr, nullptr);
+                if (rc == SQLITE_OK) break;
+                if (rc != SQLITE_BUSY || left <= 0) throw std::runtime_error(sqlite3_errmsg(db_));
+                sqlite3_sleep(delay);
+            }
+            sqlite3_busy_timeout(db_, 60000);
+            exec("PRAGMA synchronous=NORMAL;"
                  "CREATE TABLE IF NOT EXISTS budget(id INTEGER PRIMARY KEY, max_bytes INTEGER,"
                  " total INTEGER NOT NULL DEFAULT 0, clock INTEGER NOT NULL DEFAULT 0);"
                  "INSERT OR IGNORE INTO budget(id,max_bytes) VALUES(1,9223372036854775807);"
