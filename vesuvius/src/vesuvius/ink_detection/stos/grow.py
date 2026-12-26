@@ -24,8 +24,8 @@ from vesuvius.ink_detection.stos.data import (
     tile_validity,
     try_open_raw_zarr,
 )
-from vesuvius.ink_detection.stos.infer import infer_bbox
-from vesuvius.ink_detection.stos.model import load_checkpoint
+from vesuvius.ink_detection.stos.infer import tile_starts
+from vesuvius.ink_detection.stos.model import ink_logits, load_checkpoint, sample_field
 from vesuvius.ink_detection.volume_io import open_volume, read_bbox_with_padding
 
 SMOOTHING_SIGMA = 1.0
@@ -37,6 +37,7 @@ SIDE_COSINE = math.cos(math.radians(60.0))
 VETO_RADIUS = 4
 PIECE_SPAN = 256
 HALO = OPPOSITE_DEPTH + 8
+CONVERGENCE_CHECK_STRIDE = 16
 DEFAULT_BANDS = (16.0, 32.0, 64.0, 128.0)
 OFFSETS_O3 = torch.tensor([o for o in itertools.product((-1, 0, 1), repeat=3) if any(o)], dtype=torch.int64)
 AXES_O3 = OFFSETS_O3[OFFSETS_O3.abs().sum(dim=1) == 1]
@@ -169,13 +170,23 @@ def face_geodesic_distance(
     normal_G3: torch.Tensor,
     neighbour_GO: torch.Tensor,
     reach: float,
+    *,
+    check_stride: int = CONVERGENCE_CHECK_STRIDE,
 ) -> torch.Tensor:
+    if check_stride < 1:
+        raise ValueError(f"check_stride {check_stride}: expected positive integer")
     step_O = OFFSETS_O3.float().norm(dim=1).to(normal_G3.device)
     joined_GO = neighbour_GO >= 0
     other_GO = neighbour_GO.clamp_min(0)
     joined_GO &= (normal_G3[:, None] * normal_G3[other_GO]).sum(dim=2) >= STEP_COSINE
     distance_G = torch.where(start_G, 0.0, math.inf)
+    if len(distance_G) == 0:
+        return distance_G
     while True:
+        for _ in range(check_stride - 1):
+            reached_G = torch.where(joined_GO, distance_G[other_GO] + step_O, math.inf).amin(dim=1)
+            distance_G = torch.minimum(distance_G, reached_G)
+            distance_G[distance_G > reach] = math.inf
         reached_G = torch.where(joined_GO, distance_G[other_GO] + step_O, math.inf).amin(dim=1)
         updated_G = torch.minimum(distance_G, reached_G)
         updated_G[updated_G > reach] = math.inf
@@ -263,18 +274,198 @@ def minimax_band_reach(
     level_P: torch.Tensor,
     neighbour_PO: torch.Tensor,
     never: int,
+    *,
+    check_stride: int = CONVERGENCE_CHECK_STRIDE,
 ) -> torch.Tensor:
+    if check_stride < 1:
+        raise ValueError(f"check_stride {check_stride}: expected positive integer")
     joined_PO = neighbour_PO >= 0
     other_PO = neighbour_PO.clamp_min(0)
     reach_P = torch.where(source_P, 0, torch.where(eligible_P, never, never + 1)).to(torch.int16)
+    if len(reach_P) == 0:
+        return torch.where(eligible_P, reach_P, never + 1)
     level_i_P = level_P.to(torch.int16)
+    active_P = eligible_P & ~source_P
     while True:
+        for _ in range(check_stride - 1):
+            nearest_P = torch.where(joined_PO, reach_P[other_PO], never + 1).amin(dim=1)
+            candidate_P = torch.maximum(nearest_P, level_i_P)
+            reach_P = torch.where(active_P, torch.minimum(reach_P, candidate_P), reach_P)
         nearest_P = torch.where(joined_PO, reach_P[other_PO], never + 1).amin(dim=1)
         candidate_P = torch.maximum(nearest_P, level_i_P)
-        updated_P = torch.where(eligible_P & ~source_P, torch.minimum(reach_P, candidate_P), reach_P)
+        updated_P = torch.where(active_P, torch.minimum(reach_P, candidate_P), reach_P)
         if torch.equal(updated_P, reach_P):
             return torch.where(eligible_P, reach_P, never + 1)
         reach_P = updated_P
+
+
+def _piece_read_bbox(
+    bbox_6: tuple[int, int, int, int, int, int],
+    *,
+    side: int,
+    field_stride: int,
+    step: int,
+) -> tuple[int, int, int, int, int, int]:
+    z0, y0, x0, z1, y1, x1 = bbox_6
+    reach_side = side - field_stride + 1
+    last_wz = tile_starts(0, z1 - z0, reach_side, step)[-1]
+    last_wy = tile_starts(0, y1 - y0, reach_side, step)[-1]
+    last_wx = tile_starts(0, x1 - x0, reach_side, step)[-1]
+    ry0 = (y0 // MASK_TILE) * MASK_TILE
+    rx0 = (x0 // MASK_TILE) * MASK_TILE
+    rz1 = max(z1, z0 + last_wz + side)
+    ry1 = max(y1, -(-(y0 + last_wy + side) // MASK_TILE) * MASK_TILE)
+    rx1 = max(x1, -(-(x0 + last_wx + side) // MASK_TILE) * MASK_TILE)
+    return (z0, ry0, rx0, rz1, ry1, rx1)
+
+
+def infer_patch_points(
+    model,
+    ct_DHW: torch.Tensor,
+    valid_DHW: torch.Tensor,
+    patch_P3: torch.Tensor,
+    patch_shape_3: tuple[int, int, int],
+    *,
+    batch_size: int,
+    step: int,
+    use_autocast: bool,
+    spacing: float = 1.0,
+) -> torch.Tensor:
+    dz, dy, dx = (int(v) for v in patch_shape_3)
+    side = model.config.view_side
+    field_stride = model.config.field_stride
+    reach_side = side - field_stride + 1
+    if dz <= 0 or dy <= 0 or dx <= 0:
+        raise ValueError(f"patch_shape_3 {patch_shape_3} must be positive along all axes")
+    if batch_size < 1:
+        raise ValueError(f"batch_size {batch_size}: expected positive integer")
+    if step < 1 or step > reach_side:
+        raise ValueError(f"step {step}: expected integer in [1, {reach_side}]")
+    if ct_DHW.ndim != 3 or valid_DHW.dtype != torch.bool or valid_DHW.shape != ct_DHW.shape:
+        raise ValueError(
+            f"expected matching 3D ct_DHW and bool valid_DHW, got {tuple(ct_DHW.shape)} and {valid_DHW.dtype} {tuple(valid_DHW.shape)}"
+        )
+
+    device = ct_DHW.device
+    prob_P = torch.zeros(len(patch_P3), dtype=torch.float32, device=device)
+    if len(patch_P3) == 0:
+        return prob_P
+
+    starts_z = tile_starts(0, dz, reach_side, step)
+    starts_y = tile_starts(0, dy, reach_side, step)
+    starts_x = tile_starts(0, dx, reach_side, step)
+
+    need_z = max(dz, starts_z[-1] + side)
+    need_y = max(dy, starts_y[-1] + side)
+    need_x = max(dx, starts_x[-1] + side)
+    pad_z = max(0, need_z - ct_DHW.shape[0])
+    pad_y = max(0, need_y - ct_DHW.shape[1])
+    pad_x = max(0, need_x - ct_DHW.shape[2])
+    if pad_z > 0 or pad_y > 0 or pad_x > 0:
+        ct_DHW = F.pad(ct_DHW, (0, pad_x, 0, pad_y, 0, pad_z), value=0.0)
+        valid_DHW = F.pad(valid_DHW, (0, pad_x, 0, pad_y, 0, pad_z), value=False)
+
+    in_patch_P = (
+        (patch_P3[:, 0] >= 0)
+        & (patch_P3[:, 0] < dz)
+        & (patch_P3[:, 1] >= 0)
+        & (patch_P3[:, 1] < dy)
+        & (patch_P3[:, 2] >= 0)
+        & (patch_P3[:, 2] < dx)
+    )
+    safe_P3 = torch.where(in_patch_P[:, None], patch_P3, 0)
+    valid_P = in_patch_P & valid_DHW[safe_P3[:, 0], safe_P3[:, 1], safe_P3[:, 2]]
+    valid_idx_V = valid_P.nonzero()[:, 0]
+    if len(valid_idx_V) == 0:
+        return prob_P
+    pts_V3 = patch_P3[valid_idx_V]
+
+    sz_t = torch.tensor(starts_z, dtype=torch.int64, device=device)
+    sy_t = torch.tensor(starts_y, dtype=torch.int64, device=device)
+    sx_t = torch.tensor(starts_x, dtype=torch.int64, device=device)
+    in_z_ZV = (pts_V3[None, :, 0] >= sz_t[:, None]) & (pts_V3[None, :, 0] < sz_t[:, None] + reach_side)
+    in_y_YV = (pts_V3[None, :, 1] >= sy_t[:, None]) & (pts_V3[None, :, 1] < sy_t[:, None] + reach_side)
+    in_x_XV = (pts_V3[None, :, 2] >= sx_t[:, None]) & (pts_V3[None, :, 2] < sx_t[:, None] + reach_side)
+
+    grid_idx = [(iz, iy, ix) for iz in range(len(starts_z)) for iy in range(len(starts_y)) for ix in range(len(starts_x))]
+    iz_W = torch.tensor([g[0] for g in grid_idx], dtype=torch.int64, device=device)
+    iy_W = torch.tensor([g[1] for g in grid_idx], dtype=torch.int64, device=device)
+    ix_W = torch.tensor([g[2] for g in grid_idx], dtype=torch.int64, device=device)
+
+    active_chunks = []
+    for w0 in range(0, len(grid_idx), 64):
+        w1 = min(len(grid_idx), w0 + 64)
+        active_chunks.append((in_z_ZV[iz_W[w0:w1]] & in_y_YV[iy_W[w0:w1]] & in_x_XV[ix_W[w0:w1]]).any(dim=1))
+    active_ids = torch.cat(active_chunks, dim=0).nonzero()[:, 0].tolist()
+    if not active_ids:
+        return prob_P
+
+    sigma = side / 8.0
+    axis_R = torch.arange(reach_side, dtype=torch.float32, device=device) - (side - 1) / 2.0
+    gauss_R = torch.exp(-(axis_R**2) / (2.0 * sigma**2))
+
+    v_count = len(pts_V3)
+    total_V = torch.zeros(v_count, dtype=torch.float32, device=device)
+    weight_V = torch.zeros(v_count, dtype=torch.float32, device=device)
+
+    with torch.no_grad():
+        for i in range(0, len(active_ids), batch_size):
+            batch_ids = active_ids[i : i + batch_size]
+            b_count = len(batch_ids)
+            iz_B = iz_W[batch_ids]
+            iy_B = iy_W[batch_ids]
+            ix_B = ix_W[batch_ids]
+            origins_list = [(starts_z[grid_idx[w][0]], starts_y[grid_idx[w][1]], starts_x[grid_idx[w][2]]) for w in batch_ids]
+            ct_BDHW = torch.stack(
+                [ct_DHW[wz : wz + side, wy : wy + side, wx : wx + side] for wz, wy, wx in origins_list],
+                dim=0,
+            )
+            valid_BDHW = torch.stack(
+                [valid_DHW[wz : wz + side, wy : wy + side, wx : wx + side] for wz, wy, wx in origins_list],
+                dim=0,
+            )
+            spacing_B = None if spacing == 1.0 else torch.full((b_count,), float(spacing), dtype=torch.float32, device=device)
+            with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_autocast):
+                field_BCDHW = model(ct_BDHW, valid_BDHW) if spacing_B is None else model(ct_BDHW, valid_BDHW, spacing_B)
+            field_BCDHW = field_BCDHW.float()
+            coarse_B1DHW = None
+            if field_stride > 1:
+                _, C, Df, Hf, Wf = field_BCDHW.shape
+                coarse_B1DHW = ink_logits(
+                    model.ink,
+                    field_BCDHW.permute(0, 2, 3, 4, 1).reshape(-1, C),
+                ).view(b_count, 1, Df, Hf, Wf)
+
+            in_BV = in_z_ZV[iz_B] & in_y_YV[iy_B] & in_x_XV[ix_B]
+            counts_B = in_BV.sum(dim=1).tolist()
+            b_idx_M, v_idx_M = in_BV.nonzero(as_tuple=True)
+            origins_B3 = torch.tensor(origins_list, dtype=torch.int64, device=device)
+            local_M3 = pts_V3[v_idx_M] - origins_B3[b_idx_M]
+
+            cursor = 0
+            for k, cnt in enumerate(counts_B):
+                if cnt == 0:
+                    continue
+                sl = slice(cursor, cursor + cnt)
+                cursor += cnt
+                v_S = v_idx_M[sl]
+                loc_S3 = local_M3[sl]
+                if field_stride == 1:
+                    feat_SC = field_BCDHW[k, :, loc_S3[:, 0], loc_S3[:, 1], loc_S3[:, 2]].T
+                    logit_S = ink_logits(model.ink, feat_SC)
+                else:
+                    assert coarse_B1DHW is not None
+                    logit_S = sample_field(coarse_B1DHW[k], loc_S3.float(), field_stride)[:, 0]
+                w_S = gauss_R[loc_S3[:, 0]] * gauss_R[loc_S3[:, 1]] * gauss_R[loc_S3[:, 2]]
+                total_V.index_add_(0, v_S, w_S * logit_S)
+                weight_V.index_add_(0, v_S, w_S)
+
+    seen_V = weight_V > 0
+    logits_seen = (total_V[seen_V] / weight_V[seen_V]).clamp(-40.0, 40.0)
+    prob_V = torch.zeros(v_count, dtype=torch.float32, device=device)
+    prob_V[seen_V] = torch.sigmoid(logits_seen)
+    prob_P[valid_idx_V] = prob_V
+    return prob_P
 
 
 def _index_points_by_cell(points_zyx_N3: np.ndarray) -> dict[tuple[int, int, int], np.ndarray]:
@@ -574,7 +765,14 @@ def main(argv: list[str] | None = None) -> None:
         device = torch.device(args.device) if args.device else torch.device("cuda" if torch.cuda.is_available() else "cpu")
         model, _ = load_checkpoint(args.checkpoint, weights=args.weights, device=device)
         model.eval()
-        step = model.config.view_side // 2 if args.step is None else int(args.step)
+        side = model.config.view_side
+        field_stride = model.config.field_stride
+        reach_side = side - field_stride + 1
+        step = side // 2 if args.step is None else int(args.step)
+        if step < 1 or step > reach_side:
+            raise ValueError(f"step {step}: expected integer in [1, {reach_side}]")
+        if args.batch_size < 1:
+            raise ValueError(f"batch_size {args.batch_size}: expected positive integer")
         use_autocast = device.type == "cuda" and args.precision == "bfloat16"
 
         volume = try_open_raw_zarr(args.volume, args.resolution)
@@ -644,13 +842,20 @@ def main(argv: list[str] | None = None) -> None:
                 if any(int(hi_3[a]) <= int(lo_3[a]) for a in range(3)):
                     continue
                 bbox_6 = (int(lo_3[0]), int(lo_3[1]), int(lo_3[2]), int(hi_3[0]), int(hi_3[1]), int(hi_3[2]))
+                dz, dy, dx = bbox_6[3] - bbox_6[0], bbox_6[4] - bbox_6[1], bbox_6[5] - bbox_6[2]
+                read_bbox_6 = _piece_read_bbox(bbox_6, side=side, field_stride=field_stride, step=step)
+                oy0 = bbox_6[1] - read_bbox_6[1]
+                ox0 = bbox_6[2] - read_bbox_6[2]
 
-                raw_np_DHW, _ = read_bbox_with_padding(volume, bbox_6, fill_value=0)
+                raw_np_DHW, _ = read_bbox_with_padding(volume, read_bbox_6, fill_value=0)
                 raw_t_DHW = torch.from_numpy(raw_np_DHW).to(device)
-                valid_DHW = tile_validity(raw_t_DHW, MASK_TILE)
+                full_valid_DHW = tile_validity(raw_t_DHW, MASK_TILE)[:, oy0:, ox0:]
+                valid_DHW = full_valid_DHW[:dz, :dy, :dx]
                 if not valid_DHW.any():
                     continue
-                ct_DHW = torch.where(valid_DHW, normalize_raw_ct(raw_t_DHW), 0.0)
+                full_ct_DHW = torch.where(full_valid_DHW, normalize_raw_ct(raw_t_DHW[:, oy0:, ox0:]), 0.0)
+                ct_DHW = full_ct_DHW[:dz, :dy, :dx]
+                del raw_t_DHW
 
                 seed_local_V3 = torch.from_numpy((seed_piece_S3 - lo_3).astype(np.int64)).to(device)
                 distance_DHW, used_V = oriented_patch(
@@ -662,22 +867,23 @@ def main(argv: list[str] | None = None) -> None:
                 )
                 patch_P3 = distance_DHW.isfinite().nonzero()
                 if len(patch_P3) == 0 or not used_V.any():
+                    del ct_DHW, valid_DHW, full_ct_DHW, full_valid_DHW
                     continue
 
-                prob_np_DHW = infer_bbox(
+                prob_P = infer_patch_points(
                     model,
-                    volume,
-                    bbox_6,
+                    full_ct_DHW,
+                    full_valid_DHW,
+                    patch_P3,
+                    (dz, dy, dx),
                     batch_size=args.batch_size,
                     step=step,
-                    device=device,
                     use_autocast=use_autocast,
                 )
-                prob_DHW = torch.from_numpy(prob_np_DHW).to(device)
-                prob_P = prob_DHW[patch_P3[:, 0], patch_P3[:, 1], patch_P3[:, 2]]
+                del ct_DHW, valid_DHW, full_ct_DHW, full_valid_DHW
                 passed_P = (prob_P >= args.high_threshold) if is_ink else (prob_P <= args.low_threshold)
 
-                shape_3 = tuple(ct_DHW.shape)
+                shape_3 = (dz, dy, dx)
                 index_DHW = torch.full(shape_3, -1, dtype=torch.int64, device=device)
                 index_DHW[patch_P3[:, 0], patch_P3[:, 1], patch_P3[:, 2]] = torch.arange(
                     len(patch_P3), device=device, dtype=torch.int64
