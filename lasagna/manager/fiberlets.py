@@ -149,14 +149,19 @@ def _sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-def _load_json(path: Path, label: str) -> dict[str, Any]:
+def _load_json_with_bytes(path: Path, label: str) -> tuple[dict[str, Any], bytes]:
     try:
-        value = json.loads(path.read_text(encoding="utf-8"))
+        raw = path.read_bytes()
+        value = json.loads(raw.decode("utf-8"))
     except (OSError, ValueError) as error:
         raise ValueError(f"cannot read {label} {path}: {error}") from error
     if not isinstance(value, dict):
         raise ValueError(f"{label} must contain a JSON object: {path}")
-    return value
+    return value, raw
+
+
+def _load_json(path: Path, label: str) -> dict[str, Any]:
+    return _load_json_with_bytes(path, label)[0]
 
 
 def _lasagna_manifest(document: dict[str, Any], *, label: str) -> dict[str, Any]:
@@ -224,12 +229,13 @@ def _completed_dependency(
     config: ManagerConfig, selector: str, *, expected_kind: str,
 ) -> dict[str, Any]:
     run_dir, record = resolve_run(config, selector)
+    label = f"input run {record.get('run_name', selector)!r}"
     phase = str(record.get("active_lifecycle_phase") or "inference")
     if record.get("status") != "completed" or record.get("lifecycle", {}).get(phase) != "completed":
-        raise ValueError(f"input run {record.get('run_name', selector)!r} is not completed")
+        raise ValueError(f"{label} is not completed")
     if record.get("artifact_kind") != expected_kind:
         raise ValueError(
-            f"input run {record.get('run_name', selector)!r} has artifact_kind "
+            f"{label} has artifact_kind "
             f"{record.get('artifact_kind')!r}, expected {expected_kind!r}"
         )
     artifacts = record.get("artifacts") if isinstance(record.get("artifacts"), dict) else {}
@@ -237,25 +243,26 @@ def _completed_dependency(
     provenance_path = run_dir / str(artifacts.get("provenance", "artifacts/inference.json"))
     provenance = _load_json(provenance_path, "portable provenance")
     if provenance.get("status") != "completed" or provenance.get("artifact_kind") != expected_kind:
-        raise ValueError(f"input run {record.get('run_name', selector)!r} has incomplete portable provenance")
+        raise ValueError(f"{label} has incomplete portable provenance")
+    if record.get("run_uuid") and provenance.get("run_uuid") != record["run_uuid"]:
+        raise ValueError(f"{label} run UUID differs between metadata.json and inference.json")
     manifest_entries = [
         entry for entry in provenance.get("artifacts", ())
         if isinstance(entry, dict) and entry.get("kind") == "manifest"
     ]
     if len(manifest_entries) != 1 or not isinstance(manifest_entries[0].get("path"), str):
-        raise ValueError(f"input run {record.get('run_name', selector)!r} must contain exactly one manifest")
-    relative = Path(manifest_entries[0]["path"])
+        raise ValueError(f"{label} must contain exactly one manifest")
+    entry = manifest_entries[0]
+    relative = Path(entry["path"])
     if relative.is_absolute() or ".." in relative.parts:
         raise ValueError("input manifest path is not portable")
     manifest_path = bundle / relative
-    manifest = _lasagna_manifest(
-        _load_json(manifest_path, "Lasagna manifest"),
-        label=f"input run {record.get('run_name', selector)!r}",
-    )
-    _validate_prediction_manifest(
-        manifest, expected_kind=expected_kind,
-        label=f"input run {record.get('run_name', selector)!r}",
-    )
+    document, raw = _load_json_with_bytes(manifest_path, "Lasagna manifest")
+    digest = hashlib.sha256(raw).hexdigest()
+    if "sha256" in entry and str(entry["sha256"]).lower() != digest:
+        raise ValueError(f"{label} manifest SHA-256 differs from inference.json")
+    manifest = _lasagna_manifest(document, label=label)
+    _validate_prediction_manifest(manifest, expected_kind=expected_kind, label=label)
     inference = provenance.get("inference") if isinstance(provenance.get("inference"), dict) else {}
     if inference.get("crop_xyzwhd_base") is not None:
         raise ValueError("whole-volume Fiberlet preprocessing does not accept cropped prediction bundles")
@@ -275,7 +282,7 @@ def _completed_dependency(
         "dependency_kind": "manager-run",
         "artifact_kind": expected_kind,
         "manifest_path": manifest_path,
-        "manifest_sha256": _sha256(manifest_path),
+        "manifest_sha256": digest,
         "manifest": manifest,
         "source": source,
         "model": model,
