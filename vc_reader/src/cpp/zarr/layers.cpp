@@ -12,6 +12,7 @@
 #include "files.hpp"
 #include "../chunk_io.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdlib>
 #include <fstream>
@@ -345,7 +346,12 @@ fs::path decodedCachePath(const fs::path& cacheDir, const std::string& input)
     if (query != std::string::npos)
         rest.erase(query);
     const auto slash = rest.find('/');
-    auto out = cacheDir / url.substr(0, scheme) / utf8Path(rest.substr(0, slash));
+    auto authority = rest.substr(0, slash);
+#ifdef _WIN32
+    // A caret is legal in Windows filenames and cannot occur unescaped in a URI authority.
+    std::replace(authority.begin(), authority.end(), ':', '^');
+#endif
+    auto out = cacheDir / url.substr(0, scheme) / utf8Path(authority);
     if (slash != std::string::npos)
         out /= utf8Path(rest.substr(slash + 1));
     return out;
@@ -366,7 +372,9 @@ bool detail::writeCacheMetadata(const fs::path& path, const std::string& data, c
             root = candidate;
             break;
         }
-    if (!root) {
+    // The process-wide SQLite index would keep a private scratch directory open on Windows.
+    if (!root || (!maxBytes && !minFreeBytes && fs::is_regular_file(*root / ".vc_reader_scratch") &&
+                  !fs::exists(*root / ".vc_reader_cache.sqlite3"))) {
         atomicWrite(path, data);
         return true;
     }

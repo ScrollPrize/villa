@@ -80,7 +80,7 @@ class Reporter:
 
 
 def open_volume(location: str, level: int, cache_dir: Path | None = None):
-    """The array ``level`` of a volume; ``cache_dir`` keeps the chunks read from a remote one."""
+    """Open an array, optionally creating a private scratch cache for remote chunks."""
     from vc_reader.reader import ZarrGroup, open_node, open_zarr
 
     # VC3D also accepts local pyramids with numeric array directories but
@@ -92,7 +92,15 @@ def open_volume(location: str, level: int, cache_dir: Path | None = None):
         and not any((root / name).is_file() for name in (".zarray", ".zgroup", "zarr.json"))
         and any((array / name).is_file() for name in (".zarray", "zarr.json"))
     )
-    store = open_zarr(array) if implicit_pyramid else open_node(location, cache_dir=cache_dir)
+    if implicit_pyramid:
+        store = open_zarr(array)
+    elif cache_dir is not None:
+        # Windows cannot delete an open SQLite index or mapped chunks.
+        cache_dir.mkdir()
+        (cache_dir / ".vc_reader_scratch").touch()
+        store = open_node(location, cache_dir=cache_dir, read_mode="slab")
+    else:
+        store = open_node(location)
     if isinstance(store, ZarrGroup):
         if str(level) not in store:
             raise ValueError(f"The volume has no array {level}")
@@ -277,6 +285,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 def generate(args: argparse.Namespace, report: Reporter) -> dict[str, Any]:
     import torch
+    from vc_reader.reader.auth import is_remote
 
     from .predict import predict_fibers
     from .splines import extract_splines, threshold_to_u8
@@ -362,12 +371,10 @@ def generate(args: argparse.Namespace, report: Reporter) -> dict[str, Any]:
         black = ExteriorBlack(np.maximum(np.asarray(args.origin) - BLOCK_MARGIN, 0),
                               np.minimum(np.asarray(args.origin) + np.asarray(args.size) + BLOCK_MARGIN, shape_xyz))
     with tempfile.TemporaryDirectory(prefix="afv-stitch-") as scratch:
-        if args.extend:
-            # Joining reads the CT again: keep the chunks of a remote volume until the end of the run.
+        if args.extend and is_remote(args.volume):
             volume.close()
             volume = open_volume(args.volume, args.level, Path(scratch) / "ct")
-        stitcher = Stitcher(scratch)
-        try:
+        with volume, contextlib.closing(Stitcher(scratch)) as stitcher:
             for index, (origin, size) in enumerate(blocks):
                 label = f"Block {index + 1} of {count}"
 
@@ -452,9 +459,6 @@ def generate(args: argparse.Namespace, report: Reporter) -> dict[str, Any]:
                 for index in range(count):
                     report.emit("block", index=index, state="done")
                 traces = stitcher.stitched()
-        finally:
-            stitcher.close()
-            volume.close()  # nothing may still write to the scratch folder when it is removed
 
     report("stitch", f"Cleaning {len(traces)} fibers", 1, 1)
     traces = clean(traces, args.max_join_angle, args.min_length, black, args.black_distance)
