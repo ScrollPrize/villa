@@ -303,7 +303,7 @@ def infer_near_surface(
 
 
 def logits_to_u8(logits: np.ndarray) -> np.ndarray:
-    """Grey 128 is probability 0.5 and 12.7 levels are one logit, clipped to 1..255; 0 means no CT.
+    """Grey 128 is probability 0.5 and 12.7 levels are one logit, clipped to 1..255; 0 means no CT, or not computed.
 
     Logits and not probabilities, because a viewer interpolates between nodes and the sigmoid is steep there.
     """
