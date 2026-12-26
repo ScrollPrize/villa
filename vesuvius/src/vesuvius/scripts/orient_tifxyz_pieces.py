@@ -36,6 +36,7 @@ stored; they render with --flip-normals (see that option in vc_render_tifxyz).
 from __future__ import annotations
 
 import argparse
+import errno
 import json
 import os
 import shutil
@@ -105,16 +106,13 @@ def label_pieces(xyz, valid, max_len):
 
 
 def grid_normals(xyz, valid, max_len=None):
-    """vc_render_tifxyz's direction: unit (P[r,c+1]-P[r,c-1]) x (P[r+1,c]-P[r-1,c]);
-    NaN on the border, where a 4-neighbour is invalid, and (with max_len) where
-    either difference spans more than 2 * max_len voxels."""
+    """Unit column × row normal, NaN at missing neighbours or long edges."""
     n = np.full(xyz.shape, np.nan, np.float32)
     du, dv = xyz[1:-1, 2:] - xyz[1:-1, :-2], xyz[2:, 1:-1] - xyz[:-2, 1:-1]
     c = np.cross(du, dv)
     ok = valid[1:-1, 2:] & valid[1:-1, :-2] & valid[2:, 1:-1] & valid[:-2, 1:-1] & valid[1:-1, 1:-1]
     if max_len is not None:
-        limit = np.float32(2 * max_len) ** 2
-        ok &= ((du * du).sum(-1) <= limit) & ((dv * dv).sum(-1) <= limit)
+        ok &= ~long_edge_vertices(xyz, valid, max_len)[1:-1, 1:-1]
     del du, dv
     length = np.sqrt((c * c).sum(-1))
     ok &= length > 0
@@ -188,30 +186,43 @@ def away_share(xyz, valid, centre, cos_min=0.8, r_min=300.0, max_len=None):
 
 
 def check_output(out, overwrite):
-    """Refuse a folder this command did not write, or an earlier result without --overwrite."""
-    if out.exists() or out.is_symlink():
-        if not (out / REPORT).is_file():
-            raise FileExistsError(f"{out} exists and was not written by this command (no {REPORT})")
-        if not overwrite:
-            raise FileExistsError(f"{out} exists; use --overwrite to replace it")
+    """Return whether there is a previous result we may replace."""
+    if not out.exists() and not out.is_symlink():
+        return False
+    if not overwrite:
+        raise FileExistsError(f"{out} exists; use --overwrite to replace it")
+    if out.is_symlink() or not (out / REPORT).is_file() or not (out / "kept" / "meta.json").is_file():
+        raise FileExistsError(f"{out} is not a result directory")
+    try:
+        settings = json.loads((out / REPORT).read_text())["settings"]
+        kept = json.loads((out / "kept" / "meta.json").read_text())
+        if (settings["normals"] in ("away_from_axis", "toward_axis")
+                and kept["piece_orientation"] == settings | {"columns_reversed": False}):
+            return True
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    raise FileExistsError(f"{out} is not a recognized result of this command")
 
 
 def publish(tmp, out, overwrite):
-    """Move the finished folder tmp to out. An earlier result is moved aside first and comes back if
-    this fails. If the process is killed in between, it is in the hidden folder ending in .previous."""
-    check_output(out, overwrite)
+    """An interrupted replacement may leave the earlier result in .previous."""
+    replace = check_output(out, overwrite)
     old = tmp.with_name(tmp.name + ".previous")
-    if out.exists():
+    if replace:
         os.rename(out, old)
     try:
-        os.rename(tmp, out)  # fails if another run has published out in the meantime
-    except OSError:
-        if old.exists() and not out.exists():
+        if replace:
+            # The destination may have changed between validation and rename.
+            check_output(old, overwrite)
+        os.rename(tmp, out)
+    except OSError as exc:
+        if replace and not out.exists():
             os.rename(old, out)
+        if exc.errno == errno.ENOTEMPTY:
+            raise FileExistsError(f"{out} already exists") from exc
         raise
-    finally:
-        if old.exists() and out.exists():
-            shutil.rmtree(old, ignore_errors=True)
+    if replace:
+        shutil.rmtree(old, ignore_errors=True)
 
 
 def main(argv=None):
@@ -244,7 +255,8 @@ def main(argv=None):
     side = decide(away, total, a.min_votes, a.share)
     size = np.bincount(labels.ravel(), minlength=count + 1)
     size[0] = 0
-    before, votes_before = away_share(xyz, valid, centre, r_min=a.r_min, max_len=max_len)
+    votes_before = int(total.sum())
+    before = float(away.sum()) / max(votes_before, 1)
     report = {
         "input": str(a.input),
         "pieces": {"away": int((side == 1).sum()), "toward": int((side == -1).sum()),

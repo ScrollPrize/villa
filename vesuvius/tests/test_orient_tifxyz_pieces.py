@@ -49,6 +49,16 @@ def test_votes_decide_each_piece():
     assert side[labels[0, 0]] == 1 and side[labels[0, 39]] == -1 and side[labels[20, 0]] == 0
 
 
+def test_a_short_centered_difference_cannot_vote_across_a_cut():
+    row, col = np.mgrid[:7, :8]
+    y = 500 - STEP * col - 24 * (col >= 4)
+    xyz = np.stack((np.full_like(row, 900), y, 100 + STEP * row), axis=-1).astype(np.float32)
+    valid = np.ones(row.shape, bool)
+    labels, count = op.label_pieces(xyz, valid, 2 * STEP)
+    _, total = op.radial_votes(xyz, valid, labels, count, op.read_axis("500,500"), max_len=2 * STEP)
+    assert total.tolist() == [0, 10, 10]
+
+
 def test_split_copies_vertices_and_reverses_only_the_inward_pieces():
     xyz, valid, labels, count = _pieces()
     centre = op.read_axis("500,500")
@@ -141,16 +151,19 @@ def test_a_failed_rerun_leaves_the_earlier_result(tmp_path, monkeypatch, fail_at
 
 
 def test_overlapping_runs_leave_one_whole_result(tmp_path, monkeypatch):
-    """A second run publishes while the first is about to: the first must fail, not mix with it."""
     tifxyz.write(tmp_path / "in", tifxyz.Surface(_mosaic(), scale=(1 / STEP, 1 / STEP)))
-    publish = op.publish
+    check_output = op.check_output
+    checks = 0
 
-    def late(tmp, out, overwrite):
-        monkeypatch.setattr(op, "publish", publish)
-        _run(tmp_path, "--min-votes", "100000")
-        publish(tmp, out, overwrite)
+    def late(out, overwrite):
+        nonlocal checks
+        result = check_output(out, overwrite)
+        checks += 1
+        if checks == 2:
+            _run(tmp_path, "--min-votes", "100000")
+        return result
 
-    monkeypatch.setattr(op, "publish", late)
+    monkeypatch.setattr(op, "check_output", late)
     with pytest.raises(FileExistsError):
         _run(tmp_path)
     assert sorted(p.name for p in (tmp_path / "out").iterdir()) == ["kept", "report.json"]
@@ -158,8 +171,9 @@ def test_overlapping_runs_leave_one_whole_result(tmp_path, monkeypatch):
 
 
 def test_a_folder_of_something_else_is_never_replaced(tmp_path):
-    tifxyz.write(tmp_path / "in", tifxyz.Surface(_mosaic(), scale=(1 / STEP, 1 / STEP)))
-    (tmp_path / "out").mkdir()
+    for path in (tmp_path / "in", tmp_path / "out" / "kept"):
+        tifxyz.write(path, tifxyz.Surface(_mosaic(), scale=(1 / STEP, 1 / STEP)))
+    (tmp_path / "out" / "report.json").write_text('{"settings": {"normals": "toward_axis"}}')
     (tmp_path / "out" / "notes.txt").write_text("mine")
     with pytest.raises(FileExistsError):
         _run(tmp_path, "--overwrite")
