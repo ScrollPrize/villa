@@ -21,6 +21,7 @@ namespace artifact_type {
 inline constexpr const char* photo = "photo";
 inline constexpr const char* photoMask = "photo-mask";
 inline constexpr const char* omeZarr = "ome-zarr";
+inline constexpr const char* omeZarrVcd3d = "ome-zarr-vcd3d";
 inline constexpr const char* surfacePredictionZarr = "surface-prediction-zarr";
 inline constexpr const char* normalGrids = "normal-grids";
 inline constexpr const char* lasagna = "lasagna";

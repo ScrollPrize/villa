@@ -741,7 +741,7 @@ std::optional<OpenDataVolumeView> OpenDataManifest::volumeAt(std::string_view ur
 
 std::optional<int> OpenDataArtifact::gridLevel() const
 {
-    if (type == artifact_type::omeZarr || type == artifact_type::inkDetection3dZarr) return 0;
+    if (type == artifact_type::omeZarr || type == artifact_type::omeZarrVcd3d || type == artifact_type::inkDetection3dZarr) return 0;
     if (type == artifact_type::surfacePredictionZarr) return sourceCoordinateLevel;
     return std::nullopt;
 }

@@ -98,13 +98,24 @@ struct Owner {
     const OpenDataSegment* segment = nullptr;
 };
 
+// A volume's CT image: its ome-zarr, or the vc-delta3d copy when no plain one is published.
+// At most one format qualifies, because Volume::source() needs a single match.
+bool isVolumeImage(const Owner& owner, const OpenDataArtifact& artifact)
+{
+    if (owner.kind != "volume") return false;
+    if (artifact.type == artifact_type::omeZarr) return true;
+    return artifact.type == artifact_type::omeZarrVcd3d &&
+           std::none_of(owner.artifacts->begin(), owner.artifacts->end(), [](const auto& other) { return other.type == artifact_type::omeZarr; });
+}
+
 Source adapt(const OpenDataSample& sample, const Owner& owner, const OpenDataArtifact& artifact, const std::string& identifier,
              const std::string& ownerKey, const std::string& snapshot)
 {
     Source source;
     source.id = identifier;
     source.storage = storageOf(artifact);
-    source.derived = owner.kind == "volume" && artifact.type != artifact_type::omeZarr;
+    const bool volumeImage = isVolumeImage(owner, artifact);
+    source.derived = owner.kind == "volume" && !volumeImage;
     const auto volumeRegistration = [&](const std::string& volume, const std::string& origin) {
         VolumeRegistration registration;
         registration.sampleId = sample.id;
@@ -114,10 +125,10 @@ Source adapt(const OpenDataSample& sample, const Owner& owner, const OpenDataArt
     };
     if (owner.kind == "volume") {
         source.registration = volumeRegistration(owner.id, "catalog");
-        if (artifact.type == artifact_type::omeZarr || artifact.type == artifact_type::surfacePredictionZarr || artifact.type == artifact_type::inkDetection3dZarr) {
+        if (volumeImage || artifact.type == artifact_type::surfacePredictionZarr || artifact.type == artifact_type::inkDetection3dZarr) {
             source.storage.format = "zarr";
             source.storage.pyramid = true;
-            source.role = artifact.type == artifact_type::omeZarr ? "image" : "scalar";
+            source.role = volumeImage ? "image" : "scalar";
             source.axes = std::vector<std::string>{"z", "y", "x"};
             auto registration = volumeRegistration(owner.id, "catalog-fallback");
             if (const auto grid = artifact.gridLevel())
@@ -196,9 +207,9 @@ Source adapt(const OpenDataSample& sample, const Owner& owner, const OpenDataArt
     return finished(std::move(source));
 }
 
-std::string assetKind(const Source& source, const std::string& ownerKind, const std::string& type)
+std::string assetKind(const Source& source, bool volumeImage, const std::string& type)
 {
-    if (ownerKind == "volume" && type == artifact_type::omeZarr) return "volume";
+    if (volumeImage) return "volume";
     if (type == artifact_type::inkLabels) return "label";
     if (type == artifact_type::layersZarr || type == artifact_type::layersTif || type == artifact_type::alphaRender || type == artifact_type::alphaRenderDownsampled) return "image";
     if (type.starts_with("tifxyz") || type.starts_with("obj") || type == artifact_type::umbilicus || type == artifact_type::fiberlets) return "geometry";
@@ -365,7 +376,7 @@ RelationshipIndex::RelationshipIndex(std::shared_ptr<const OpenDataManifest> man
             for (std::size_t position = 0; position < owner.artifacts->size(); ++position) {
                 const auto& artifact = (*owner.artifacts)[position];
                 auto source = adapt(*sample, owner, artifact, artifactIdOf(artifact, ownerKey, position, snapshot), ownerKey, snapshot);
-                auto kind = assetKind(source, owner.kind, artifact.type);
+                auto kind = assetKind(source, isVolumeImage(owner, artifact), artifact.type);
                 std::optional<std::string> volume = owner.kind == "volume" ? std::optional(owner.id) : artifact.targetVolumeId;
                 std::optional<std::string> segment = owner.kind == "segment" ? std::optional(owner.id) : std::nullopt;
                 add(std::move(source), std::move(kind), sample->id, std::move(volume), std::move(segment));
