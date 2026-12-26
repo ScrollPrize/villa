@@ -1,6 +1,6 @@
 # Check a CT surface correction on PHerc0841
 
-A normal displacement can preserve the shape of a tifxyz grid while moving a vertex to the wrong wrap. Use a small region to check the coordinate frame, mask and measured gaps before voxelizing a corrected grid. The example uses Villa's CPU reader and an [external, MIT-licensed alignment tool](https://github.com/nathanvendrell-cpu/vc3d-coupled-recto-align/tree/dd9e4a77b576a3a46889cd121ce3c3dc6e9f23ca). No extra dependency is added to Villa.
+A normal displacement can preserve the shape of a tifxyz grid while moving a vertex to the wrong wrap. Use a small region to check the signed displacement, mask and solver depth constraints before voxelizing a corrected grid. The example uses Villa's CPU reader and an [external, MIT-licensed alignment tool](https://github.com/nathanvendrell-cpu/vc3d-coupled-recto-align/tree/dd9e4a77b576a3a46889cd121ce3c3dc6e9f23ca). No extra dependency is added to Villa.
 
 Use an environment with `vc_reader`, NumPy, tifffile and the linked tool installed. The [w00 mesh](https://vesuvius-challenge-open-data.s3.us-east-1.amazonaws.com/PHerc0841/segments/20260220213127-w00/mesh/20260220213127-on-20260319124803-2.403um.tifxyz/meta.json) is on the public data bucket. Put its `x.tif`, `y.tif`, `z.tif` and `meta.json` in `w00/`. The following commands need no labels, checkpoint or GPU.
 
@@ -44,6 +44,8 @@ vc3d-recto-align --tifxyz reference --zarr "$ROOT" --level 2 --anonymous --vox-u
 
 ### 3. Inspect the exported grids independently
 
+All vertices in this patch are valid and supported, so we can take finite differences across the whole grid. For `--flip-normals`, cross the row tangent with the column tangent to reverse the tool's default orientation.
+
 ```python
 import json
 from pathlib import Path
@@ -51,24 +53,33 @@ import numpy as np
 import vc_reader.tifxyz as tx
 
 before = tx.read("reference")
+assert before.valid.all()
+row, col = np.gradient(before.xyz, axis=(0, 1))
+normals = np.cross(row, col)
+normals /= np.linalg.norm(normals, axis=-1, keepdims=True)
 for name in ("archived", "aligned"):
     after = tx.read(name)
     np.testing.assert_array_equal(before.valid, after.valid)
     np.testing.assert_array_equal(before.scale, after.scale)
-    delta = after.xyz[before.valid] - before.xyz[before.valid]
+    delta = after.xyz - before.xyz
     assert np.isfinite(delta).all()
     report = json.loads((Path(name) / "alignment.json").read_text())
     with np.load(Path(name) / "alignment.npz") as maps:
-        dz = maps["z_recto_v5"][before.valid]
-        np.testing.assert_allclose(np.linalg.norm(delta, axis=1), abs(dz), atol=0.001)
+        assert maps["supported"].all()
+        expected = normals * maps["z_recto_v5"][..., None]
+        np.testing.assert_allclose(delta, expected, atol=0.001)
         gaps = np.minimum(maps["z_upper_v5"] - maps["z_core_v5"],
-                          maps["z_core_v5"] - maps["z_lower_v5"])[maps["supported"]]
-        print(name, "minimum gap (voxels)", gaps.min(), "required", report["d_min_vox"])
+                          maps["z_core_v5"] - maps["z_lower_v5"])
+        print(name, "minimum core gap (voxels)", gaps.min(), "required", report["d_min_vox"])
         assert (gaps > 0).all()
         if name == "aligned":
             assert (gaps >= report["d_min_vox"] - 1e-5).all()
 ```
 
-In this window, interpolation leaves a small minimum-gap shortfall in the archived output despite positive gaps. The anchored run satisfies the dense constraint. Initialization changes too, so this comparison does not isolate a single algorithmic change.
+The gaps check the tracked core depth (`z_core_v5`) against the solver's lower and upper bounds at each vertex. The exported surface uses a separate recto offset (`z_recto_v5`).
+
+Both runs report `edge_limited=true`. In the aligned run, the predicted lower neighbor lies outside the sampled CT slab, so the solver sets `z_lower_v5` to the slab edge at −12 voxels. The minimum gap of about 6.096 voxels measures clearance to that edge. It does not measure sheet separation.
+
+After interpolation, the archived minimum falls slightly below the required 6.09 voxels. The anchored run satisfies the dense constraint. Initialization changes too, so this comparison does not isolate a single algorithmic change.
 
 Treat the grids as alternatives with a shared ID. Inspect them separately over the same CT sections and follow fibers into neighboring slices. A positive gap checks order along the sampled normals. It cannot establish [sheet identity](../../SCROLL_ANATOMY.md) or ink recovery. Recompute bounds and other geometry-dependent metadata before downstream use.

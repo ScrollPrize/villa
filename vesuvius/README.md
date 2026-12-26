@@ -72,7 +72,7 @@ sparse voxel results must fit in memory; interpolation queries are batched.
 Regression checks use synthetic planes, curved patches, masks and affines:
 `python -m pytest tests/test_voxelize_tifxyz.py` from `vesuvius/`.
 
-Before voxelizing a corrected surface, [check its coordinate frame, mask and sheet separation on a small PHerc0841 patch](docs/coupled_recto_align.md).
+Before voxelizing a corrected surface, [check the coordinate frame, mask and solver depth constraints on a small PHerc0841 patch](docs/coupled_recto_align.md).
 
 ## 📓 Introductory notebooks
 To get started, we recommend these notebooks that jump right in:
