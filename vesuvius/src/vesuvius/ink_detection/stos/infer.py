@@ -321,6 +321,20 @@ def _halve_logits(data_u8_DHW: np.ndarray) -> np.ndarray:
         return logits_to_u8(np.log(mean_DHW / (1.0 - mean_DHW)))
 
 
+def _level_transforms(multiscales: dict | None, resolution: int) -> list[dict]:
+    """OME transforms of one CT level, then those of the series; none if no level declares any."""
+    levels = {str(d.get("path")): d.get("coordinateTransformations") for d in (multiscales or {}).get("datasets", [])}
+    if not any(levels.values()):
+        return []
+    if not levels.get(str(resolution)):
+        raise ValueError(
+            f"--resolution {resolution}: the CT declares OME transforms for level(s) "
+            f"{', '.join(level for level, transforms in levels.items() if transforms)} and not for this one, "
+            "so the ink cannot be placed over it"
+        )
+    return levels[str(resolution)] + multiscales.get("coordinateTransformations", [])
+
+
 def write_cells(
     output_path: Path, cells_C3: np.ndarray, data_u8_CDHW: np.ndarray, *, volume_shape, stride: int,
     ct_multiscales: dict | None, resolution: int, overwrite: bool, levels: int = 4,
@@ -331,16 +345,13 @@ def write_cells(
     if output_path.exists() and not overwrite:
         raise FileExistsError(f"output already exists: {output_path}")
     entry = ome_multiscales(name=output_path.stem, levels=levels - 1)
-    scale, origin = [float(2**resolution)] * 3, [0.0] * 3
-    for dataset in (ct_multiscales or {}).get("datasets", []):
-        if str(dataset.get("path")) == str(resolution) and dataset.get("coordinateTransformations"):
-            scale = [1.0] * 3
-            # The transforms of the whole series apply after those of the level.
-            for t in dataset["coordinateTransformations"] + ct_multiscales.get("coordinateTransformations", []):
-                if t["type"] == "scale":
-                    scale, origin = ([v * f for v, f in zip(values, t["scale"])] for values in (scale, origin))
-                elif t["type"] == "translation":
-                    origin = [v + f for v, f in zip(origin, t["translation"])]
+    transforms = _level_transforms(ct_multiscales, resolution)
+    scale, origin = [1.0 if transforms else float(2**resolution)] * 3, [0.0] * 3
+    for t in transforms:
+        if t["type"] == "scale":
+            scale, origin = ([v * f for v, f in zip(values, t["scale"])] for values in (scale, origin))
+        elif t["type"] == "translation":
+            origin = [v + f for v, f in zip(origin, t["translation"])]
     if ct_multiscales and ct_multiscales.get("axes"):
         entry["axes"] = ct_multiscales["axes"]
     for level, dataset in enumerate(entry["datasets"]):
@@ -621,7 +632,7 @@ def main(argv: list[str] | None = None) -> None:
         if args.out.exists() and not args.overwrite:
             raise FileExistsError(f"output already exists: {args.out}")
         multiscales = open_volume_root(args.volume, args.auth_json).attrs.get("multiscales")
-        if not multiscales or not any(d.get("coordinateTransformations") for d in multiscales[0]["datasets"]):
+        if not _level_transforms(multiscales[0] if multiscales else None, args.resolution):
             print("warning: the CT declares no OME transforms, so VC3D will not place this ink over it")
         layers = infer_near_surface(
             model,

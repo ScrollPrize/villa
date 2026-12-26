@@ -369,3 +369,53 @@ def test_write_cells_at_the_volume_edge_with_series_transforms(tmp_path: Path) -
     np.testing.assert_allclose(
         root.attrs["multiscales"][0]["datasets"][0]["coordinateTransformations"][0]["scale"], [9.6] * 3
     )
+
+
+def test_near_surface_refuses_a_level_without_transforms_before_inference(tmp_path: Path, monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    from vc_reader import tifxyz
+    from vc_reader.reader import create_group
+    from vesuvius.ink_detection.stos import infer
+
+    def level(path, *transforms):
+        return {"path": path, "coordinateTransformations": list(transforms)}
+
+    scale = {"type": "scale", "scale": [2.4, 2.4, 2.4]}
+    yy_HW, xx_HW = np.meshgrid(np.arange(4, 12, 4), np.arange(4, 12, 4), indexing="ij")
+    xyz_HW3 = np.stack([xx_HW, yy_HW, np.full_like(yy_HW, 8)], axis=-1).astype(np.float32)
+    tifxyz.write(str(tmp_path / "surf"), tifxyz.Surface(xyz_HW3, scale=(1.0, 1.0)), overwrite=True, mask=False)
+    model = SimpleNamespace(config=SimpleNamespace(view_side=8, field_stride=4), eval=lambda: None)
+    monkeypatch.setattr(infer, "load_checkpoint", lambda *args, **kwargs: (model, None))
+
+    class Started(Exception):
+        pass
+
+    def start(*args, **kwargs):
+        raise Started
+
+    monkeypatch.setattr(infer, "infer_near_surface", start)
+
+    def run(name, datasets, resolution):
+        ct = tmp_path / f"{name}.zarr"
+        group = create_group(ct, attrs={"multiscales": [{"version": "0.4", "datasets": datasets}]}, auth=None)
+        for path in ("0", "1"):
+            group.create_array(path, shape=(16, 16, 16), chunks=(16, 16, 16), dtype=np.uint8, separator="/")[:] = 1
+        infer.main(["--checkpoint", "x", "--volume", str(ct), "--tifxyz", str(tmp_path / "surf"), "--device", "cpu",
+                    "--output-stride", "4", "--resolution", str(resolution), "--out", str(tmp_path / f"{name}-ink.zarr")])
+
+    for name, datasets in (("empty", [level("0", scale), level("1")]), ("unlisted", [level("0", scale)])):
+        with pytest.raises(ValueError, match="--resolution 1: .* level\\(s\\) 0 and not for this one"):
+            run(name, datasets, 1)
+    with pytest.raises(Started):  # the selected level is the one that counts
+        run("selected", [level("0"), level("1", scale)], 1)
+    with pytest.raises(Started):  # no transforms at all: a warning
+        run("none", [level("0"), level("1")], 1)
+
+
+def test_write_cells_refuses_a_level_without_transforms(tmp_path: Path) -> None:
+    ct = {"datasets": [{"path": "0", "coordinateTransformations": [{"type": "scale", "scale": [2.4, 2.4, 2.4]}]}, {"path": "1"}]}
+    with pytest.raises(ValueError, match="--resolution 1"):
+        write_cells(tmp_path / "ink.zarr", np.zeros((1, 3), int), np.full((1, 8, 8, 8), 200, np.uint8),
+                    volume_shape=(32, 32, 32), stride=4, ct_multiscales=ct, resolution=1, overwrite=False)
+    assert not (tmp_path / "ink.zarr").exists()
