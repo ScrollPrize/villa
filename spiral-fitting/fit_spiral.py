@@ -126,6 +126,8 @@ from spiral_helpers import (
     save_combined_preview,
 )
 from satisfaction_metrics import (
+    MAX_STAGED_VERTICES,
+    _PinnedVertexPool,
     evaluate_patch_satisfaction_packed,
     get_patch_satisfied_areas as _get_patch_satisfied_areas,
     get_unattached_pcl_satisfied_counts as _get_unattached_pcl_satisfied_counts,
@@ -342,14 +344,16 @@ PATCH_ATLAS_STAGING_BYTES = 256 * (1 << 20)
 class PatchAtlas:
     """Patch (H, W, 3) zyx grids packed for batched lookup.
 
-    Initial geometry is moved as one allocation by :meth:`materialize` during
-    device setup. Later interactive appends use independent resident chunks so
-    the original allocation never has to be copied. Sampling masks remain in
-    the native/CPU sampling atlas.
+    Set FIT_SPIRAL_HOST_PATCH_ATLAS=1 to keep CUDA geometry in a packed host
+    copy instead of on the fit device. Appends share unchanged chunks in
+    either mode.
     """
 
-    def __init__(self, patches_by_id, device='cuda'):
-        self.device = torch.device(device)
+    def __init__(self, patches_by_id, device='cuda', *, host_geometry=None):
+        if host_geometry is None:
+            host_geometry = os.environ.get('FIT_SPIRAL_HOST_PATCH_ATLAS', '0') == '1'
+        self._prefer_host = bool(host_geometry)
+        self._set_device(device)
         offsets = [0]
         widths = []
         heights = []
@@ -446,19 +450,26 @@ class PatchAtlas:
         flush()
         return resident
 
+    def _set_device(self, device):
+        self.device = torch.device(device)
+        self.host_geometry = self._prefer_host and self.device.type == 'cuda'
+        self.storage_device = torch.device('cpu') if self.host_geometry else self.device
+        self._pool = _PinnedVertexPool() if self.host_geometry else None
+
     def materialize(self, device=None):
         """Build one resident geometry allocation with bounded host staging."""
         if device is not None:
-            self.device = torch.device(device)
+            self._set_device(device)
         if (self.zyxs_flat is not None
-                and self.zyxs_flat.device == self.device):
+                and self.zyxs_flat.device == self.storage_device):
             return self
         resident = self._materialize_geometry(
-            self._patches, self._num_vertices, self.device)
+            self._patches, self._num_vertices, self.storage_device)
+        self._packed_direct = True
         self.zyxs_flat = resident
-        self.offsets = self.offsets.to(self.device)
-        self.widths = self.widths.to(self.device)
-        self.heights = self.heights.to(self.device)
+        self.offsets = self.offsets.to(self.storage_device)
+        self.widths = self.widths.to(self.storage_device)
+        self.heights = self.heights.to(self.storage_device)
         self._geometry_chunks = [{
             'zyxs_flat': resident,
             'offsets': self.offsets,
@@ -512,12 +523,20 @@ class PatchAtlas:
         """Gather exact atlas vertices by their stable packed vertex IDs."""
         if self.zyxs_flat is None:
             self.materialize(self.device)
-        ids = torch.as_tensor(
-            vertex_ids, dtype=torch.int64, device=self.zyxs_flat.device)
+        ids = torch.as_tensor(vertex_ids, dtype=torch.int64, device=self.storage_device)
+        if self.host_geometry:
+            return self._pool.gather(ids, self.device, self._gather_vertices)
+        return self._gather_vertices(ids)
+
+    def _gather_vertices(self, ids, out=None):
         if len(self._geometry_chunks) == 1 and self._packed_direct:
-            return self.zyxs_flat[ids]
-        result = torch.empty((*ids.shape, 3), dtype=torch.float32,
-                             device=self.zyxs_flat.device)
+            if out is None:
+                return self.zyxs_flat[ids]
+            return torch.index_select(self.zyxs_flat, 0, ids, out=out)
+        result = out
+        if result is None:
+            result = torch.empty((*ids.shape, 3), dtype=torch.float32,
+                                 device=self.storage_device)
         patch_indices = torch.bucketize(ids, self.offsets[1:], right=True)
         for chunk in self._geometry_chunks:
             selected = ((patch_indices >= chunk['patch_start'])
@@ -536,13 +555,13 @@ class PatchAtlas:
         by reference; replaced grids get independent allocations. No old atlas
         or sampling object is mutated, including on preparation failure.
         """
-        candidate = PatchAtlas(patches_by_id, self.device)
+        candidate = PatchAtlas(patches_by_id, self.device, host_geometry=self.host_geometry)
         if self.zyxs_flat is None:
             return candidate
         candidate._packed_direct = False
-        candidate.offsets = candidate.offsets.to(self.device)
-        candidate.widths = candidate.widths.to(self.device)
-        candidate.heights = candidate.heights.to(self.device)
+        candidate.offsets = candidate.offsets.to(candidate.storage_device)
+        candidate.widths = candidate.widths.to(candidate.storage_device)
+        candidate.heights = candidate.heights.to(candidate.storage_device)
         old_storage = {}
         for chunk in self._geometry_chunks:
             for old_idx in range(chunk['patch_start'], chunk['patch_end']):
@@ -562,10 +581,10 @@ class PatchAtlas:
             if source is None:
                 offsets = candidate.offsets[start:end + 1] - candidate.offsets[start]
                 geometry = self._materialize_geometry(
-                    [entry[2] for entry in entries], int(offsets[-1]), self.device)
+                    [entry[2] for entry in entries], int(offsets[-1]), candidate.storage_device)
             else:
                 indices = torch.tensor([entry[1] for entry in entries],
-                                       device=self.device, dtype=torch.int64)
+                                       device=candidate.storage_device, dtype=torch.int64)
                 offsets = source['offsets'][indices]
                 geometry = source['zyxs_flat']
             candidate._geometry_chunks.append({
@@ -576,10 +595,59 @@ class PatchAtlas:
             })
         candidate.zyxs_flat = (candidate._geometry_chunks[0]['zyxs_flat']
                                if candidate._geometry_chunks
-                               else torch.empty((0, 3), device=self.device))
+                               else torch.empty((0, 3), device=candidate.storage_device))
         return candidate
 
+    def _host_lookup(self, patch_indices, ijs):
+        # Keep indices on the sampling thread. Only four FP32 corners and
+        # two fractions per sample cross the bus. Preserve gradients in ij.
+        rows = torch.as_tensor(patch_indices, dtype=torch.int64, device='cpu')
+        ij = torch.as_tensor(ijs, dtype=torch.float32)
+        # DT may request the entire sample cache at once. Bound the corner
+        # tensors as well as the pinned buffers, including on that path.
+        limit = MAX_STAGED_VERTICES // 4
+        if ij.numel() > 2 * limit:
+            shape = ij.shape[:-1]
+            rows = rows.expand(shape).reshape(-1)
+            coords = ij.reshape(-1, 2)
+            result = torch.empty((len(rows), 3), device=self.device, dtype=torch.float32)
+            for start in range(0, len(rows), limit):
+                block = slice(start, start + limit)
+                result[block] = self._host_lookup(rows[block], coords[block])
+            return result.view(*shape, 3)
+        host = ij.detach().cpu()
+        if rows.ndim and rows.size(-1) and rows.stride(-1) == 0:
+            rows = rows[..., :1]
+        width = self.widths[rows]
+        i, j = host.floor().long().unbind(-1)
+        i = torch.minimum(i.clamp_min(0), self.heights[rows] - 2)
+        j = torch.minimum(j.clamp_min(0), width - 2)
+        # The common single-chunk case includes reorders and deletions.
+        # Its physical offsets avoid a bucketize over all four corners.
+        direct = len(self._geometry_chunks) == 1
+        offsets = self._geometry_chunks[0]['offsets'] if direct else self.offsets
+        p = offsets[rows] + i * width + j
+        ids = torch.stack((p, p + 1, p + width, p + width + 1), -1)
+        if direct:
+            def gather(indices, out):
+                torch.index_select(self.zyxs_flat, 0, indices, out=out)
+            corners = self._pool.gather(ids, self.device, gather)
+        else:
+            corners = self.vertex_zyxs(ids)
+        origin = torch.stack((i, j), -1)
+        if ij.requires_grad:
+            frac = ij.to(self.device) - origin.to(self.device, dtype=torch.float32)
+        else:
+            frac = (host - origin.float()).pin_memory().to(self.device, non_blocking=True)
+        di, dj = frac.clamp(0., 1.).split(1, dim=-1)
+        tl, tr, bl, br = corners.unbind(-2)
+        top = tl + (tr - tl) * dj
+        bottom = bl + (br - bl) * dj
+        return top + (bottom - top) * di
+
     def lookup(self, patch_idx_per_sample, ijs):
+        if self.host_geometry and self.zyxs_flat is not None:
+            return self._host_lookup(patch_idx_per_sample, ijs)
         # Caller must ensure floor(ij) lies on a valid quad. CPU lookup remains
         # supported before materialisation and for CPU-only tests.
         if self.zyxs_flat is None:

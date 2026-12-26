@@ -1111,7 +1111,9 @@ def _build_spliced_overlay(
         corner_ids_cpu = patch_evaluation.corner_vertex_ids[packed_ids_cpu]
         unique_ids_cpu, inverse_cpu = torch.unique(
             corner_ids_cpu.reshape(-1), sorted=True, return_inverse=True)
-        unique_scroll = patch_atlas.vertex_zyxs(unique_ids_cpu.to(device=device))
+        vertex_ids = (unique_ids_cpu if getattr(patch_atlas, 'host_geometry', False)
+                      else unique_ids_cpu.to(device=device))
+        unique_scroll = patch_atlas.vertex_zyxs(vertex_ids)
         spiral_pieces = []
         for begin in range(0, unique_scroll.shape[0], transform_chunk_size):
             spiral_pieces.append(slice_to_spiral_transform(
