@@ -28,6 +28,22 @@ from geom_utils import expm_2x2, grid_sample_border, interp1d
 from sample_spiral import get_bounding_windings, get_theta_and_radii
 
 
+def _forget_cached_inverses(compose):
+    """Clear the inverse caches that ``compose.inv`` filled on it and its parts.
+
+    torch 2.13 caches ``Transform.inv`` with strong references in both
+    directions (pytorch/pytorch#182769; 2.11 and 2.12 used weak references),
+    so a transform that has been inverted sits in reference cycles. The
+    fitter builds a new transform every step, and its parts hold tensors
+    (flow lattice copies, the shared transform tensors) that then stay
+    allocated until Python's cyclic garbage collector happens to run. The
+    returned inverse still reaches its forward transform through ``.inv``.
+    """
+    compose._inv = None
+    for part in compose.parts:
+        part._inv = None
+
+
 @functools.lru_cache(maxsize=None)
 def _acw_flip_scale(device):
     # Cached so the ACW flip does not do a blocking host-to-device copy per
@@ -476,13 +492,16 @@ class SpiralAndTransform(nn.Module):
         scaled_linear_logits = (
             shared[1] if shared is not None
             else self.linear_logits * self.linear_logits_scale)
-        return pyro.distributions.transforms.ComposeTransform([
+        spiral_to_slice = pyro.distributions.transforms.ComposeTransform([
             gap_expander,
             *maybe_flip,
             diffeomorphism,
             VaryingLinearTransform(scaled_linear_logits, self.flow_min_corner_zyx[0], self.flow_max_corner_zyx[0], truncate_frac),
             self.umbilicus_transform,
-        ]).inv
+        ])
+        slice_to_spiral = spiral_to_slice.inv
+        _forget_cached_inverses(spiral_to_slice)
+        return slice_to_spiral
 
     def get_dr_per_winding(self):
         return lower_bounded_dr(
