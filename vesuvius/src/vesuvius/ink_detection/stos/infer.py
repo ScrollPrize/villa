@@ -128,6 +128,7 @@ def infer_bbox(
     device: torch.device,
     use_autocast: bool,
     output_stride: int = 1,
+    spacing: float = 1.0,
 ) -> np.ndarray:
     z0, y0, x0, z1, y1, x1 = bbox_6
     side = model.config.view_side
@@ -174,7 +175,7 @@ def infer_bbox(
                 continue
             ct_BDHW = torch.where(valid_BDHW, normalize_raw_ct(raw_BDHW), 0.0)
             with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_autocast):
-                field_BCDHW = model(ct_BDHW, valid_BDHW)
+                field_BCDHW = model(ct_BDHW, valid_BDHW, torch.full((len(ct_BDHW),), spacing, dtype=torch.float32, device=device))
             if output_stride == 1:
                 logit_BDHW = dense_window_logits(model, field_BCDHW.float(), side).cpu().numpy()
                 valid_np_BDHW = valid_BDHW[:, :out_span, :out_span, :out_span].cpu().numpy()
@@ -220,6 +221,7 @@ def infer_surface(
     step: int,
     device: torch.device,
     use_autocast: bool,
+    spacing: float = 1.0,
 ) -> np.ndarray:
     from vc_reader import tifxyz
 
@@ -305,7 +307,7 @@ def infer_surface(
                 continue
             ct_BDHW = torch.where(valid_BDHW, normalize_raw_ct(raw_BDHW), 0.0)
             with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_autocast):
-                field_BCDHW = model(ct_BDHW, valid_BDHW)
+                field_BCDHW = model(ct_BDHW, valid_BDHW, torch.full((len(ct_BDHW),), spacing, dtype=torch.float32, device=device))
             field_BCDHW = field_BCDHW.float()
 
             cand_cells_BF3 = batch_w_B3[:, None, :] + fwd_offsets_F3[None, :, :]
@@ -419,6 +421,7 @@ def main(argv: list[str] | None = None) -> None:
             device=device,
             use_autocast=use_autocast,
             output_stride=args.output_stride,
+            spacing=2.0 ** int(args.resolution),
         )
         out_u8_DHW = np.rint(np.clip(prob_DHW, 0.0, 1.0) * 255.0).astype(np.uint8)
         if args.out.suffix == ".npz":
@@ -445,6 +448,7 @@ def main(argv: list[str] | None = None) -> None:
         step=step,
         device=device,
         use_autocast=use_autocast,
+        spacing=2.0 ** int(args.resolution),
     )
     args.out.parent.mkdir(parents=True, exist_ok=True)
     if args.out.suffix == ".npz":

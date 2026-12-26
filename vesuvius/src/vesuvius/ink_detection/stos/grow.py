@@ -672,6 +672,7 @@ def main(argv: list[str] | None = None) -> None:
                     step=step,
                     device=device,
                     use_autocast=use_autocast,
+                    spacing=2.0 ** int(args.resolution),
                 )
                 prob_DHW = torch.from_numpy(prob_np_DHW).to(device)
                 prob_P = prob_DHW[patch_P3[:, 0], patch_P3[:, 1], patch_P3[:, 2]]
