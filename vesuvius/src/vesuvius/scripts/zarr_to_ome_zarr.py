@@ -105,20 +105,57 @@ def plateau_halo(size: int, ramp: int) -> int:
     return 2 * (size // 2) + ramp
 
 
+def _merge_box(mask: np.ndarray, length: int, op) -> np.ndarray:
+    """At every voxel, op over the length^3 box of ``mask`` that starts there, clipped at the far faces.
+    ``op`` is np.bitwise_and or np.bitwise_or. The window doubles, so each axis takes ~log2(length)
+    passes, and Z and Y work on eight voxels per byte. Overwrites ``mask``."""
+    steps, done = [], 1
+    while done < length:
+        steps.append(min(done, length - done))
+        done += steps[-1]
+    for plane in mask:  # one plane at a time stays in the CPU cache
+        for step in steps:
+            op(plane[:, :-step], plane[:, step:], out=plane[:, :-step])
+    bits = np.packbits(mask, axis=2)
+    for step in steps:
+        for i in range(len(bits) - step):
+            op(bits[i], bits[i + step], out=bits[i])
+    for plane in bits:
+        for step in steps:
+            op(plane[:-step], plane[step:], out=plane[:-step])
+    return np.unpackbits(bits, axis=2, count=mask.shape[2]).view(bool)
+
+
 def clear_plateau(data: np.ndarray, value: int, size: int, ramp: int) -> int:
     """In place: zero voxels <= value within size//2 + ramp (Chebyshev) of a voxel whose size^3 cube is all
     ``value``. Exact for the interior of ``data`` that lies plateau_halo(size, ramp) from its faces.
     Returns the number of voxels cleared."""
-    from scipy import ndimage as ndi
-
-    core = ndi.minimum_filter((data == value).view(np.uint8), size=size, mode="constant", cval=0)
-    if not core.any():
+    if min(data.shape) < size:
         return 0
-    zone = ndi.maximum_filter(core, size=2 * (size // 2 + ramp) + 1, mode="constant", cval=0).view(bool)
-    zone &= data <= value
-    zone &= data != 0
-    data[zone] = 0
-    return int(zone.sum())
+    cubes = data == value
+    if np.count_nonzero(cubes) < size**3:
+        return 0
+    cubes = _merge_box(cubes, size, np.bitwise_and)
+    # cubes[i] is now whether the cube starting at i is all value; its core voxel is i + size // 2.
+    cubes = cubes[tuple(slice(n - size + 1) for n in data.shape)]
+    found = [np.flatnonzero(cubes.any(axis=axes)) for axes in ((1, 2), (0, 2), (0, 1))]
+    if not found[0].size:
+        return 0
+    first, last = ([int(f[end]) for f in found] for end in (0, -1))
+
+    # Only the box within reach of the cores can change.
+    half, reach = size // 2, size // 2 + ramp
+    lo = [max(0, a + half - reach) for a in first]
+    part = data[tuple(slice(l, b + half + reach + 1) for l, b in zip(lo, last))]
+    # Cores go in ``reach`` voxels late, so the box that starts at a voxel is centred on it.
+    zone = np.zeros(tuple(n + 2 * reach for n in part.shape), bool)
+    zone[tuple(slice(a + half - l + reach, b + half - l + reach + 1) for a, b, l in zip(first, last, lo))] = (
+        cubes[tuple(slice(a, b + 1) for a, b in zip(first, last))])
+    zone = _merge_box(zone, 2 * reach + 1, np.bitwise_or)[tuple(slice(n) for n in part.shape)]
+    zone &= part <= value
+    zone &= part != 0
+    part[zone] = 0
+    return int(np.count_nonzero(zone))
 
 
 def _copy_block(start: tuple[int, int, int], stop: tuple[int, int, int]) -> tuple[int, int]:
