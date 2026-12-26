@@ -1024,6 +1024,18 @@ class SurfaceMapper:
         source_height, source_width = self.source.shape
         assert self.source.valid is not None
 
+        if os.environ.get("VESUVIUS_STREAM_PROJECTION") == "1" and k <= 32:
+            from ._stream_projection import project
+
+            project(
+                query, neighbor_indices, self.valid_flat, self.source.valid,
+                self.tx, self.ty, self.tz, best_row, best_col, best_distance_sq,
+            )
+            accepted = best_distance_sq <= max_distance * max_distance
+            distances = np.sqrt(best_distance_sq)
+            distances[~accepted] = np.inf
+            return best_row, best_col, accepted, distances
+
         # Neighboring vertices share quads; evaluate each (query, quad) pair once.
         neighbor_exists = neighbor_indices < self.valid_flat.size
         safe_neighbors = np.where(neighbor_exists, neighbor_indices, 0)
