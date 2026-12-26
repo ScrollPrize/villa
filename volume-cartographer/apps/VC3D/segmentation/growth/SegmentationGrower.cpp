@@ -17,6 +17,7 @@
 #include "vc/core/types/VolumePkg.hpp"
 #include "vc/core/util/Surface.hpp"
 #include "vc/core/util/QuadSurface.hpp"
+#include "vc/tracer/Tracer.hpp"
 
 #include <QtConcurrent/QtConcurrent>
 
@@ -667,6 +668,10 @@ bool SegmentationGrower::start(const VolumeContext& volumeContext,
     ctx.allowedGrowthMask = request.allowedGrowthMask;
 
     ctx.growthVolumeId = growthVolumeId;
+    // Not for corrections: finishing clears the pending points, so a stopped run would lose them.
+    if (!inpaintOnly && !usingCorrections && !request.manualAddPreview) {
+        ctx.control = std::make_shared<TracerControl>();
+    }
 
     if (method == SegmentationGrowthMethod::Corrections) {
         if (usingCorrections) {
@@ -691,6 +696,18 @@ bool SegmentationGrower::start(const VolumeContext& volumeContext,
 
     _running = true;
     _context.module->setGrowthInProgress(true);
+    _control = ctx.control;
+    if (_control) {
+        _context.widget->setGrowthStoppable(true);
+        _progressTimer.disconnect(this);
+        connect(&_progressTimer, &QTimer::timeout, this, [this, steps = request.steps]() {
+            if (!_control || _control->state != TracerControl::State::Running || !_callbacks.showStatus) {
+                return;
+            }
+            _callbacks.showStatus(tr("Growing surface: %1 of %2 steps done").arg(_control->generations_done.load()).arg(steps), 0);
+        });
+        _progressTimer.start(500);
+    }
 
     ActiveRequest pending;
     pending.volumeContext = volumeContext;
@@ -738,8 +755,27 @@ bool SegmentationGrower::start(const VolumeContext& volumeContext,
     return true;
 }
 
+bool SegmentationGrower::requestStop()
+{
+    if (!_control || !_control->requestStop()) {
+        return false;
+    }
+    if (_context.widget) {
+        _context.widget->setGrowthStoppable(false);
+    }
+    if (_callbacks.showStatus) {
+        _callbacks.showStatus(tr("Stopping growth..."), 0);
+    }
+    return true;
+}
+
 void SegmentationGrower::finalize(bool ok)
 {
+    _progressTimer.stop();
+    _control.reset();
+    if (_context.widget) {
+        _context.widget->setGrowthStoppable(false);
+    }
     if (_context.module) {
         _context.module->setGrowthInProgress(false);
     }

@@ -3092,6 +3092,8 @@ void CWindow::CreateWidgets(void)
         }
     };
     _segmentationGrower = std::make_unique<SegmentationGrower>(growerContext, growerCallbacks, this);
+    connect(_segmentationWidget, &SegmentationWidget::growthStopRequested,
+            _segmentationGrower.get(), &SegmentationGrower::requestStop);
 
     _segmentationCommandHandler = std::make_unique<SegmentationCommandHandler>(this, _state, this);
     _segmentationCommandHandler->setEditingDestinationResolver([this](const std::shared_ptr<QuadSurface>& surface) {

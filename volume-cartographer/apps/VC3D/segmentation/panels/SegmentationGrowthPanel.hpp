@@ -41,6 +41,7 @@ public:
     void setGrowthMethod(SegmentationGrowthMethod method);
     void setGrowthSteps(int steps, bool persist = true);
     void setGrowthInProgress(bool running);
+    void setGrowthStoppable(bool stoppable);
     void setManualAddUiActive(bool active);
     void setNormalGridAvailable(bool available);
     void setNormalGridPathHint(const QString& hint);
@@ -58,6 +59,7 @@ signals:
                               SegmentationGrowthDirection direction,
                               int steps,
                               bool inpaintOnly);
+    void growthStopRequested();
     void growthMethodChanged(SegmentationGrowthMethod method);
     void volumeSelectionChanged(const QString& volumeId);
     void correctionsZRangeChanged(bool enabled, int zMin, int zMax);
@@ -81,6 +83,7 @@ private:
     QComboBox* _comboGrowthMethod{nullptr};
     QPushButton* _btnGrow{nullptr};
     QPushButton* _btnInpaint{nullptr};
+    QPushButton* _btnStopGrowth{nullptr};
     QCheckBox* _chkGrowthDirUp{nullptr};
     QCheckBox* _chkGrowthDirDown{nullptr};
     QCheckBox* _chkGrowthDirLeft{nullptr};
@@ -117,6 +120,7 @@ private:
 
     bool _editingEnabled{false};
     bool _growthInProgress{false};
+    bool _growthStoppable{false};
     bool _manualAddUiActive{false};
     bool _restoringSettings{false};
     const QString _settingsGroup;

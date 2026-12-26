@@ -12,6 +12,7 @@
 #include "vc/core/util/QuadSurface.hpp"
 #include "vc_reader/array.hpp"
 #include "vc_reader/zarr.hpp"
+#include "support/TracerGeneration.hpp"
 
 #include <nlohmann/json.hpp>
 
@@ -426,6 +427,65 @@ TEST_CASE("merger sheet lock prevents Y-junction sheet jump while disabled prese
         CHECK(std::abs(st.mean_z_past - 60.0) < 1.0);
     }
     set_env_var("VC_GROWPATCH_RNG_SEED", "42");
+}
+
+TEST_CASE("TracerControl stops growth and keeps the surface")
+{
+    OmpThreadGuard omp_guard(1);
+    set_env_var("VC_GROWPATCH_RNG_SEED", "42");
+    TempDirGuard tmp("vc_test_tracer_control");
+    write_y_junction_dataset(tmp.path / "ct.zarr", tmp.path / "normal_grids", 128, 256, 256);
+    vcr::cache::configureProcessCaches({.memoryBytes = size_t(256ULL * 1024 * 1024)});
+    auto volume = Volume::New(tmp.path / "ct.zarr");
+    auto level0 = std::make_shared<vcr::zarr::OpenedArray>(volume->openLevel(0));
+    (void)vc::cuda::toolReader(*level0);
+
+    cv::Mat_<cv::Vec3f> seed(4, 4);
+    for (int r = 0; r < 4; ++r)
+        for (int c = 0; c < 4; ++c)
+            seed(r, c) = cv::Vec3f(44.0f + 16.0f * c, 104.0f + 16.0f * r, 60.0f);
+
+    auto grow = [&](int steps, TracerControl* control) {
+        QuadSurface start(seed.clone(), {1.0f / 16.0f, 1.0f / 16.0f});
+        const nlohmann::json params = {
+            {"normal_grid_path", (tmp.path / "normal_grids").string()},
+            {"step_size", 16.0}, {"voxelsize", 9.362}, {"thread_limit", 1}, {"grow_steps", steps},
+            {"grow_extra_cols", 12}, {"grow_extra_rows", 12},
+            {"x_min", 20}, {"x_max", 236}, {"y_min", 24}, {"y_max", 232}, {"z_min", 10}, {"z_max", 118}};
+        return std::unique_ptr<QuadSurface>(tracer(*level0->array, 1.0f, cv::Vec3f(60, 128, 60), params, 9.362f,
+                                                   &start, "", {}, PointCollections(), nullptr, control));
+    };
+    auto valid = [](const QuadSurface& surf) { return eval_y_junction(&surf).total_valid; };
+
+    TracerControl untouched;
+    auto full = grow(8, &untouched);
+    CHECK(full->meta["stop_reason"] == "generations");
+    CHECK(untouched.generations_done == 8);
+    CHECK_FALSE(untouched.requestStop());
+    CHECK(valid(*full) == valid(*grow(8, nullptr)));
+
+    TracerControl before;
+    REQUIRE(before.requestStop());
+    CHECK_FALSE(before.requestStop());
+    auto none = grow(8, &before);
+    CHECK(none->meta["stop_reason"] == "stopped");
+    CHECK(before.generations_done == 0);
+    CHECK(valid(*none) == 16);
+
+    TracerControl during;
+    std::unique_ptr<QuadSurface> part;
+    {
+        const vc::test::OnTracerGeneration third(3, [&] { during.requestStop(); });
+        part = grow(8, &during);
+    }
+    CHECK(part->meta["stop_reason"] == "stopped");
+    CHECK(during.generations_done == 2);
+    CHECK(valid(*part) > 16);
+    CHECK(valid(*part) < valid(*full));
+    // Only the two whole generations are there, vertex by vertex.
+    const auto two = grow(2, nullptr);
+    REQUIRE(part->rawPointsPtr()->size() == two->rawPointsPtr()->size());
+    CHECK(cv::norm(*part->rawPointsPtr(), *two->rawPointsPtr(), cv::NORM_INF) == 0.0);
 }
 
 TEST_CASE("cached snap rechecks turn limit across cached hits and misses")

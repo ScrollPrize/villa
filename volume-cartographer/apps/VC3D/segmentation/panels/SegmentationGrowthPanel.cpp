@@ -154,6 +154,11 @@ SegmentationGrowthPanel::SegmentationGrowthPanel(const QString& settingsGroup, Q
     _btnInpaint = new QPushButton(tr("Inpaint"), _groupGrowth);
     _btnInpaint->setToolTip(tr("Resume the current surface and run tracer inpainting without additional growth."));
     growButtonsRow->addWidget(_btnInpaint);
+
+    _btnStopGrowth = new QPushButton(tr("Stop"), _groupGrowth);
+    _btnStopGrowth->setObjectName(QStringLiteral("stopGrowth"));
+    _btnStopGrowth->setToolTip(tr("Stop the running growth and keep what it has grown."));
+    growButtonsRow->addWidget(_btnStopGrowth);
     growButtonsRow->addStretch(1);
     growthLayout->addLayout(growButtonsRow);
 
@@ -238,6 +243,7 @@ SegmentationGrowthPanel::SegmentationGrowthPanel(const QString& settingsGroup, Q
     connect(_btnInpaint, &QPushButton::clicked, this, [this]() {
         triggerGrowthRequest(SegmentationGrowthDirection::All, 0, true);
     });
+    connect(_btnStopGrowth, &QPushButton::clicked, this, &SegmentationGrowthPanel::growthStopRequested);
 
     // Volume combo
     connect(_comboVolumes, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int index) {
@@ -393,6 +399,12 @@ void SegmentationGrowthPanel::setGrowthInProgress(bool running)
         return;
     }
     _growthInProgress = running;
+    updateGrowthUiState();
+}
+
+void SegmentationGrowthPanel::setGrowthStoppable(bool stoppable)
+{
+    _growthStoppable = stoppable;
     updateGrowthUiState();
 }
 
@@ -593,6 +605,10 @@ void SegmentationGrowthPanel::updateGrowthUiState()
     }
     if (_btnInpaint) {
         _btnInpaint->setVisible(!manual);
+    }
+    if (_btnStopGrowth) {
+        _btnStopGrowth->setVisible(!manual);
+        _btnStopGrowth->setEnabled(_growthStoppable);
     }
     if (_chkGrowthDirUp) {
         _chkGrowthDirUp->setVisible(!manual);

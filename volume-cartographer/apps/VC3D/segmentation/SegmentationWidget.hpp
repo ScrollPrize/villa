@@ -83,6 +83,7 @@ public:
     void setSmoothingIterations(int value);
     void setGrowthMethod(SegmentationGrowthMethod method);
     void setGrowthInProgress(bool running);
+    void setGrowthStoppable(bool stoppable);
     void setShowHoverMarker(bool enabled);
     void setManualAddActive(bool active);
     void setManualAddBusy(bool busy);
@@ -169,6 +170,7 @@ signals:
                               SegmentationGrowthDirection direction,
                               int steps,
                               bool inpaintOnly);
+    void growthStopRequested();
     void applyRequested();
     void resetRequested();
     void stopToolsRequested();

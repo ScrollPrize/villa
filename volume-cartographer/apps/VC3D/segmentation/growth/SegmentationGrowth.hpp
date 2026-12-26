@@ -117,6 +117,8 @@ struct SegmentationGrowthRequest {
     bool inpaintOnly{false};
 };
 
+struct TracerControl;
+
 struct TracerGrowthContext {
     QuadSurface* resumeSurface{nullptr};
     class Volume* volume{nullptr};
@@ -124,6 +126,8 @@ struct TracerGrowthContext {
     QString normalGridPath;
     cv::Mat allowedGrowthMask;
     std::string growthVolumeId;
+    // Set when the user may stop this run.
+    std::shared_ptr<TracerControl> control;
 };
 
 struct TracerGrowthResult {

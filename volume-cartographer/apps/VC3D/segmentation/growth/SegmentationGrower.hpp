@@ -8,6 +8,7 @@
 #include <QObject>
 #include <QPointer>
 #include <QString>
+#include <QTimer>
 
 #include <filesystem>
 #include <functional>
@@ -77,6 +78,9 @@ public:
 
     bool running() const { return _running; }
 
+    // Ends a running tracer growth and keeps what it has grown. False when nothing that can be stopped is running.
+    bool requestStop();
+
 private:
     struct ActiveRequest
     {
@@ -106,4 +110,7 @@ private:
     bool _running{false};
     std::unique_ptr<QFutureWatcher<TracerGrowthResult>> _watcher;
     std::optional<ActiveRequest> _activeRequest;
+    // Set only while a growth that can be stopped is running.
+    std::shared_ptr<TracerControl> _control;
+    QTimer _progressTimer;
 };

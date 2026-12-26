@@ -2307,7 +2307,7 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
                                 float voxelsize, QuadSurface* resume_surf, const std::filesystem::path& tgt_path,
                                 const nlohmann::json& meta_params, const PointCollections& corrections,
                                 const cv::Mat* allowed_growth_mask, uint64_t& normal_read_failures,
-                                const vcr::zarr::LevelPlacement& ctPlacement)
+                                const vcr::zarr::LevelPlacement& ctPlacement, TracerControl* control)
 {
     if (volume.itemsize() != 1)
         throw std::runtime_error("the tracer reads uint8 volumes");
@@ -2582,7 +2582,7 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
     // generations, so a trace stops at a generation boundary and its surface is returned and saved as usual.
     const double time_limit_s = std::max(0.0, params.value("time_limit_s", 0.0));
     // Why growth ended, written to meta.json: "running" in a snapshot, else "generations", "time_limit" or
-    // "fringe_empty" or "read_failures".
+    // "fringe_empty", "read_failures" or "stopped" (TracerControl::requestStop).
     std::string stop_reason = "running";
 
     // Load normal grid first if provided, so we can use its spiral-step
@@ -3807,6 +3807,12 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
             stop_reason = "read_failures";
             break;
         }
+        if (control && control->stopping()) {
+            std::cout << "stopping before generation " << generation << ": stop requested" << std::endl;
+            if (relative_growth) --generation;
+            stop_reason = "stopped";
+            break;
+        }
         if (time_limit_s > 0.0) {
             // Generations get slower as the patch grows, so the slowest of the last four is a cheap estimate
             // of the next one: stop before a generation that would not end within the budget.
@@ -3975,6 +3981,8 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
                     int r = 1;
                     double phys_fail_th = 0.1;
                     if (ct_read_failed.load(std::memory_order_relaxed))
+                        break;
+                    if (control && control->stopping())
                         break;
                     cv::Vec2i p = cands_threadcol.next();
                     if (p[0] == -1)
@@ -4264,7 +4272,7 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
                 OmpThreadPointCol opt_local_threadcol(LocalSolveConflicts(8), opt_local);
 
 #pragma omp parallel
-                while (true)
+                while (!(control && control->stopping()))
                 {
                     cv::Vec2i p = opt_local_threadcol.next();
                     if (p[0] == -1)
@@ -4315,6 +4323,7 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
         last_elapsed_seconds = elapsed_seconds;
         last_succ = succ;
         recent_gen_seconds[generation % recent_gen_seconds.size()] = seconds_this_gen;
+        if (control && !control->stopping()) ++control->generations_done;
 
         timer_gen.unit = succ_gen * vx_per_quad;
         timer_gen.unit_string = "vx^2";
@@ -4327,6 +4336,10 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
         }
 
     }  // end while fringe is non-empty
+    // A stop during the last step, or before its first new point, leaves the loop another way.
+    // A read failure outranks it: tracer() then throws and there is no surface to keep.
+    if (control && control->finish() && stop_reason != "read_failures")
+        stop_reason = "stopped";
     if (stop_reason == "running")
         stop_reason = "fringe_empty";
 
@@ -4355,20 +4368,21 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
     return surf;
 }
 
-QuadSurface *tracer(vcr::Array& volume, float scale, cv::Vec3f origin, const nlohmann::json &params, float voxelsize, QuadSurface* resume_surf, const std::filesystem::path& tgt_path, const nlohmann::json& meta_params, const PointCollections &corrections, const cv::Mat* allowed_growth_mask)
+QuadSurface *tracer(vcr::Array& volume, float scale, cv::Vec3f origin, const nlohmann::json &params, float voxelsize, QuadSurface* resume_surf, const std::filesystem::path& tgt_path, const nlohmann::json& meta_params, const PointCollections &corrections, const cv::Mat* allowed_growth_mask, TracerControl* control)
 {
     return tracer(volume, scale, origin, params, voxelsize, resume_surf, tgt_path, meta_params,
-                  corrections, allowed_growth_mask, {});
+                  corrections, allowed_growth_mask, vcr::zarr::LevelPlacement{}, control);
 }
 
 QuadSurface *tracer(vcr::Array& volume, float scale, cv::Vec3f origin, const nlohmann::json &params,
                     float voxelsize, QuadSurface* resume_surf, const std::filesystem::path& tgt_path,
                     const nlohmann::json& meta_params, const PointCollections& corrections,
-                    const cv::Mat* allowed_growth_mask, const vcr::zarr::LevelPlacement& ctPlacement)
+                    const cv::Mat* allowed_growth_mask, const vcr::zarr::LevelPlacement& ctPlacement,
+                    TracerControl* control)
 {
     uint64_t normal_read_failures = 0;
     QuadSurface* surf = tracer_body(volume, scale, origin, params, voxelsize, resume_surf, tgt_path, meta_params,
-                                    corrections, allowed_growth_mask, normal_read_failures, ctPlacement);
+                                    corrections, allowed_growth_mask, normal_read_failures, ctPlacement, control);
     // A slice read a part at a time that could not be read (nor read whole)
     // answered with no paths: its normals are missing, not absent. Callers
     // save what tracer returns, so such a patch is not returned at all.

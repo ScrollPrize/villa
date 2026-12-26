@@ -761,8 +761,11 @@ QJsonObject AgentBridgeServer::handleJobCancel(const QJsonValue& params)
             throw AgentBridgeError{-32005, "Tool process not running", data};
         }
         _window->_cmdRunner->cancel();
+    } else if (outSource == QLatin1String("growth") && _window && _window->_segmentationGrower &&
+               _window->_segmentationGrower->requestStop()) {
+        // The job then finishes with the partial surface.
     } else {
-        // growth (QtConcurrent future, no cancel), flatten (self-owned job with no
+        // growth that cannot stop part way (inpaint, corrections, copies), flatten (self-owned job with no
         // reachable cancel handle), catalog, volume, autosave, export, manifest:
         // no safe cancel authority.
         QJsonObject data;
