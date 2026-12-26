@@ -1154,7 +1154,8 @@ def main():
     painted = args.format == "zarr" and not (args.output_normals or args.output_surface_frame)
     if args.fast:
         print("WARNING: --fast samples less than the default, so the output differs from it: "
-              "some voxels are missing or get the label of another surface.")
+              "some voxels are missing or get the label of another surface, "
+              "and TIFFs, normals and frames can gain a few.")
     if painted:  # read before an existing output is replaced
         with ThreadPoolExecutor(max_workers=N_PROCESSES) as executor:
             surfaces = list(executor.map(_load_surface, surface_paths, repeat(transform_info)))

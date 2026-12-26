@@ -59,7 +59,8 @@ python -m vesuvius.label_processing.voxelize_objs /data/surfaces --transform qua
 ```
 
 `--fast` makes a draft sooner by sampling less, so its output differs: some voxels are missing,
-or get the label of another surface. Without it every output has the full sampling.
+or get the label of another surface, and TIFFs, normals and frames can gain a few. Without it
+every output has the full sampling.
 
 `--format tifs` writes a complete TIFF stack. Existing affine, normals, surface
 frame, dtype and chunk options remain available; output filename defaults retain
