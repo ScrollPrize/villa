@@ -74,6 +74,17 @@ int adopt(HANDLE handle, int flags)
 }
 }  // namespace
 
+std::filesystem::path long_path(const std::filesystem::path& path)
+{
+    constexpr std::size_t kPlainDirectoryLimit = 248;
+    std::error_code error;
+    const auto full = std::filesystem::absolute(path, error);
+    if (error || full.native().size() < kPlainDirectoryLimit || path.native().starts_with(L"\\\\"))
+        return path;
+    // This form is passed on as it is written, so it takes no '/', "." or "..".
+    return L"\\\\?\\" + full.lexically_normal().make_preferred().native();
+}
+
 int open_file(const std::filesystem::path& path, int flags, int /*mode*/)
 {
     DWORD access = GENERIC_READ;
@@ -84,7 +95,7 @@ int open_file(const std::filesystem::path& path, int flags, int /*mode*/)
     else if ((flags & O_CREAT) && (flags & O_TRUNC)) disposition = CREATE_ALWAYS;
     else if (flags & O_CREAT) disposition = OPEN_ALWAYS;
     else if (flags & O_TRUNC) disposition = TRUNCATE_EXISTING;
-    const HANDLE handle = ::CreateFileW(path.c_str(), access, kShareAll, nullptr, disposition, FILE_ATTRIBUTE_NORMAL, nullptr);
+    const HANDLE handle = ::CreateFileW(long_path(path).c_str(), access, kShareAll, nullptr, disposition, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (handle == INVALID_HANDLE_VALUE) {
         errno = errno_from(::GetLastError());
         return -1;
@@ -125,7 +136,7 @@ void sync_directory(const std::filesystem::path&, const std::string&) {}
 void replace_file(const std::filesystem::path& from, const std::filesystem::path& to, bool durable)
 {
     const DWORD flags = MOVEFILE_REPLACE_EXISTING | (durable ? MOVEFILE_WRITE_THROUGH : 0);
-    if (!::MoveFileExW(from.c_str(), to.c_str(), flags)) {
+    if (!::MoveFileExW(long_path(from).c_str(), long_path(to).c_str(), flags)) {
         const std::error_code error(static_cast<int>(::GetLastError()), std::system_category());
         throw std::filesystem::filesystem_error("cannot replace file", from, to, error);
     }

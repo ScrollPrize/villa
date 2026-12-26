@@ -155,6 +155,21 @@ void atomicFiles()
     Cleanup relativeCleanup{relative};
     vcr::atomic_write(relative.string(), first, 3);
     check(fs::file_size(relative) == 3, "publication to a bare relative filename");
+
+    // A file name Windows takes (259 characters at most) whose temporary it does not take
+    // plainly, in a directory still to be created, as under VC3D's default cache directory.
+    struct Tree { fs::path p; ~Tree() { std::error_code ec; fs::remove_all(p, ec); } }
+        tree{fs::temp_directory_path() / ("vcr-atomic-long-" + std::to_string(::getpid()))};
+    const auto directory = tree.p / std::string(200 - tree.p.string().size(), 'd');
+    const auto longest = directory / std::string(255 - directory.string().size(), 'f');
+    vcr::atomic_write(longest.string(), first, 3);
+    vcr::atomic_write(longest.string(), first, 2);
+    {
+        vcr::AtomicFile abandoned(longest.string());
+        abandoned.write(first, 1);
+    }
+    check(fs::file_size(longest) == 2 && std::distance(fs::directory_iterator(directory), {}) == 1,
+          "publication under a name that leaves no room for its temporary");
 }
 }
 int main()

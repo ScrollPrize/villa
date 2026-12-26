@@ -543,7 +543,7 @@ private:
             if (errno == EWOULDBLOCK || errno == EAGAIN) return false;
             throw std::system_error(errno, std::generic_category(), "check download lock");
         }
-        std::filesystem::remove(utf8Path(path));
+        std::filesystem::remove(platform::long_path(utf8Path(path)));
         return true;
     }
 

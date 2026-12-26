@@ -40,6 +40,11 @@ struct FileStat {
 
 #ifdef _WIN32
 
+// `path` in the form Windows accepts at any length: a plain path stops at 259 characters
+// (247 for a directory), and a cached file's temporary is up to 46 longer than the file.
+// Shorter and network paths are returned as they are. open_file and replace_file use it.
+std::filesystem::path long_path(const std::filesystem::path& path);
+
 // open(2). The descriptor is binary and not inherited, and the file is shared for
 // read, write and delete, so it can be renamed over or removed while open, as on POSIX.
 int open_file(const std::filesystem::path& path, int flags, int mode = 0644);
@@ -65,6 +70,9 @@ std::string make_temp_directory(std::string pattern);
 long process_id();
 
 #else
+
+// Only Windows limits a path below what the file system takes.
+inline std::filesystem::path long_path(std::filesystem::path path) { return path; }
 
 // open(2) with close-on-exec.
 inline int open_file(const std::filesystem::path& path, int flags, int mode = 0644)
