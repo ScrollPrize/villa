@@ -199,13 +199,13 @@ def write_plane_with_gap(path, gap):
 def test_a_few_long_edges_do_not_set_the_density_everywhere(tmp_path, capsys):
     path = write_plane_with_gap(tmp_path / 'gap', 200)
     grid = tifxyz.read(path).xyz.copy()
-    blocks, stretched = voxelizer._sampling_blocks(grid)
+    blocks, stretched = voxelizer._sampling_blocks(grid, fast=True)
     samples = sum((rows * a + 1) * (cols * b + 1) for _, _, rows, cols, a, b in blocks)
     assert samples < 39 * 201 * 4 * 19 * 4 / 20
     assert stretched == 19
 
     shape = (5, 25, 260)
-    ids, _, _ = voxelizer.process_surface(path, False, False, None, shape)
+    ids, _, _ = voxelizer.process_surface(path, False, False, None, shape, fast=True)
     expected = np.zeros(shape, bool)
     expected[2, 2:22, 2:242] = True  # the cells across the gap are still covered
     np.testing.assert_array_equal(ids, np.flatnonzero(expected))
@@ -214,10 +214,10 @@ def test_a_few_long_edges_do_not_set_the_density_everywhere(tmp_path, capsys):
 
 def test_alike_edges_keep_one_density(tmp_path):
     grid = tifxyz.read(write_surface(tmp_path / 'curved', curved=True)).xyz.copy()
-    assert len(voxelizer._sampling_blocks(grid)[0]) == 1
+    assert len(voxelizer._sampling_blocks(grid, fast=True)[0]) == 1
     padded = np.full((80, 80, 3), np.nan, dtype=np.float32)  # mostly missing vertices, no long edge
     padded[40:40 + grid.shape[0], 40:40 + grid.shape[1]] = grid
-    assert len(voxelizer._sampling_blocks(padded)[0]) == 1
+    assert len(voxelizer._sampling_blocks(padded, fast=True)[0]) == 1
 
 
 def test_a_surface_collapsed_to_a_point_keeps_its_voxel(tmp_path):
@@ -307,19 +307,10 @@ def test_tiles_outside_the_volume_are_not_sampled(tmp_path, monkeypatch):
     assert len(calls) < 8
 
 
-def sample_everywhere(monkeypatch):
-    """Make the sampled path take one density for the whole surface, from its longest edges."""
-    def one_block(grid, *_):
-        longest = [np.nanmax(np.linalg.norm(np.diff(grid, axis=axis), axis=-1), initial=0) for axis in (0, 1)]
-        return [(0, 0, grid.shape[0] - 1, grid.shape[1] - 1, *(max(1, int(np.ceil(4 * float(edge)))) for edge in longest))], 0
-    monkeypatch.setattr(voxelizer, '_sampling_blocks', one_block)
-
-
 @pytest.mark.parametrize('chunk_size', [0, 40])
 @pytest.mark.parametrize('axes', [None, 'xyz', 'zxy'])
 def test_painted_labels_match_the_sampled_surfaces(tmp_path, monkeypatch, axes, chunk_size):
     """Labels alone take their own path; with normals they come from ``points_at``."""
-    sample_everywhere(monkeypatch)
     rng = np.random.default_rng(0)
     row, col = np.mgrid[:21, :30].astype(np.float32)
     for index in range(3):
@@ -391,8 +382,7 @@ def assert_every_sample_is_painted(path, xyz, mask, shape, split):
     return ids
 
 
-def test_painting_reaches_every_voxel_of_extreme_cells(tmp_path, monkeypatch):
-    sample_everywhere(monkeypatch)
+def test_painting_reaches_every_voxel_of_extreme_cells(tmp_path):
     painted = 0
     for seed in range(120):
         rng = np.random.default_rng(seed)
@@ -409,9 +399,8 @@ def test_painting_reaches_every_voxel_of_extreme_cells(tmp_path, monkeypatch):
     assert painted > 50000
 
 
-def test_painting_reaches_where_slopes_of_opposite_corners_add_up(tmp_path, monkeypatch):
+def test_painting_reaches_where_slopes_of_opposite_corners_add_up(tmp_path):
     # The middle cell has its vertices at x = 972 and bulges to 1023.9, the first voxel of the next brick.
-    sample_everywhere(monkeypatch)
     x = np.full((4, 4), 972.0)
     x[1, [0, 3]] = x[3, [1, 2]] = 572
     x[3, [0, 3]] = 172
@@ -477,13 +466,9 @@ def test_fast_labels_miss_little_and_add_nothing(tmp_path, monkeypatch):
     exact, fast = labels
     assert not (fast & ~exact).any()
     assert 0 < (exact & ~fast).sum() < 0.04 * exact.sum()
-    monkeypatch.setattr(sys, 'argv', [*sys.argv, '--output_normals'])
-    with pytest.raises(SystemExit):
-        voxelizer.main()
 
 
-def test_fast_labels_keep_a_surface_folded_onto_a_line(tmp_path, monkeypatch):
-    sample_everywhere(monkeypatch)
+def test_fast_labels_keep_a_surface_folded_onto_a_line(tmp_path):
     xyz = np.zeros((4, 5, 3), np.float32) + np.arange(5, dtype=np.float32)[None, :, None] * 7 + 3
     tifxyz.write(tmp_path / 'line', tifxyz.Surface(xyz), tile=16)
     labels = np.zeros((40, 40, 40), np.uint16)
@@ -496,6 +481,88 @@ def test_fast_labels_keep_a_surface_folded_onto_a_line(tmp_path, monkeypatch):
     [[(5, 2, 1), (5, 2, 1)], [(5, 2, 1), (29, 14, 9)]],
     [[(5, 5, 7), (26, 15.5, 28)], [(11, 8, 13), (14, 9.5, 16)]],
 ])
-def test_painting_does_not_trust_the_normal_of_a_cell_on_a_line(tmp_path, monkeypatch, xyz):
-    sample_everywhere(monkeypatch)
+def test_painting_does_not_trust_the_normal_of_a_cell_on_a_line(tmp_path, xyz):
     assert_every_sample_is_painted(tmp_path / 'line', np.array(xyz), None, (32, 32, 32), 16)
+
+
+def sample_whole_surface(path, shape):
+    """The sampling that every output had at first: one density, from the longest edges, and the nearest sample."""
+    surface = tifxyz.read(path)
+    grid = np.where(surface.valid[..., None], surface.xyz, np.nan)
+    axes = []
+    for axis in (0, 1):
+        longest = float(np.nanmax(np.linalg.norm(np.diff(grid, axis=axis), axis=-1)))
+        steps = max(1, int(np.ceil(4 * longest)))
+        axes.append((np.arange((grid.shape[axis] - 1) * steps + 1), steps))
+    parts = []
+    for rows in np.split(axes[0][0], range(256, len(axes[0][0]), 256)):
+        for cols in np.split(axes[1][0], range(256, len(axes[1][0]), 256)):
+            at = np.meshgrid(rows.astype(np.float32) / axes[0][1], cols.astype(np.float32) / axes[1][1], indexing='ij')
+            xyz, valid, du, dv = surface.points_at(*at, interpolation='bicubic', tangents=True)
+            xyz, du, dv = xyz[valid], du[valid], dv[valid]
+            inside = ((xyz >= 0) & (xyz < np.array(shape[::-1]) - 0.5)).all(axis=1)
+            xyz, du, dv = xyz[inside], du[inside], dv[inside]
+            voxel = np.floor(xyz + 0.5).astype(np.int64)
+            parts.append((np.ravel_multi_index(voxel[:, ::-1].T, shape), ((xyz - voxel) ** 2).sum(axis=1), du, dv))
+    ids, distances, du, dv = map(np.concatenate, zip(*parts))
+    order = np.lexsort((distances, ids))
+    first = order[np.r_[True, np.diff(ids[order]) > 0]]
+    normals = np.cross(du[first], dv[first])
+    return ids[first], normals / np.linalg.norm(normals, axis=1, keepdims=True)
+
+
+@pytest.mark.parametrize('shape_of_grid', ['gap', 'growing'])  # growing: no edge over 8 times the median
+def test_optional_outputs_keep_the_sampling_of_the_whole_surface(tmp_path, monkeypatch, capsys, shape_of_grid):
+    if shape_of_grid == 'gap':
+        x, y = np.meshgrid(4.0 * np.arange(24) + 60 * (np.arange(24) >= 12), 4.0 * np.arange(12))
+    else:
+        steps = np.r_[0, np.cumsum(np.where(np.arange(39) >= 36, 12.0, 2.0))]
+        x, y = np.meshgrid(steps, steps)
+    shape, expected = (24, 130, 180), np.zeros((24, 130, 180), np.uint16)
+    normals = np.zeros((*shape, 3), np.float32)
+    for index in range(2):
+        xyz = np.stack((x + 5, y + 5, 12 + 3 * np.sin(x / 9 + index) + 3 * np.cos(y / 7)), axis=-1).astype(np.float32)
+        path = tmp_path / 'in' / str(index)
+        tifxyz.write(path, tifxyz.Surface(xyz), tile=16)
+        assert len(voxelizer._sampling_blocks(xyz, fast=True)[0]) > 1  # a surface that --fast samples otherwise
+        ids, directions = sample_whole_surface(path, shape)
+        expected.flat[ids] = index + 1
+        normals.reshape(-1, 3)[ids] = directions
+
+    def run(name, *extra):
+        monkeypatch.setattr(sys, 'argv', ['voxelize', str(tmp_path / 'in'), '--spatial-shape', *map(str, shape),
+                                          '--num_workers', '2', '--output_path', str(tmp_path / name), *extra])
+        voxelizer.main()
+        return capsys.readouterr().out
+
+    import tifffile
+    out = run('labels') + run('tifs', '--format', 'tifs') + run(
+        'labels-2', '--output_normals', '--normals_output_path', str(tmp_path / 'normals'))
+    assert 'WARNING' not in out
+    for level in range(voxelizer.PYRAMID_LEVELS):
+        coarse = expected[::2**level, ::2**level, ::2**level]
+        for name in ('labels', 'labels-2'):
+            assert np.count_nonzero(np.asarray(open_zarr(tmp_path / name / str(level))[:]) != coarse) == 0
+    np.testing.assert_array_equal(np.stack([tifffile.imread(p) for p in sorted((tmp_path / 'tifs').iterdir())]), expected)
+    np.testing.assert_allclose(np.asarray(open_zarr(tmp_path / 'normals' / '0')[:]), normals, atol=1e-3)
+
+    assert 'WARNING: --fast' in run('fast', '--format', 'tifs', '--fast')
+    fast = np.stack([tifffile.imread(p) for p in sorted((tmp_path / 'fast').iterdir())])
+    assert 0 < np.count_nonzero(fast != expected) < 0.1 * np.count_nonzero(expected)
+
+
+def test_fast_labels_can_show_the_surface_below(tmp_path, monkeypatch, capsys):
+    row, col = np.mgrid[:20, :20].astype(np.float32)
+    for index in range(2):
+        xyz = np.stack((4 * col + 5, 4 * row + 5, 12 + 3 * np.sin(col / 4 + index) + 3 * np.cos(row / 3)), axis=-1)
+        tifxyz.write(tmp_path / 'in' / str(index), tifxyz.Surface(xyz), tile=16)
+    labels = []
+    for name, extra in (('exact', []), ('fast', ['--fast'])):
+        monkeypatch.setattr(sys, 'argv', ['voxelize', str(tmp_path / 'in'), '--spatial-shape', '24', '90', '90',
+                                          '--output_path', str(tmp_path / name), *extra])
+        voxelizer.main()
+        assert ('WARNING: --fast' in capsys.readouterr().out) == bool(extra)
+        labels.append(np.asarray(open_zarr(tmp_path / name / '0')[:]))
+    exact, fast = labels
+    assert ((exact == 2) & (fast == 1)).any()
+    assert not ((exact == 1) & (fast == 2)).any()

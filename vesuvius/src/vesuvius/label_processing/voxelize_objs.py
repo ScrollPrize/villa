@@ -368,13 +368,13 @@ def _block_reduce(values, reduce, size=8):
     return values
 
 
-def _sampling_blocks(grid, low=None, high=None):
+def _sampling_blocks(grid, low=None, high=None, fast=False):
     """Blocks of cells to sample, as (first row, first column, rows, columns, steps per cell),
     with the number of stretched cells.
 
-    Quarter-voxel spacing needs four steps per voxel of the longest edge. One density for the
-    whole surface is fine while its edges are alike. A few long edges make it far too dense
-    everywhere else, so every block gets its own when that saves most of the samples.
+    Quarter-voxel spacing needs four steps per voxel of the longest edge, for the whole surface.
+    A few long edges make that far too dense everywhere else, so with ``fast`` every block gets
+    its own density when that saves most of the samples. That misses some voxels and can add a few.
     Blocks that cannot reach the box from ``low`` to ``high`` (XYZ) are dropped.
     """
     rows, cols = grid.shape[0] - 1, grid.shape[1] - 1
@@ -395,10 +395,11 @@ def _sampling_blocks(grid, low=None, high=None):
     by_block = np.where(np.maximum(*peaks) <= limit, 64 * np.ceil(peaks[0] * 4) * np.ceil(peaks[1] * 4),
                         _block_reduce(np.ceil(cells[0] * 4) * np.ceil(cells[1] * 4), np.add)).sum()
     occupied = np.maximum(*peaks) > 0  # blocks of missing vertices cost nothing either way
-    if 64 * int(occupied.sum()) * steps[0] * steps[1] <= 8 * by_block:
-        return [(0, 0, rows, cols, *steps)], 0
-
     cell_longest = np.maximum(*cells)
+    stretched = int((cell_longest > limit).sum())
+    if not fast or 64 * int(occupied.sum()) * steps[0] * steps[1] <= 8 * by_block:
+        return [(0, 0, rows, cols, *steps)], stretched
+
     keep = occupied
     if low is not None:
         # Vertices of the block and of the blocks around it hold every bicubic control point.
@@ -424,7 +425,7 @@ def _sampling_blocks(grid, low=None, high=None):
                 if cell_longest[row, col] > 0:
                     blocks.append((row, col, 1, 1, *(max(1, int(math.ceil(float(edges[row, col]) * 4)))
                                                      for edges in cells)))
-    return blocks, int((cell_longest > limit).sum())
+    return blocks, stretched
 
 
 def _voxels_per_slice(surface_path, transform_info, spatial_shape):
@@ -447,13 +448,13 @@ def _voxels_per_slice(surface_path, transform_info, spatial_shape):
 
 
 def process_surface(surface_path, include_normals, include_surface_frame,
-                    transform_info, spatial_shape, map_tiles=map, z_range=None):
+                    transform_info, spatial_shape, map_tiles=map, z_range=None, fast=False):
     """Sample bicubic patches into sparse voxels, without constructing a mesh.
 
     Sample each stored axis at quarter-voxel spacing estimated from its longest
-    transformed grid edge, or block by block when a few long edges would dominate
-    the cost. This is point-based coverage, not an exact voxel/patch intersection
-    test. UV metadata scale does not rescale XYZ coordinate values.
+    transformed grid edge. ``fast`` may do so block by block, for drafts.
+    This is point-based coverage, not an exact voxel/patch intersection test. UV
+    metadata scale does not rescale XYZ coordinate values.
     Each voxel keeps its nearest sample (stable ties); optional directions come
     from that same bicubic patch. Work on at most 256 x 256 queries at a time;
     ``map_tiles`` may run those tiles in parallel but must keep their order.
@@ -472,10 +473,10 @@ def process_surface(surface_path, include_normals, include_surface_frame,
     # when an affine translates the sentinel into the output volume.
     grid = np.full(surface.xyz.shape, np.nan, dtype=np.float32)
     grid[surface.valid] = _map_geometry(surface.xyz[surface.valid], transform_info)
-    blocks, stretched = _sampling_blocks(grid, (0, 0, z_start), (shape[2], shape[1], z_stop))
+    blocks, stretched = _sampling_blocks(grid, (0, 0, z_start), (shape[2], shape[1], z_stop), fast)
     if stretched and z_start == 0:
         print(f"{surface_path}: {stretched} cells have edges over 8 times the median and may join "
-              "vertices across a gap", flush=True)
+              "vertices across a gap; without --fast they set the density of the whole surface", flush=True)
 
     def outside(first_row, last_row, first_col, last_col):
         # The bicubic patch stays near the vertices of its cells and their neighbours.
@@ -993,7 +994,7 @@ def main():
     parser.add_argument("--output_path", default="mesh_labels.zarr",
                         help="Path to the label OME-Zarr store (default: mesh_labels.zarr)")
     parser.add_argument("--fast", action="store_true",
-                        help="Leave out some voxels that a surface barely touches, to make drafts of Zarr labels sooner")
+                        help="Sample less, for drafts: some voxels are missing or get the label of another surface")
     parser.add_argument("--num_workers", type=int, default=default_workers,
                         help="Number of workers to use (default: half of CPU count)")
     parser.add_argument("--recursive", action="store_true",
@@ -1151,8 +1152,9 @@ def main():
     print(f"Found {len(surface_paths)} surfaces to process")
     # Labels alone are painted brick by brick, without a list of voxels per surface.
     painted = args.format == "zarr" and not (args.output_normals or args.output_surface_frame)
-    if args.fast and not painted:
-        parser.error("--fast is only for Zarr labels, without normals or frames")
+    if args.fast:
+        print("WARNING: --fast samples less than the default, so the output differs from it: "
+              "some voxels are missing or get the label of another surface.")
     if painted:  # read before an existing output is replaced
         with ThreadPoolExecutor(max_workers=N_PROCESSES) as executor:
             surfaces = list(executor.map(_load_surface, surface_paths, repeat(transform_info)))
@@ -1179,7 +1181,7 @@ def main():
                 process_surface, surface_paths, repeat(args.output_normals),
                 repeat(args.output_surface_frame), repeat(transform_info), repeat(args.spatial_shape),
                 # Bounded: a large surface has millions of tiles, too many to queue at once.
-                repeat(partial(tile_executor.map, buffersize=4 * N_PROCESSES)), repeat(z_range),
+                repeat(partial(tile_executor.map, buffersize=4 * N_PROCESSES)), repeat(z_range), repeat(args.fast),
             ), total=len(surface_paths), desc="Surfaces sampled"))
         occupied = [ids for ids, _, _ in surfaces if len(ids)]
         if not occupied:
