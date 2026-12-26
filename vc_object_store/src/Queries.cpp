@@ -564,9 +564,12 @@ std::vector<SpatialRegion> selectPhysicalRegions(sqlite3* db, const ObjectSelect
         if (const auto& cache = lease->second->spatialCache)
             if (auto result = cache->query(db, selection)) return *result;
     const auto filter = objectFilter(db, selection);
-    // CROSS JOIN preserves the R-tree-first plan even with a kind filter.
-    std::string sql = std::string("SELECT ") + detail::regionColumns + " FROM spatial_regions_rtree r "
-        "CROSS JOIN spatial_regions b ON b.id=r.id CROSS JOIN objects o ON o.id=b.object_id "
+    // CROSS JOIN fixes the plan: one named object starts from its own regions, everything
+    // else from the R-tree, even with a kind filter.
+    const std::string from = selection.uuids.size() == 1
+        ? "objects o CROSS JOIN spatial_regions b ON b.object_id=o.id CROSS JOIN spatial_regions_rtree r ON r.id=b.id "
+        : "spatial_regions_rtree r CROSS JOIN spatial_regions b ON b.id=r.id CROSS JOIN objects o ON o.id=b.object_id ";
+    std::string sql = std::string("SELECT ") + detail::regionColumns + " FROM " + from +
         "CROSS JOIN object_bounds h ON h.object_id=b.object_id " +
         ((selection.family || selection.minLength) ?
             std::string(" JOIN ") + (selection.kind == "fiber" ? "fibers" : "tracks") + " d ON d.object_id=o.id " : "") +
