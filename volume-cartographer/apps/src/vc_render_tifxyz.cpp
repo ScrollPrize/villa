@@ -1611,6 +1611,19 @@ int main(int argc, char *argv[])
             }
         }
 
+        // Each part renders a contiguous range of tile rows. With a pyramid the
+        // ranges are multiples of 32 rows, so a part builds levels 1-5 of its rows alone.
+        uint32_t rowsPerPart = uint32_t((tilesY + size_t(numParts) - 1) / size_t(numParts));
+        if (numParts > 1 && wantZarr && wantPyramid)
+            rowsPerPart = (rowsPerPart + 31u) / 32u * 32u;
+        const uint32_t rowStart = std::min(uint32_t(partId) * rowsPerPart, uint32_t(tilesY));
+        const uint32_t rowEnd = std::min(rowStart + rowsPerPart, uint32_t(tilesY));
+        // The last parts can be left without rows: they have nothing to write.
+        if (rowStart == rowEnd) {
+            logPrintf(stdout, "Part %d of %d has none of the %zu tile rows, nothing to render.\n", partId, numParts, tilesY);
+            return true;
+        }
+
         // ---- TIF setup (if requested) ----
         std::vector<std::unique_ptr<vcr::sources::TiffWriter>> tifWriters;
 
@@ -1663,14 +1676,6 @@ int main(int argc, char *argv[])
         // Single-part: create the pyramid datasets now; multi-part/resume: --pre created them.
         if (wantZarr && wantPyramid && !pre_flag && numParts <= 1 && !resumeFlag)
             vcr::zarr::createPyramidLevels(outFilePath, outputOptions, kRenderPyramid);
-
-        // Each part renders a contiguous range of tile rows. With a pyramid the
-        // ranges are multiples of 32 rows, so a part builds levels 1-5 of its rows alone.
-        uint32_t rowsPerPart = uint32_t((tilesY + size_t(numParts) - 1) / size_t(numParts));
-        if (numParts > 1 && wantZarr && wantPyramid)
-            rowsPerPart = (rowsPerPart + 31u) / 32u * 32u;
-        const uint32_t rowStart = std::min(uint32_t(partId) * rowsPerPart, uint32_t(tilesY));
-        const uint32_t rowEnd = std::min(rowStart + rowsPerPart, uint32_t(tilesY));
 
         // ---- Render pass ----
         {
