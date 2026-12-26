@@ -745,16 +745,18 @@ def _downsample_q_2x_fg(q_f32: np.ndarray, fg_mask: np.ndarray) -> tuple[np.ndar
 
 def _stage1_worker(
     worker_id: int,
-    gpu_id: int | None,
+    gpu_id: int | str | None,
     shard_specs: list[TileSpec],
     shared_band_chunks: set[tuple[int, int, int]],
     shared_q_chunks: set[tuple[int, int, int]],
     cfg: dict[str, Any],
     model_override: torch.nn.Module | None = None,
 ) -> dict[str, Any]:
-    """Run Stage 1 inference on one GPU (or CPU if `gpu_id is None`)."""
+    """Run Stage 1 inference on one GPU (Apple MPS if `gpu_id == "mps"`, CPU if `gpu_id is None`)."""
     t0 = time.time()
-    if gpu_id is not None:
+    if gpu_id == "mps":
+        device = torch.device("mps")
+    elif gpu_id is not None:
         device = torch.device(f"cuda:{int(gpu_id)}")
         torch.cuda.set_device(device)
         torch.set_float32_matmul_precision("high")
@@ -2145,7 +2147,7 @@ def run_volume_inference(
     q_phase_half_res: bool = True,
     q_dtype: str = "int8",
     phase_dtype: str = "float32",
-    gpus: list[int] | None = None,
+    gpus: list[int | str] | None = None,
     batch_size: int = 2,
     compile_model: bool = False,
     fp32: bool = False,
@@ -2303,8 +2305,8 @@ def run_volume_inference(
     zp.attrs.put({"voxel_size_um": qp_voxel_um, "downsample_factor": int(qp_ds)})
 
     # Shard contiguous slices of locality-sorted tiles across workers to minimize cross-worker shared chunks
-    gpu_list: list[int | None] = list(gpus) if gpus else ([0] if torch.cuda.is_available() and model_override is None else [None])
-    if model_override is not None:
+    gpu_list: list[int | str | None] = list(gpus) if gpus else ([0] if torch.cuda.is_available() and model_override is None else [None])
+    if model_override is not None and gpu_list != ["mps"]:
         gpu_list = [None]
     n_workers = max(1, min(len(gpu_list), max(1, len(specs))))
     shards: list[list[TileSpec]] = []
@@ -2532,7 +2534,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--q-phase-half-res", action=argparse.BooleanOptionalAction, default=True, help="Write Q and phase at half resolution (96^3 per 192^3 tile -> 8x smaller; phase is mathematically lossless); pass --no-q-phase-half-res for full resolution")
     p.add_argument("--q-dtype", choices=("int8", "float16", "float32"), default="int8", help="Dtype for 5-ch symmetric tensor Q (int8 scales [-1,1]->[-127,127], ~0.17 deg error)")
     p.add_argument("--phase-dtype", choices=("float32", "float16"), default="float32", help="Dtype for continuous phase field")
-    p.add_argument("--gpus", default="0", help="Comma-separated GPU IDs (or 'cpu' for CPU)")
+    p.add_argument("--gpus", default="0", help="Comma-separated GPU IDs (or 'cpu' for CPU, 'mps' for Apple Silicon)")
     p.add_argument("--batch-size", type=int, default=2, help="Inference batch size per GPU")
     p.add_argument("--compile", action="store_true", help="Enable torch.compile on model")
     p.add_argument("--fp32", action="store_true", help="Disable bf16 autocast")
@@ -2563,6 +2565,8 @@ def main(argv: list[str] | None = None) -> None:
     args = _parse_args(argv)
     if str(args.gpus).strip().lower() == "cpu":
         gpu_list = None
+    elif str(args.gpus).strip().lower() == "mps":
+        gpu_list = ["mps"]
     else:
         gpu_list = [int(g.strip()) for g in str(args.gpus).split(",") if g.strip()]
     run_volume_inference(
