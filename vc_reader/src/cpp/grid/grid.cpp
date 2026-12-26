@@ -436,8 +436,9 @@ constexpr int kTile = 64;
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
 // sampling::point (order 1) for eight points at once, for the common case
 // only: 8-bit voxels, a lane being a full trilinear cell (off the grid on all three axes)
-// inside one stored chunk. Lanes may be in different chunks: each chunk's lanes are
-// gathered together. Each lane does the scalar code's float operations in the scalar
+// inside the array whose voxels are in stored chunks. Lanes may be in different chunks:
+// each chunk's lanes are gathered together, and a cell across a chunk edge reads its
+// eight voxels one by one. Each lane does the scalar code's float operations in the scalar
 // code's order, so its value is the same bits. Returns the lanes it sampled, one bit
 // each, out of the lanes in `want`; `out` holds their values and nothing meaningful for
 // the others, which the caller samples with the scalar path. Lanes not in `want` read no
@@ -454,7 +455,7 @@ __attribute__((target("avx2"))) inline unsigned sampleEightAt(ChunkLookup<Load>&
     for (int b = 0; b < 3; ++b)
         ok = _mm256_and_ps(ok, _mm256_cmp_ps(_mm256_and_ps(at[b], magnitude), inf, _CMP_LT_OQ));
     __m256 frac[3];
-    __m256i within[3], chunk[3], good = _mm256_set1_epi32(-1);
+    __m256i within[3], chunk[3], corner0[3], inside = _mm256_set1_epi32(-1), good = inside;
     for (int a = 0; a < 3; ++a) {
         const __m256 c = _mm256_add_ps(_mm256_mul_ps(_mm256_set1_ps(m.scale[a]), _mm256_sub_ps(at[2 - a], _mm256_set1_ps(m.ref[2 - a]))),
                                        _mm256_set1_ps(m.local[a]));
@@ -464,14 +465,20 @@ __attribute__((target("avx2"))) inline unsigned sampleEightAt(ChunkLookup<Load>&
         frac[a] = _mm256_sub_ps(c, low);
         ok = _mm256_and_ps(ok, _mm256_cmp_ps(frac[a], zero, _CMP_NEQ_OQ));
         const __m256i lo = _mm256_add_epi32(_mm256_set1_epi32(int(m.base[a])), _mm256_cvttps_epi32(low));
-        good = _mm256_and_si256(good, _mm256_cmpgt_epi32(lo, _mm256_set1_epi32(-1)));
-        good = _mm256_and_si256(good, _mm256_cmpgt_epi32(_mm256_set1_epi32(int(L.shape[a]) - 1), lo));
+        corner0[a] = lo;
+        inside = _mm256_and_si256(inside, _mm256_cmpgt_epi32(lo, _mm256_set1_epi32(-1)));
+        inside = _mm256_and_si256(inside, _mm256_cmpgt_epi32(_mm256_set1_epi32(int(L.shape[a]) - 1), lo));
         within[a] = _mm256_and_si256(lo, _mm256_set1_epi32(int(L.block[a]) - 1));
         good = _mm256_and_si256(good, _mm256_cmpgt_epi32(_mm256_set1_epi32(int(L.block[a]) - 1), within[a]));
         chunk[a] = _mm256_srai_epi32(lo, L.shift[a]);
     }
-    unsigned left = want & unsigned(_mm256_movemask_ps(ok)) & unsigned(_mm256_movemask_ps(_mm256_castsi256_ps(good)));
-    if (!left)
+    const unsigned cells = want & unsigned(_mm256_movemask_ps(ok)) & unsigned(_mm256_movemask_ps(_mm256_castsi256_ps(inside)));
+    unsigned left = cells & unsigned(_mm256_movemask_ps(_mm256_castsi256_ps(good)));
+    // Full cells inside the array that cross a chunk edge: their voxels are read one by one below.
+    // Not for cache-only reads, whose results depend on the order chunks are looked up in (the
+    // recent-chunk slots decide which chunks that arrive during a frame a pixel sees).
+    unsigned edges = L.cachedOnly ? 0u : cells & ~left;
+    if (!cells)
         return 0;
     const int s0 = int(L.stride[0]), s1 = int(L.stride[1]);
     const __m256i offset = _mm256_add_epi32(_mm256_add_epi32(_mm256_mullo_epi32(within[0], _mm256_set1_epi32(s0)),
@@ -508,6 +515,41 @@ __attribute__((target("avx2"))) inline unsigned sampleEightAt(ChunkLookup<Load>&
         r11 = _mm256_mask_i32gather_epi32(r11, data, _mm256_add_epi32(offset, _mm256_set1_epi32(s0 + s1)), take, 1);
         done |= lanes;
     }
+    if (edges) {
+        // A cell across a chunk edge reads each of its voxels from the chunk holding it; the lane
+        // then takes the same trilinear sum as the others. A voxel of an unstored chunk leaves the
+        // lane to the caller's scalar path, which reads the fill there.
+        alignas(32) int lows[3][8];
+        alignas(32) std::uint32_t pairs[4][8];  // r00 r10 r01 r11
+        for (int a = 0; a < 3; ++a)
+            _mm256_store_si256(reinterpret_cast<__m256i*>(lows[a]), corner0[a]);
+        _mm256_store_si256(reinterpret_cast<__m256i*>(pairs[0]), r00);
+        _mm256_store_si256(reinterpret_cast<__m256i*>(pairs[1]), r10);
+        _mm256_store_si256(reinterpret_cast<__m256i*>(pairs[2]), r01);
+        _mm256_store_si256(reinterpret_cast<__m256i*>(pairs[3]), r11);
+        for (; edges; edges &= edges - 1) {
+            const int l = std::countr_zero(edges);
+            std::uint32_t v[4] = {0, 0, 0, 0};
+            bool read = true;
+            for (int corner = 0; corner < 8 && read; ++corner) {
+                const std::int64_t at[3]{std::int64_t(lows[0][l]) + (corner & 1), std::int64_t(lows[1][l]) + (corner >> 1 & 1),
+                                         std::int64_t(lows[2][l]) + (corner >> 2)};
+                const unsigned char* voxel = L.voxel(at, read);
+                read = read && voxel;
+                if (read)
+                    v[corner & 3] |= std::uint32_t(*voxel) << (8 * (corner >> 2));
+            }
+            if (!read)
+                continue;
+            for (int r = 0; r < 4; ++r)
+                pairs[r][l] = v[r];
+            done |= 1u << l;
+        }
+        r00 = _mm256_load_si256(reinterpret_cast<const __m256i*>(pairs[0]));
+        r10 = _mm256_load_si256(reinterpret_cast<const __m256i*>(pairs[1]));
+        r01 = _mm256_load_si256(reinterpret_cast<const __m256i*>(pairs[2]));
+        r11 = _mm256_load_si256(reinterpret_cast<const __m256i*>(pairs[3]));
+    }
     if (!done)
         return 0;
     const __m256i byte = _mm256_set1_epi32(0xff);
@@ -534,18 +576,17 @@ __attribute__((target("avx2"))) inline unsigned sampleEightAt(ChunkLookup<Load>&
     return done;
 }
 
-// One layer of eight pixels next to each other in a row: p and n (null when off is 0)
-// are the pixels' points and normals, three floats each; `want` has a bit per pixel to
-// sample.
+// One layer of eight pixels next to each other in a row: p[b] and n[b] (n null when off
+// is 0) point at axis b of the pixels' points and normals, eight floats each; `want` has
+// a bit per pixel to sample.
 template <class Load>
-__attribute__((target("avx2"))) unsigned sampleEightPixels(ChunkLookup<Load>& L, const LevelMap& m, const float* p, const float* n, float off,
-                                                     unsigned want, float* out)
+__attribute__((target("avx2"))) unsigned sampleEightPixels(ChunkLookup<Load>& L, const LevelMap& m, const float* const* p, const float* const* n,
+                                                     float off, unsigned want, float* out)
 {
-    const __m256i each = _mm256_setr_epi32(0, 3, 6, 9, 12, 15, 18, 21);
     __m256 at[3];
     for (int b = 0; b < 3; ++b) {
-        const __m256 move = off != 0 ? _mm256_mul_ps(_mm256_i32gather_ps(n + b, each, 4), _mm256_set1_ps(off)) : _mm256_setzero_ps();
-        at[b] = _mm256_add_ps(_mm256_i32gather_ps(p + b, each, 4), move);
+        const __m256 move = off != 0 ? _mm256_mul_ps(_mm256_loadu_ps(n[b]), _mm256_set1_ps(off)) : _mm256_setzero_ps();
+        at[b] = _mm256_add_ps(_mm256_loadu_ps(p[b]), move);
     }
     return sampleEightAt(L, m, at, want, out);
 }
@@ -639,6 +680,16 @@ Result sampleTiles(int width, int height, const Request& request, const TilePoin
                 std::array<bool, kTile * kTile> insideAll{};
                 insideAll.fill(true);
                 levels.fill(Result::kNone);
+                // The tile's points and normals split by axis, once: every layer's groups then
+                // load their pixels' coordinates instead of gathering them from xyz and nrm.
+                const std::size_t area = std::size_t(w) * std::size_t(h);
+                std::vector<float> axes(area * (needNormals ? 6 : 3));
+                for (std::size_t t = 0; t < area; ++t)
+                    for (std::size_t b = 0; b < 3; ++b) {
+                        axes[b * area + t] = xyz[t * 3 + b];
+                        if (needNormals)
+                            axes[(3 + b) * area + t] = nrm[t * 3 + b];
+                    }
                 const auto one = [&](int j, int i, std::size_t k) {
                     const std::size_t t = std::size_t(j) * w + i;
                     float value = kNaN;
@@ -668,8 +719,12 @@ Result sampleTiles(int width, int height, const Request& request, const TilePoin
                                     if (!request.pixels[q0 + first + l])
                                         want &= ~(1u << l);
                             float values[8];
-                            const float* p = &xyz[(std::size_t(j) * w + first) * 3];
-                            const float* n = needNormals ? &nrm[(std::size_t(j) * w + first) * 3] : nullptr;
+                            const std::size_t g = std::size_t(j) * w + std::size_t(first);
+                            const float* p[3]{&axes[g], &axes[area + g], &axes[2 * area + g]};
+                            const float* n[3]{nullptr, nullptr, nullptr};
+                            if (needNormals)
+                                for (std::size_t b = 0; b < 3; ++b)
+                                    n[b] = &axes[(3 + b) * area + g];
                             const unsigned done = want ? sampleEightPixels(lookups[0], maps[0], p, n, off, want, values) : 0;
                             for (int l = 0; l < 8; ++l) {
                                 if (done >> l & 1) {
