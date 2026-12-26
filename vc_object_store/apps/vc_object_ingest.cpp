@@ -2,7 +2,9 @@
 #include "vc_object_store/objects/GeometryCoordinates.hpp"
 #include "vc_object_store/TerminalProgress.hpp"
 #include "vc_object_store/Uuid.hpp"
+#include <algorithm>
 #include <iostream>
+#include <thread>
 
 int main(int argc, char** argv)
 try {
@@ -15,6 +17,24 @@ try {
     vc::objects::SourceIngestOptions sourceOptions;
     std::vector<std::string> tags;
     bool showProgress = true;
+    // 100 measured fastest on PHerc0358: one transaction per track is slowest, and much
+    // larger transactions slow down again (SQLite savepoint cost grows with them).
+    sourceOptions.trackBatchSize = 100;
+    sourceOptions.trackThreads = std::max(1u, std::thread::hardware_concurrency());
+    auto count = [](const std::string& flag, const std::string& value) {
+        std::size_t parsed = 0;
+        long long number = -1;
+        try { number = std::stoll(value, &parsed); } catch (const std::exception&) {}
+        if (parsed != value.size() || number < 1) throw std::runtime_error(flag + " must be a positive integer");
+        return static_cast<std::size_t>(number);
+    };
+    auto integer = [](const std::string& flag, const std::string& value) {
+        std::size_t parsed = 0;
+        long long number = 0;
+        try { number = std::stoll(value, &parsed); } catch (const std::exception&) { parsed = 0; }
+        if (parsed == 0 || parsed != value.size()) throw std::runtime_error(flag + " needs integers");
+        return static_cast<int64_t>(number);
+    };
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
         auto next = [&]() -> std::string {
@@ -39,6 +59,14 @@ try {
         else if (arg == "--renumber-point-ids") sourceOptions.renumberCollidingPointIds = true;
         else if (arg == "--tag") tags.push_back(next());
         else if (arg == "--no-progress") showProgress = false;
+        else if (arg == "--track-z-range") {
+            const auto begin = integer(arg, next());
+            const auto end = integer(arg, next());
+            if (begin >= end) throw std::runtime_error("--track-z-range needs BEGIN < END");
+            sourceOptions.trackZRange = std::pair<int64_t, int64_t>{begin, end};
+        }
+        else if (arg == "--track-batch") sourceOptions.trackBatchSize = count(arg, next());
+        else if (arg == "--threads") sourceOptions.trackThreads = static_cast<unsigned>(count(arg, next()));
         else if (arg == "--help" || arg == "-h") {
             std::cout << "Usage: vc_object_ingest --db objects.vcobj --author NAME [options]\n"
                 "  --surface DIR               import a new tifxyz surface, or a folder of them\n"
@@ -55,7 +83,12 @@ try {
                 "  --renumber-point-ids      renumber PCL collections whose point IDs collide\n"
                 "  --tag NAME                tag every imported object (repeatable)\n"
                 "  --no-progress             suppress progress display\n"
-                "Fiber/collection sources commit atomically; surfaces and tracks commit individually. Failures are reported and exit status is nonzero.\n"
+                "  --track-z-range BEGIN END only the tracks whose z span intersects [BEGIN, END), in the\n"
+                "                            tracks' stored coordinates (a superset of a fit window's tracks)\n"
+                "  --track-batch N           tracks per transaction (default 100; a refused batch is retried\n"
+                "                            one track at a time, so problems are still per track)\n"
+                "  --threads N               threads selecting and decoding tracks (default: all cores)\n"
+                "Fiber/collection sources commit atomically; surfaces commit individually, tracks in batches. Failures are reported and exit status is nonzero.\n"
                 "Source flags are repeatable. Existing object identities are errors, even when unchanged.\n"
                 "--volume-uuid and --scale-factor go together and apply to every object ingested by this run:\n"
                 "they fill in a frame the source does not declare, and a conflicting declaration is an error.\n"
