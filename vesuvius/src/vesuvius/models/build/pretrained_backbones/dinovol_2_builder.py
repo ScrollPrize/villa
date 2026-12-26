@@ -3,11 +3,13 @@ from typing import Any, Mapping, Optional, Tuple
 import torch
 from torch import nn
 
-from .dinovol_2_eva import Eva, EvaWithChunking
+from .dinovol_2_eva import Eva, EvaWithChunking, normalize_attention_backend
 from .rope import MixedRopePositionEmbedding, RopePositionEmbedding
 
 
 _BACKBONE_DEFAULTS = {
+    "attention_type": "full",
+    "attention_backend": None,
     "input_channels": 1,
     "global_crops_size": (256, 256, 256),
     "local_crops_size": None,
@@ -16,10 +18,20 @@ _BACKBONE_DEFAULTS = {
     "embedding_type": "default",
     "deeper_embed_patch_chunk_size": None,
     "deeper_embed_batch_chunk_size": 1,
+    "deeper_embed_stage_channels": None,
+    "deeper_embed_stage_strides": None,
+    "deeper_embed_stem_channels": None,
+    "deeper_embed_stem_type": None,
+    "deeper_embed_depth_per_level": None,
+    "deeper_embed_use_stem": True,
+    "deeper_embed_final_projection": True,
+    "deeper_embed_channels_last": False,
+    "deeper_embed_padding_mode": "reflect",
     "depth": 24,
     "num_heads": 16,
     "qkv_bias": True,
     "qkv_fused": False,
+    "qk_norm": False,
     "mlp_ratio": 8.0 / 3.0,
     "swiglu_mlp": True,
     "scale_mlp": True,
@@ -29,39 +41,31 @@ _BACKBONE_DEFAULTS = {
     "drop_path_rate": 0.0,
     "drop_path_uniform": False,
     "init_values": None,
+    "class_token": True,
     "use_abs_pos_emb": False,
     "use_rot_pos_emb": True,
+    "dynamic_img_size": False,
     "num_reg_tokens": 4,
+    "untie_cls_and_patch_norms": False,
+    "untie_global_and_local_cls_norm": False,
     "grad_checkpointing": False,
     "block_chunks": 0,
 }
 _BACKBONE_DEFAULTS_V2 = {
-    "input_channels": 1,
-    "global_crops_size": (256, 256, 256),
-    "local_crops_size": None,
-    "embed_dim": 864,
-    "patch_size": (16, 16, 16),
-    "embedding_type": "default",
-    "deeper_embed_patch_chunk_size": None,
-    "deeper_embed_batch_chunk_size": 1,
-    "depth": 24,
-    "num_heads": 16,
-    "qkv_bias": True,
+    **_BACKBONE_DEFAULTS,
     "qkv_fused": True,
-    "mlp_ratio": 8.0 / 3.0,
-    "swiglu_mlp": True,
-    "scale_mlp": True,
-    "scale_attn_inner": False,
-    "proj_drop_rate": 0.0,
-    "attn_drop_rate": 0.0,
     "drop_path_rate": 0.3,
-    "drop_path_uniform": False,
     "init_values": 1e-5,
-    "use_abs_pos_emb": False,
-    "use_rot_pos_emb": True,
-    "num_reg_tokens": 4,
-    "grad_checkpointing": False,
-    "block_chunks": 0,
+}
+_BACKBONE_DEFAULTS_V3 = {
+    **_BACKBONE_DEFAULTS_V2,
+    "qkv_bias": False,
+    # Effective SwiGLU width: DINOv3's ffn_ratio=3 includes a 2/3 adjustment.
+    "mlp_ratio": 2.0,
+    "scale_mlp": False,
+    "dynamic_img_size": True,
+    "untie_global_and_local_cls_norm": True,
+    "deeper_embed_padding_mode": "zeros",
 }
 _ROPE_KWARG_CONFIG_KEYS = {
     "base": "rope_base",
@@ -106,8 +110,12 @@ _ROPE_IMPL_ALIASES = {
 
 def _resolve_backbone_defaults(config: Mapping[str, Any]) -> Mapping[str, Any]:
     model_type = config.get("model_type")
-    if isinstance(model_type, str) and model_type.strip().lower() == "v2":
-        return _BACKBONE_DEFAULTS_V2
+    if isinstance(model_type, str):
+        normalized = model_type.strip().lower()
+        if normalized == "v3":
+            return _BACKBONE_DEFAULTS_V3
+        if normalized == "v2":
+            return _BACKBONE_DEFAULTS_V2
     return _BACKBONE_DEFAULTS
 
 
@@ -161,6 +169,11 @@ def _resolve_rope_kwargs(config: Mapping[str, Any]) -> dict[str, Any]:
             rope_kwargs[rope_key] = _config_value(config, config_key, None, fallback_key=fallback_key)
 
     for rope_key, default_value in _ROPE_KWARG_DEFAULTS.items():
+        if rope_key == "base" and (
+            rope_kwargs.get("min_period") is not None or rope_kwargs.get("max_period") is not None
+        ):
+            rope_kwargs.setdefault("base", None)
+            continue
         rope_kwargs.setdefault(rope_key, default_value)
 
     if "dtype" in rope_kwargs:
@@ -192,9 +205,66 @@ def _resolve_rope_impl(
     raise ValueError(f"unsupported rope_type value: {rope_type!r}")
 
 
+_DTYPE_TO_NAME = {
+    torch.float32: "float32",
+    torch.float16: "float16",
+    torch.bfloat16: "bfloat16",
+}
+
+
+def _to_json_safe(value: Any) -> Any:
+    if isinstance(value, torch.dtype):
+        if value not in _DTYPE_TO_NAME:
+            raise ValueError(f"unsupported rope dtype for serialization: {value!r}")
+        return _DTYPE_TO_NAME[value]
+    if isinstance(value, (tuple, list)):
+        return [_to_json_safe(item) for item in value]
+    if isinstance(value, Mapping):
+        return {str(k): _to_json_safe(v) for k, v in value.items()}
+    return value
+
+
+def materialize_dinovol_2_backbone_config(config: Mapping[str, Any]) -> dict[str, Any]:
+    backbone_defaults = _resolve_backbone_defaults(config)
+    backbone_config = {key: config.get(key, default) for key, default in backbone_defaults.items()}
+    backbone_config["attention_backend"] = normalize_attention_backend(backbone_config.get("attention_backend"))
+    if "num_reg_tokens" not in config and "num_register_tokens" in config:
+        backbone_config["num_reg_tokens"] = int(config["num_register_tokens"])
+
+    rope_kwargs = _resolve_rope_kwargs(config)
+    rope_impl, rope_kwargs = _resolve_rope_impl(config, rope_kwargs)
+    rope_type = next(
+        (name for name, impl_cls in _ROPE_IMPL_ALIASES.items() if impl_cls is rope_impl),
+        None,
+    )
+    if rope_type is None:
+        raise ValueError(f"cannot serialize custom rope_impl={rope_impl!r}")
+
+    global_crops_size = _as_3tuple(backbone_config["global_crops_size"])
+    local_crop_value = backbone_config["local_crops_size"] or global_crops_size
+    local_crops_size = _as_3tuple(local_crop_value)
+
+    materialized = dict(backbone_config)
+    materialized.update(
+        {
+            "global_crops_size": list(global_crops_size),
+            "local_crops_size": list(local_crops_size),
+            "patch_size": list(_as_3tuple(backbone_config["patch_size"])),
+            "rope_type": rope_type,
+            "rope_kwargs": _to_json_safe(dict(rope_kwargs)),
+        }
+    )
+    if "model_type" in config and config["model_type"] is not None:
+        materialized["model_type"] = str(config["model_type"])
+    if "dense_head_config" in config and config["dense_head_config"] is not None:
+        materialized["dense_head_config"] = _to_json_safe(dict(config["dense_head_config"]))
+    return _to_json_safe(materialized)
+
+
 def build_dinovol_2_backbone(config: Mapping[str, Any]) -> Eva:
     backbone_defaults = _resolve_backbone_defaults(config)
     backbone_config = {key: config.get(key, default) for key, default in backbone_defaults.items()}
+    backbone_config["attention_backend"] = normalize_attention_backend(backbone_config.get("attention_backend"))
     if "num_reg_tokens" not in config and "num_register_tokens" in config:
         backbone_config["num_reg_tokens"] = int(config["num_register_tokens"])
 

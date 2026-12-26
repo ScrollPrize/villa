@@ -399,3 +399,219 @@ def test_real_dinovol_teacher_strict_loads_when_configured():
 
     assert sum(parameter.numel() for parameter in model.parameters()) > 0
     assert all(not parameter.requires_grad for parameter in model.parameters())
+
+
+def test_dino_guided_from_mapping_infers_dynamic_v3_embedding_dim(
+    tmp_path, monkeypatch
+):
+    from vesuvius.models.build.pretrained_backbones.dinovol_2_builder import (
+        build_dinovol_2_backbone,
+    )
+
+    v3_cfg = {
+        "model_type": "v3",
+        "attention_type": "full",
+        "attention_backend": "cudnn",
+        "embedding_type": "deeper",
+        "input_channels": 1,
+        "embed_dim": 48,
+        "depth": 1,
+        "num_heads": 4,
+        "patch_size": [8, 8, 8],
+        "deeper_embed_stage_channels": [8, 16, 24, 32],
+        "deeper_embed_stage_strides": [1, 2, 2, 2],
+        "deeper_embed_depth_per_level": [1, 1, 1, 1],
+        "deeper_embed_use_stem": True,
+        "deeper_embed_stem_channels": 8,
+        "deeper_embed_stem_type": "conv",
+        "deeper_embed_final_projection": True,
+        "global_crops_size": [16, 16, 16],
+        "local_crops_size": [16, 16, 16],
+        "rope_type": "mixed",
+        "untie_global_and_local_cls_norm": True,
+        "scale_mlp": False,
+        "mlp_ratio": 2.0,
+        "qkv_bias": False,
+        "qkv_fused": True,
+        "swiglu_mlp": True,
+        "init_values": 1e-5,
+        "num_reg_tokens": 2,
+        "grad_checkpointing": True,
+    }
+    backbone = build_dinovol_2_backbone(v3_cfg)
+    dino_ckpt = tmp_path / "dinovol_v3_48d.pt"
+    torch.save(
+        {
+            "teacher": {
+                f"backbone.{k}": v.detach().cpu()
+                for k, v in backbone.state_dict().items()
+            },
+            "config": {"model": v3_cfg},
+        },
+        dino_ckpt,
+    )
+    ref_48 = tmp_path / "ink_ref_48.npy"
+    np.save(ref_48, np.linspace(0.1, 1.0, 48, dtype=np.float32))
+
+    monkeypatch.setattr(
+        labels, "load_frozen_ink_model", lambda *args, **kwargs: _ZeroInkModel(2.0)
+    )
+    generator = labels.DinoGuidedLabelGenerator.from_mapping(
+        {
+            "unet_ckpt": str(tmp_path / "dummy_unet.pth"),
+            "dino_ckpt": str(dino_ckpt),
+            "ref_embedding": str(ref_48),
+            "dino_stride": 16,
+            "dino_minibatch": 4,
+            "dino_blend_sigma": 2.0,
+            "threshold": 0.2,
+            "chunk_size": 32,
+            "window_size": 16,
+        },
+        device="cpu",
+        dtype=torch.float32,
+    )
+    assert generator.grid.embedding_dim == 48
+    assert generator.grid.patch_size == 8
+    assert generator.dino.grad_checkpointing is False
+
+    pseudo = generator.generate(torch.randn(1, 1, 32, 32, 32))
+    assert pseudo.shape == (1, 1, 32, 32, 32)
+    assert torch.isfinite(pseudo).all()
+
+    # Legacy 864-dim reference must be rejected cleanly when DINO embed_dim is 48.
+    bad_ref_864 = tmp_path / "ink_ref_864.npy"
+    np.save(bad_ref_864, np.ones(864, dtype=np.float32))
+    with pytest.raises(ValueError, match="shape \\(48,\\)"):
+        labels.DinoGuidedLabelGenerator.from_mapping(
+            {
+                "unet_ckpt": str(tmp_path / "dummy_unet.pth"),
+                "dino_ckpt": str(dino_ckpt),
+                "ref_embedding": str(bad_ref_864),
+                "chunk_size": 32,
+                "window_size": 16,
+                "dino_stride": 16,
+            },
+            device="cpu",
+            dtype=torch.float32,
+        )
+
+    # Verify stage_training_request + load_frozen_dino_backbone preserve HF repo IDs / aliases
+    # (including pathlib.Path('hf://...') single-slash normalization).
+    import json
+    import vesuvius.models.build.pretrained_backbones.dinov2 as dinov2_mod
+    from pathlib import Path
+    from vesuvius.ink_detection.training.train import stage_training_request
+
+    monkeypatch.setattr("huggingface_hub.hf_hub_download", lambda repo_id, filename: str(dino_ckpt))
+    monkeypatch.setattr(dinov2_mod, "hf_hub_download", lambda repo_id, filename: str(dino_ckpt))
+    for hf_alias in (
+        "dinovol_ps8_9.6um_101626",
+        "scrollprize/dinovol_ps8_9.6um_101626",
+        "hf://scrollprize/dinovol_8um_ps192_102126",
+    ):
+        cfg_file = tmp_path / "run_dl.json"
+        cfg_file.write_text(
+            json.dumps(
+                {
+                    "mode": "full_3d",
+                    "model_type": "unet",
+                    "targets": {"ink": {"out_channels": 1, "activation": "none"}},
+                    "patch_size": [256, 256, 256],
+                    "patch_overlap": 0.5,
+                    "patch_min_labeled_coverage": 0.01,
+                    "datasets": [{"segments_path": "/tmp/seg", "volume_scale": 0}],
+                    "batch_size": 1,
+                    "num_iterations": 2,
+                    "out_dir": str(tmp_path / "out"),
+                    "seed": 0,
+                    "dynamic_label": {
+                        "enabled": True,
+                        "kind": "dino_guided",
+                        "unet_ckpt": "u.pth",
+                        "dino_ckpt": hf_alias,
+                        "ref_embedding": "r.npy",
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        req = stage_training_request(cfg_file)
+        loaded_dino = labels.load_frozen_dino_backbone(
+            req.config.dynamic_label.dino_ckpt,
+            device="cpu",
+            dtype=torch.float32,
+        )
+        assert loaded_dino.embed_dim == 48
+        assert not loaded_dino.training
+        # Top-level training patch_size [256, 256, 256] must not clobber DINO's 8^3 token stride,
+        # and isotropic 3-tuple overrides must unwrap cleanly.
+        inferred = labels._infer_dino_grid_spec(
+            loaded_dino,
+            {"patch_size": [256, 256, 256], "chunk_size": [256, 256, 256], "dino_patch_size": (8, 8, 8)},
+        )
+        assert inferred.patch_size == 8
+        assert inferred.chunk_size == 256
+        assert inferred.embedding_dim == 48
+
+    # Verify half-precision conversion keeps BOTH RoPE periods AND MixedRoPE
+    # mix_frequencies in float32, honors VESUVIUS_SDPA_BACKEND=none,
+    # and executes forward_features cleanly in fp16 and bf16 without dtype crashes.
+    monkeypatch.setenv("VESUVIUS_SDPA_BACKEND", "none")
+    loaded_fp16 = labels.load_frozen_dino_backbone(
+        dino_ckpt,
+        device="cpu",
+        dtype=torch.float16,
+    )
+    assert next(loaded_fp16.parameters()).dtype == torch.float16
+    assert loaded_fp16.blocks[0].attn.attention_priority is None
+    rope_periods = [
+        mod.periods
+        for mod in loaded_fp16.modules()
+        if isinstance(getattr(mod, "periods", None), torch.Tensor)
+    ]
+    rope_mix_freqs = [
+        mod.mix_frequencies
+        for mod in loaded_fp16.modules()
+        if isinstance(getattr(mod, "mix_frequencies", None), torch.Tensor)
+    ]
+    assert rope_periods and all(p.dtype == torch.float32 for p in rope_periods)
+    assert rope_mix_freqs and all(m.dtype == torch.float32 for m in rope_mix_freqs)
+
+    # Execute actual half-precision forward passes through MixedRopePositionEmbedding
+    # (using embedding_type='default' because CPU lacks Half avg_pool3d, matching CUDA Half/BF16 flow).
+    default_mixed_cfg = {
+        "model_type": "v3",
+        "embedding_type": "default",
+        "embed_dim": 48,
+        "depth": 1,
+        "num_heads": 4,
+        "patch_size": [8, 8, 8],
+        "global_crops_size": [16, 16, 16],
+        "local_crops_size": [16, 16, 16],
+        "rope_type": "mixed",
+    }
+    default_mixed_bb = build_dinovol_2_backbone(default_mixed_cfg)
+    default_mixed_ckpt = tmp_path / "dinovol_v3_default_mixed.pt"
+    torch.save(
+        {
+            "teacher": {
+                f"backbone.{k}": v.detach().cpu()
+                for k, v in default_mixed_bb.state_dict().items()
+            },
+            "config": {"model": default_mixed_cfg},
+        },
+        default_mixed_ckpt,
+    )
+    for half_dt in (torch.float16, torch.bfloat16):
+        frozen_half = labels.load_frozen_dino_backbone(
+            default_mixed_ckpt,
+            device="cpu",
+            dtype=half_dt,
+        )
+        with torch.no_grad():
+            feats = frozen_half.forward_features(
+                torch.randn(1, 1, 16, 16, 16, dtype=half_dt)
+            )
+        assert feats["x_norm_patchtokens"].dtype == half_dt
+        assert torch.isfinite(feats["x_norm_patchtokens"].float()).all()

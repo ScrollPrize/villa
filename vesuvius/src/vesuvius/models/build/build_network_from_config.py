@@ -43,8 +43,12 @@ this is inspired by the nnUNet architecture.
 https://github.com/MIC-DKFZ/nnUNet
 """
 
+from collections.abc import Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
 import functools
 import math
+from typing import Optional
 
 import torch
 import torch.nn as nn
@@ -59,6 +63,64 @@ from .primus_wrapper import PrimusEncoder, PrimusDecoder
 from .mednext.factory import get_mednext_v1_config
 from .mednext_wrapper import MedNeXtEncoder, MedNeXtDecoder
 from .pretrained_backbones.dinov2 import build_dinov2_backbone, build_dinov2_decoder
+
+
+_SKIP_PRETRAINED_BACKBONE_LOAD: ContextVar[bool] = ContextVar(
+    "_SKIP_PRETRAINED_BACKBONE_LOAD", default=False
+)
+
+
+_CHECKPOINT_WRAPPER_PREFIXES = ("module.", "_orig_mod.", "network.", "model.")
+
+
+def _strip_checkpoint_wrapper_prefixes(key: str) -> str:
+    text = str(key)
+    changed = True
+    while changed:
+        changed = False
+        for prefix in _CHECKPOINT_WRAPPER_PREFIXES:
+            if text.startswith(prefix):
+                text = text[len(prefix) :]
+                changed = True
+    return text
+
+
+def checkpoint_has_pretrained_encoders(
+    state_dict: Optional[Mapping],
+    model_config: Optional[Mapping] = None,
+) -> bool:
+    """Return True when ``state_dict`` contains weights for every configured pretrained encoder."""
+    if not isinstance(state_dict, Mapping) or not state_dict:
+        return False
+    stripped_keys = [_strip_checkpoint_wrapper_prefixes(k) for k in state_dict.keys()]
+    required_prefixes: list[str] = []
+    if isinstance(model_config, Mapping):
+        if model_config.get("pretrained_backbone"):
+            required_prefixes.append("shared_encoder.")
+        if model_config.get("guide_backbone"):
+            required_prefixes.append("guide_backbone.")
+    if required_prefixes:
+        return all(
+            any(k.startswith(prefix) for k in stripped_keys)
+            for prefix in required_prefixes
+        )
+    return any(
+        k.startswith(("shared_encoder.", "guide_backbone."))
+        for k in stripped_keys
+    )
+
+
+@contextmanager
+def skip_pretrained_backbone_loading(enabled: bool = True):
+    """Context manager used by checkpoint-reload paths to skip redundant/offline SSL weight loads."""
+    if not enabled:
+        yield
+        return
+    token = _SKIP_PRETRAINED_BACKBONE_LOAD.set(True)
+    try:
+        yield
+    finally:
+        _SKIP_PRETRAINED_BACKBONE_LOAD.reset(token)
 
 
 class LearnedMLPZProjection(nn.Module):
@@ -252,8 +314,25 @@ class NetworkFromConfig(nn.Module):
             return type(logits)(self._apply_z_projection_tensor(task_name, l, spec) for l in logits)
         return self._apply_z_projection_tensor(task_name, logits, spec)
 
-    def __init__(self, mgr):
+    @staticmethod
+    def _extract_backbone_overrides(model_config, *, overrides_key: str, attention_key: str):
+        raw_overrides = model_config.get(overrides_key)
+        if raw_overrides is not None and not isinstance(raw_overrides, dict):
+            from collections.abc import Mapping as _Mapping
+
+            if not isinstance(raw_overrides, _Mapping):
+                raise TypeError(
+                    f"model_config.{overrides_key} must be a mapping when provided, "
+                    f"got {type(raw_overrides).__name__}"
+                )
+        merged = dict(raw_overrides) if raw_overrides is not None else {}
+        if attention_key in model_config and "attention_backend" not in merged:
+            merged["attention_backend"] = model_config[attention_key]
+        return merged or None
+
+    def __init__(self, mgr, *, load_pretrained_backbone: Optional[bool] = None):
         super().__init__()
+        self._load_pretrained_backbone_override = load_pretrained_backbone
         self.mgr = mgr
         self.targets = mgr.targets
         self.patch_size = mgr.train_patch_size
@@ -801,6 +880,11 @@ class NetworkFromConfig(nn.Module):
             "must_be_divisible_by": getattr(self, 'must_be_divisible_by', None),
             "guide_backbone": self.guide_backbone_name,
             "guide_backbone_config_path": self.guide_backbone_config_path,
+            "guide_backbone_model_config": (
+                getattr(self.guide_backbone, "backbone_model_config", None)
+                if self.guide_backbone is not None
+                else None
+            ),
             "guide_freeze": self.guide_freeze,
             "guide_patch_grid": self.guide_patch_grid,
             "guide_stage_keys": list(self.guide_stage_keys) if self.guide_stage_keys is not None else None,
@@ -868,11 +952,26 @@ class NetworkFromConfig(nn.Module):
             return
 
         input_shape = tuple(model_config.get("input_shape", self.patch_size))
+        saved_guide_config = model_config.get("guide_backbone_model_config")
+        guide_overrides = self._extract_backbone_overrides(
+            model_config,
+            overrides_key="guide_backbone_overrides",
+            attention_key="guide_attention_backend",
+        )
+        if self._load_pretrained_backbone_override is not None:
+            load_guide_weights = bool(self._load_pretrained_backbone_override)
+        elif "load_guide_backbone_weights" in model_config:
+            load_guide_weights = bool(model_config["load_guide_backbone_weights"])
+        else:
+            load_guide_weights = not _SKIP_PRETRAINED_BACKBONE_LOAD.get()
         self.guide_backbone = build_dinov2_backbone(
             self.guide_backbone_name,
             input_channels=self.in_channels,
             input_shape=input_shape,
             config_path=self.guide_backbone_config_path,
+            backbone_model_config=saved_guide_config,
+            backbone_overrides=guide_overrides,
+            load_pretrained=load_guide_weights,
         )
         if getattr(self.guide_backbone, "ndim", None) != 3:
             raise ValueError("guide_backbone must resolve to a 3D Dinovol backbone")
@@ -970,6 +1069,8 @@ class NetworkFromConfig(nn.Module):
         if self.guide_freeze:
             for parameter in self.guide_backbone.parameters():
                 parameter.requires_grad_(False)
+            if hasattr(self.guide_backbone, "backbone"):
+                self.guide_backbone.backbone.grad_checkpointing = False
             self.guide_backbone.eval()
 
     def _sample_guide_token_mask(self, guide_features):
@@ -1130,17 +1231,42 @@ class NetworkFromConfig(nn.Module):
         print(f"--- Initializing pretrained backbone '{self.pretrained_backbone}' ---")
         input_shape = tuple(model_config.get("input_shape", self.patch_size))
         decoder_type = model_config.get("pretrained_decoder_type", "primus_patch_decode")
+        decoder_blocks = model_config.get(
+            "pretrained_decoder_blocks",
+            model_config.get("n_conv_per_stage_decoder", 2),
+        )
+        decoder_skips_mode = str(model_config.get("pretrained_decoder_skips", "cnn"))
         config_path = model_config.get("pretrained_backbone_config_path")
+        saved_backbone_config = model_config.get("backbone_model_config")
+        backbone_overrides = self._extract_backbone_overrides(
+            model_config,
+            overrides_key="backbone_overrides",
+            attention_key="attention_backend",
+        )
+        if self._load_pretrained_backbone_override is not None:
+            load_shared_weights = bool(self._load_pretrained_backbone_override)
+        elif "load_pretrained_backbone_weights" in model_config:
+            load_shared_weights = bool(model_config["load_pretrained_backbone_weights"])
+        else:
+            load_shared_weights = not _SKIP_PRETRAINED_BACKBONE_LOAD.get()
+        use_cnn_skips = decoder_type in {"cnn_skip", "vesuvius_decoder", "cnn_skip_dense_fpn"}
+        ds_enabled = bool(getattr(self.mgr, "enable_deep_supervision", False))
 
         self.shared_encoder = build_dinov2_backbone(
             self.pretrained_backbone,
             input_channels=self.in_channels,
             input_shape=input_shape,
             config_path=config_path,
+            return_skips=use_cnn_skips,
+            backbone_model_config=saved_backbone_config,
+            backbone_overrides=backbone_overrides,
+            load_pretrained=load_shared_weights,
         )
         if self.freeze_encoder:
             for parameter in self.shared_encoder.parameters():
                 parameter.requires_grad_(False)
+            if hasattr(self.shared_encoder, "backbone"):
+                self.shared_encoder.backbone.grad_checkpointing = False
             self.shared_encoder.eval()
             print("Encoder frozen — weights will not be updated during training")
         self.task_decoders = nn.ModuleDict()
@@ -1168,8 +1294,19 @@ class NetworkFromConfig(nn.Module):
             else:
                 tasks_using_shared.add(target_name)
 
+        if ds_enabled and len(tasks_using_shared) > 0 and use_cnn_skips:
+            tasks_using_separate.update(tasks_using_shared)
+            tasks_using_shared.clear()
+
         if len(tasks_using_shared) > 0:
-            self.shared_decoder = build_dinov2_decoder(decoder_type, self.shared_encoder, decoder_head_channels)
+            self.shared_decoder = build_dinov2_decoder(
+                decoder_type,
+                self.shared_encoder,
+                decoder_head_channels,
+                n_conv_per_stage=decoder_blocks,
+                skips=decoder_skips_mode,
+                deep_supervision=False,
+            )
             head_conv = nn.Conv2d if self.shared_encoder.ndim == 2 else nn.Conv3d
             for target_name in sorted(tasks_using_shared):
                 out_ch = self.targets[target_name]["out_channels"]
@@ -1189,6 +1326,9 @@ class NetworkFromConfig(nn.Module):
                 decoder_type,
                 self.shared_encoder,
                 out_channels,
+                n_conv_per_stage=decoder_blocks,
+                skips=decoder_skips_mode,
+                deep_supervision=ds_enabled,
             )
             self.task_activations[target_name] = get_activation_module(activation_str)
             print(f"Pretrained task '{target_name}' configured with separate {decoder_type} decoder ({out_channels} channels)")
@@ -1198,7 +1338,18 @@ class NetworkFromConfig(nn.Module):
             "architecture_type": self.architecture_type,
             "pretrained_backbone": self.pretrained_backbone,
             "pretrained_decoder_type": decoder_type,
+            "pretrained_decoder_blocks": decoder_blocks,
+            "pretrained_decoder_skips": decoder_skips_mode,
+            "backbone_model_config": getattr(self.shared_encoder, "backbone_model_config", None),
             "freeze_encoder": self.freeze_encoder,
+            "patch_size": tuple(self.patch_size),
+            "train_patch_size": tuple(self.patch_size),
+            "batch_size": self.batch_size,
+            "autoconfigure": self.autoconfigure,
+            "enable_deep_supervision": ds_enabled,
+            "pool_op_kernel_sizes": (
+                [list(s) for s in self.shared_encoder.strides] if use_cnn_skips else None
+            ),
             "input_shape": input_shape,
             "in_channels": self.in_channels,
             "targets": self.targets,
@@ -1514,7 +1665,13 @@ class NetworkFromConfig(nn.Module):
             print(f"  {k}: {v}")
 
     @classmethod
-    def create_with_input_channels(cls, mgr, input_channels):
+    def create_with_input_channels(
+        cls,
+        mgr,
+        input_channels,
+        *,
+        load_pretrained_backbone: Optional[bool] = None,
+    ):
         """
         Create a NetworkFromConfig instance with a specific number of input channels.
         This will override the manager's in_channels setting.
@@ -1524,7 +1681,7 @@ class NetworkFromConfig(nn.Module):
         mgr.in_channels = input_channels
 
         # Create the network
-        network = cls(mgr)
+        network = cls(mgr, load_pretrained_backbone=load_pretrained_backbone)
 
         # Restore original value
         mgr.in_channels = original_in_channels
@@ -1699,6 +1856,11 @@ class NetworkFromConfig(nn.Module):
             "target_z_projection": self.task_z_projection_cfg,
             "guide_backbone": self.guide_backbone_name,
             "guide_backbone_config_path": self.guide_backbone_config_path,
+            "guide_backbone_model_config": (
+                getattr(self.guide_backbone, "backbone_model_config", None)
+                if self.guide_backbone is not None
+                else None
+            ),
             "guide_freeze": self.guide_freeze,
             "guide_patch_grid": self.guide_patch_grid,
             "guide_stage_keys": None,

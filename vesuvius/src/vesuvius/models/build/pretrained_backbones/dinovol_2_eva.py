@@ -1,5 +1,6 @@
 from collections import OrderedDict
 import math
+import os
 from typing import Callable, Optional, Tuple
 
 import numpy as np
@@ -8,6 +9,7 @@ import torch.nn.functional as F
 from timm.layers import trunc_normal_, use_fused_attn, DropPath, SwiGLU, GluMlp, Mlp
 from torch import nn
 from torch.nn import LayerNorm
+from torch.nn.attention import SDPBackend, sdpa_kernel
 from torch.utils.checkpoint import checkpoint
 from einops import rearrange
 
@@ -26,6 +28,69 @@ class InitWeights_He(object):
                 module.bias = nn.init.constant_(module.bias, 0)
 
 
+_ATTENTION_BACKENDS = {
+    "cudnn": SDPBackend.CUDNN_ATTENTION,
+    "flash": SDPBackend.FLASH_ATTENTION,
+    "efficient": SDPBackend.EFFICIENT_ATTENTION,
+    "math": SDPBackend.MATH,
+}
+_FALLBACK_BACKEND_ORDER = (
+    SDPBackend.FLASH_ATTENTION,
+    SDPBackend.EFFICIENT_ATTENTION,
+    SDPBackend.CUDNN_ATTENTION,
+    SDPBackend.MATH,
+)
+_NO_CUDNN_ALIASES = frozenset({"no_cudnn", "disable_cudnn", "without_cudnn"})
+_NONE_ATTENTION_BACKEND_ALIASES = frozenset({"none", "null", "default", "auto"})
+
+
+def normalize_attention_backend(backend: Optional[str]) -> Optional[str]:
+    """Normalize an explicit ``attention_backend`` config value without reading env vars."""
+    if backend is None:
+        return None
+    if not isinstance(backend, str):
+        raise ValueError(
+            f"attention_backend must be one of {sorted(_ATTENTION_BACKENDS)}, "
+            f"{sorted(_NO_CUDNN_ALIASES)}, {sorted(_NONE_ATTENTION_BACKEND_ALIASES)}, "
+            f"or None, got {backend!r}"
+        )
+    normalized = backend.strip().lower()
+    if normalized in _NONE_ATTENTION_BACKEND_ALIASES:
+        return None
+    if normalized in _NO_CUDNN_ALIASES:
+        return "no_cudnn"
+    if normalized not in _ATTENTION_BACKENDS:
+        raise ValueError(
+            f"attention_backend must be one of {sorted(_ATTENTION_BACKENDS)}, "
+            f"{sorted(_NO_CUDNN_ALIASES)}, {sorted(_NONE_ATTENTION_BACKEND_ALIASES)}, "
+            f"or None, got {backend!r}"
+        )
+    return normalized
+
+
+def resolve_attention_backend(backend: Optional[str]) -> Optional[str]:
+    """Resolve effective attention backend, honoring ``VESUVIUS_SDPA_BACKEND`` if set."""
+    env_override = os.environ.get("VESUVIUS_SDPA_BACKEND")
+    if env_override is not None and env_override.strip() != "":
+        return normalize_attention_backend(env_override)
+    return normalize_attention_backend(backend)
+
+
+def attention_priority(backend: Optional[str]) -> Optional[list]:
+    """SDPA kernel priority with ``backend`` first and the others as fallbacks."""
+    resolved = normalize_attention_backend(backend)
+    if resolved is None:
+        return None
+    if resolved == "no_cudnn":
+        return [
+            SDPBackend.FLASH_ATTENTION,
+            SDPBackend.EFFICIENT_ATTENTION,
+            SDPBackend.MATH,
+        ]
+    preferred = _ATTENTION_BACKENDS[resolved]
+    return [preferred] + [other for other in _FALLBACK_BACKEND_ORDER if other != preferred]
+
+
 class EvaAttention(nn.Module):
     fused_attn: torch.jit.Final[bool]
     
@@ -41,6 +106,8 @@ class EvaAttention(nn.Module):
             proj_drop: float = 0.,
             attn_head_dim: Optional[int] = None,
             norm_layer: Optional[Callable] = None,
+            attention_backend: Optional[str] = None,
+            qk_norm: bool = False,
     ):
         """
 
@@ -55,6 +122,8 @@ class EvaAttention(nn.Module):
             norm_layer:
         """
         super().__init__()
+        self.attention_backend = resolve_attention_backend(attention_backend)
+        self.attention_priority = attention_priority(self.attention_backend)
         self.num_heads = num_heads
         if attn_head_dim is None and dim % num_heads != 0:
             raise ValueError(f"dim must be divisible by num_heads, got dim={dim}, num_heads={num_heads}")
@@ -83,6 +152,8 @@ class EvaAttention(nn.Module):
             self.qkv = None
             self.q_bias = self.k_bias = self.v_bias = None
         
+        self.q_norm = nn.RMSNorm(head_dim, eps=1e-6) if qk_norm else nn.Identity()
+        self.k_norm = nn.RMSNorm(head_dim, eps=1e-6) if qk_norm else nn.Identity()
         self.attn_drop = nn.Dropout(attn_drop)
         self.norm = norm_layer(all_head_dim) if norm_layer is not None else nn.Identity()
         self.proj = nn.Linear(all_head_dim, dim)
@@ -93,6 +164,7 @@ class EvaAttention(nn.Module):
             x,
             rope: Optional[RopeEmbedding] = None,
             attn_mask: Optional[torch.Tensor] = None,
+            rope_shape: Optional[Tuple[int, ...]] = None,
     ):
         B, N, C = x.shape
         
@@ -112,35 +184,80 @@ class EvaAttention(nn.Module):
             q = self.q_proj(x).reshape(B, N, self.num_heads, -1).transpose(1, 2)  # B, num_heads, N, C
             k = self.k_proj(x).reshape(B, N, self.num_heads, -1).transpose(1, 2)
             v = self.v_proj(x).reshape(B, N, self.num_heads, -1).transpose(1, 2)
+
+        q = self.q_norm(q).type_as(v)
+        k = self.k_norm(k).type_as(v)
         
         if rope is not None:
             q = apply_rotary_embedding(q, rope, prefix_tokens=self.num_prefix_tokens).type_as(v)
             k = apply_rotary_embedding(k, rope, prefix_tokens=self.num_prefix_tokens).type_as(v)
         
-        if self.fused_attn:
-            x = F.scaled_dot_product_attention(
-                q, k, v,
-                attn_mask=attn_mask,
-                dropout_p=self.attn_drop.p if self.training else 0.,
-            )
-        else:
-            raise RuntimeError("Fused attention should be used.")
-            q = q * self.scale
-            attn = (q @ k.transpose(-2, -1))
-            
-            if attn_mask is not None:
-                attn_mask = attn_mask.to(torch.bool)
-                attn = attn.masked_fill(~attn_mask[:, None, None, :], float("-inf"))
-            attn = attn.softmax(dim=-1)
-            
-            attn = self.attn_drop(attn)
-            x = attn @ v
-        
-        x = x.transpose(1, 2).reshape(B, N, C)
+        x = self._attention(q, k, v, attn_mask=attn_mask, spatial_shape=rope_shape)
+        x = x.transpose(1, 2).reshape(B, N, -1)
         x = self.norm(x)
         x = self.proj(x)
         x = self.proj_drop(x)
         return x
+
+    def _attention(self, q, k, v, *, attn_mask=None, spatial_shape=None):
+        del spatial_shape
+        if not self.fused_attn:
+            raise RuntimeError("Fused attention should be used.")
+        dropout_p = self.attn_drop.p if self.training else 0.
+        if self.attention_priority is None:
+            return F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask, dropout_p=dropout_p)
+        with sdpa_kernel(self.attention_priority, set_priority=True):
+            return F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask, dropout_p=dropout_p)
+
+
+class EvaAxialAttention(EvaAttention):
+    """One axis pass, with global prefix queries and prefix keys in each line."""
+
+    def __init__(self, *args, axis: int, ndim: int, **kwargs):
+        super().__init__(*args, **kwargs)
+        if ndim not in (2, 3) or not 0 <= axis < ndim:
+            raise ValueError("axial attention requires a valid axis in a 2D or 3D grid")
+        self.axis = axis
+        self.ndim = ndim
+
+    def _attention(self, q, k, v, *, attn_mask=None, spatial_shape=None):
+        if attn_mask is not None:
+            raise ValueError("axial attention does not support an explicit attention mask; use voxel masking")
+        if (
+            spatial_shape is None
+            or len(spatial_shape) != self.ndim
+            or any(size <= 0 for size in spatial_shape)
+            or math.prod(spatial_shape) != q.shape[-2] - self.num_prefix_tokens
+        ):
+            raise ValueError("axial attention requires spatial_shape matching the patch token grid")
+        B, H, _, C = q.shape
+        P = self.num_prefix_tokens
+        line_length = spatial_shape[self.axis]
+        other_axes = [axis for axis in range(self.ndim) if axis != self.axis]
+        other_shape = [spatial_shape[axis] for axis in other_axes]
+        line_count = math.prod(other_shape)
+        order = [0, *[axis + 2 for axis in other_axes], 1, self.axis + 2, self.ndim + 2]
+        inverse = [order.index(index) for index in range(len(order))]
+
+        def lines(tensor):
+            return tensor[:, :, P:].reshape(B, H, *spatial_shape, C).permute(order).reshape(
+                B * line_count, H, line_length, C
+            )
+
+        def line_keys(tensor):
+            patches = lines(tensor)
+            if not P:
+                return patches
+            prefix = tensor[:, :, :P].unsqueeze(1).expand(B, line_count, H, P, C)
+            return torch.cat((prefix.reshape(B * line_count, H, P, C), patches), dim=-2)
+
+        patches = super()._attention(lines(q), line_keys(k), line_keys(v))
+        patches = patches.reshape(B, *other_shape, H, line_length, C).permute(inverse)
+        patches = patches.reshape(B, H, math.prod(spatial_shape), C)
+        if not P:
+            return patches
+        prefix = super()._attention(q[:, :, :P], k, v)
+        return torch.cat((prefix, patches), dim=-2)
 
 
 class EvaBlock(nn.Module):
@@ -167,6 +284,9 @@ class EvaBlock(nn.Module):
             rope_impl=None,
             rope_kwargs=None,
             ndim: Optional[int] = None,
+            attention_type: str = "full",
+            attention_backend: Optional[str] = None,
+            qk_norm: bool = False,
     ):
         """
 
@@ -190,9 +310,14 @@ class EvaBlock(nn.Module):
         super().__init__()
         if rope_kwargs is None:
             rope_kwargs = {}
+        if attention_type not in {"full", "axial"}:
+            raise ValueError(f"Unknown attention_type={attention_type!r}; expected 'full' or 'axial'")
+        if attention_type == "axial" and ndim not in (2, 3):
+            raise ValueError("axial attention requires ndim=2 or ndim=3")
+        self.attention_type = attention_type
         self.norm1 = norm_layer(dim)
-        self.attn = EvaAttention(
-            dim,
+        attention_kwargs = dict(
+            dim=dim,
             num_heads=num_heads,
             qkv_bias=qkv_bias,
             qkv_fused=qkv_fused,
@@ -201,7 +326,23 @@ class EvaBlock(nn.Module):
             proj_drop=proj_drop,
             attn_head_dim=attn_head_dim,
             norm_layer=norm_layer if scale_attn_inner else None,
+            attention_backend=attention_backend,
+            qk_norm=qk_norm,
         )
+        self.attn = (
+            EvaAxialAttention(**attention_kwargs, axis=0, ndim=ndim)
+            if attention_type == "axial"
+            else EvaAttention(**attention_kwargs)
+        )
+        self.axial_norms = nn.ModuleList()
+        self.axial_attns = nn.ModuleList()
+        self.axial_gammas = nn.ParameterList()
+        if attention_type == "axial":
+            for axis in range(1, ndim):
+                self.axial_norms.append(norm_layer(dim))
+                self.axial_attns.append(EvaAxialAttention(**attention_kwargs, axis=axis, ndim=ndim))
+                if init_values is not None:
+                    self.axial_gammas.append(nn.Parameter(init_values * torch.ones(dim)))
         self.rope_embed = None
         if rope_impl is not None:
             if attn_head_dim is None and dim % num_heads != 0:
@@ -260,12 +401,14 @@ class EvaBlock(nn.Module):
             if rope_shape is None:
                 raise ValueError("rope_shape must be provided when using per-block RoPE")
             rope = self.rope_embed.get_embed(rope_shape)
-        if self.gamma_1 is None:
-            x = x + self.drop_path1(self.attn(self.norm1(x), rope=rope, attn_mask=attn_mask))
-            x = x + self.drop_path2(self.mlp(self.norm2(x)))
-        else:
-            x = x + self.drop_path1(self.gamma_1 * self.attn(self.norm1(x), rope=rope, attn_mask=attn_mask))
-            x = x + self.drop_path2(self.gamma_2 * self.mlp(self.norm2(x)))
+        update = self.attn(self.norm1(x), rope=rope, attn_mask=attn_mask, rope_shape=rope_shape)
+        x = x + self.drop_path1(update if self.gamma_1 is None else self.gamma_1 * update)
+        for index, (norm, attention) in enumerate(zip(self.axial_norms, self.axial_attns)):
+            gamma = self.axial_gammas[index] if self.gamma_1 is not None else None
+            update = attention(norm(x), rope=rope, attn_mask=attn_mask, rope_shape=rope_shape)
+            x = x + self.drop_path1(update if gamma is None else gamma * update)
+        update = self.mlp(self.norm2(x))
+        x = x + self.drop_path2(update if self.gamma_2 is None else self.gamma_2 * update)
         return x
 
 
@@ -357,12 +500,26 @@ class Eva(nn.Module):
             use_rot_pos_emb: bool = True,
             dynamic_img_size: bool = False,
             num_reg_tokens: int = 0,
+            untie_cls_and_patch_norms: bool = False,
+            untie_global_and_local_cls_norm: bool = False,
             drop_path_scale: bool = True,
             rope_impl=RopePositionEmbedding,
             rope_kwargs=None,
             grad_checkpointing=False,
             deeper_embed_patch_chunk_size: Optional[int | Tuple[int, ...]] = None,
             deeper_embed_batch_chunk_size: Optional[int] = None,
+            deeper_embed_stage_channels: Optional[Tuple[int, ...]] = None,
+            deeper_embed_depth_per_level: Optional[Tuple[int, ...]] = None,
+            deeper_embed_use_stem: bool = True,
+            deeper_embed_final_projection: bool = True,
+            deeper_embed_channels_last: bool = False,
+            deeper_embed_stage_strides=None,
+            deeper_embed_stem_channels: Optional[int] = None,
+            deeper_embed_stem_type: Optional[str] = None,
+            deeper_embed_padding_mode: str = "reflect",
+            attention_type: str = "full",
+            attention_backend: Optional[str] = None,
+            qk_norm: bool = False,
     ):
         """
         Diff to timm implementation
@@ -394,6 +551,7 @@ class Eva(nn.Module):
             deeper_embed_batch_chunk_size,
             name="deeper_embed_batch_chunk_size",
         )
+        self.return_embed_skips = False
 
         if self.embedding_type == "deeper":
             self._assert_patch_aligned(
@@ -421,6 +579,15 @@ class Eva(nn.Module):
                 patch_size=tuple(self.patch_size),
                 input_channels=input_channels,
                 embed_dim=embed_dim,
+                stage_channels=deeper_embed_stage_channels,
+                depth_per_level=deeper_embed_depth_per_level,
+                use_stem=deeper_embed_use_stem,
+                final_projection=deeper_embed_final_projection,
+                stage_strides=deeper_embed_stage_strides,
+                stem_channels=deeper_embed_stem_channels,
+                stem_type=deeper_embed_stem_type,
+                channels_last=deeper_embed_channels_last,
+                padding_mode=deeper_embed_padding_mode,
             )
         else:
             raise ValueError(
@@ -470,7 +637,7 @@ class Eva(nn.Module):
         if drop_path_uniform is True:
             dpr = [drop_path_rate] * depth
         else:
-            dpr = [x.item() for x in torch.linspace(0, drop_path_rate, depth)]  # stochastic depth decay rule
+            dpr = [x.item() for x in torch.linspace(0, drop_path_rate, depth, device="cpu")]  # stochastic depth decay rule
         
         block_fn = EvaBlock
         self.blocks = nn.ModuleList([
@@ -479,6 +646,7 @@ class Eva(nn.Module):
                 num_heads=num_heads,
                 qkv_bias=qkv_bias,
                 qkv_fused=qkv_fused,
+                qk_norm=qk_norm,
                 mlp_ratio=mlp_ratio,
                 swiglu_mlp=swiglu_mlp,
                 scale_mlp=scale_mlp,
@@ -493,13 +661,19 @@ class Eva(nn.Module):
                 rope_impl=rope_impl if self.use_per_block_rope else None,
                 rope_kwargs=rope_kwargs if self.use_per_block_rope else None,
                 ndim=self.ndim,
+                attention_type=attention_type,
+                attention_backend=attention_backend,
             )
             for i in range(depth)])
         
         self.norm = norm_layer(embed_dim)
+        self.cls_norm = norm_layer(embed_dim) if untie_cls_and_patch_norms else None
+        self.local_cls_norm = norm_layer(embed_dim) if untie_global_and_local_cls_norm else None
         self.mask_token = nn.Parameter(torch.zeros(1, 1, embed_dim))
         
         self._init_weights()
+        if self.embedding_type == "deeper" and deeper_embed_channels_last:
+            self.down_projection.to(memory_format=self.down_projection.memory_format)
     
     def _init_weights(self):
         def init_fn(m):
@@ -687,26 +861,68 @@ class Eva(nn.Module):
         slices = tuple(slice(start, start + size) for start, size in zip(starts, target_patch_shape))
         return x[(slice(None), slice(None), *slices)]
     
-    def prepare_tokens_with_masks(self, x, masks=None, *, view_kind: str = "global"):
+    def _down_project_with_skips(self, x: torch.Tensor, skips: list[torch.Tensor]) -> torch.Tensor:
+        if self.embedding_type != "deeper":
+            raise ValueError("embedding skips require the deeper CNN embedding")
+        batch_chunk_size = self.deeper_embed_batch_chunk_size
+        if batch_chunk_size is None or x.shape[0] <= batch_chunk_size:
+            tokens, levels = self.down_projection(x, return_skips=True)
+            skips.extend(levels)
+            return tokens
+        chunks = x.split(batch_chunk_size)
+        outputs = [self.down_projection(chunk, return_skips=True) for chunk in chunks]
+        skips.extend(torch.cat(level, dim=0) for level in zip(*(levels for _, levels in outputs)))
+        return torch.cat([tokens for tokens, _ in outputs], dim=0)
+
+    def prepare_tokens_with_masks(self, x, masks=None, *, view_kind: str = "global", skips=None):
         spatial = tuple(x.shape[2:])
         self._assert_patch_aligned(spatial, tuple(self.patch_size), context="input shape")
         if self.embedding_type == "deeper":
-            target_spatial = self._resolve_target_spatial_shape(spatial, view_kind=view_kind)
-            target_patch_shape = tuple(int(size) // int(patch) for size, patch in zip(target_spatial, self.patch_size))
-            if (
+            if not self.dynamic_img_size or self.deeper_embed_patch_chunk_size is not None:
+                if skips is not None and self.deeper_embed_patch_chunk_size is not None:
+                    raise ValueError(
+                        "CNN embedding skips cannot be combined with deeper_embed_patch_chunk_size"
+                    )
+                target_spatial = self._resolve_target_spatial_shape(spatial, view_kind=view_kind)
+                target_patch_shape = tuple(
+                    int(size) // int(patch) for size, patch in zip(target_spatial, self.patch_size)
+                )
+                if skips is not None:
+                    if target_spatial != spatial:
+                        raise ValueError(
+                            f"CNN embedding skips require input spatial shape {target_spatial}, got {spatial}"
+                        )
+                    x = self._down_project_with_skips(x, skips)
+                elif (
                     self.deeper_embed_patch_chunk_size is not None
                     or self.deeper_embed_batch_chunk_size is not None
-            ):
-                x = self.down_projection.forward_tiled(
-                    x,
-                    target_patch_shape=target_patch_shape,
-                    patch_chunk_size=self.deeper_embed_patch_chunk_size,
-                    batch_chunk_size=self.deeper_embed_batch_chunk_size,
-                )
+                ):
+                    x = self.down_projection.forward_tiled(
+                        x,
+                        target_patch_shape=target_patch_shape,
+                        patch_chunk_size=self.deeper_embed_patch_chunk_size,
+                        batch_chunk_size=self.deeper_embed_batch_chunk_size,
+                    )
+                else:
+                    x = self.down_projection(x)
+                    x = self._crop_embedded_grid(x, target_spatial)
             else:
-                x = self.down_projection(x)
-                x = self._crop_embedded_grid(x, target_spatial)
+                target_spatial = spatial
+                if skips is not None:
+                    x = self._down_project_with_skips(x, skips)
+                elif (
+                    self.deeper_embed_batch_chunk_size is not None
+                    and x.shape[0] > self.deeper_embed_batch_chunk_size
+                ):
+                    x = torch.cat(
+                        [self.down_projection(chunk) for chunk in x.split(self.deeper_embed_batch_chunk_size)],
+                        dim=0,
+                    )
+                else:
+                    x = self.down_projection(x)
         else:
+            if skips is not None:
+                raise ValueError("embedding skips require the deeper CNN embedding")
             x = self.down_projection(x)
             target_spatial = spatial
         if self.ndim == 2:
@@ -730,22 +946,63 @@ class Eva(nn.Module):
             x_out = self.forward_features(x, masks, view_kind=view_kind)
             output.append(x_out)
         return output
-    
-    def forward_features(self, x, masks=None, *, view_kind: str = "global"):
-        x, rot_pos_embed, rope_shape = self.prepare_tokens_with_masks(x, masks, view_kind=view_kind)
-        for blk in self.blocks:
-            if self.grad_checkpointing and not torch.jit.is_scripting():
-                x = checkpoint(blk, x, rope=rot_pos_embed, rope_shape=rope_shape)
-            else:
-                x = blk(x, rope=rot_pos_embed, rope_shape=rope_shape)
-        x = self.norm(x)
-        outputs = {
-            "x_norm_clstoken": x[:, 0] if self.num_class_tokens > 0 else None,
-            "x_norm_regtokens": x[:, self.num_class_tokens:self.num_prefix_tokens],
-            "x_norm_patchtokens": x[:, self.num_prefix_tokens:],
+
+    def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs):
+        for name in ("cls_norm", "local_cls_norm"):
+            norm = getattr(self, name, None)
+            if norm is None:
+                continue
+            source = "cls_norm" if name == "local_cls_norm" and self.cls_norm is not None else "norm"
+            for key in norm.state_dict():
+                target_key = f"{prefix}{name}.{key}"
+                source_key = f"{prefix}{source}.{key}"
+                if target_key not in state_dict and source_key in state_dict:
+                    state_dict[target_key] = state_dict[source_key].clone()
+        super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
+
+    def _format_features(self, x, masks, *, view_kind: str):
+        if view_kind not in {"global", "local"}:
+            raise ValueError(f"Unknown view_kind={view_kind!r}")
+        if self.cls_norm is None and self.local_cls_norm is None:
+            normalized = self.norm(x)
+            prefix = normalized[:, :self.num_prefix_tokens]
+            patches = normalized[:, self.num_prefix_tokens:]
+        else:
+            prefix_norm = self.cls_norm if self.cls_norm is not None else self.norm
+            if self.training and view_kind == "local" and self.local_cls_norm is not None:
+                prefix_norm = self.local_cls_norm
+            prefix = prefix_norm(x[:, :self.num_prefix_tokens])
+            patches = self.norm(x[:, self.num_prefix_tokens:])
+        return {
+            "x_norm_clstoken": prefix[:, 0] if self.num_class_tokens > 0 else None,
+            "x_norm_regtokens": prefix[:, self.num_class_tokens:],
+            "x_norm_patchtokens": patches,
             "x_prenorm": x,
             "masks": masks,
         }
+
+    def _should_checkpoint(self) -> bool:
+        return bool(
+            self.grad_checkpointing
+            and self.training
+            and torch.is_grad_enabled()
+            and not torch.jit.is_scripting()
+        )
+    
+    def forward_features(self, x, masks=None, *, view_kind: str = "global"):
+        skips = [] if self.return_embed_skips and view_kind == "global" else None
+        x, rot_pos_embed, rope_shape = self.prepare_tokens_with_masks(
+            x, masks, view_kind=view_kind, skips=skips
+        )
+        use_ckpt = self._should_checkpoint()
+        for blk in self.blocks:
+            if use_ckpt:
+                x = checkpoint(blk, x, rope=rot_pos_embed, rope_shape=rope_shape, use_reentrant=False)
+            else:
+                x = blk(x, rope=rot_pos_embed, rope_shape=rope_shape)
+        outputs = self._format_features(x, masks, view_kind=view_kind)
+        if skips is not None:
+            outputs["embed_skips"] = skips
         return outputs
     
     def forward(self, x, masks=None, is_training=True, *, view_kind: str = "global"):
@@ -872,29 +1129,26 @@ class EvaWithChunking(Eva):
         self.blocks = nn.ModuleList(chunks)
     
     def forward_features(self, x, masks=None, *, view_kind: str = "global"):
-        x, rot_pos_embed, rope_shape = self.prepare_tokens_with_masks(x, masks, view_kind=view_kind)
-        
+        skips = [] if self.return_embed_skips and view_kind == "global" else None
+        x, rot_pos_embed, rope_shape = self.prepare_tokens_with_masks(
+            x, masks, view_kind=view_kind, skips=skips
+        )
+        use_ckpt = self._should_checkpoint()
         if self.chunked_blocks:
             for chunk in self.blocks:
-                if self.grad_checkpointing and not torch.jit.is_scripting():
-                    x = checkpoint(chunk, x, rope=rot_pos_embed, rope_shape=rope_shape)
+                if use_ckpt:
+                    x = checkpoint(chunk, x, rope=rot_pos_embed, rope_shape=rope_shape, use_reentrant=False)
                 else:
                     x = chunk(x, rope=rot_pos_embed, rope_shape=rope_shape)
         else:
             for blk in self.blocks:
-                if self.grad_checkpointing and not torch.jit.is_scripting():
-                    x = checkpoint(blk, x, rope=rot_pos_embed, rope_shape=rope_shape)
+                if use_ckpt:
+                    x = checkpoint(blk, x, rope=rot_pos_embed, rope_shape=rope_shape, use_reentrant=False)
                 else:
                     x = blk(x, rope=rot_pos_embed, rope_shape=rope_shape)
-        
-        x = self.norm(x)
-        outputs = {
-            "x_norm_clstoken": x[:, 0] if self.num_class_tokens > 0 else None,
-            "x_norm_regtokens": x[:, self.num_class_tokens:self.num_prefix_tokens],
-            "x_norm_patchtokens": x[:, self.num_prefix_tokens:],
-            "x_prenorm": x,
-            "masks": masks,
-        }
+        outputs = self._format_features(x, masks, view_kind=view_kind)
+        if skips is not None:
+            outputs["embed_skips"] = skips
         return outputs
     
     def forward(self, x, masks=None, is_training=True, *, view_kind: str = "global"):

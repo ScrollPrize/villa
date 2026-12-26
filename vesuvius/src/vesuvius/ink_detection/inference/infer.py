@@ -1195,10 +1195,15 @@ def configure_single_model(
         raise ValueError(
             f"Flat inference requires checkpoint mode='flat', got {config.data.mode!r}"
         )
+    from vesuvius.models.build.build_network_from_config import (
+        skip_pretrained_backbone_loading,
+    )
+
     selected_state, state = select_inference_weights(
         payload, source=checkpoint
     )
-    base_model = make_model(config)
+    with skip_pretrained_backbone_loading():
+        base_model = make_model(config)
     incompatibility = load_flat_inference_state(base_model, state)
     LOGGER.info(
         "Loaded %s weights from %s (missing_keys=%d unexpected_keys=%d)",

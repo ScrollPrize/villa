@@ -1,4 +1,5 @@
 import os
+from collections.abc import Mapping
 from typing import Optional, Tuple, Union
 import numpy as np
 # import zarr # No longer needed directly in VCDataset
@@ -13,21 +14,85 @@ import vc_reader.transforms as A
 from vc_reader.reader import ZarrGroup, open_node
 from vesuvius.data.zarr_chunk_index import build_chunk_occupancy, compute_patch_non_empty_mask
 
+_INK_NORMALIZATION_ALIASES = {
+    'robust': 'robust_mad',
+    'mad': 'robust_mad',
+    'robust_percentile': 'robust_percentile_span',
+    'percentile_span': 'robust_percentile_span',
+    'min_max': 'minmax',
+    'percentile_min_max': 'percentile_minmax',
+    'clipped_minmax': 'percentile_minmax',
+    'clipped_min_max': 'percentile_minmax',
+    'identity': 'none',
+}
+
+
+def _mapping_normalization_pipeline(spec: Mapping):
+    raw_mode = str(spec.get('mode', 'robust_mad')).strip().lower()
+    mode = _INK_NORMALIZATION_ALIASES.get(raw_mode, raw_mode)
+    if mode == 'none':
+        return None
+    if mode == 'divide':
+        divisor = float(spec.get('divisor', 255.0))
+        if divisor <= 0.0:
+            raise ValueError(f"divide normalization requires divisor > 0, got {divisor!r}")
+        transform = A.Normalize('fixed', scale=divisor)
+    elif mode == 'clip_zscore':
+        required = ('clip_min', 'clip_max', 'mean', 'std')
+        missing = [k for k in required if k not in spec or spec[k] is None]
+        if missing:
+            raise ValueError(f"clip_zscore normalization requires keys: {missing}")
+        clip_min, clip_max = float(spec['clip_min']), float(spec['clip_max'])
+        mean, std = float(spec['mean']), float(spec['std'])
+        if not clip_min < clip_max or std <= 0.0:
+            raise ValueError(
+                f"clip_zscore requires clip_min < clip_max and std > 0, got ({clip_min}, {clip_max}), std={std}"
+            )
+        transform = A.Normalize('fixed', center=mean, scale=max(std, 1e-8), bounds=(clip_min, clip_max))
+    elif mode == 'minmax':
+        transform = A.Normalize('minmax')
+    elif mode in ('robust_mad', 'robust_percentile_span', 'percentile_minmax'):
+        lower = float(spec.get('percentile_lower', 1.0))
+        upper = float(spec.get('percentile_upper', 99.0))
+        if not 0.0 <= lower < upper <= 100.0:
+            raise ValueError(f"Percentiles must satisfy 0 <= lower < upper <= 100, got ({lower}, {upper})")
+        if mode == 'robust_mad':
+            transform = A.Normalize('robust', lower=lower, upper=upper)
+        else:
+            transform = A.Normalize(
+                'percentile', lower=lower, upper=upper, median=(mode == 'robust_percentile_span')
+            )
+    else:
+        raise ValueError(f"Invalid normalization_scheme mapping mode: {raw_mode!r}")
+    return A.Pipeline([transform], backend='cpu')
+
+
 def _normalization_pipeline(scheme, global_mean, global_std, intensity_props):
     """The transform of a normalization scheme; None for ``none``."""
-    if scheme == 'none':
+    if isinstance(scheme, Mapping):
+        return _mapping_normalization_pipeline(scheme)
+    if not isinstance(scheme, str):
+        raise ValueError(f"Invalid normalization_scheme: {scheme!r}")
+    scheme_norm = scheme.strip().lower()
+    if scheme_norm in ('none', 'identity'):
         return None
-    if scheme == 'instance_zscore':
+    if scheme_norm == 'instance_zscore':
         transform = A.Normalize('zscore', nonzero=False, eps=1e-8)
-    elif scheme == 'global_zscore':
+    elif scheme_norm == 'global_zscore':
         if global_mean is None or global_std is None:
             raise ValueError("global_mean and global_std must be provided when normalization_scheme is 'global_zscore'")
         transform = A.Normalize('fixed', center=float(global_mean), scale=max(float(global_std), 1e-8))
-    elif scheme == 'instance_minmax':
+    elif scheme_norm == 'divide':
+        transform = A.Normalize('fixed', scale=255.0)
+    elif scheme_norm in ('instance_minmax', 'minmax', 'min_max', 'rescale_to_01'):
         transform = A.Normalize('minmax')
-    elif scheme == 'percentile_minmax':
+    elif scheme_norm in ('percentile_minmax', 'percentile_min_max', 'clipped_minmax', 'clipped_min_max'):
         transform = A.Normalize('percentile', lower=1.0, upper=99.0)
-    elif scheme == 'ct':
+    elif scheme_norm in ('robust', 'robust_mad', 'mad'):
+        transform = A.Normalize('robust')
+    elif scheme_norm in ('robust_percentile_span', 'robust_percentile', 'percentile_span'):
+        transform = A.Normalize('percentile', lower=1.0, upper=99.0, median=True)
+    elif scheme_norm == 'ct':
         required = ['mean', 'std', 'percentile_00_5', 'percentile_99_5']
         if not intensity_props or not all(key in intensity_props for key in required):
             raise ValueError(f"CT normalization requires intensity_props with keys: {required}")
