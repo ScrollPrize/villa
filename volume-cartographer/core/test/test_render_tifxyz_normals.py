@@ -75,5 +75,36 @@ class NormalsTest(unittest.TestCase):
             outer, inner = means[grid, "auto"]
             self.assertGreater(outer - inner, 30, f"{grid}: layer 0 reads radius {outer:.0f}, layer 2 radius {inner:.0f}")
 
+    def test_auto_flip_decides_a_crop_from_its_own_piece(self):
+        # Two arcs of one cylinder (centre x = y = 150, radius 100) at the same heights, stored in opposite directions,
+        # in a coarse mesh only 4 rows high. A crop of either arc turns its layers toward the centre; the whole mesh,
+        # half facing each way, cannot be decided.
+        radius, heights, arc = 100.0, np.arange(1, 5) * STEP, np.arange(-6, 7) * STEP / 100.0
+        angles = np.concatenate([arc, np.full(3, np.nan), np.pi + arc[::-1]])
+        with tempfile.TemporaryDirectory() as t:
+            t = Path(t); vol = t / "v.zarr"; (vol / "0").mkdir(parents=True); (vol / ".zgroup").write_text('{"zarr_format": 2}')
+            shape = (64, 300, 300)
+            (vol / "0" / ".zarray").write_text(json.dumps({"zarr_format": 2, "shape": list(shape), "chunks": list(shape), "dtype": "|u1", "compressor": None, "filters": None, "fill_value": 0, "order": "C", "dimension_separator": "."}))
+            distance = np.hypot(*np.meshgrid(np.arange(300) - 150.0, np.arange(300) - 150.0, indexing="ij"))
+            (vol / "0" / "0.0.0").write_bytes(np.broadcast_to(np.minimum(distance, 255).astype(np.uint8), shape).tobytes())
+            a, z = np.meshgrid(angles, heights)
+            mesh = t / "pieces.tifxyz"; mesh.mkdir()
+            for name, v in (("x", 150 + radius * np.cos(a)), ("y", 150 + radius * np.sin(a)), ("z", z)):
+                tifffile.imwrite(mesh / f"{name}.tif", np.where(np.isfinite(a), v, -1).astype(np.float32))
+            (mesh / "meta.json").write_text(json.dumps({"format": "tifxyz", "type": "seg", "uuid": "pieces", "scale": [1 / STEP, 1 / STEP]}))
+
+            def render(out, *crop):
+                return subprocess.run([RENDERER, "-v", str(vol), "-s", str(mesh), "-g", "0", "--scale", "1", "--num-slices", "3", "--slice-step", "20", "--surface-interpolation", "linear", "--pyramid", "0", "--tif-output", str(out), "--auto-flip-normals", *crop], text=True, capture_output=True)
+
+            whole = render(t / "whole")
+            self.assertEqual(whole.returncode, 1)
+            self.assertIn("--auto-flip-normals cannot tell", whole.stderr)
+            for piece, x in (("first arc", 0), ("second arc", 16 * STEP)):
+                result = render(t / piece, "--crop-x", str(x), "--crop-y", "0", "--crop-width", str(12 * STEP), "--crop-height", str(3 * STEP))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                outer, inner = [tifffile.imread(t / piece / f"{i:02d}.tif").astype(float) for i in (0, 2)]
+                inside = (outer > 0) & (inner > 0)
+                self.assertGreater(outer[inside].mean() - inner[inside].mean(), 30, f"{piece}: layer 0 should lie outside layer 2")
+
 if __name__ == "__main__":
     unittest.main()

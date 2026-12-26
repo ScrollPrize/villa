@@ -168,6 +168,17 @@ static void computeCanvasOrigin(const cv::Size& size, float& u0, float& v0)
     v0 = -0.5f * (size.height - 1.0f);
 }
 
+// The grid raster of the canvas pixels `pixels` of a `fullSize` canvas rendered at `renderScale`.
+static vcr::grid::Raster canvasRaster(const QuadSurface& surf, const cv::Size& fullSize, const cv::Rect& pixels,
+                                      float renderScale)
+{
+    float u0, v0;
+    computeCanvasOrigin(fullSize, u0, v0);
+    u0 += float(pixels.x);
+    v0 += float(pixels.y);
+    return surf.gridRaster(double(u0 / renderScale), double(v0 / renderScale), renderScale, pixels.size());
+}
+
 // Surface coordinates (working-level voxels, XYZ) to indices of the rendered
 // pyramid level: index = scale * c + offset per axis, from the two levels' placements.
 struct LevelMap {
@@ -229,12 +240,18 @@ static RenderSurface renderSurface(const QuadSurface& surf, vcr::grid::Interpola
     return r;
 }
 
+// Which way the rendered part of a surface faces the scroll centre, for --auto-flip-normals. The sheet wraps around
+// the umbilicus axis, so in each band of height along `axis` a circle fitted to the whole surface's positions (across
+// the axis) has its centre on the scroll's side; a local bend in the rendered part cannot move it. Points of the
+// rendered raster `crop` then vote on whether their normals point away from that centre. A band does not vote when the
+// rendered normals there are nearly parallel (too flat to tell), when a constant direction explains the normals as well
+// as the circle does, or when the surface covers less than kCurvedArc of the circle.
 struct ScrollSide {
-    std::size_t away = 0, toward = 0;
+    std::size_t away = 0, toward = 0;  // rendered points whose normal points away from / toward their band's centre
     int bands = 0, curvedBands = 0;
 };
 
-static ScrollSide scrollSide(const vcr::grid::Surface& grid, const cv::Rect& roi, const cv::Vec3d& axis)
+static ScrollSide scrollSide(const vcr::grid::Surface& grid, vcr::grid::Raster crop, const cv::Vec3d& axis)
 {
     constexpr double kCurvedArc = 15.0 * CV_PI / 180;
     // Mean squared transverse component of unit normals on a uniform arc.
@@ -243,10 +260,29 @@ static ScrollSide scrollSide(const vcr::grid::Surface& grid, const cv::Rect& roi
     constexpr std::size_t kPointsPerBand = 2000;
     constexpr std::size_t kMaxBands = 16;
     ScrollSide side;
-    if (roi.width < 2 || roi.height < 2)
-        return side;
 
-    // A local bend can face away from the scroll centre. Fit the whole band, but only let the crop vote.
+    // Height along the axis, position and normal across it, sorted by height.
+    const cv::Vec3d a = cv::normalize(axis);
+    const cv::Vec3d e1 = cv::normalize(std::abs(a[0]) < 0.9 ? cv::Vec3d(1, 0, 0) - a * a[0] : cv::Vec3d(0, 1, 0) - a * a[1]);
+    const cv::Vec3d e2 = a.cross(e1);
+    struct Sample {
+        double h, x, y;
+        cv::Vec2d normal;
+    };
+    const auto toSamples = [&](const std::vector<float>& xyz, const std::vector<float>& normals) {
+        std::vector<Sample> out;
+        out.reserve(xyz.size() / 3);
+        for (std::size_t i = 0; i < xyz.size() / 3; ++i) {
+            const cv::Vec3d p(xyz[3 * i], xyz[3 * i + 1], xyz[3 * i + 2]);
+            const cv::Vec3d q(normals[3 * i], normals[3 * i + 1], normals[3 * i + 2]);
+            if (std::isfinite(p.dot(p)) && std::isfinite(q.dot(q)))
+                out.push_back(Sample{p.dot(a), p.dot(e1), p.dot(e2), cv::Vec2d(q.dot(e1), q.dot(e2))});
+        }
+        std::sort(out.begin(), out.end(), [](const Sample& l, const Sample& r) { return l.h < r.h; });
+        return out;
+    };
+
+    // The whole surface fits the circles: cell centres on a stride that keeps the count near kMaxPoints.
     const auto& vertices = grid.vertices();
     const int step = std::max(1, int(std::ceil(std::sqrt(double(vertices.rows) * vertices.cols / kMaxPoints))));
     std::vector<float> xy;
@@ -255,58 +291,58 @@ static ScrollSide scrollSide(const vcr::grid::Surface& grid, const cv::Rect& roi
             xy.push_back(float(c) + 0.5f);
             xy.push_back(float(r) + 0.5f);
         }
-    const std::size_t n = xy.size() / 2;
-    std::vector<float> xyz(3 * n), normals(3 * n);
-    grid.pointsAt(xy.data(), n, xyz.data(), normals.data());
+    std::vector<float> xyz(xy.size() / 2 * 3), normals(xy.size() / 2 * 3);
+    grid.pointsAt(xy.data(), xy.size() / 2, xyz.data(), normals.data());
+    const std::vector<Sample> fit = toSamples(xyz, normals);
 
-    const cv::Vec3d a = cv::normalize(axis);
-    const cv::Vec3d e1 = cv::normalize(std::abs(a[0]) < 0.9 ? cv::Vec3d(1, 0, 0) - a * a[0] : cv::Vec3d(0, 1, 0) - a * a[1]);
-    const cv::Vec3d e2 = a.cross(e1);
-    const cv::Rect2f cells = roi - cv::Size(1, 1);
-    struct Sample { double h, x, y; cv::Vec2d normal; bool inCrop; };
-    std::vector<Sample> samples;
-    samples.reserve(n);
-    for (std::size_t i = 0; i < n; ++i) {
-        const cv::Vec3d p(xyz[3 * i], xyz[3 * i + 1], xyz[3 * i + 2]);
-        const cv::Vec3d q(normals[3 * i], normals[3 * i + 1], normals[3 * i + 2]);
-        if (std::isfinite(p.dot(p)) && std::isfinite(q.dot(q)))
-            samples.push_back({p.dot(a), p.dot(e1), p.dot(e2), {q.dot(e1), q.dot(e2)},
-                               cells.contains({xy[2 * i], xy[2 * i + 1]})});
-    }
-    if (samples.empty())
+    // The rendered raster votes: every k-th pixel, so the count follows the rendered area, not the mesh spacing.
+    if (crop.width < 1 || crop.height < 1)
         return side;
-    std::sort(samples.begin(), samples.end(), [](const Sample& l, const Sample& r) { return l.h < r.h; });
+    const int k = std::max(1, int(std::ceil(std::sqrt(double(crop.width) * crop.height / kMaxPoints))));
+    crop.sx *= k;
+    crop.sy *= k;
+    crop.kx *= k;
+    crop.ky *= k;
+    crop.width = (crop.width + k - 1) / k;
+    crop.height = (crop.height + k - 1) / k;
+    xyz.assign(3 * std::size_t(crop.width) * std::size_t(crop.height), 0.0f);
+    normals.assign(xyz.size(), 0.0f);
+    grid.resample(crop, xyz.data(), normals.data());
+    const std::vector<Sample> votes = toSamples(xyz, normals);
+    if (fit.empty() || votes.empty())
+        return side;
 
-    const int bands = int(std::clamp<std::size_t>(samples.size() / kPointsPerBand, 1, kMaxBands));
+    const auto below = [](const Sample& s, double h) { return s.h < h; };
+    const int bands = int(std::clamp<std::size_t>(fit.size() / kPointsPerBand, 1, kMaxBands));
     for (int b = 0; b < bands; ++b) {
-        const std::size_t i0 = samples.size() * b / bands, i1 = samples.size() * (b + 1) / bands;
+        const std::size_t i0 = fit.size() * b / bands, i1 = fit.size() * (b + 1) / bands;
+        // The rendered points at this band's heights; the lowest and highest bands take any beyond the fit's range.
+        const auto v0 = b == 0 ? votes.begin() : std::lower_bound(votes.begin(), votes.end(), fit[i0].h, below);
+        const auto v1 = b + 1 == bands ? votes.end() : std::lower_bound(votes.begin(), votes.end(), fit[i1].h, below);
+        if (v0 >= v1)
+            continue;
+        ++side.bands;
+
         // A tilted plane can span a large arc in projection, but its normals are all parallel.
         cv::Matx22d scatter = cv::Matx22d::zeros();
-        int count = 0;
-        for (std::size_t i = i0; i < i1; ++i) {
-            if (!samples[i].inCrop) continue;
-            const auto& normal = samples[i].normal;
-            scatter += normal * normal.t();
-            ++count;
-        }
-        if (!count) continue;
-        ++side.bands;
+        for (auto v = v0; v != v1; ++v)
+            scatter += v->normal * v->normal.t();
         cv::Vec2d spread;
-        if (!cv::eigen(scatter, spread) || spread[1] < count * minSpread)
+        if (!cv::eigen(scatter, spread) || spread[1] < double(v1 - v0) * minSpread)
             continue;
 
-        // Least-squares circle x^2 + y^2 + Dx + Ey + F = 0, about the band's mean for conditioning.
+        // Least-squares circle x^2 + y^2 + Dx + Ey + F = 0 through the whole band, about its mean for conditioning.
         double mx = 0, my = 0;
         for (std::size_t i = i0; i < i1; ++i) {
-            mx += samples[i].x;
-            my += samples[i].y;
+            mx += fit[i].x;
+            my += fit[i].y;
         }
         mx /= double(i1 - i0);
         my /= double(i1 - i0);
         cv::Matx33d m = cv::Matx33d::zeros();
         cv::Vec3d rhs(0, 0, 0);
         for (std::size_t i = i0; i < i1; ++i) {
-            const double x = samples[i].x - mx, y = samples[i].y - my;
+            const double x = fit[i].x - mx, y = fit[i].y - my;
             const cv::Vec3d v(x, y, 1.0);
             m += v * v.t();
             rhs -= v * (x * x + y * y);
@@ -319,18 +355,8 @@ static ScrollSide scrollSide(const vcr::grid::Surface& grid, const cv::Rect& roi
 
         std::vector<double> angle;
         angle.reserve(i1 - i0);
-        cv::Vec2d normalSum(0, 0);
-        double radialAlignment = 0;
-        for (std::size_t i = i0; i < i1; ++i) {
-            const cv::Vec2d radial(samples[i].x - cx, samples[i].y - cy);
-            angle.push_back(std::atan2(radial[1], radial[0]));
-            normalSum += samples[i].normal;
-            radialAlignment += samples[i].normal.dot(cv::normalize(radial));
-        }
-        // The best constant direction scores |sum of normals|. A local bend must fit the circle better.
-        if (std::abs(radialAlignment) <= cv::norm(normalSum))
-            continue;
-
+        for (std::size_t i = i0; i < i1; ++i)
+            angle.push_back(std::atan2(fit[i].y - cy, fit[i].x - cx));
         std::sort(angle.begin(), angle.end());
         double gap = angle.front() + 2 * CV_PI - angle.back();
         for (std::size_t i = 1; i < angle.size(); ++i)
@@ -338,10 +364,28 @@ static ScrollSide scrollSide(const vcr::grid::Surface& grid, const cv::Rect& roi
         if (2 * CV_PI - gap < kCurvedArc)
             continue;
 
+        // The best constant direction scores |sum of normals|; the circle's radial directions must explain the normals
+        // better. Normals elsewhere in the band may face the other way and cancel, so the rendered normals alone may
+        // pass instead.
+        const auto radialBeatsConstant = [&](auto first, auto last) {
+            cv::Vec2d normalSum(0, 0);
+            double radialAlignment = 0;
+            for (auto s = first; s != last; ++s) {
+                const cv::Vec2d radial(s->x - cx, s->y - cy);
+                const double length = cv::norm(radial);
+                normalSum += s->normal;
+                if (length > 0)
+                    radialAlignment += s->normal.dot(radial) / length;
+            }
+            return std::abs(radialAlignment) > cv::norm(normalSum);
+        };
+        if (!radialBeatsConstant(fit.begin() + std::ptrdiff_t(i0), fit.begin() + std::ptrdiff_t(i1)) &&
+            !radialBeatsConstant(v0, v1))
+            continue;
+
         ++side.curvedBands;
-        for (std::size_t i = i0; i < i1; ++i) {
-            if (!samples[i].inCrop) continue;
-            const double out = samples[i].normal.dot({samples[i].x - cx, samples[i].y - cy});
+        for (auto v = v0; v != v1; ++v) {
+            const double out = v->normal.dot(cv::Vec2d(v->x - cx, v->y - cy));
             if (out > 0)
                 ++side.away;
             else if (out < 0)
@@ -586,12 +630,9 @@ static void renderTiles(
             const int w = std::min(int(CW), outSize.width - x0), h = std::min(int(CH), outSize.height - y0);
             const cv::Rect src = sourceRect(x0, y0, x0 + w - 1, y0 + h - 1, tgtSize, rotQuad, flipAxis);
 
-            // The tile's framebuffer pixels, the top-left one at canvas offset (u0, v0).
-            float u0, v0; computeCanvasOrigin(fullSize, u0, v0);
-            u0 += float(crop.x + src.x);
-            v0 += float(crop.y + src.y);
-            const auto raster = surf.gridRaster(double(u0 / renderScale), double(v0 / renderScale), renderScale,
-                                                src.size());
+            // The tile's framebuffer pixels on the canvas.
+            const auto raster = canvasRaster(surf, fullSize, cv::Rect(crop.x + src.x, crop.y + src.y, src.width, src.height),
+                                             renderScale);
 
             std::vector<cv::Mat> slices;
             if (isComposite) {
@@ -1687,31 +1728,27 @@ int main(int argc, char *argv[])
             if (!(toVolume == vcr::catalog::Affine::identity())) z = toVolume.mapDirection(z);
             if (hasAffine) z = affineTransform.mapDirection(z);
             const cv::Vec3d axis(z[0] * levelMap.scale[0], z[1] * levelMap.scale[1], z[2] * levelMap.scale[2]);
-            const double gx = render_scale / surf->_scale[0], gy = render_scale / surf->_scale[1];
-            const cv::Rect gridROI = cv::Rect(cv::Point(int(std::floor(crop.x / gx)), int(std::floor(crop.y / gy))),
-                                              cv::Point(int(std::ceil((crop.x + crop.width) / gx)),
-                                                        int(std::ceil((crop.y + crop.height) / gy))))
-                                     & cv::Rect(0, 0, prepared->vertices.cols, prepared->vertices.rows);
-            const ScrollSide side = scrollSide(*prepared->grid, gridROI, axis);
+            const ScrollSide side =
+                scrollSide(*prepared->grid, canvasRaster(*surf, full_size, crop, float(render_scale)), axis);
             const std::size_t votes = side.away + side.toward;
             const double away = votes ? double(side.away) / double(votes) : 0.0;
             const double agree = std::max(away, 1.0 - away);
             // At least 100 votes, 60% of them on one side; under 90% the other side is reported below.
             if (votes < 100 || agree < 0.6) {
                 logPrintf(stderr, "Error: --auto-flip-normals cannot tell which side of %s faces the scroll centre: "
-                          "%zu sampled points vote, %.0f%% of them point away from it, %d of %d height bands are curved "
-                          "enough to judge. Choose --flip-normals by hand\n",
+                          "%zu sampled rendered points vote, %.0f%% of them point away from it, %d of %d height bands "
+                          "are curved enough to judge. Choose --flip-normals by hand\n",
                           seg_folder.string().c_str(), votes, 100.0 * away, side.curvedBands, side.bands);
                 return false;
             }
             prepared->flipNormals = away > 0.5;
             logPrintf(stdout, "Auto flip normals: %s (the normals point away from the scroll centre at %.0f%% of %zu "
-                      "sampled points; %d of %d height bands curved enough to judge)\n",
+                      "sampled rendered points; %d of %d height bands curved enough to judge)\n",
                       prepared->flipNormals ? "on" : "off", 100.0 * away, votes, side.curvedBands, side.bands);
             if (agree < 0.9)
-                logPrintf(stdout, "Warning: %.0f%% of the rendered surface faces the other way (a fold, or a mesh whose "
-                          "orientation changes); its layers there run away from the centre. Crop to one side to render "
-                          "it the other way\n", 100.0 * (1.0 - agree));
+                logPrintf(stdout, "Warning: %.0f%% of the sampled rendered points face the other way from the fitted "
+                          "centre (a fold, or a mesh whose orientation changes); their layers may run away from the "
+                          "centre. Render that part separately to check it\n", 100.0 * (1.0 - agree));
         }
 
         const int rotQuad = rotQuadGlobal;
