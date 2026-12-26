@@ -593,6 +593,7 @@ void checkInpaintSupportFollowsGeometry(const fs::path& directory)
     grownPoints(3, 1) = {1.f, 3.f, 10.f};
     QuadSurface grown(grownPoints, {1.f, 1.f});
     grown.setChannel("mask", grown.validMask());
+    grown.meta["stop_reason"] = "stopped";
     *regrown.surface->rawPointsPtr() = grown.rawPoints().clone();
     regrown.surface->invalidateCache();
     segmentation::applyGrowthChannels(*regrown.surface, grown);
@@ -607,6 +608,13 @@ void checkInpaintSupportFollowsGeometry(const fs::path& directory)
             "regrowth replaces the stored flags");
     require(!storedMeta.contains(INPAINT_SUPPORT_CHANNEL) || storedMeta.at(INPAINT_SUPPORT_CHANNEL).is_null(),
             "regrowth drops the stored summary");
+    require(storedMeta.value("stop_reason", std::string()) == "stopped", "the reason a growth ended is stored");
+    QuadSurface unexplained(grownPoints.clone(), {1.f, 1.f});
+    segmentation::applyGrowthChannels(*regrowSnapshot, unexplained);
+    regrowEdit.save(*regrowSnapshot, {0, 0, 3, 4}, regrowSnapshot->channelNames());
+    (void)reopenFlags(&storedMeta);
+    require(!storedMeta.contains("stop_reason") || storedMeta.at("stop_reason").is_null(),
+            "a result without a reason clears the stored one");
 
     // A resize of a surface with stored, unloaded flags pads them with the grid and saves.
     auto resized = SurfaceCatalog::open(session, attachment, {"vol", 1}, record.uuid);

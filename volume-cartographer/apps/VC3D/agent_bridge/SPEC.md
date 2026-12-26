@@ -388,6 +388,10 @@ surface's store UUID. Methods on segments need an open project and volume (-3200
 - Editing must have an active materialized segment.
 - `segmentation.grow` accepts tracer and corrections growth.
   Manual add is an editing mode, not a growth method.
+- A `growth` job fails when the growth fails or the store refuses the grown
+  surface. When it succeeds, `result.savePending` true means that the surface
+  is on screen and the next autosave writes it: `segmentation.save` writes it
+  now and reports how that went.
 - Explicit save returns `jobId:null` when nothing is dirty; otherwise it
   creates an `autosave` job completed by the real save signal.
 - Manual-add begin/finish, line mode, interpolation, undo, correction point

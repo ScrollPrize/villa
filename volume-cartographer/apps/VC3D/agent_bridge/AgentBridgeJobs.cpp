@@ -483,9 +483,16 @@ void AgentBridgeServer::handleGrowthStatusChanged(bool running)
         if (!_activeJobs.contains(QStringLiteral("growth")))
             beginJob(QStringLiteral("growth"), QStringLiteral("growth.external"),
                      QStringLiteral("Segmentation growth started"), /*broadcastStart=*/true);
-    } else if (_activeJobs.contains(QStringLiteral("growth"))) {
-        finishJob(QStringLiteral("growth"), true,
-                  QStringLiteral("Segmentation growth finished"), QString());
+    } else if (auto it = _activeJobs.find(QStringLiteral("growth")); it != _activeJobs.end()) {
+        // Without an outcome it was a manual extension, which reports its own result.
+        const auto outcome = _window && _window->_segmentationGrower ? _window->_segmentationGrower->outcome()
+                                                                     : std::nullopt;
+        if (outcome && outcome->ok)
+            it->resultJson.insert(QStringLiteral("savePending"), outcome->savePending);
+        finishJob(QStringLiteral("growth"), !outcome || outcome->ok,
+                  outcome && !outcome->message.isEmpty() ? outcome->message
+                                                         : QStringLiteral("Segmentation growth finished"),
+                  QString());
     }
 }
 

@@ -233,6 +233,7 @@ public:
         bool pending{false};        // a deferred save is queued (edits not yet on disk)
         bool saveInProgress{false}; // a QtConcurrent save is currently running
         bool dirtyAfterSave{false}; // more edits arrived while a save was in flight
+        bool failed{false};         // the last save failed and nothing was queued since
     };
     // Force the pending autosave to run immediately; no-op when nothing is pending, marks
     // dirty (follow-up save) when one is already in flight.

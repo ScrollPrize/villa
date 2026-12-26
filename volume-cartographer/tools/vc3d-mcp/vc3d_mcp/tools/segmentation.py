@@ -124,6 +124,10 @@ async def vc3d_grow_segment(
     wait: if true (MCP-server-side only, not part of the underlying RPC),
     block until the job finishes (30-minute cap) and return the terminal
     job.status inline instead of just the jobId.
+
+    The job fails when the growth fails or the store refuses the surface. A
+    succeeded job with result.savePending=true is grown but not written yet:
+    vc3d_save_segment writes it and reports the outcome.
     """
     result = await _call(
         "segmentation.grow",

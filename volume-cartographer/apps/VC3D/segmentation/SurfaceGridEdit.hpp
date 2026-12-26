@@ -43,7 +43,8 @@ bool restoreRepairedVertices(QuadSurface& surface, const std::vector<VertexDelta
 // result when it carries them for this grid (an Inpaint run, or an Undo
 // snapshot that held them); otherwise flags the surface had no longer describe
 // its geometry and are replaced by an empty raster, so the next save stores
-// that rather than inheriting the old one.
+// that rather than inheriting the old one. The meta's stop_reason follows the
+// result in the same way.
 void applyGrowthChannels(QuadSurface& surface, QuadSurface& result);
 
 // Clears tracer inpaint's support flag on edited vertices, whose geometry no

@@ -81,6 +81,15 @@ public:
     // Ends a running tracer growth and keeps what it has grown. False when nothing that can be stopped is running.
     bool requestStop();
 
+    // How a growth ended. Set only while the module announces that end (growthInProgressChanged(false)).
+    struct Outcome
+    {
+        bool ok{false};          // grown, and not refused by the store
+        bool savePending{false}; // an edit session holds it: the next autosave writes it
+        QString message;         // the last status shown
+    };
+    const std::optional<Outcome>& outcome() const { return _outcome; }
+
 private:
     struct ActiveRequest
     {
@@ -101,7 +110,7 @@ private:
         SegmentationCorrectionsPayload corrections;
     };
 
-    void finalize(bool ok);
+    void finalize(bool ok, const QString& message, bool savePending = false);
     void onFutureFinished();
 
     Context _context;
@@ -112,5 +121,6 @@ private:
     std::optional<ActiveRequest> _activeRequest;
     // Set only while a growth that can be stopped is running.
     std::shared_ptr<TracerControl> _control;
+    std::optional<Outcome> _outcome;
     QTimer _progressTimer;
 };

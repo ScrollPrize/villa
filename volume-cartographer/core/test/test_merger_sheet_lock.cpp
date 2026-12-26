@@ -14,6 +14,7 @@
 #include "vc_reader/zarr.hpp"
 #include "support/TracerGeneration.hpp"
 
+#include <opencv2/core.hpp>
 #include <nlohmann/json.hpp>
 
 #ifdef _OPENMP

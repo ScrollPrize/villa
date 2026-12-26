@@ -2616,6 +2616,7 @@ SegmentationModule::AutosaveStatus SegmentationModule::autosaveStatus() const
     status.pending = _autosaveState.pending();
     status.saveInProgress = _autosaveState.saveInProgress();
     status.dirtyAfterSave = _autosaveState.dirtyAfterSave();
+    status.failed = _autosaveState.failureNotified();
     return status;
 }
 
