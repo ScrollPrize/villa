@@ -19,8 +19,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import multiprocessing
 from concurrent.futures import ProcessPoolExecutor
+from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import datetime
 from multiprocessing import Pool
@@ -454,6 +456,57 @@ def find_padded_regions(
     return regions
 
 
+def _group_points_by_chunk(z, y, x, values, chunks):
+    """Stable lexicographic chunk groups, with offsets in *nominal* chunks."""
+    z, y, x = (np.asarray(a, dtype=np.int64) for a in (z, y, x))
+    c0, c1, c2 = map(int, chunks)
+    lin_dtype = np.uint32 if c0 * c1 * c2 <= 1 << 32 else np.uint64
+    if not z.size:
+        return (np.empty((0, 3), np.int64), np.array([0], np.intp),
+                np.empty(0, lin_dtype), values[:0])
+
+    cz, cy, cx = z // c0, y // c1, x // c2
+    z0, y0, x0 = int(cz.min()), int(cy.min()), int(cx.min())
+    nz, ny, nx = int(cz.max()) - z0 + 1, int(cy.max()) - y0 + 1, int(cx.max()) - x0 + 1
+    if nz * ny * nx < 1 << 63:
+        key = ((cz - z0) * ny + (cy - y0)) * nx + (cx - x0)
+        if nz * ny * nx <= 1 << 16:
+            key = key.astype(np.uint16)
+        order = np.argsort(key, kind="stable")
+        skey = key[order]
+        change = skey[1:] != skey[:-1]
+    else:
+        # Very sparse, wide grids need more than an int64 mixed-radix key.
+        order = np.lexsort((cx, cy, cz))
+        change = np.diff(cz[order]) != 0
+        change |= np.diff(cy[order]) != 0
+        change |= np.diff(cx[order]) != 0
+    bounds = np.concatenate(([0], np.flatnonzero(change) + 1, [z.size]))
+    starts = order[bounds[:-1]]
+    idx = np.stack((cz[starts], cy[starts], cx[starts]), axis=1)
+    lin = ((z - cz * c0) * c1 + (y - cy * c1)) * c2 + (x - cx * c2)
+    return idx, bounds, lin.astype(lin_dtype)[order], values[order]
+
+
+def _local_coords(lin, chunks):
+    width = int(chunks[2])
+    plane = int(chunks[1]) * width
+    if lin.dtype == np.uint32 and plane >= 1 << 32:
+        lin = lin.astype(np.uint64)
+    lz = lin // plane
+    rem = lin - lz * plane
+    ly = rem // width
+    return lz, ly, rem - ly * width
+
+
+def _write_local_points(zarr_array, chunk_idx, coords, values, chunks, shape):
+    region = tuple(slice(i * c, min((i + 1) * c, n))
+                   for i, c, n in zip(chunk_idx, chunks, shape))
+    chunk_data = zarr_array[region]
+    chunk_data[coords] = values
+    zarr_array[region] = chunk_data
+
+
 def write_points_to_zarr(
     zarr_path: str,
     z_voxels: np.ndarray,
@@ -500,49 +553,10 @@ def write_points_to_zarr(
     zarr_array = ZarrWriter.open(zarr_path, skip_empty=True, auth=None)
     chunks = zarr_array.chunks
 
-    # Group points by chunk
-    chunk_z = z_voxels // chunks[0]
-    chunk_y = y_voxels // chunks[1]
-    chunk_x = x_voxels // chunks[2]
-
-    # Create unique chunk identifiers
-    max_cy = (volume_shape[1] // chunks[1]) + 1
-    max_cx = (volume_shape[2] // chunks[2]) + 1
-    chunk_ids = (
-        chunk_z.astype(np.int64) * max_cy * max_cx +
-        chunk_y.astype(np.int64) * max_cx +
-        chunk_x.astype(np.int64)
-    )
-
-    unique_chunks = np.unique(chunk_ids)
-
-    for chunk_id in unique_chunks:
-        mask = chunk_ids == chunk_id
-        cz = int(chunk_z[mask][0])
-        cy = int(chunk_y[mask][0])
-        cx = int(chunk_x[mask][0])
-
-        # Compute chunk bounds
-        z_start = cz * chunks[0]
-        y_start = cy * chunks[1]
-        x_start = cx * chunks[2]
-        z_end = min(z_start + chunks[0], volume_shape[0])
-        y_end = min(y_start + chunks[1], volume_shape[1])
-        x_end = min(x_start + chunks[2], volume_shape[2])
-
-        # Read current chunk
-        chunk_data = zarr_array[z_start:z_end, y_start:y_end, x_start:x_end]
-
-        # Convert global coords to local chunk coords
-        local_z = z_voxels[mask] - z_start
-        local_y = y_voxels[mask] - y_start
-        local_x = x_voxels[mask] - x_start
-
-        # Write points
-        chunk_data[local_z, local_y, local_x] = values[mask]
-
-        # Write chunk back
-        zarr_array[z_start:z_end, y_start:y_end, x_start:x_end] = chunk_data
+    idx, bounds, lin, vals = _group_points_by_chunk(z_voxels, y_voxels, x_voxels, values, chunks)
+    for key, s, e in zip(idx, bounds, bounds[1:]):
+        _write_local_points(zarr_array, tuple(map(int, key)), _local_coords(lin[s:e], chunks),
+                            vals[s:e], chunks, volume_shape)
 
 
 def get_initialized_chunk_indices(zarr_path: str) -> set:
@@ -616,6 +630,17 @@ def get_neighbor_chunk_indices(
     return neighbors
 
 
+def _expansion_box(bbox, shape, distance):
+    limit = max(shape)
+    radius = math.ceil(min(distance, limit))
+    # The native EDT returns float32. Beyond its exact integer range even
+    # the first integer outside the box can round back onto the threshold.
+    if (1 << 24) <= radius < limit and np.float32(radius + 1) <= np.float32(distance):
+        radius = limit
+    return tuple(slice(max(0, b.start - radius), min(n, b.stop + radius))
+                 for b, n in zip(bbox, shape))
+
+
 def expand_chunk_worker(args: Tuple) -> dict:
     """Process a single chunk for expansion.
 
@@ -670,20 +695,21 @@ def expand_chunk_worker(args: Tuple) -> dict:
         effective_expand_distance = padding_expand_distance
 
     if effective_expand_distance > 0:
-        label_mask = (extended_data == label_value)
-        if label_mask.any():
-            label_edt = distance_to_mask(label_mask)
-            label_expand_mask = (label_edt > 0) & (label_edt <= effective_expand_distance)
-
-            # Expand into empty voxels OR padding voxels
-            can_expand_into = (extended_data == fill_value)
-            if padding_value is not None:
-                can_expand_into = can_expand_into | (extended_data == padding_value)
-            label_expand_mask = label_expand_mask & can_expand_into
-
-            if label_expand_mask.any():
-                extended_data[label_expand_mask] = label_value
-                expanded_count = 1
+        can_expand_into = (extended_data == fill_value)
+        if padding_value is not None:
+            can_expand_into |= extended_data == padding_value
+        if can_expand_into.any():
+            label_mask = (extended_data == label_value)
+            bbox = find_objects(label_mask, max_label=1)[0]
+            if bbox is not None:
+                # Keep every seed and every reachable voxel, including halo-only changes.
+                box = _expansion_box(bbox, extended_data.shape, effective_expand_distance)
+                label_edt = distance_to_mask(label_mask[box])
+                label_expand_mask = (label_edt > 0) & (label_edt <= effective_expand_distance)
+                label_expand_mask &= can_expand_into[box]
+                if label_expand_mask.any():
+                    extended_data[box][label_expand_mask] = label_value
+                    expanded_count = 1
 
     # Extract inner chunk region
     inner_z = z_start - z_start_ext
@@ -772,27 +798,18 @@ def process_chunks_in_phases(
 
     all_results = []
 
-    for phase in PHASE_ORDER:
-        if phase not in phases:
-            continue
-
-        phase_chunks = sorted(phases[phase])
-
-        # Build worker args for this phase
-        worker_args = [worker_args_builder(chunk_idx) for chunk_idx in phase_chunks]
-
-        if num_workers > 1 and len(phase_chunks) > 1:
-            with Pool(processes=num_workers) as pool:
-                results = list(tqdm(
-                    pool.imap_unordered(worker_func, worker_args),
-                    total=len(worker_args),
-                    desc=f"{description} phase {phase}",
-                ))
-                all_results.extend(results)
-        else:
-            for args in tqdm(worker_args, desc=f"{description} phase {phase}"):
-                result = worker_func(args)
-                all_results.append(result)
+    parallel = num_workers > 1 and any(len(group) > 1 for group in phases.values())
+    with (Pool(processes=num_workers) if parallel else nullcontext()) as pool:
+        for phase in PHASE_ORDER:
+            if phase not in phases:
+                continue
+            worker_args = [worker_args_builder(idx) for idx in sorted(phases[phase])]
+            if pool is not None and len(worker_args) > 1:
+                results = pool.imap_unordered(worker_func, worker_args)
+            else:
+                results = map(worker_func, worker_args)
+            # Drain this phase before subsequent workers can read its writes.
+            all_results.extend(tqdm(results, total=len(worker_args), desc=f"{description} phase {phase}"))
 
     return all_results
 
@@ -852,13 +869,15 @@ def expand_labels_in_zarr(
         return 0
 
     # Find all chunks that need processing (neighbors of initialized chunks)
-    max_expansion = max(expand_distance, padding_expansion)
-    chunks_to_process = set()
-    for chunk_idx in initialized_chunks:
-        neighbors = get_neighbor_chunk_indices(
-            chunk_idx, max_expansion, chunks, shape
-        )
-        chunks_to_process.update(neighbors)
+    if halo == 0:
+        chunks_to_process = initialized_chunks
+    else:
+        max_expansion = max(expand_distance, padding_expansion)
+        chunks_to_process = set()
+        for chunk_idx in initialized_chunks:
+            chunks_to_process.update(get_neighbor_chunk_indices(
+                chunk_idx, max_expansion, chunks, shape
+            ))
 
     print(f"Will process {len(chunks_to_process)} chunks for expansion")
 
@@ -1063,10 +1082,12 @@ def _get_surface_and_label(
 
     # Load surface if not cached - use full resolution to match label images
     if surface_dir not in _SURFACE_CACHE:
+        _SURFACE_CACHE.clear()
         _SURFACE_CACHE[surface_dir] = tifxyz.read(surface_dir)
 
     # Load label if not cached
     if label_file not in _LABEL_CACHE:
+        _LABEL_CACHE.clear()
         label_img = read_label_image(Path(label_file))
         surface = _SURFACE_CACHE[surface_dir]
         surf_h, surf_w = surface.full_shape
@@ -1407,33 +1428,98 @@ def accumulate_points_to_chunks(
     chunks : Tuple[int, int, int]
         Chunk size (z, y, x).
     """
-    z, y, x, values = result
+    idx, bounds, lin, vals = _group_points_by_chunk(*result, chunks)
+    for key, s, e in zip(idx, bounds, bounds[1:]):
+        chunk_idx = tuple(map(int, key))
+        local = _local_coords(lin[s:e], chunks)
+        coords = tuple((a.astype(np.int64) + i * int(c)).astype(src.dtype, copy=False)
+                       for a, i, c, src in zip(local, chunk_idx, chunks, result))
+        chunk_points.setdefault(chunk_idx, []).append((*coords, vals[s:e].copy()))
 
-    # Compute chunk indices for each point
-    cz = z // chunks[0]
-    cy = y // chunks[1]
-    cx = x // chunks[2]
 
-    # Find unique chunk indices efficiently
-    max_cy = 100000  # Large enough multiplier
-    max_cx = 100000
-    chunk_ids = cz * max_cy * max_cx + cy * max_cx + cx
-    unique_ids = np.unique(chunk_ids)
+def _group_tile(points, chunks):
+    idx, bounds, lin, vals = _group_points_by_chunk(*points, chunks)
+    if vals.dtype == np.uint8:
+        present = np.zeros((len(idx), 256), np.bool_)
+        present[np.repeat(np.arange(len(idx)), np.diff(bounds)), vals] = True
+    else:
+        present = [np.unique(vals[s:e]) for s, e in zip(bounds, bounds[1:])]
+    return idx, bounds, lin, vals, present
 
-    for uid in unique_ids:
-        mask = chunk_ids == uid
-        # Recover chunk index from unique id
-        cz_val = int(uid // (max_cy * max_cx))
-        remainder = uid % (max_cy * max_cx)
-        cy_val = int(remainder // max_cx)
-        cx_val = int(remainder % max_cx)
-        chunk_idx = (cz_val, cy_val, cx_val)
 
-        if chunk_idx not in chunk_points:
-            chunk_points[chunk_idx] = []
-        chunk_points[chunk_idx].append((
-            z[mask], y[mask], x[mask], values[mask]
-        ))
+def collect_tile_chunks(task):
+    points = collect_tile_points(task)
+    return None if points is None else _group_tile(points, _WORKER_STATE["chunks"])
+
+
+class _Acc:
+    __slots__ = ("parts", "pending", "base", "raw", "seen")
+
+    def __init__(self):
+        self.parts = []
+        self.pending = self.base = self.raw = 0
+        self.seen = np.zeros(256, np.bool_)
+
+    def seen_values(self):
+        if isinstance(self.seen, set):
+            return sorted(self.seen)
+        return np.flatnonzero(self.seen).tolist()
+
+
+_COMPACT_THRESHOLD = 1 << 16
+_DENSE_LIMIT = 1 << 27
+_dense = _hit = None
+
+
+def _compact(acc, chunks):
+    global _dense, _hit
+    size = math.prod(map(int, chunks))
+    if size > _DENSE_LIMIT:
+        lin, val = (np.concatenate(a) for a in zip(*acc.parts))
+        u, last = np.unique(lin[::-1], return_index=True)
+        v = val[::-1][last]
+    else:
+        dtype = np.result_type(*(v.dtype for _, v in acc.parts))
+        if _dense is None or _dense.size != size or _dense.dtype != dtype:
+            _dense, _hit = np.zeros(size, dtype), np.zeros(size, np.bool_)
+        u = None
+        try:
+            for lin, val in acc.parts:
+                _dense[lin] = val
+                _hit[lin] = True
+            u = np.flatnonzero(_hit).astype(lin.dtype)
+            v = _dense[u]
+        finally:
+            if u is None:  # A partial scatter must not leak into the next chunk.
+                _dense.fill(0)
+                _hit.fill(False)
+            else:
+                _dense[u] = 0
+                _hit[u] = False
+    acc.parts, acc.base, acc.pending = [(u, v)], int(u.size), 0
+
+
+def _accumulate_tile(result, chunk_points, chunks):
+    idx, bounds, lin, vals, present = result
+    for i, (key, s, e) in enumerate(zip(idx, bounds, bounds[1:])):
+        key = tuple(map(int, key))
+        acc = chunk_points.get(key)
+        if acc is None:
+            acc = chunk_points[key] = _Acc()
+        acc.parts.append((lin[s:e].copy(), vals[s:e].copy()))
+        acc.pending += int(e - s)
+        acc.raw += int(e - s)
+        if vals.dtype == np.uint8:
+            if isinstance(acc.seen, set):
+                acc.seen.update(np.flatnonzero(present[i]).tolist())
+            else:
+                acc.seen |= present[i]
+        else:
+            if not isinstance(acc.seen, set):
+                acc.seen = set(acc.seen_values())
+            acc.seen.update(present[i].tolist())
+        if acc.pending >= max(_COMPACT_THRESHOLD, acc.base):
+            _compact(acc, chunks)
 
 
 def write_chunk_points_worker(args: Tuple) -> int:
@@ -1442,41 +1528,24 @@ def write_chunk_points_worker(args: Tuple) -> int:
     Parameters
     ----------
     args : Tuple
-        (chunk_idx, zarr_path, z_coords, y_coords, x_coords, values, chunks, shape)
+        (chunk_idx, zarr_path, lin, values, raw, chunks, shape), or the
+        legacy 8-tuple containing global z, y, x coordinates.
 
     Returns
     -------
     int
         Number of points written.
     """
-    chunk_idx, zarr_path, z_coords, y_coords, x_coords, values, chunks, shape = args
-    cz, cy, cx = chunk_idx
-
-    # Compute chunk bounds
-    z_start = cz * chunks[0]
-    y_start = cy * chunks[1]
-    x_start = cx * chunks[2]
-    z_end = min(z_start + chunks[0], shape[0])
-    y_end = min(y_start + chunks[1], shape[1])
-    x_end = min(x_start + chunks[2], shape[2])
-
+    if len(args) == 8:
+        chunk_idx, zarr_path, z, y, x, values, chunks, shape = args
+        coords = tuple(a - i * c for a, i, c in zip((z, y, x), chunk_idx, chunks))
+        raw = len(values)
+    else:
+        chunk_idx, zarr_path, lin, values, raw, chunks, shape = args
+        coords = _local_coords(lin, chunks)
     zarr_array = ZarrWriter.open(zarr_path, skip_empty=True, auth=None)
-
-    # Read current chunk
-    chunk_data = zarr_array[z_start:z_end, y_start:y_end, x_start:x_end]
-
-    # Convert global coords to local chunk coords
-    local_z = z_coords - z_start
-    local_y = y_coords - y_start
-    local_x = x_coords - x_start
-
-    # Write points (later points overwrite earlier ones, so labels overwrite padding)
-    chunk_data[local_z, local_y, local_x] = values
-
-    # Write chunk back
-    zarr_array[z_start:z_end, y_start:y_end, x_start:x_end] = chunk_data
-
-    return len(values)
+    _write_local_points(zarr_array, chunk_idx, coords, values, chunks, shape)
+    return raw
 
 
 def write_metadata_json(
@@ -1612,6 +1681,7 @@ def main() -> None:
         "padding_value": args.padding_value,
         "output_path": str(level0_path),
         "volume_shape": (z_dim, y_dim, x_dim),
+        "chunks": chunks,
         "remap_dict": remap_dict,
         "fill_value": fill_value,
         "multi_label_mode": multi_label_mode,
@@ -1653,14 +1723,13 @@ def main() -> None:
     print(f"Phase 1: Collecting points from tiles in batches of {args.batch_size}...")
     _init_worker(state)
 
-    # Dictionary mapping chunk_idx -> list of (z, y, x, values) arrays
-    chunk_points_lists: Dict[Tuple[int, int, int], List[Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]]] = {}
+    chunk_points: Dict[Tuple[int, int, int], _Acc] = {}
     batch_size = args.batch_size
     num_batches = (len(all_tile_tasks) + batch_size - 1) // batch_size
     tiles_with_points = 0
 
     # Set up multiprocessing context once
-    mp_context = None
+    executor = None
     if num_workers > 1:
         try:
             mp_context = multiprocessing.get_context("fork")
@@ -1668,61 +1737,34 @@ def main() -> None:
             print("Fork not available, using spawn context")
             mp_context = multiprocessing.get_context("spawn")
 
-    for batch_idx in range(num_batches):
-        batch_start = batch_idx * batch_size
-        batch_end = min(batch_start + batch_size, len(all_tile_tasks))
-        batch = all_tile_tasks[batch_start:batch_end]
+        executor = ProcessPoolExecutor(max_workers=num_workers, mp_context=mp_context,
+                                       initializer=_init_worker, initargs=(state,))
+    try:
+        for batch_idx in range(num_batches):
+            batch_start = batch_idx * batch_size
+            batch = all_tile_tasks[batch_start:batch_start + batch_size]
+            results = executor.map(collect_tile_chunks, batch) if executor else map(collect_tile_chunks, batch)
+            batch_results = list(tqdm(results, total=len(batch), desc=f"Batch {batch_idx + 1}/{num_batches}"))
+            for result in batch_results:
+                if result is not None:
+                    tiles_with_points += 1
+                    _accumulate_tile(result, chunk_points, chunks)
+                del result
+            del batch_results
+    finally:
+        if executor is not None:
+            executor.shutdown()
 
-        # Collect points from this batch
-        if num_workers > 1:
-            with ProcessPoolExecutor(
-                max_workers=num_workers,
-                mp_context=mp_context,
-                initializer=_init_worker,
-                initargs=(state,),
-            ) as executor:
-                batch_results = list(tqdm(
-                    executor.map(collect_tile_points, batch),
-                    total=len(batch),
-                    desc=f"Batch {batch_idx + 1}/{num_batches}",
-                ))
-        else:
-            batch_results = []
-            for task in tqdm(batch, desc=f"Batch {batch_idx + 1}/{num_batches}"):
-                batch_results.append(collect_tile_points(task))
-
-        # Accumulate into chunk_points_lists immediately (frees batch memory)
-        for result in batch_results:
-            if result is not None:
-                tiles_with_points += 1
-                accumulate_points_to_chunks(result, chunk_points_lists, chunks)
-
-        # Explicit cleanup to help garbage collector
-        del batch_results
-
-    if not chunk_points_lists:
+    if not chunk_points:
         print("No points collected, exiting")
         return
 
-    # Consolidate: merge lists into single arrays per chunk
-    print(f"Consolidating {len(chunk_points_lists)} chunks...")
-    chunk_points: Dict[Tuple[int, int, int], Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = {}
-    for chunk_idx in tqdm(chunk_points_lists, desc="Consolidating"):
-        point_lists = chunk_points_lists[chunk_idx]
-        if len(point_lists) > 1:
-            chunk_points[chunk_idx] = (
-                np.concatenate([p[0] for p in point_lists]),
-                np.concatenate([p[1] for p in point_lists]),
-                np.concatenate([p[2] for p in point_lists]),
-                np.concatenate([p[3] for p in point_lists]),
-            )
-        else:
-            chunk_points[chunk_idx] = point_lists[0]
+    print(f"Consolidating {len(chunk_points)} chunks...")
+    for acc in tqdm(chunk_points.values(), desc="Consolidating"):
+        if len(acc.parts) > 1:
+            _compact(acc, chunks)
 
-    # Free intermediate storage
-    del chunk_points_lists
-
-    total_points = sum(len(chunk_points[k][0]) for k in chunk_points)
+    total_points = sum(acc.raw for acc in chunk_points.values())
     print(f"Collected {total_points:,} points from {tiles_with_points} tiles across {len(chunk_points)} chunks")
 
     # Build chunk info list for JSON output
@@ -1730,9 +1772,9 @@ def main() -> None:
     if multi_label_mode:
         # In multi-label mode, track all unique values per chunk
         chunks_written = []
-        for chunk_idx, (z_coords, y_coords, x_coords, values) in chunk_points.items():
+        for chunk_idx, acc in chunk_points.items():
             cz, cy, cx = chunk_idx
-            unique_vals = np.unique(values).tolist()
+            unique_vals = acc.seen_values()
             chunks_written.append({
                 "chunk": [int(cz), int(cy), int(cx)],
                 "values": unique_vals,
@@ -1748,9 +1790,9 @@ def main() -> None:
                 effective_padding = remap_dict[args.padding_value]
 
         chunks_written = []
-        for chunk_idx, (z_coords, y_coords, x_coords, values) in chunk_points.items():
+        for chunk_idx, acc in chunk_points.items():
             cz, cy, cx = chunk_idx
-            unique_vals = np.unique(values).tolist()
+            unique_vals = acc.seen_values()
             has_fg = effective_label in unique_vals
             has_padding = effective_padding is not None and effective_padding in unique_vals
             chunks_written.append({
@@ -1764,9 +1806,9 @@ def main() -> None:
     print("Phase 2: Writing chunks (8-phase approach)...")
 
     def build_write_args(chunk_idx: Tuple[int, int, int]):
-        z_coords, y_coords, x_coords, values = chunk_points[chunk_idx]
-        return (chunk_idx, str(level0_path), z_coords, y_coords, x_coords,
-                values, chunks, (z_dim, y_dim, x_dim))
+        acc = chunk_points[chunk_idx]
+        lin, values = acc.parts[0]
+        return (chunk_idx, str(level0_path), lin, values, acc.raw, chunks, (z_dim, y_dim, x_dim))
 
     results = process_chunks_in_phases(
         set(chunk_points.keys()),
