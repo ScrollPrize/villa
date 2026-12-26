@@ -7,6 +7,7 @@
 
 #include <filesystem>
 #include <fstream>
+#include <sstream>
 
 using namespace vc::meshing;
 
@@ -142,6 +143,47 @@ TEST_CASE("liftGridUVs leaves a vertex with no decimated quad within two cells i
     }
     CHECK(near > 60);
     CHECK(far > 10);
+}
+
+TEST_CASE("readUvObj reads CRLF, tabs, leading spaces and signed numbers like a stream")
+{
+    const auto path = std::filesystem::temp_directory_path() / "vc_test_read_uv_obj_forms.obj";
+    std::ofstream(path, std::ios::binary)
+        << "v\t1 2 3\r\n"
+           "  v 4.5e1 -5 +6\n"
+           "v 7 8\n"
+           "v 1e999 1 2\n"
+           "vt 0.5 0.25 0\r\n"
+           "vt .125\t1.\n"
+           "f 1/1 2/2 3/1\r\n"
+           "f\t+1/1  2/x 3\n"
+           "f 1/1/1 2/2/1 3/1/1 4/2/1\n";
+    UvMesh mesh;
+    REQUIRE(readUvObj(path.string(), mesh));
+    std::filesystem::remove(path);
+
+    // The same values std::istringstream >> float / int give.
+    std::istringstream big("1e999");
+    float overflow = 0;
+    big >> overflow;
+    REQUIRE(mesh.vertices.size() == 4);
+    CHECK(mesh.vertices[0] == cv::Vec3f(1.f, 2.f, 3.f));
+    CHECK(mesh.vertices[1] == cv::Vec3f(45.f, -5.f, 6.f));
+    CHECK(mesh.vertices[2] == cv::Vec3f(7.f, 8.f, 0.f));
+    CHECK(mesh.vertices[3] == cv::Vec3f(overflow, 0.f, 0.f));
+    REQUIRE(mesh.uvs.size() == 2);
+    CHECK(mesh.uvs[0] == cv::Vec2f(0.5f, 0.25f));
+    CHECK(mesh.uvs[1] == cv::Vec2f(0.125f, 1.f));
+    REQUIRE(mesh.faces.size() == 3);
+    CHECK(mesh.faces[0].v[2] == 2);
+    CHECK(mesh.faces[0].vt[2] == 0);
+    CHECK(mesh.faces[1].v[0] == 0);
+    CHECK(mesh.faces[1].vt[0] == 0);
+    CHECK(mesh.faces[1].v[1] == 1);
+    CHECK(mesh.faces[1].vt[1] == -1);
+    CHECK(mesh.faces[1].vt[2] == -1);
+    CHECK(mesh.faces[2].v[2] == 2);
+    CHECK(mesh.faces[2].vt[1] == 1);
 }
 
 TEST_CASE("readUvObj reads vertices, UVs and the first three corners of each face")
