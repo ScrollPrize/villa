@@ -88,6 +88,25 @@ This is a practical "what you'll actually see on disk" summary.
 
 OME‑Zarr is the primary distribution format because it is cloud‑optimized (chunked, multi‑resolution) and supports **streaming / partial reads**—so you don't need to download entire terabyte‑scale volumes to get started.
 
+### Reading the `.vcd3d.zarr` volumes
+
+The newest volumes, for example the reconstructions of 23 December 2026, are published only as `*.vcd3d.zarr`. These are Zarr v3 stores compressed without loss with [vc-delta3d](https://github.com/ScrollPrize/vc-delta3d). VC3D opens them directly. In Python, Zarr needs that codec installed; without it, it stops with `UnknownCodecError: An implementation for codec 'vc-delta3d' is not available`. With Python 3.12 or newer:
+
+```bash
+pip install "zarr[remote]>=3.1.1" vc-delta3d aiohttp requests
+```
+
+```python
+import zarr
+
+url = (
+    "https://vesuvius-challenge-open-data.s3.amazonaws.com/PHerc1447/volumes/"
+    "20261223111419-8.139um-1.6m-99keV-masked-fast-q1-c64-v0.3.2.vcd3d.zarr"
+)
+volume = zarr.open_array(f"{url}/2", mode="r")  # 0 is full resolution, 2 is 4x downsampled
+cube = volume[2944:3072, 1024:1152, 1024:1152]  # reads only this part, as a NumPy array
+```
+
 ## Organization on disk
 
 The repository follows this high‑level structure:
