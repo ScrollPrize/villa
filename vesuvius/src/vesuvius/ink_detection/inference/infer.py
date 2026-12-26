@@ -783,7 +783,10 @@ def compute_chunk_contribution_counts(
 
 
 class ChunkAccumulator:
-    """Accumulate float32 probability and weight sums by output chunk."""
+    """Accumulate float32 probability and weight sums by output chunk.
+
+    Without a ``weight_sum_store`` only the final byte per pixel is stored.
+    """
 
     def __init__(
         self,
@@ -1723,8 +1726,9 @@ def parse_args(argv: Sequence[str] | None = None):
         "--max-ram-accumulation-gb",
         type=float,
         default=2.0,
-        help="Keep the float32 probability/weight sums in RAM when they fit "
-        "in this many GiB; larger outputs use temporary Zarr arrays",
+        help="Keep the finished output, one byte per pixel, in RAM when it fits "
+        "in this many GiB; larger outputs use temporary Zarr arrays with "
+        "float32 probability/weight sums, eight bytes per pixel",
     )
     parser.add_argument(
         "--loader-threads",
