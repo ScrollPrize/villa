@@ -20,7 +20,7 @@ from torch.utils.data import DataLoader
 from vesuvius.utils.models.load_nnunet_model import load_model_for_inference
 from vesuvius.models.utilities.compilation import has_triton
 from vesuvius.models.utilities.get_accelerator import get_accelerator
-from vesuvius.models.utilities.mps_conv3d import speed_up_3d_convs_on_mps
+from vesuvius.models.utilities.mps_conv3d import CPU_UNFOLD_LIMIT_BYTES, speed_up_3d_convs_on_mps
 from vesuvius.data.vc_dataset import VCDataset
 from vc_reader.reader import ObjectStore, ZarrWriter, open_zarr
 from pathlib import Path
@@ -636,7 +636,11 @@ class Inferer():
             
         swapped = speed_up_3d_convs_on_mps(model, self.device)
         if self.verbose and swapped:
-            print(f"MPS: running {swapped} 3D convolutions through 2D kernels")
+            if torch.device(self.device).type == "mps":
+                print(f"MPS: running {swapped} 3D convolutions through 2D kernels")
+            else:
+                print(f"CPU without oneDNN: {swapped} 3D convolutions run through 2D kernels in "
+                      f"inference when their input unfold would pass {CPU_UNFOLD_LIMIT_BYTES >> 20} MiB")
         return model
     
     def _load_train_py_model(self, checkpoint_path):
