@@ -49,7 +49,8 @@ class _Frozen:
     def source(self, sid):
         key = int(sid)
         if key not in self.sources:
-            self.sources[key] = self.catalog.source(key)
+            source = self.catalog.source(key)
+            self.sources[key] = dict(source, geometry=np.asarray(source['geometry'], dtype=np.float32))
         return self.sources[key]
 
 

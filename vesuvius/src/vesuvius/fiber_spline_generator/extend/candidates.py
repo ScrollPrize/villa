@@ -35,17 +35,20 @@ def _context(catalog, point, exclude):
         AND s.alias IS NULL ORDER BY d2 LIMIT 256'''
     found = catalog.db.execute(sql,[float(v) for v in np.repeat(point, 2)] +
         [float(high[0]),float(low[0]),float(high[1]),float(low[1]),float(high[2]),float(low[2])]).fetchall()
+    found = [row for row in found if row['id'] not in exclude]
+    if not found:
+        return []
+    curves = [np.asarray(catalog.source(row['id'])['geometry'], dtype=np.float32) for row in found]
+    stops = np.cumsum([len(points) for points in curves])
+    distances = np.split(np.linalg.norm(np.concatenate(curves)-point,axis=1), stops[:-1])
     result = []
-    for row in found:
-        if row['id'] in exclude:
-            continue
-        points = np.asarray(catalog.source(row['id'])['geometry'], dtype=np.float32)
-        inside = np.flatnonzero(np.linalg.norm(points-point,axis=1) <= radius)
+    for row,points,distance in zip(found,curves,distances):
+        inside = np.flatnonzero(distance <= radius)
         if len(inside) < 2:
             continue
-        points = points[max(0,inside[0]-1):min(len(points),inside[-1]+2)]
-        result.append(dict(points=points, family=int(row['family']), sourceId=int(row['id']),
-                           distance=float(np.linalg.norm(points-point,axis=1).min())))
+        cut = slice(max(0,inside[0]-1),min(len(points),inside[-1]+2))
+        result.append(dict(points=points[cut], family=int(row['family']), sourceId=int(row['id']),
+                           distance=float(distance[cut].min())))
     return sorted(result,key=lambda row:row['distance'])[:64]
 
 
