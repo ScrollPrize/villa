@@ -46,7 +46,7 @@ The historical `vesuvius.voxelize_obj` command now accepts a tifxyz directory
 Use `--recursive` to include nested directories. It reads geometry and optional
 masks with `vc_reader.tifxyz`, sampling bicubic patches without triangulation.
 Use a current `vc_reader` build with `Surface.points_at(..., tangents=True)`.
-The CPU install below is enough with `pip install numba tqdm`; PyTorch is not needed.
+The `label-transfer` extra is enough; PyTorch is not needed.
 
 `--spatial-shape` is the Z, Y, X shape of the scan level that the labels are for.
 Surfaces are usually stored in voxels of the full-resolution scan, so labels for a
