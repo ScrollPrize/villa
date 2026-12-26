@@ -1060,7 +1060,7 @@ class BaseTrainer:
     def _get_deep_supervision_scales(self, model):
         cfg = getattr(model, 'final_config', {})
         architecture_type = str(cfg.get('architecture_type', '') or '').lower()
-        if architecture_type.startswith('mednext'):
+        if architecture_type.startswith(('mednext', 'bispectrum_bcc')):
             strides = cfg.get('strides', None)
             if strides is None:
                 return None
