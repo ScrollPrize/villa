@@ -414,6 +414,14 @@ manifest, fixed-depth circular Z accumulation, chunk-resume, and OME-Zarr pyrami
 behavior; product-specific Lasagna logic remains in
 `preprocess_cos_omezarr.py`.
 
+With `predict3d --pred-dt <prediction.zarr>`, CPU and MPS inference use the
+`edt` package on the CPU for the distance channel. CUDA inference still uses
+CuPy for this step when installed; without CuPy it uses CPU EDT. The CPU
+path expects the prediction to be registered to the base volume at the same
+resolution or at a power-of-two pyramid level no coarser than the output.
+Start a fresh output when changing the prediction, checkpoint or EDT backend.
+Nonempty unmarked or incompatible distance stores cannot be resumed safely.
+
 Whole-volume predict3d can use every visible CUDA device through the shared
 runner:
 

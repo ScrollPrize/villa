@@ -7,6 +7,8 @@ del _os
 import argparse
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
+import hashlib
+import itertools
 import json
 import math
 import os
@@ -758,6 +760,121 @@ def _edt_writer_proc(out_path, out_level, work_list, overlap, pZ, pY, pX,
 
 
 
+def _downsample_pred_dt(center, scale):
+	"""Sample Z and area-average XY. A partial last cell must not stretch its neighbours."""
+	if scale == 1:
+		return center
+	z, y, x = center.shape
+	ny, nx = _ds_end(y, scale), _ds_end(x, scale)
+	out = np.empty((_ds_end(z, scale), ny, nx), dtype=np.uint8)
+	# Keep OpenCV's uint8 rounding on complete cells, including ties at scale 2.
+	for iz, plane in enumerate(center[::scale]):
+		for y0, y1 in ((0, y - y % scale), (y - y % scale, y)):
+			for x0, x1 in ((0, x - x % scale), (x - x % scale, x)):
+				if y0 < y1 and x0 < x1:
+					dst = out[iz, y0 // scale:_ds_end(y1, scale), x0 // scale:_ds_end(x1, scale)]
+					dst[:] = cv2.resize(plane[y0:y1, x0:x1], dst.shape[::-1], interpolation=cv2.INTER_AREA)
+	return out
+
+
+class _PredDTUnavailable(ImportError):
+	pass
+
+
+class _PredDTIncompatible(ValueError):
+	pass
+
+
+def _pred_dt_gpu(device_type):
+	if device_type == "cuda" and _HAS_CUPY:
+		return True
+	if not _HAS_EDT:
+		raise _PredDTUnavailable("predict3d --pred-dt needs 'edt' on CPU/MPS (pip install edt) or CuPy on CUDA")
+	return False
+
+
+def _pred_dt_marker(source, shape, level, scale, chunk, gpu):
+	# Do not embed private paths or signed URLs in published metadata.
+	location = source if is_remote(source) else str(Path(source).resolve())
+	backend = "cupy-main-u8" if gpu else "edt"
+	# CPU version 2 discarded distances in unstored fill chunks.
+	return dict(version=2 if gpu else 3, source=hashlib.sha256(location.encode()).hexdigest(),
+				shape=list(shape), level=level, scale=scale, chunk=chunk, backend=backend)
+
+
+def _check_pred_dt_resume(store, marker):
+	path = Path(store)
+	if not path.exists():
+		return
+	attrs = path / ".zattrs"
+	old = json.loads(attrs.read_text()).get("pred_dt_builder") if attrs.is_file() else None
+	if old != marker and (old is not None or any(
+		p.is_file() and not p.name.startswith(".") for p in path.rglob("*")
+	)):
+		raise _PredDTIncompatible(f"{store}: unknown or incompatible pred_dt inputs/encoding; use a new output path")
+
+
+def _cpu_pred_dt_block(pred, start, stop, scale, threads):
+	"""The encoding saturates at 48, so no more distant site can affect the core."""
+	radius = 48
+	lo = tuple(max(0, a - radius) for a in start)
+	window = tuple(slice(l, min(n, b + radius)) for l, b, n in zip(lo, stop, pred.shape))
+	core = tuple(slice(a - l, b - l) for a, b, l in zip(start, stop, lo))
+	mask = pred[window] > 0
+	# No implicit zero border: distance to an absent class is infinite.
+	has_surface = mask.any()
+	if not has_surface or mask.all():
+		return np.full(tuple(_ds_end(b - a, scale) for a, b in zip(start, stop)),
+					   127 + radius if has_surface else 128 - radius, dtype=np.uint8)
+
+	# Signed distance: positive inside. Split the two central codes (127/128).
+	signed = edt_mod.edt(mask, parallel=threads)
+	signed -= edt_mod.edt(~mask, parallel=threads)
+	core_dt = np.rint(signed[core]).clip(-radius, radius)
+	return _downsample_pred_dt((128 + core_dt - mask[core]).astype(np.uint8), scale)
+
+
+def _cpu_pred_dt_slab(pred, out, out_path, level, n_levels,
+					  start, stop, origin, scale, edt_chunk, progress):
+	"""One atomic output chunk at a time, with bounded single-tile EDT scratch."""
+	if scale < 1 or edt_chunk < 1:
+		raise ValueError("pred-dt scaledown and EDT chunk must be positive")
+	for a, b, o, n, c in zip(start, stop, origin, pred.shape, out.chunks):
+		if o % c or a % (c * scale) or (b != n and b % (c * scale)):
+			raise ValueError("CPU pred-dt requires chunk-aligned bounds")
+	coarser = {lv: ZarrWriter.open(os.path.join(out_path, str(lv))) for lv in range(level + 1, n_levels)}
+	threads = min(4, os.cpu_count() or 1)
+	side = max(1, min(128, edt_chunk) // scale)
+	end = tuple(min(n, o + _ds_end(b - a, scale)) for a, b, o, n in zip(start, stop, origin, out.shape))
+	t0 = time.monotonic()
+	done = skipped = 0
+	for pos in itertools.product(*(range(a, b, c) for a, b, c in zip(origin, end, out.chunks))):
+		index = tuple(p // c for p, c in zip(pos, out.chunks))
+		if out.chunk_exists(index):
+			skipped += 1
+			continue
+		size = tuple(min(c, b - p) for p, b, c in zip(pos, end, out.chunks))
+		first = tuple(a + (p - o) * scale for a, p, o in zip(start, pos, origin))
+		last = tuple(min(b, a + n * scale) for a, b, n in zip(first, stop, size))
+		block = np.empty(size, dtype=np.uint8)
+		for offset in itertools.product(*(range(0, n, side) for n in size)):
+			lo = tuple(a + i * scale for a, i in zip(first, offset))
+			hi = tuple(min(b, a + side * scale) for a, b in zip(lo, last))
+			dest = tuple(slice(i, i + side) for i in offset)
+			block[dest] = _cpu_pred_dt_block(pred, lo, hi, scale, threads)
+		invalidate_coarser_chunks(coarser, level, index)
+		out[tuple(slice(p, p + n) for p, n in zip(pos, size))] = block
+		done += 1
+	elapsed = time.monotonic() - t0
+	if progress is not None:
+		for key, value in (("edt_done", done + skipped), ("edt_skipped", skipped),
+						   ("edt_processed", done), ("edt_time_sum", elapsed)):
+			progress[key] = progress.get(key, 0) + value
+		progress["edt_total_est"] = progress["edt_done"]
+		progress["edt_remaining_est"] = 0
+	print(f"[pred_dt] CPU edt: {done} chunks, {skipped} skipped, {threads} threads, {elapsed:.3f}s", flush=True)
+
+
 def _compute_pred_dt_slab(
 	*,
 	pred_zarr,
@@ -776,8 +893,9 @@ def _compute_pred_dt_slab(
 	n_levels: int = 0,
 	progress: dict | None = None,
 	read_workers: int = 0,
+	use_gpu: bool | None = None,
 ) -> None:
-	"""Compute signed distance-to-surface for a region, chunked for GPU EDT.
+	"""Compute signed distance-to-surface using CPU edt or GPU CuPy.
 
 	Pipeline: multiprocessing workers read+binarize chunks from zarr in
 	parallel (each opens its own handle to avoid zarr3 concurrency issues),
@@ -785,6 +903,15 @@ def _compute_pred_dt_slab(
 	order and runs GPU EDT, keeping the GPU saturated while I/O happens
 	in the background.
 	"""
+	if use_gpu is None:
+		use_gpu = _pred_dt_gpu("cuda" if torch.cuda.is_available() else "cpu")
+	if not use_gpu:
+		return _cpu_pred_dt_slab(
+			pred_zarr, output_level_arr, output_omezarr_path, int(output_level_key), n_levels,
+			(pred_z0, pred_y0, pred_x0), (pred_z1, pred_y1, pred_x1),
+			(out_z0, out_y0, out_x0), scaledown, edt_chunk, progress,
+		)
+
 	if not _HAS_CUPY:
 		raise ImportError("pred-dt requires CuPy for GPU EDT")
 
@@ -1581,6 +1708,7 @@ def run_preprocess_3d(
 	pred_sd = 1       # pred zarr scaledown from base (1 = full res)
 	pred_per_cos = effective_cos_sd  # pred voxels per cos output voxel
 	if pred_dt_path:
+		pred_gpu = _pred_dt_gpu(torch_device.type)
 		pred_dt_path = pred_dt_path.rstrip("/")
 		pred_dt_zarr = open_zarr(pred_dt_path)
 		_pred_shape = tuple(int(v) for v in pred_dt_zarr.shape)
@@ -1588,6 +1716,14 @@ def run_preprocess_3d(
 			raise ValueError(f"pred-dt array must be 3D (Z,Y,X), got shape {_pred_shape}")
 		# pred zarr scaledown relative to base
 		pred_sd = max(1, round(base_shape_zyx[0] / _pred_shape[0]))
+		if not pred_gpu:
+			# A partial final cell is valid, a differently registered volume isn't.
+			shapes = [_omezarr_level_shape(base_shape_zyx, i) for i in range(cos_level + 1)]
+			if _pred_shape not in shapes or effective_cos_sd != 1 << cos_level:
+				raise _PredDTIncompatible(
+					f"pred-dt shape {_pred_shape} must match a dyadic level of {base_shape_zyx} "
+					f"up to cos scaledown {effective_cos_sd}; check --base-ref")
+			pred_sd = 1 << shapes.index(_pred_shape)
 		# How many pred voxels per cos output voxel
 		pred_per_cos = max(1, effective_cos_sd // pred_sd)
 		print(f"[predict3d] pred-dt={pred_dt_path} shape={_pred_shape} "
@@ -1616,6 +1752,14 @@ def run_preprocess_3d(
 	if dt_omezarr_path and output_format == "compact":
 		# Resumable scratch only; the authoritative pred_dt joins the packed chunk.
 		dt_omezarr_path = os.path.join(out_dir, f".{prefix}pred_dt.staging.zarr")
+
+	if dt_omezarr_path:
+		dt_marker = _pred_dt_marker(pred_dt_path, _pred_shape, cos_level, pred_per_cos, oc, pred_gpu)
+		dt_stores = [dt_omezarr_path]
+		if output_format == "compact":
+			dt_stores.append(output_path)
+		for store in dt_stores:
+			_check_pred_dt_resume(store, dt_marker)
 
 	predict_adapter = LasagnaCosPredict3DAdapter(
 		checkpoint=unet3d_checkpoint,
@@ -1758,6 +1902,12 @@ def run_preprocess_3d(
 	else:
 		dt_lv_arr = output_groups["pred_dt"][str(cos_level)] if dt_omezarr_path else None
 
+	if dt_omezarr_path:
+		for store in dt_stores:
+			attrs = create_group(store).attrs
+			if attrs.get("pred_dt_builder") != dt_marker:
+				attrs["pred_dt_builder"] = dt_marker
+
 	# Resume is handled per-chunk: _is_tile_done skips tiles whose output
 	# chunks exist, and the flush skips writing existing chunks.
 	sd_fine = cos_sd
@@ -1820,7 +1970,10 @@ def run_preprocess_3d(
 			return
 		base_z0 = cos_oz0 * effective_cos_sd
 		base_z1 = cos_oz1 * effective_cos_sd
-		if crop_xyzwhd is not None:
+		if not pred_gpu:
+			pdt_y0, pdt_y1 = cos_oy0 * pred_per_cos, min(cos_oy1 * pred_per_cos, _pred_shape[1])
+			pdt_x0, pdt_x1 = cos_ox0 * pred_per_cos, min(cos_ox1 * pred_per_cos, _pred_shape[2])
+		elif crop_xyzwhd is not None:
 			pdt_y0, pdt_y1 = y0 * input_sd // pred_sd, (y0 + ny) * input_sd // pred_sd
 			pdt_x0, pdt_x1 = x0 * input_sd // pred_sd, (x0 + nx_dim) * input_sd // pred_sd
 		else:
@@ -1838,6 +1991,8 @@ def run_preprocess_3d(
 			pred_y1=pdt_y1,
 			pred_x0=pdt_x0,
 			pred_x1=pdt_x1,
+			use_gpu=pred_gpu,
+			edt_chunk=min(edt_chunk_depth, edt_chunk_yx),
 			out_z0=cos_oz0,
 			out_y0=cos_oy0,
 			out_x0=cos_ox0,
@@ -2889,7 +3044,7 @@ def main_predict3d(argv: list[str] | None = None) -> int:
 			provenance, path=provenance_path, status="completed",
 			manifest_path=output_manifest,
 		)
-	except _MPSResumeRequired:
+	except (_MPSResumeRequired, _PredDTUnavailable, _PredDTIncompatible):
 		raise
 	except BaseException as error:
 		if input_level is not None:

@@ -2312,6 +2312,16 @@ class PreprocessCosOmezarrTests(unittest.TestCase):
 			dt_arr = ZarrWriter.open(root / "vol_pred_dt.ome.zarr" / "0")
 			dt_arr[0:4, 0:4, 0:4] = np.full((4, 4, 4), 13, dtype=np.uint8)
 
+			# Old unversioned slabs may have been written with inverted uint8 masks.
+			before = output_path.read_bytes()
+			with self.assertRaisesRegex(ValueError, "incompatible pred_dt"):
+				self._run_predict3d_until_model_build(
+					input_path=input_path, output_path=output_path, pred_dt_path=pred_dt_source)
+			self.assertEqual(output_path.read_bytes(), before)
+			from preprocess_cos_omezarr import _pred_dt_marker
+			create_group(root / "vol_pred_dt.ome.zarr").attrs["pred_dt_builder"] = _pred_dt_marker(
+				str(pred_dt_source), (8, 8, 8), 0, 1, 4, False)
+
 			self._run_predict3d_until_model_build(
 				input_path=input_path,
 				output_path=output_path,
