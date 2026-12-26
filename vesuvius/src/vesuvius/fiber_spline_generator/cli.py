@@ -79,7 +79,8 @@ class Reporter:
         self.emit("progress", stage=stage, message=message, fraction=round(fraction, 4))
 
 
-def open_volume(location: str, level: int):
+def open_volume(location: str, level: int, cache_dir: Path | None = None):
+    """Open an array, optionally creating a private scratch cache for remote chunks."""
     from vc_reader.reader import ZarrGroup, open_node, open_zarr
 
     # VC3D also accepts local pyramids with numeric array directories but
@@ -91,7 +92,15 @@ def open_volume(location: str, level: int):
         and not any((root / name).is_file() for name in (".zarray", ".zgroup", "zarr.json"))
         and any((array / name).is_file() for name in (".zarray", "zarr.json"))
     )
-    store = open_zarr(array) if implicit_pyramid else open_node(location)
+    if implicit_pyramid:
+        store = open_zarr(array)
+    elif cache_dir is not None:
+        # Windows cannot delete an open SQLite index or mapped chunks.
+        cache_dir.mkdir()
+        (cache_dir / ".vc_reader_scratch").touch()
+        store = open_node(location, cache_dir=cache_dir, read_mode="slab")
+    else:
+        store = open_node(location)
     if isinstance(store, ZarrGroup):
         if str(level) not in store:
             raise ValueError(f"The volume has no array {level}")
@@ -121,15 +130,10 @@ def zone_blocks(origin_xyz: Sequence[int], size_xyz: Sequence[int], block: int) 
 
 
 class RegionReader:
-    """Reads small regions of a volume through a cache of its storage chunks.
+    """Reads small regions of a volume through a memory cache of its storage chunks."""
 
-    Chunks leaving the memory cache are kept in ``spill`` when it is given, so
-    that each chunk of a remote volume is downloaded once.
-    """
-
-    def __init__(self, volume, budget: int = 64 * 1024**2, spill: Path | None = None):
+    def __init__(self, volume, budget: int = 64 * 1024**2):
         self.volume = volume
-        self.spill = spill
         self.chunks = np.asarray(volume.chunks, dtype=int)
         self.shape = np.asarray(volume.shape, dtype=int)
         self.cache: OrderedDict[tuple[int, ...], np.ndarray] = OrderedDict()
@@ -140,14 +144,8 @@ class RegionReader:
         if key in self.cache:
             self.cache.move_to_end(key)
             return self.cache[key]
-        stored = self.spill / ("_".join(map(str, key)) + ".npy") if self.spill else None
-        if stored and stored.exists():
-            block = np.load(stored)
-        else:
-            start = np.asarray(key) * self.chunks
-            block = np.asarray(self.volume[tuple(slice(int(a), int(b)) for a, b in zip(start, np.minimum(start + self.chunks, self.shape)))])
-            if stored:
-                np.save(stored, block)
+        start = np.asarray(key) * self.chunks
+        block = np.asarray(self.volume[tuple(slice(int(a), int(b)) for a, b in zip(start, np.minimum(start + self.chunks, self.shape)))])
         self.cache[key] = block
         self.bytes += block.nbytes
         while self.bytes > self.budget and len(self.cache) > 1:
@@ -287,6 +285,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 def generate(args: argparse.Namespace, report: Reporter) -> dict[str, Any]:
     import torch
+    from vc_reader.reader.auth import is_remote
 
     from .predict import predict_fibers
     from .splines import extract_splines, threshold_to_u8
@@ -372,8 +371,10 @@ def generate(args: argparse.Namespace, report: Reporter) -> dict[str, Any]:
         black = ExteriorBlack(np.maximum(np.asarray(args.origin) - BLOCK_MARGIN, 0),
                               np.minimum(np.asarray(args.origin) + np.asarray(args.size) + BLOCK_MARGIN, shape_xyz))
     with tempfile.TemporaryDirectory(prefix="afv-stitch-") as scratch:
-        stitcher = Stitcher(scratch)
-        try:
+        if args.extend and is_remote(args.volume):
+            volume.close()
+            volume = open_volume(args.volume, args.level, Path(scratch) / "ct")
+        with volume, contextlib.closing(Stitcher(scratch)) as stitcher:
             for index, (origin, size) in enumerate(blocks):
                 label = f"Block {index + 1} of {count}"
 
@@ -420,8 +421,7 @@ def generate(args: argparse.Namespace, report: Reporter) -> dict[str, Any]:
                 torch.cuda.empty_cache()
 
             if args.extend:
-                (Path(scratch) / "ct").mkdir()
-                ct_support = CTSupport(RegionReader(volume, spill=Path(scratch) / "ct"), shape_xyz)
+                ct_support = CTSupport(RegionReader(volume), shape_xyz)
 
                 def score(proposals: list[dict[str, Any]], row: dict[str, Any]) -> np.ndarray:
                     features = np.stack(
@@ -459,8 +459,6 @@ def generate(args: argparse.Namespace, report: Reporter) -> dict[str, Any]:
                 for index in range(count):
                     report.emit("block", index=index, state="done")
                 traces = stitcher.stitched()
-        finally:
-            stitcher.close()
 
     report("stitch", f"Cleaning {len(traces)} fibers", 1, 1)
     traces = clean(traces, args.max_join_angle, args.min_length, black, args.black_distance)
