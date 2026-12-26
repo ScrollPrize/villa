@@ -17,6 +17,8 @@ from urllib.parse import urlparse
 
 from vc_reader.reader import ObjectStore
 
+from lasagna.inference_provenance import validate_zarr_levels
+
 from .catalog import (
     CatalogCache, LasagnaPredictionRecord, index_lasagna_predictions,
     normal_predictions_for_volume, resolve_lasagna_prediction,
@@ -259,6 +261,10 @@ def _completed_dependency(
     inference = provenance.get("inference") if isinstance(provenance.get("inference"), dict) else {}
     if inference.get("crop_xyzwhd_base") is not None:
         raise ValueError("whole-volume Fiberlet preprocessing does not accept cropped prediction bundles")
+    try:
+        levels = validate_zarr_levels(bundle, provenance["artifacts"])
+    except ValueError as error:
+        raise ValueError(f"input run {record.get('run_name', selector)!r}: {error}") from error
     source = provenance.get("source") if isinstance(provenance.get("source"), dict) else {}
     model = provenance.get("model") if isinstance(provenance.get("model"), dict) else {}
     if not model.get("atlas_model_id"):
@@ -277,6 +283,7 @@ def _completed_dependency(
         "manifest_path": manifest_path,
         "manifest_sha256": _sha256(manifest_path),
         "manifest": manifest,
+        "level_files": levels,
         "source": source,
         "model": model,
         "source_scale": source_scale,
@@ -869,6 +876,47 @@ def _dependency_identity(value: dict[str, Any]) -> dict[str, Any]:
     return identity
 
 
+def _input_levels_sha256(fiber: dict[str, Any], normal: dict[str, Any]) -> str:
+    # Ignore inventory order and JSON formatting, but bind each level to its input and path.
+    levels = {
+        name: {
+            key: _load_json(path, "Zarr level metadata")
+            for key, path in source.get("level_files", {}).items()
+        }
+        for name, source in (("fiber", fiber), ("normal", normal))
+    }
+    canonical = json.dumps(levels, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode()).hexdigest()
+
+
+def _source_context(fiber: dict[str, Any], normal: dict[str, Any]) -> dict[str, Any]:
+    # The native dataset fingerprint includes this entire object.
+    return {
+        "source_volume": {
+            "sample_id": str(fiber["source"]["sample_id"]),
+            "volume_id": str(fiber["source"]["volume_id"]),
+            "base_shape_zyx": list(fiber["manifest"]["base_shape_zyx"]),
+        },
+        "fiber_prediction": _dependency_identity(fiber),
+        "normal_prediction": _dependency_identity(normal),
+    }
+
+
+def _fiberlet_command(
+    run_dir: Path, binary: str, fiber_manifest: str, normal_manifest: str,
+    output: Path, arguments: Sequence[str],
+) -> list[str]:
+    cache = run_dir / "cache"
+    return [
+        binary, "preprocess-volume", fiber_manifest, str(output),
+        "--normal-manifest", normal_manifest,
+        "--anchor-cache", str(cache / "fiberlets.anchors.zarr"),
+        "--fiberlet-cache", str(cache / "fiberlets.paths.zarr"),
+        "--source-context", str(run_dir / "source_context.json"),
+        *arguments,
+    ]
+
+
 def launch_fiberlet(
     config: ManagerConfig,
     fiber_selector: str,
@@ -885,9 +933,11 @@ def launch_fiberlet(
     _validate_native_options(config.fiberlet_params, source="fiberlet_params")
     _validate_native_options(extra_args, source="explicit arguments")
     binary = _resolve_binary(config)
+    input_levels_sha256 = _input_levels_sha256(fiber, normal)
     client = tmux or Tmux()
-    sample_id = str(fiber["source"]["sample_id"])
-    volume_id = str(fiber["source"]["volume_id"])
+    source_context = _source_context(fiber, normal)
+    volume = source_context["source_volume"]
+    sample_id, volume_id = volume["sample_id"], volume["volume_id"]
     run_uuid, run_name, session, run_dir = reserve_managed_run(
         config,
         name_stem=f"{sample_id}-{volume_id}-fiberlets",
@@ -896,36 +946,20 @@ def launch_fiberlet(
     )
     artifacts = run_dir / "artifacts"
     artifacts.mkdir()
-    cache = run_dir / "cache"
-    cache.mkdir()
+    (run_dir / "cache").mkdir()
     dataset_name = f"{run_name}.fiberlets.zarr"
     output = artifacts / dataset_name
     context_path = run_dir / "source_context.json"
-    fiber_identity = _dependency_identity(fiber)
-    normal_identity = _dependency_identity(normal)
-    source_context = {
-        "source_volume": {
-            "sample_id": sample_id,
-            "volume_id": volume_id,
-            "base_shape_zyx": list(fiber["manifest"]["base_shape_zyx"]),
-        },
-        "fiber_prediction": fiber_identity,
-        "normal_prediction": normal_identity,
-    }
     atomic_json(context_path, source_context)
     effective_args = (
         "--threads", str(config.fiberlet_threads),
         *config.fiberlet_params,
         *extra_args,
     )
-    command = [
-        str(binary), "preprocess-volume", str(fiber["manifest_path"]), str(output),
-        "--normal-manifest", str(normal["manifest_path"]),
-        "--anchor-cache", str(cache / "fiberlets.anchors.zarr"),
-        "--fiberlet-cache", str(cache / "fiberlets.paths.zarr"),
-        "--source-context", str(context_path),
-        *effective_args,
-    ]
+    command = _fiberlet_command(
+        run_dir, str(binary), str(fiber["manifest_path"]), str(normal["manifest_path"]),
+        output, effective_args,
+    )
     python = _runtime_python(config)
     source_license = fiber["source"].get("license")
     record: dict[str, Any] = {
@@ -945,18 +979,16 @@ def launch_fiberlet(
         "process_start_time": None,
         "tmux_session": session,
         "tmux_window_id": None,
-        "private": {"hostname": socket.gethostname(), "user": getpass.getuser()},
+        "private": {
+            "hostname": socket.gethostname(), "user": getpass.getuser(),
+            "input_levels_sha256": input_levels_sha256,
+        },
         "manager": {"version": "0.1", **_git_revision(Path(__file__).resolve().parents[2])},
         "runtime": _runtime_info(python),
-        "source": {
-            "sample_id": sample_id,
-            "volume_id": volume_id,
-            "base_shape_zyx": list(fiber["manifest"]["base_shape_zyx"]),
-            "license": source_license,
-        },
+        "source": {**volume, "license": source_license},
         "dependencies": {
-            "fiber_prediction": {**fiber_identity, "run_name": fiber["run_name"]},
-            "normal_prediction": {**normal_identity, "run_name": normal["run_name"]},
+            "fiber_prediction": {**source_context["fiber_prediction"], "run_name": fiber["run_name"]},
+            "normal_prediction": {**source_context["normal_prediction"], "run_name": normal["run_name"]},
         },
         "processor": {
             "path": str(binary),
@@ -1059,6 +1091,64 @@ def finalize_fiberlet_provenance(run_dir: Path, record: dict[str, Any]) -> None:
     atomic_json(run_dir / str(record["artifacts"]["provenance"]), document)
 
 
+def _check_manifest_argument(run_dir: Path, argument: str, dependency: dict[str, Any]) -> None:
+    expected = dependency["manifest_path"]
+    if not argument:
+        raise ValueError("empty recorded manifest path")
+    path = run_dir / argument
+    try:
+        # Native treats a directory or .zattrs as a compact store. It opens
+        # the given path, then normalizes it for hashing and group lookup.
+        if path.is_dir():
+            path /= ".zattrs"
+        native = Path(os.path.abspath(path))
+        matches = (
+            (path.name == ".zattrs") == (expected.name == ".zattrs")
+            and path.samefile(expected)
+            and native.parent.samefile(expected.parent)
+            and native.samefile(expected)
+        )
+        if dependency.get("dependency_kind") == "atlas":
+            # The remote marker names the sidecar or <store>/.zattrs.
+            depth = 2 if expected.name == ".zattrs" else 1
+            matches = (
+                matches and native.parts[-depth:] == expected.parts[-depth:]
+                and native.parents[depth - 1].samefile(expected.parents[depth - 1])
+            )
+    except OSError:
+        matches = False
+    if not matches:
+        raise ValueError(
+            f"recorded manifest {path} no longer matches {expected}. Restore the input or start a new job."
+        )
+
+
+def validate_fiberlet_processor(run_dir: Path, record: dict[str, Any], argv: list[str]) -> None:
+    """Finalization publishes the original processor hash and arguments."""
+    if not isinstance(argv, list) or len(argv) < 6 or argv[4] != "--normal-manifest":
+        raise ValueError("invalid recorded Fiberlet command")
+    processor = record.get("processor")
+    if not isinstance(processor, dict) or not isinstance(processor.get("arguments"), list):
+        raise ValueError("missing recorded Fiberlet processor arguments")
+    if argv[0] != processor.get("path"):
+        raise ValueError("recorded Fiberlet executable path changed")
+    expected_command = _fiberlet_command(
+        run_dir, argv[0], argv[2], argv[5],
+        run_dir / record["artifacts"]["dataset"], processor["arguments"],
+    )
+    if argv != expected_command:
+        raise ValueError("recorded Fiberlet command differs from the original job")
+    binary = Path(argv[0])
+    if not binary.is_absolute() or not binary.is_file() or not os.access(binary, os.X_OK):
+        raise ValueError(f"recorded Fiberlet executable is unavailable: {binary}")
+    try:
+        digest = _sha256(binary)
+    except OSError as error:
+        raise ValueError(f"cannot read recorded Fiberlet executable: {binary}") from error
+    if digest != processor.get("sha256"):
+        raise ValueError("Fiberlet executable changed. Restore the original binary or start a new job.")
+
+
 def resume_fiberlet(
     config: ManagerConfig, selector: str, *, tmux: Tmux | None = None,
 ) -> Path:
@@ -1088,17 +1178,56 @@ def resume_fiberlet(
             expected_kind="lasagna",
         )
     _validate_fiberlet_pair(resolved_fiber, resolved_normal)
-    if _dependency_identity(resolved_fiber) != {key: fiber.get(key) for key in _dependency_identity(resolved_fiber)}:
+    expected = _source_context(resolved_fiber, resolved_normal)
+    source = record.get("source")
+    if not isinstance(source, dict) or any(
+        source.get(key) != value for key, value in expected["source_volume"].items()
+    ):
+        raise ValueError("recorded source volume differs from the Fiberlet inputs")
+    fiber_identity = expected["fiber_prediction"]
+    normal_identity = expected["normal_prediction"]
+    if fiber_identity != {key: fiber.get(key) for key in fiber_identity}:
         raise ValueError("Fiber prediction dependency changed since the original run")
-    if _dependency_identity(resolved_normal) != {key: normal.get(key) for key in _dependency_identity(resolved_normal)}:
+    if normal_identity != {key: normal.get(key) for key in normal_identity}:
         raise ValueError("normal prediction dependency changed since the original run")
+    private = record.get("private", {})
+    if "input_levels_sha256" in private:
+        if _input_levels_sha256(resolved_fiber, resolved_normal) != private["input_levels_sha256"]:
+            raise ValueError("input level metadata changed since the original run. Start a new Fiberlet job.")
+
+    command_record = _load_json(run_dir / "command.json", "recorded command")
+    argv = command_record.get("resolved_argv")
+    context_path = run_dir / "source_context.json"
+    if not isinstance(argv, list) or not all(isinstance(arg, str) and "\0" not in arg for arg in argv):
+        raise ValueError("invalid recorded Fiberlet arguments")
+    if len(argv) < 4 or argv[1] != "preprocess-volume":
+        raise ValueError("invalid recorded Fiberlet command")
+
+    def option(name: str) -> str:
+        if argv.count(name) != 1 or any(arg.startswith(name + "=") for arg in argv):
+            raise ValueError(f"recorded command must specify {name} exactly once")
+        index = argv.index(name)
+        if index < 4 or index + 1 == len(argv):
+            raise ValueError(f"invalid recorded {name} argument")
+        return argv[index + 1]
+
+    _check_manifest_argument(run_dir, argv[2], resolved_fiber)
+    _check_manifest_argument(run_dir, option("--normal-manifest"), resolved_normal)
+    if option("--source-context") != str(context_path):
+        raise ValueError(f"recorded --source-context must point to {context_path}")
+    context = _load_json(context_path, "source context")
+    # Compare JSON types too. Python treats True and 1 as equal.
+    if json.dumps(context, sort_keys=True) != json.dumps(expected, sort_keys=True):
+        raise ValueError(f"source context no longer matches the Fiberlet inputs: {context_path}")
+
+    validate_fiberlet_processor(run_dir, record, argv)
+
     client = tmux or Tmux()
     session = str(record.get("tmux_session") or "")
     if session and client.has_session(session):
         raise ValueError(f"Fiberlet run {record.get('run_name')!r} still has a live tmux session")
     record.update(status="created", started_at=None, ended_at=None, exit_code=None, pid=None, process_start_time=None, tmux_window_id=None)
     record.setdefault("lifecycle", {})["fiberlet_preprocess"] = "created"
-    command_record = _load_json(run_dir / "command.json", "recorded command")
     return launch_recorded_job(
         config,
         run_dir=run_dir,

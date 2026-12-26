@@ -982,6 +982,44 @@ def _completed_prediction_run(
     return run_dir
 
 
+@pytest.mark.parametrize("compact", [False, True])
+@pytest.mark.parametrize("kind", ["fiber3d-prediction", "lasagna"])
+def test_fiberlet_inputs_check_declared_zarr_levels(tmp_path, compact, kind):
+    config = configured(tmp_path)
+    fiber = _completed_prediction_run(
+        config, name="fiber", kind="fiber3d-prediction", channels=["presence", "nx", "ny"], compact=compact,
+    )
+    normal = _completed_prediction_run(
+        config, name="normal", kind="lasagna", channels=["grad_mag", "nx", "ny"], compact=compact,
+    )
+    run = fiber if kind == "fiber3d-prediction" else normal
+    path = run / "artifacts" / "inference.json"
+    provenance = json.loads(path.read_text())
+    group = f"{run.name}.zarr/sd2" if compact else "nx.ome.zarr"
+    metadata = path.parent / group / "2" / ".zarray"
+    metadata.parent.mkdir(parents=True)
+    metadata.write_bytes(b"{}")
+    level = {"level": 2, "metadata_sha256": hashlib.sha256(metadata.read_bytes()).hexdigest()}
+    provenance["artifacts"].append({
+        "kind": "ome-zarr-resolution-group" if compact else "ome-zarr-channel",
+        "path": group, "levels": [level],
+    })
+    atomic_json(path, provenance)
+    resolve_fiberlet_inputs(config, "fiber", "normal")
+
+    metadata.write_bytes(b"{}\n")
+    error = rf"input run '{run.name}'.*level metadata SHA-256 mismatch: .*2/\.zarray"
+    with pytest.raises(ValueError, match=error):
+        resolve_fiberlet_inputs(config, "fiber", "normal")
+
+    del level["metadata_sha256"]
+    atomic_json(path, provenance)
+    resolve_fiberlet_inputs(config, "fiber", "normal")
+    metadata.unlink()
+    with pytest.raises(ValueError, match=r"level metadata must be a file: .*2/\.zarray"):
+        resolve_fiberlet_inputs(config, "fiber", "normal")
+
+
 @pytest.mark.parametrize("broken", ["partial", "legacy", "missing", "extra"])
 def test_published_fiberlet_inventory_rejects_incomplete_output(tmp_path, broken):
     dataset = tmp_path / "published.zarr"
@@ -1009,6 +1047,241 @@ def test_published_fiberlet_inventory_rejects_incomplete_output(tmp_path, broken
     atomic_json(dataset / ".zattrs", attrs)
     with pytest.raises(ValueError):
         manager_fiberlets.validate_published_fiberlet_dataset(dataset)
+
+
+def _fiberlet_resume_inputs(tmp_path, *, compact=False):
+    python = tmp_path / "venv" / "bin" / "python"
+    python.parent.mkdir(parents=True)
+    python.touch()
+    binary = tmp_path / "vc_fiberlets"
+    binary.touch(mode=0o755)
+    config = replace(configured(tmp_path), fiberlet_binary=str(binary))
+    fiber = _completed_prediction_run(
+        config, name="fiber", kind="fiber3d-prediction", channels=["presence", "nx", "ny"], compact=compact,
+    )
+    normal = _completed_prediction_run(
+        config, name="normal", kind="lasagna", channels=["grad_mag", "nx", "ny"], compact=compact,
+    )
+    return config, fiber, normal
+
+
+@pytest.mark.parametrize("source,compact", [("fiber", False), ("normal", True)])
+@pytest.mark.parametrize("refresh", ["regenerate", "omit", "unhashed"])
+def test_fiberlet_resume_checks_original_level_metadata(tmp_path, source, compact, refresh):
+    config, fiber, normal = _fiberlet_resume_inputs(tmp_path, compact=compact)
+    path = (fiber if source == "fiber" else normal) / "artifacts" / "inference.json"
+    provenance = json.loads(path.read_text())
+    group = f"{source}.zarr/sd2" if compact else "nx.ome.zarr"
+    metadata = path.parent / group / "2" / ".zarray"
+    metadata.parent.mkdir(parents=True)
+    level = {"level": 2}
+    provenance["artifacts"].append({
+        "kind": "ome-zarr-resolution-group" if compact else "ome-zarr-channel",
+        "path": group, "levels": [level],
+    })
+
+    def write_level(width):
+        shape = [50, 40, width]
+        metadata.write_text(json.dumps({"shape": [3, *shape] if compact else shape, "dtype": "|u1"}))
+        if refresh != "unhashed":
+            level["metadata_sha256"] = hashlib.sha256(metadata.read_bytes()).hexdigest()
+        atomic_json(path, provenance)
+
+    write_level(30)
+    run = launch_fiberlet(
+        config, "fiber", "normal", original_argv=["fiberlet", "run", "fiber", "normal"],
+        extra_args=(), tmux=FakeTmux(),
+    )
+    assert "input_levels_sha256" not in (run / "source_context.json").read_text()
+    state = run / "metadata.json"
+    record = json.loads(state.read_text())
+    record["status"] = record["lifecycle"]["fiberlet_preprocess"] = "interrupted"
+    atomic_json(state, record)
+    before = state.read_bytes()
+    write_level(29)
+    if refresh == "omit":
+        provenance["artifacts"][-1].pop("levels")
+        atomic_json(path, provenance)
+    tmux = FakeTmux()
+    with pytest.raises(ValueError, match="level metadata changed"):
+        resume_fiberlet(config, record["run_name"], tmux=tmux)
+    assert not tmux.created
+    assert state.read_bytes() == before
+
+    # Earlier jobs still use the original manifest checks.
+    record["private"].pop("input_levels_sha256")
+    atomic_json(state, record)
+    assert resume_fiberlet(config, record["run_name"], tmux=tmux) == run
+
+
+def _interrupted_fiberlet(tmp_path, *, compact=False):
+    config, _, _ = _fiberlet_resume_inputs(tmp_path, compact=compact)
+    run = launch_fiberlet(
+        config, "fiber", "normal", original_argv=["fiberlet", "run", "fiber", "normal"],
+        extra_args=(), tmux=FakeTmux(),
+    )
+    state = run / "metadata.json"
+    record = json.loads(state.read_text())
+    record["status"] = record["lifecycle"]["fiberlet_preprocess"] = "interrupted"
+    atomic_json(state, record)
+    return config, run, record
+
+
+@pytest.mark.parametrize("change", [
+    "missing", "broken", "volume", "record", "fiber", "normal", "redirect", "duplicate",
+])
+def test_fiberlet_resume_validates_native_source_context(tmp_path, change):
+    config, run, record = _interrupted_fiberlet(tmp_path)
+    state = run / "metadata.json"
+    context = run / "source_context.json"
+    command = run / "command.json"
+    if change == "record":
+        record["source"]["volume_id"] = "other"
+        atomic_json(state, record)
+    elif change == "missing":
+        context.unlink()
+    elif change == "broken":
+        context.write_text("{")
+    elif change in ("redirect", "duplicate"):
+        doc = json.loads(command.read_text())
+        argv = doc["resolved_argv"]
+        if change == "redirect":
+            argv[argv.index("--source-context") + 1] = str(run / "other.json")
+        else:
+            argv.extend(["--source-context", str(run / "other.json")])
+        atomic_json(command, doc)
+    else:
+        sources = json.loads(context.read_text())
+        if change == "volume":
+            sources["source_volume"]["volume_id"] = "other"
+        else:
+            sources[f"{change}_prediction"]["run_uuid"] = "other"
+        atomic_json(context, sources)
+
+    before = state.read_bytes(), command.read_bytes()
+    tmux = FakeTmux()
+    with pytest.raises(ValueError, match="source[ -](context|volume)"):
+        resume_fiberlet(config, record["run_name"], tmux=tmux)
+    assert not tmux.created
+    assert (state.read_bytes(), command.read_bytes()) == before
+
+
+@pytest.mark.parametrize("change", [
+    "replaced", "other_directory", "wrong_format", "missing", "repeated", "inline", "truncated", "wrong_command",
+])
+def test_fiberlet_resume_rejects_stale_manifest_arguments(tmp_path, change):
+    config, run, record = _interrupted_fiberlet(tmp_path, compact=change == "other_directory")
+    state = run / "metadata.json"
+    command = run / "command.json"
+    doc = json.loads(command.read_text())
+    argv = doc["resolved_argv"]
+    index = argv.index("--normal-manifest")
+    if change == "replaced":
+        # The inventory now finds the original bytes at a different location.
+        original = Path(argv[2])
+        source = original.parent / "inference.json"
+        inventory = json.loads(source.read_text())
+        moved = original.rename(original.with_name("moved.lasagna.json"))
+        original.write_text("{}")
+        inventory["artifacts"][0]["path"] = moved.name
+        atomic_json(source, inventory)
+    elif change == "other_directory":
+        (run / ".zattrs").symlink_to(argv[index + 1])
+        argv[index + 1] = ".zattrs"
+    elif change == "wrong_format":
+        alias = Path(argv[index + 1]).with_name(".zattrs")
+        alias.symlink_to(argv[index + 1])
+        argv[index + 1] = str(alias)
+    elif change == "inline":
+        argv.append("--normal-manifest=other.json")
+    elif change == "missing":
+        del argv[index:index + 2]
+    elif change == "repeated":
+        argv.extend(argv[index:index + 2])
+    elif change == "truncated":
+        del argv[index:index + 2]
+        argv.append("--normal-manifest")
+    else:
+        argv[1] = "paths"
+    atomic_json(command, doc)
+    before = state.read_bytes(), command.read_bytes()
+    tmux = FakeTmux()
+    with pytest.raises(ValueError, match="manifest|Fiberlet command"):
+        resume_fiberlet(config, record["run_name"], tmux=tmux)
+    assert not tmux.created
+    assert (state.read_bytes(), command.read_bytes()) == before
+
+
+def test_fiberlet_resume_accepts_relative_store_alias(tmp_path):
+    config, run, record = _interrupted_fiberlet(tmp_path, compact=True)
+    command = run / "command.json"
+    doc = json.loads(command.read_text())
+    argv = doc["resolved_argv"]
+    index = argv.index("--normal-manifest") + 1
+    (run / "alias.zarr").symlink_to(Path(argv[index]).parent, target_is_directory=True)
+    argv[index] = "alias.zarr"
+    atomic_json(command, doc)
+    assert resume_fiberlet(config, record["run_name"], tmux=FakeTmux()) == run
+    assert json.loads(command.read_text()) == doc
+
+
+@pytest.mark.parametrize("change", ["upgrade", "removed", "redirect", "argument", "inserted", "output", "cache"])
+def test_fiberlet_resume_checks_recorded_processor(tmp_path, change):
+    config, run, record = _interrupted_fiberlet(tmp_path)
+    command = run / "command.json"
+    doc = json.loads(command.read_text())
+    argv = doc["resolved_argv"]
+    if change == "upgrade":
+        Path(argv[0]).write_text("different build")
+    elif change == "removed":
+        Path(argv[0]).unlink()
+    elif change == "redirect":
+        argv[0] = str(tmp_path / "another-binary")
+    elif change == "argument":
+        argv[-1] = "9"
+    elif change == "inserted":
+        argv[4:4] = ["--cell-size", "16"]
+    elif change == "output":
+        argv[3] = str(run / "somewhere-else.zarr")
+    else:
+        argv[argv.index("--anchor-cache") + 1] = str(run / "another-cache.zarr")
+    atomic_json(command, doc)
+    state = run / "metadata.json"
+    before = state.read_bytes(), command.read_bytes()
+    tmux = FakeTmux()
+    with pytest.raises(ValueError, match="Fiberlet (command|executable)"):
+        resume_fiberlet(config, record["run_name"], tmux=tmux)
+    assert not tmux.created
+    assert (state.read_bytes(), command.read_bytes()) == before
+
+
+def test_fiberlet_resume_keeps_original_processor_after_config_change(tmp_path):
+    config, run, record = _interrupted_fiberlet(tmp_path)
+    command = run / "command.json"
+    before = json.loads(command.read_text())
+    config = replace(config, fiberlet_binary=str(tmp_path / "missing"), fiberlet_threads=3)
+    assert resume_fiberlet(config, record["run_name"], tmux=FakeTmux()) == run
+    assert json.loads(command.read_text()) == before
+
+
+@pytest.mark.parametrize("change", ["binary", "arguments"])
+def test_fiberlet_runner_rechecks_processor_before_start(tmp_path, monkeypatch, change):
+    config, run, record = _interrupted_fiberlet(tmp_path)
+    resume_fiberlet(config, record["run_name"], tmux=FakeTmux())
+    command = run / "command.json"
+    doc = json.loads(command.read_text())
+    if change == "binary":
+        Path(doc["resolved_argv"][0]).write_text("replacement build")
+    else:
+        doc["resolved_argv"][-1] = "9"
+        atomic_json(command, doc)
+    monkeypatch.setattr(subprocess, "Popen", lambda *a, **kw: pytest.fail("started changed processor"))
+    with pytest.raises(ValueError, match="Fiberlet (executable|command)"):
+        runner_main([str(run)])
+    failed = json.loads((run / "metadata.json").read_text())
+    assert failed["status"] == failed["lifecycle"]["fiberlet_preprocess"] == "failed"
+    assert "Fiberlet" in (run / "run.log").read_text()
+    assert not (run / "artifacts" / "fiberlets.json").exists()
 
 
 def test_fiberlet_launch_uses_shared_runner_and_portable_source_identity(tmp_path):
@@ -1095,6 +1368,8 @@ def test_fiberlet_launch_uses_shared_runner_and_portable_source_identity(tmp_pat
     record.update(status="interrupted", ended_at="2026-08-23T01:00:00Z")
     record["lifecycle"]["fiberlet_preprocess"] = "interrupted"
     atomic_json(run_dir / "metadata.json", record)
+    # Reformatting the native context does not change the input identities.
+    (run_dir / "source_context.json").write_text(json.dumps(context))
     resumed_tmux = FakeTmux()
     assert resume_fiberlet(config, record["run_name"], tmux=resumed_tmux) == run_dir
     resumed_command = json.loads((run_dir / "command.json").read_text())
@@ -1199,6 +1474,14 @@ def test_fiberlet_launch_auto_resolves_and_caches_published_normals(
     record.update(status="interrupted", ended_at="2026-08-23T01:00:00Z")
     record["lifecycle"]["fiberlet_preprocess"] = "interrupted"
     atomic_json(run_dir / "metadata.json", record)
+    # A second cache may contain identical bytes while the recorded command
+    # still uses the first cache and its remote marker.
+    relocated = replace(config, cache_dir=str(tmp_path / "other-cache"))
+    tmux = FakeTmux()
+    with pytest.raises(ValueError, match="recorded manifest"):
+        resume_fiberlet(relocated, record["run_name"], tmux=tmux)
+    assert not tmux.created
+    assert json.loads((run_dir / "metadata.json").read_text()) == record
     assert resume_fiberlet(config, record["run_name"], tmux=FakeTmux()) == run_dir
 
 
@@ -1257,6 +1540,13 @@ def test_published_compact_normal_caches_beside_its_marker(tmp_path, monkeypatch
     assert sorted(requests) == sorted(served)
     assert manager_fiberlets._published_dependency(config, record) == normal
     assert len(requests) == len(served)
+
+    # Linking just the store leaves its Atlas marker behind.
+    alias = tmp_path / "run.zarr"
+    alias.symlink_to(path.parent, target_is_directory=True)
+    with pytest.raises(ValueError, match="recorded manifest"):
+        manager_fiberlets._check_manifest_argument(tmp_path, alias.name, normal)
+    manager_fiberlets._check_manifest_argument(tmp_path, str(path), normal)
 
 
 def test_fiberlet_auto_normal_reports_missing_publication(tmp_path):

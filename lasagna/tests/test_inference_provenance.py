@@ -32,6 +32,113 @@ def test_bundle_accepts_named_fiberlet_provenance(tmp_path: Path) -> None:
     assert validate_portable_bundle(tmp_path, provenance_name="fiberlets.json") == document
 
 
+@pytest.mark.parametrize("embedded", [False, True])
+def test_bundle_checks_manifest_bytes(tmp_path: Path, embedded: bool) -> None:
+    manifest = tmp_path / ("result.zarr" if embedded else "result.lasagna.json")
+    if embedded:
+        manifest.mkdir()
+    metadata = manifest / ".zattrs" if embedded else manifest
+    metadata.write_text('{"lasagna": {}}' if embedded else '{}')
+    provenance = tmp_path / "inference.json"
+    document = finalize_document({}, path=provenance, status="completed", manifest_path=manifest)
+    entry = document["artifacts"][0]
+    entry["sha256"] = entry["sha256"].upper()
+    provenance.write_text(json.dumps(document))
+    assert validate_portable_bundle(tmp_path) == document
+
+    metadata.write_bytes(metadata.read_bytes() + b"\n")
+    with pytest.raises(ValueError, match="manifest SHA-256"):
+        validate_portable_bundle(tmp_path)
+
+    del entry["sha256"]
+    provenance.write_text(json.dumps(document))
+    assert validate_portable_bundle(tmp_path) == document
+
+
+@pytest.mark.parametrize("digest", [None, "", "0" * 64])
+def test_bundle_rejects_invalid_manifest_digest(tmp_path: Path, digest: str | None) -> None:
+    (tmp_path / "result.json").write_text("{}")
+    entry = {"kind": "manifest", "path": "result.json", "sha256": digest}
+    (tmp_path / "inference.json").write_text(json.dumps({"status": "completed", "artifacts": [entry]}))
+    with pytest.raises(ValueError, match="manifest SHA-256"):
+        validate_portable_bundle(tmp_path)
+
+
+def test_bundle_requires_manifest_file_even_without_digest(tmp_path: Path) -> None:
+    (tmp_path / "result.json").mkdir()
+    entry = {"kind": "manifest", "path": "result.json"}
+    (tmp_path / "inference.json").write_text(json.dumps({"status": "completed", "artifacts": [entry]}))
+    with pytest.raises(ValueError, match="manifest must be a file"):
+        validate_portable_bundle(tmp_path)
+
+
+@pytest.mark.parametrize("kind", ["ome-zarr-channel", "ome-zarr-resolution-group"])
+def test_bundle_checks_declared_level_metadata(tmp_path: Path, kind: str) -> None:
+    from lasagna.inference_provenance import sha256_file
+
+    metadata = tmp_path / "out.zarr" / "3" / ".zarray"
+    metadata.parent.mkdir(parents=True)
+    metadata.write_text("{}")
+    level = {"level": 3, "metadata_sha256": sha256_file(metadata).upper()}
+    first = metadata.parent.parent / "2" / ".zarray"
+    first.parent.mkdir()
+    first.write_text("{}")
+    entry = {"kind": kind, "path": "out.zarr", "levels": [{"level": 2}, level]}
+    document = {"status": "completed", "artifacts": [entry]}
+    provenance = tmp_path / "inference.json"
+    provenance.write_text(json.dumps(document))
+    assert validate_portable_bundle(tmp_path) == document
+
+    metadata.write_text("{}\n")
+    with pytest.raises(ValueError, match=r"level metadata SHA-256 mismatch: out.zarr/3/\.zarray"):
+        validate_portable_bundle(tmp_path)
+
+    level["metadata_sha256"] = None
+    provenance.write_text(json.dumps(document))
+    with pytest.raises(ValueError, match="level metadata SHA-256 mismatch"):
+        validate_portable_bundle(tmp_path)
+
+    del level["metadata_sha256"]
+    provenance.write_text(json.dumps(document))
+    assert validate_portable_bundle(tmp_path) == document
+    metadata.unlink()
+    with pytest.raises(ValueError, match="level metadata must be a file"):
+        validate_portable_bundle(tmp_path)
+    metadata.mkdir()
+    with pytest.raises(ValueError, match="level metadata must be a file"):
+        validate_portable_bundle(tmp_path)
+
+    del entry["levels"]
+    provenance.write_text(json.dumps(document))
+    assert validate_portable_bundle(tmp_path) == document
+
+
+@pytest.mark.parametrize("levels", [None, {}, [None], [{}], [{"level": False}], [{"level": -1}], [{"level": "0"}]])
+def test_bundle_rejects_malformed_levels(tmp_path: Path, levels: object) -> None:
+    (tmp_path / "out.zarr").mkdir()
+    entry = {"kind": "ome-zarr-channel", "path": "out.zarr", "levels": levels}
+    (tmp_path / "inference.json").write_text(json.dumps({"status": "completed", "artifacts": [entry]}))
+    with pytest.raises(ValueError, match="levels must be a list|level must be a non-negative integer"):
+        validate_portable_bundle(tmp_path)
+
+
+def test_bundle_rejects_level_outside_bundle_before_hashing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    bundle = tmp_path / "bundle"
+    root = bundle / "out.zarr"
+    root.mkdir(parents=True)
+    (bundle / "manifest.json").write_text("{}")
+    (tmp_path / ".zarray").write_text("{}")
+    (root / "0").symlink_to(tmp_path, target_is_directory=True)
+    artifacts = [
+        {"kind": "manifest", "path": "manifest.json", "sha256": "0" * 64},
+        {"kind": "ome-zarr-channel", "path": "out.zarr", "levels": [{"level": 0, "metadata_sha256": "0" * 64}]},
+    ]
+    (bundle / "inference.json").write_text(json.dumps({"status": "completed", "artifacts": artifacts}))
+    monkeypatch.setattr("lasagna.inference_provenance.sha256_file", lambda path: pytest.fail(str(path)))
+    with pytest.raises(ValueError, match="level metadata escapes bundle"):
+        validate_portable_bundle(bundle)
+
+
 def test_code_commit_accepts_packaged_build_revision(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("VILLA_CODE_COMMIT", "a" * 40)
     assert code_commit(Path("/outside/checkout")) == "a" * 40

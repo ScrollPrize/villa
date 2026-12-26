@@ -1179,6 +1179,14 @@ class PreprocessCosOmezarrTests(unittest.TestCase):
 					stores = [output] if layout == "compact" else list(bundle.glob("*.ome.zarr"))
 					for store in stores:
 						create_group(store).attrs[preprocess_wrapper.CONV3D_2D_KERNELS_MARKER] = True
+					if layout == "compact":
+						from lasagna.inference_provenance import finalize_document
+
+						# The simulated MPS marker changed the embedded manifest file.
+						path = bundle / "inference.json"
+						finalize_document(
+							json.loads(path.read_text()), path=path, status="completed", manifest_path=output,
+						)
 					validate_portable_bundle(bundle)
 					(bundle / ".predict3d_stale").write_bytes(b"stale scratch")
 					before = {p.relative_to(bundle): p.read_bytes() for p in bundle.rglob("*") if p.is_file()}
