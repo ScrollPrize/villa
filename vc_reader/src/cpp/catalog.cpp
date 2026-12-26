@@ -812,32 +812,56 @@ std::optional<OpenDataVolumeMetadata> OpenDataManifest::volumeMetadataAt(const s
     return out;
 }
 
+namespace {
+struct FileVersion {
+    std::uintmax_t size = 0;
+    std::filesystem::file_time_type mtime;
+};
+std::optional<FileVersion> fileVersion(const std::filesystem::path& file)
+{
+    std::error_code error;
+    FileVersion version;
+    version.size = std::filesystem::file_size(file, error);
+    if (error) return std::nullopt;
+    version.mtime = std::filesystem::last_write_time(file, error);
+    if (error) return std::nullopt;
+    return version;
+}
+struct CachedManifest {
+    FileVersion version;
+    std::shared_ptr<const OpenDataManifest> manifest;
+};
+std::mutex cachedManifestsMutex;
+std::map<std::filesystem::path, CachedManifest> cachedManifests;
+}  // namespace
+
 std::shared_ptr<const OpenDataManifest> cachedManifest(const std::filesystem::path& cacheFile)
 {
-    struct Entry {
-        std::uintmax_t size = 0;
-        std::filesystem::file_time_type mtime;
-        std::shared_ptr<const OpenDataManifest> manifest;
-    };
-    static std::mutex mutex;
-    static std::map<std::filesystem::path, Entry> entries;
-    std::error_code error;
-    const auto size = std::filesystem::file_size(cacheFile, error);
-    if (error) return nullptr;
-    const auto mtime = std::filesystem::last_write_time(cacheFile, error);
-    if (error) return nullptr;
-    std::lock_guard lock(mutex);
-    auto& entry = entries[cacheFile];
-    if (!entry.manifest || entry.size != size || entry.mtime != mtime) {
+    const auto version = fileVersion(cacheFile);
+    if (!version) return nullptr;
+    std::lock_guard lock(cachedManifestsMutex);
+    auto& entry = cachedManifests[cacheFile];
+    if (!entry.manifest || entry.version.size != version->size || entry.version.mtime != version->mtime) {
         try {
             entry.manifest = std::make_shared<const OpenDataManifest>(loadOpenDataManifestFile(cacheFile, std::string(kDefaultManifestUrl)));
         } catch (const std::exception&) {
             entry.manifest.reset();
         }
-        entry.size = size;
-        entry.mtime = mtime;
+        entry.version = *version;
     }
     return entry.manifest;
+}
+
+void loadCatalogIntoCache(const std::string& source, const CatalogLoadOptions& options)
+{
+    const auto before = fileVersion(options.cacheFile);
+    auto loaded = loadCatalog(source, options);
+    // fromCache: read from the cache file, which was at `before` or has changed since.
+    if (!before || !loaded.onDisk || !loaded.fromCache) return;
+    std::lock_guard lock(cachedManifestsMutex);
+    auto& entry = cachedManifests[options.cacheFile];
+    if (entry.manifest) return;
+    entry = {*before, std::make_shared<const OpenDataManifest>(std::move(loaded.manifest))};
 }
 
 OpenDataManifest parseOpenDataManifest(std::string_view jsonText, std::string manifestUrl)
