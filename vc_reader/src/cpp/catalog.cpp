@@ -293,6 +293,15 @@ std::vector<OpenDataArtifact> parseArtifacts(const nlohmann::json& ownerJson)
         }
         artifacts.push_back(std::move(artifact));
     }
+    for (auto& artifact : artifacts) {
+        const auto path = stringValue(objectOrEmpty(artifact.properties, "superseded_by"), "path");
+        if (!path) continue;
+        artifact.replaced = std::any_of(artifacts.begin(), artifacts.end(), [&](const OpenDataArtifact& other) {
+            return &other != &artifact && other.type == artifact.type && other.targetVolumeId == artifact.targetVolumeId &&
+                   !other.url().empty() && std::any_of(other.origins.begin(), other.origins.end(),
+                                                       [&](const OpenDataOrigin& origin) { return origin.path == *path; });
+        });
+    }
     return artifacts;
 }
 
@@ -620,7 +629,7 @@ std::vector<OpenDataSurface> OpenDataSample::surfaces(const OpenDataSegment& seg
     std::map<std::string, const OpenDataArtifact*> publishedByTarget;
     for (const auto& artifact : segment.artifacts) {
         if (lowerCopy(artifact.type) != artifact_type::tifxyzTransformed || artifact.url().empty() ||
-            !artifact.targetVolumeId || !findVolume(*artifact.targetVolumeId))
+            artifact.replaced || !artifact.targetVolumeId || !findVolume(*artifact.targetVolumeId))
             continue;
         publishedByTarget.emplace(*artifact.targetVolumeId, &artifact);
     }

@@ -135,6 +135,26 @@ class BrowsingTests(unittest.TestCase):
         with self.assertRaises(AmbiguousMatchError):
             s.labels.ink(label_set='2021')  # distinct targets stay visible
 
+    def test_label_surface_matches_transform_revision(self):
+        old = artifact('tifxyz-transformed', 'mesh-old', 'a')
+        old['properties'] = dict(superseded_by=dict(path='new/'))
+        new = artifact('tifxyz-transformed', 'mesh-new', 'a', transform_revision='2')
+        for mesh, path in ((old, 'old/'), (new, 'new/')):
+            mesh['origins'] = [dict(path=path, access_roots=[dict(url='https://example.org/')])]
+
+        def location(*meshes, **parameters):
+            label = artifact('ink-labels', 'label', 'a', label_set='2021', **parameters)
+            tree = catalog().raw
+            tree['samples']['s']['segments']['seg']['data'] = [label, *meshes]
+            segment = Catalog(tree).samples['s'].segments['seg']
+            return segment.labels.ink().registration.surface.geometry.location
+
+        self.assertEqual(location(old, new), 'https://example.org/old/')
+        self.assertEqual(location(old, new, transform_revision='2'), 'https://example.org/new/')
+        self.assertIsNone(location(new))
+        new['parameters'].pop('transform_revision')
+        self.assertIsNone(location(old, new))
+
     def test_resolution_all_matches_stable_and_metadata_only(self):
         c = catalog()
         with patch('urllib.request.urlopen', side_effect=AssertionError('network request')):

@@ -130,6 +130,10 @@ struct OpenDataArtifact {
     // lasagna, fibers, ink-3d); empty elsewhere.
     std::string predictionType;
 
+    // properties.superseded_by names, by path, another artifact of this type and
+    // target volume that is listed beside this one.
+    bool replaced = false;
+
     // Preferred public origin selected from origins/access_roots.
     std::string sourcePath;
     std::string resolvedUrl;
@@ -329,7 +333,8 @@ struct OpenDataSample {
     // published onto its source volume, else its authored tifxyz (preferring
     // tifxyz-flattened, then tifxyz, then tifxyz-normalized) when its downscale
     // is a power of two; then its tifxyz-transformed onto the sample's other
-    // volumes. Empty when its source volume is not in the sample.
+    // volumes. A replaced mesh is skipped. Empty when its source volume is not
+    // in the sample.
     [[nodiscard]] std::vector<OpenDataSurface> surfaces(const OpenDataSegment&) const;
 };
 
