@@ -113,7 +113,7 @@ uv run --extra models python -m vesuvius.ink_detection.stos.infer \
 	--out /path/to/pred.tif
 ```
 
-Add `--output-stride 4` to predict the 3D ink around that surface instead, as a sparse OME-Zarr over the whole volume (`--surface-margin`, default 32, selects the cells of `--step` voxels that come within that many voxels, along each axis, of a surface vertex; they are computed and stored whole, so the ink ends unevenly, at the margin or beyond it):
+Add `--output-stride 4` to predict the 3D ink around that surface instead, as a sparse OME-Zarr over the whole volume (`--surface-margin`, default 32, selects the cells of `--step` voxels that come within that many voxels, along each axis, of a surface vertex; they are computed and stored whole, so the ink ends unevenly, usually beyond the margin, but sooner where vertices lie far apart):
 
 ```bash
 uv run --extra models python -m vesuvius.ink_detection.stos.infer \
