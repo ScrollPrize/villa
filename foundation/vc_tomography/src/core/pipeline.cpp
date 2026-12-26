@@ -328,8 +328,8 @@ struct SliceReconstructor::Impl {
         if (pf_thread.joinable()) pf_thread.join();
         if (cfg.device == Device::CUDA) release_device_scratch();   // (the kernels' thread_local scratch: see common.hpp)
     }
-    cuda::DeviceBuffer<float> R, RW, Wp, Aha, Bha, Atot, Btot, S, W, row, wrow, pad, slice, arc_d;
-    cuda::DeviceBuffer<float> R2, RW2, Wp2, Aha2, Bha2, Atot2, Btot2, W2, w2row, brow;   // (band-dependent weights)
+    cuda::DeviceBuffer<float> R, RW, prev, Aha, Bha, Atot, Btot, S, W, row, wrow, pad, slice, arc_d;
+    cuda::DeviceBuffer<float> R2, RW2, prev2, Aha2, Bha2, Atot2, Btot2, W2, w2row, brow;   // (band-dependent weights)
     cuda::DeviceBuffer<float> Rr, RWr, R2r, RW2r;   // one row of scans' sums (rows of scans with the luminosity step)
     cuda::PinnedBuffer<float> slice_host;   // staging of the slices' download
     cuda::DeviceBuffer<std::uint8_t> slice_u8, slice_mask;
@@ -349,7 +349,7 @@ struct SliceReconstructor::Impl {
              int filter_rows, const std::function<void(int, int, float*, float*)>& sink, int next_lo = 0, int next_hi = 0);
     // The steps of run() written once for both backends (Ops: CpuOps or CudaOps below; pointers of its memory).
     struct GridBuffers {   // a block of grid angles (L, H, NX): sums, weights, and the luminosity step's scratch
-        float *R, *RW, *R2, *RW2, *Rr, *RWr, *R2r, *RW2r, *Wp, *Wp2, *Aha, *Bha, *Atot, *Btot, *Aha2, *Bha2, *Atot2, *Btot2;
+        float *R, *RW, *R2, *RW2, *Rr, *RWr, *R2r, *RW2r, *prev, *prev2, *Aha, *Bha, *Atot, *Btot, *Aha2, *Bha2, *Atot2, *Btot2;
     };
     // grid angles [g0, g0 + L) of every scan into b.R / b.RW (and the second weighting's), the luminosity step, the
     // division, mending and the band combination. accumulate(s, R, RW, R2, RW2): scan s's projections added;
@@ -454,9 +454,9 @@ struct SliceReconstructor::Impl {
         }
         pinned.clear();
         pinned_next.clear();
-        R.reset(); RW.reset(); Wp.reset(); Aha.reset(); Bha.reset(); Atot.reset(); Btot.reset(); S.reset(); W.reset();
+        R.reset(); RW.reset(); prev.reset(); Aha.reset(); Bha.reset(); Atot.reset(); Btot.reset(); S.reset(); W.reset();
         row.reset(); wrow.reset(); pad.reset(); slice.reset(); arc_d.reset();
-        R2.reset(); RW2.reset(); Wp2.reset(); Aha2.reset(); Bha2.reset(); Atot2.reset(); Btot2.reset(); W2.reset(); w2row.reset(); brow.reset();
+        R2.reset(); RW2.reset(); prev2.reset(); Aha2.reset(); Bha2.reset(); Atot2.reset(); Btot2.reset(); W2.reset(); w2row.reset(); brow.reset();
         Rr.reset(); RWr.reset(); R2r.reset(); RW2r.reset();
         slice_host.reset(); slice_u8.reset(); slice_mask.reset(); slice_u8_host.reset();
         ghbp.reset();
@@ -1408,7 +1408,8 @@ namespace {
     static decltype(auto) name(A&&... a) { return ns::name(std::forward<A>(a)...); }
 #define VC_TOMOGRAPHY_BACKEND_OPS(ns)                                                                              \
     VC_TOMOGRAPHY_FORWARD(ns, add_into) VC_TOMOGRAPHY_FORWARD(ns, luminosity_sums)                                 \
-    VC_TOMOGRAPHY_FORWARD(ns, luminosity_apply) VC_TOMOGRAPHY_FORWARD(ns, divide)                                  \
+    VC_TOMOGRAPHY_FORWARD(ns, luminosity_apply) VC_TOMOGRAPHY_FORWARD(ns, luminosity_scale)                        \
+    VC_TOMOGRAPHY_FORWARD(ns, divide)                                                                              \
     VC_TOMOGRAPHY_FORWARD(ns, extend_filter_context) VC_TOMOGRAPHY_FORWARD(ns, prepare_measured)                \
     VC_TOMOGRAPHY_FORWARD(ns, mend_null_weights)                                                               \
     VC_TOMOGRAPHY_FORWARD(ns, add_scaled) VC_TOMOGRAPHY_FORWARD(ns, minus_log) VC_TOMOGRAPHY_FORWARD(ns, multiply) \
@@ -1507,10 +1508,10 @@ void SliceReconstructor::Impl::grid_block(int L, int H, const std::vector<ScanCh
         const bool joins = luminosity && before && seam[s] >= 0;
         if (joins) {
             Ops::luminosity_sums(aR, aRW, L, H, NX, seam[s], this->lum, b.Aha, b.Bha);
-            Ops::copy(b.Wp, aRW, n_el);
+            Ops::copy(b.prev, cfg.legacy_reference ? aRW : aR, n_el);
             if (sharp) {
                 Ops::luminosity_sums(aR2, aRW2, L, H, NX, seam[s], this->lum, b.Aha2, b.Bha2);
-                Ops::copy(b.Wp2, aRW2, n_el);
+                Ops::copy(b.prev2, aR2, n_el);
             }
             tick("luminosity");
         }
@@ -1519,11 +1520,12 @@ void SliceReconstructor::Impl::grid_block(int L, int H, const std::vector<ScanCh
         tick("accumulate");
         if (joins) {
             Ops::luminosity_sums(aR, aRW, L, H, NX, seam[s], this->lum, b.Atot, b.Btot);
-            Ops::luminosity_apply(aR, aRW, b.Wp, b.Aha, b.Bha, b.Atot, b.Btot, L, H, NX, cfg.luminosity_repartition);
+            if (cfg.legacy_reference) Ops::luminosity_apply(aR, aRW, b.prev, b.Aha, b.Bha, b.Atot, b.Btot, L, H, NX, cfg.luminosity_repartition);
+            else Ops::luminosity_scale(aR, b.prev, b.Aha, b.Bha, b.Atot, b.Btot, L, H, NX, cfg.luminosity_repartition);
         }
         if (sharp && joins) {
             Ops::luminosity_sums(aR2, aRW2, L, H, NX, seam[s], this->lum, b.Atot2, b.Btot2);
-            Ops::luminosity_apply(aR2, aRW2, b.Wp2, b.Aha2, b.Bha2, b.Atot2, b.Btot2, L, H, NX, cfg.luminosity_repartition);
+            Ops::luminosity_scale(aR2, b.prev2, b.Aha2, b.Bha2, b.Atot2, b.Btot2, L, H, NX, cfg.luminosity_repartition);
         }
         tick("luminosity");
         before = true;
@@ -1774,11 +1776,11 @@ void SliceReconstructor::Impl::run(int h_lo, int h_hi, ChunkDebug* dbg, const st
         std::vector<float> S(sino_n), Wc(sino_n), Wc2(sharp ? sino_n : 0);
         const bool by_row = I.rows_of_scans && cfg.luminosity_repartition != 0.f;
         const std::size_t lum_n = static_cast<std::size_t>(BL) * H;
-        std::vector<float> R(blk), RW(blk), Wp(blk), Aha(lum_n), Bha(lum_n), Atot(lum_n), Btot(lum_n);
-        std::vector<float> R2(sharp ? blk : 0), RW2(sharp ? blk : 0), Wp2(sharp ? blk : 0), Aha2(sharp ? lum_n : 0), Bha2(Aha2.size()),
+        std::vector<float> R(blk), RW(blk), prev(blk), Aha(lum_n), Bha(lum_n), Atot(lum_n), Btot(lum_n);
+        std::vector<float> R2(sharp ? blk : 0), RW2(sharp ? blk : 0), prev2(sharp ? blk : 0), Aha2(sharp ? lum_n : 0), Bha2(Aha2.size()),
             Atot2(Aha2.size()), Btot2(Aha2.size());
         std::vector<float> Rr(by_row ? blk : 0), RWr(by_row ? blk : 0), R2r(by_row && sharp ? blk : 0), RW2r(by_row && sharp ? blk : 0);
-        const GridBuffers gb{R.data(), RW.data(), R2.data(), RW2.data(), Rr.data(), RWr.data(), R2r.data(), RW2r.data(), Wp.data(), Wp2.data(),
+        const GridBuffers gb{R.data(), RW.data(), R2.data(), RW2.data(), Rr.data(), RWr.data(), R2r.data(), RW2r.data(), prev.data(), prev2.data(),
                              Aha.data(), Bha.data(), Atot.data(), Btot.data(), Aha2.data(), Bha2.data(), Atot2.data(), Btot2.data()};
         for (int g0 = 0; g0 < NR; g0 += BL) {
             const int g1 = std::min(NR, g0 + BL), L = g1 - g0;
@@ -2004,9 +2006,9 @@ void SliceReconstructor::Impl::run(int h_lo, int h_hi, ChunkDebug* dbg, const st
         VC_TOMOGRAPHY_CUDA_CHECK(cudaEventRecord(ev_up[r], cs));
     };
     tick("upload_issue");
-    R.ensure(blk); RW.ensure(blk); Wp.ensure(blk);
+    R.ensure(blk); RW.ensure(blk); prev.ensure(blk);
     if (sharp) {
-        R2.ensure(blk); RW2.ensure(blk); Wp2.ensure(blk); W2.ensure(sino_n);
+        R2.ensure(blk); RW2.ensure(blk); prev2.ensure(blk); W2.ensure(sino_n);
         Aha2.ensure(static_cast<std::size_t>(BL) * H); Bha2.ensure(Aha2.size()); Atot2.ensure(Aha2.size()); Btot2.ensure(Aha2.size());
     }
     Aha.ensure(static_cast<std::size_t>(BL) * H); Bha.ensure(Aha.size()); Atot.ensure(Aha.size()); Btot.ensure(Aha.size());
@@ -2016,7 +2018,7 @@ void SliceReconstructor::Impl::run(int h_lo, int h_hi, ChunkDebug* dbg, const st
         Rr.ensure(blk); RWr.ensure(blk);
         if (sharp) R2r.ensure(blk), RW2r.ensure(blk);
     }
-    const GridBuffers gb{R.data(), RW.data(), R2.data(), RW2.data(), Rr.data(), RWr.data(), R2r.data(), RW2r.data(), Wp.data(), Wp2.data(),
+    const GridBuffers gb{R.data(), RW.data(), R2.data(), RW2.data(), Rr.data(), RWr.data(), R2r.data(), RW2r.data(), prev.data(), prev2.data(),
                          Aha.data(), Bha.data(), Atot.data(), Btot.data(), Aha2.data(), Bha2.data(), Atot2.data(), Btot2.data()};
     S.ensure(sino_n); W.ensure(sino_n);
     // sweeps: one Fourier step per chain -> cache the spectra (filter + inverse per chain); else the intensity

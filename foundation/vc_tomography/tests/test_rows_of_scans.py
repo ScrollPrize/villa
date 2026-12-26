@@ -58,9 +58,8 @@ def test_heights_are_the_union_over_the_rows(tmp_path, device):
 def test_the_luminosity_step_joins_the_scans_of_each_row(tmp_path, device):
     """The second scan of the first row reads 3 % above its neighbour and that of the second row 2 % below. The step
     compares a scan with the earlier scans of its own row at their seam (another row holds other rows of the detector
-    around a height, so it is not compared with), and takes it to their level: per angle and row, the difference of
-    the two levels in a window around the seam (12 rows either side), so what is left is the step x how far a row's
-    value lies from the window's mean (here under a tenth of the step)."""
+    around a height, so it is not compared with), and takes it to their level: per angle and row, the ratio of the two
+    levels in a window around the seam (12 rows either side), so nothing is left of a step that scales every ray."""
     kw = dict(backprojector="fbp", grid_size=0, rot_center=11.5)
     gains = (1.03, 0.98)
     own = slice(26, 38)                                   # merged columns the second scans hold alone
@@ -73,13 +72,13 @@ def test_the_luminosity_step_joins_the_scans_of_each_row(tmp_path, device):
         left_off = off.reconstruct(h, h + 1, debug=True)["sino"][:, 0, own] - expect
         left_on = on.reconstruct(h, h + 1, debug=True)["sino"][:, 0, own] - expect
         np.testing.assert_allclose(left_off, step, atol=1e-4, err_msg=str(h))
-        assert np.abs(left_on).max() < 0.12 * abs(step), (h, np.abs(left_on).max())
+        assert np.abs(left_on).max() < 0.005 * abs(step), (h, np.abs(left_on).max())
         np.testing.assert_allclose(on.reconstruct(h, h + 1, debug=True)["sino"][:, 0, 2:14], expect, atol=2e-5, err_msg=str(h))   # the first scans stay
     for h in (0, 2):                                      # heights both rows hold: each row joined in itself, then both by their weights
         expect = -np.log(value(h) / LEVEL)
         left_off = off.reconstruct(h, h + 1, debug=True)["sino"][:, 0, own] - expect
         left_on = on.reconstruct(h, h + 1, debug=True)["sino"][:, 0, own] - expect
-        assert np.abs(left_off).max() > 0.004 and np.abs(left_on).max() < 0.12 * 0.03, (h, np.abs(left_off).max(), np.abs(left_on).max())
+        assert np.abs(left_off).max() > 0.004 and np.abs(left_on).max() < 0.005 * 0.03, (h, np.abs(left_off).max(), np.abs(left_on).max())
     # chunks give the slices that single heights give
     whole = on.reconstruct(-6, 8)
     for h in (-6, 0, 3, 7):
@@ -88,6 +87,19 @@ def test_the_luminosity_step_joins_the_scans_of_each_row(tmp_path, device):
     g = grid(tmp_path)
     with pytest.raises(ValueError, match="must follow each other"):
         recon([g[0], g[2], g[1], g[3]], device, **dict(kw, luminosity_repartition=100.))
+
+
+@pytest.mark.parametrize("gain", [1.05, 0.95])
+def test_the_luminosity_step_keeps_the_rays_behind_dense_material(tmp_path, device, gain):
+    """The overlap stays uniform and the rod outside the seam window keeps its 1 % transmission."""
+    p = np.arange(NGRID + 1)
+    light = np.full(ND + 16, 0.6)
+    light[34:37] = 0.01
+    scans = [raw_scan(tmp_path / f"{c}.h5", np.broadcast_to(np.rint(LEVEL * g * light[16 * c:16 * c + ND]).astype(np.uint16), (len(p), NR, ND)),
+                      p * (360.0 / NGRID), shift_x=16 * c, flats=LEVEL) for c, g in enumerate((1.0, gain))]
+    r = recon(scans, device, backprojector="fbp", grid_size=0, rot_center=11.5, luminosity_repartition=100.)
+    sino = r.reconstruct(5, 6, debug=True)["sino"][:, 0, 2:-2]
+    np.testing.assert_allclose(sino, np.broadcast_to(-np.log(light[2:-2]), sino.shape), atol=2e-5)
 
 
 def test_rows_the_beam_does_not_light_are_not_seen_through(tmp_path, device):

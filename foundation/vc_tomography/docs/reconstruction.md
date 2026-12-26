@@ -342,7 +342,7 @@ changed with `--set paganin.delta_beta=500`.
 | `z_interp` | `lanczos8` | interpolation between detector rows (`lanczos8`, `lanczos3`, `cubic`, `linear`) |
 | `x_interp` | `sinc` | resampling of a scan at a fractional column offset (`sinc` is exact) |
 | `exposure_arc` | `0` | `auto` deconvolves the blur from rotation during each exposure. Uses measured spacings in `views` mode and periodic filtering on a one-turn grid. |
-| `luminosity_repartition` | `100` | match the brightness of neighbouring scans at their seam; `0` disables it |
+| `luminosity_repartition` | `100` | match the brightness of neighbouring scans at their seam: a scan's rays are multiplied by the ratio of the two levels there (`legacy_reference` shifts them instead, as the reference does); `0` disables it |
 | `only_scan` | all scans | reconstruct one scan alone (`main`, `companion`, `companion2`, or `HA`, `TA`, `TA2`, ...) |
 | `angle_subset` | all | `I/N`: the `I`-th of `N` interleaved subsets of the angles. `0/2` and `1/2` give two reconstructions with independent noise, for resolution measurements. |
 | `noise_split` | none | add noise to the raw frames to make denoiser training pairs (below) |

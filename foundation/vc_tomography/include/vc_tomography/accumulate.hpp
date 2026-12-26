@@ -251,6 +251,9 @@ void luminosity_sums(const float* R, const float* RW, int L, int H, int NX, int 
 // (A_ha, B_ha) and the TA sums A_tot - A_ha ... exactly as nabuxx (two contributions)
 void luminosity_apply(float* R, const float* RW, const float* W_prev, const float* A_ha, const float* B_ha,
                       const float* A_tot, const float* B_tot, int L, int H, int NX, float repartition);
+// R_prev is the weighted intensity sum just before the new scan was added.
+void luminosity_scale(float* R, const float* R_prev, const float* A_ha, const float* B_ha,
+                      const float* A_tot, const float* B_tot, int L, int H, int NX, float repartition);
 // R = RW > 0 ? R / RW : 0
 void divide(float* R, const float* RW, std::size_t n);
 // R += A (the sums of one row of scans added to those of the rows before)
@@ -268,6 +271,9 @@ namespace cuda {
 void luminosity_sums(const float* R, const float* RW, int L, int H, int NX, int cx, const LuminosityKernel& k,
                      float* A, float* B, void* stream = nullptr);
 void luminosity_apply(float* R, const float* RW, const float* W_prev, const float* A_ha, const float* B_ha,
+                      const float* A_tot, const float* B_tot, int L, int H, int NX, float repartition,
+                      void* stream = nullptr);
+void luminosity_scale(float* R, const float* R_prev, const float* A_ha, const float* B_ha,
                       const float* A_tot, const float* B_tot, int L, int H, int NX, float repartition,
                       void* stream = nullptr);
 void divide(float* R, const float* RW, std::size_t n, void* stream = nullptr);
