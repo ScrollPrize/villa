@@ -42,6 +42,7 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import functools
 import json
 import math
 import multiprocessing as mp
@@ -1355,6 +1356,45 @@ def _estimate_umbilicus_helmholtz_from_slab_grads(
     return curve
 
 
+class _TilePart:
+    """The part of a half-resolution tile that Stage 2 still needs. `box` is the place of this part in the tile.
+
+    A packed part waits for the next slab. It has no gradient, and its band is uint8: 6 bytes per voxel instead of 13.
+    """
+
+    __slots__ = ("box", "phi", "band", "fg", "grad")
+
+    def __init__(self, box, phi, band, fg, grad=None):
+        self.box, self.phi, self.band, self.fg, self.grad = box, phi, band, fg, grad
+
+    def _local(self, sl):
+        return tuple(slice(s.start - b.start, s.stop - b.start) for s, b in zip(sl, self.box))
+
+    def at(self, sl):
+        """Phase, band, foreground, and gradient at the tile slices `sl`."""
+        loc = self._local(sl)
+        return self.phi[loc], self.band[loc], self.fg[loc], self.grad[(slice(None), *loc)]
+
+    def shrink(self, box) -> None:
+        """Free everything outside `box`."""
+        if self.grad is None or box == self.box:
+            return
+        phi, band, fg, grad = (a.copy() for a in self.at(box))
+        self.box, self.phi, self.band, self.fg, self.grad = box, phi, band, fg, grad
+
+    def pack(self, box) -> "_TilePart":
+        """A packed copy of `box` and one more voxel on each side, because `np.gradient` reads the direct neighbors."""
+        box = tuple(slice(max(s.start - 1, b.start), min(s.stop + 1, b.stop)) for s, b in zip(box, self.box))
+        loc = self._local(box)
+        band = np.rint(self.band[loc].astype(np.float32) * 255.0).astype(np.uint8)
+        return _TilePart(box, self.phi[loc].copy(), band, self.fg[loc].copy())
+
+    def unpack(self) -> None:
+        """Compute the gradient of a packed part again. It equals the gradient of the full tile inside the extra voxel."""
+        self.band = (self.band.astype(np.float32) / 255.0).astype(np.float16, copy=False)
+        self.grad = np.stack(np.gradient(self.phi), axis=0).astype(np.float16, copy=False)
+
+
 def _stage2_zband_worker(
     band_z_keys: list[int],
     prev_z_key: int | None,
@@ -1385,8 +1425,9 @@ def _stage2_zband_worker(
         phi96, bp96, fg96 = _load_phase_tile(phase_tile_dir / f"t{tid:07d}.bin")
         gz_g, gy_g, gx_g = np.gradient(phi96)
         grad = np.stack((gz_g, gy_g, gx_g), axis=0).astype(np.float16, copy=False)
+        part = _TilePart((slice(0, s2),) * 3, phi96, bp96.astype(np.float16, copy=False), fg96, grad)
         if not collect_stats:
-            return phi96, bp96, fg96, grad, None
+            return part, None
         sel = fg96 & (bp96 > align_band_thresh)
         if sel.any():
             wt = (bp96[sel] * taper_96[sel]).astype(np.float64)
@@ -1406,66 +1447,109 @@ def _stage2_zband_worker(
             ux_b = (gx_g[:, :lim, :lim] * inv_gm[:, :lim, :lim]).reshape(s2, n_bin, g_step, n_bin, g_step).sum(axis=(0, 2, 4))
             w_b = w_g[:, :lim, :lim].reshape(s2, n_bin, g_step, n_bin, g_step).sum(axis=(0, 2, 4))
             g2d = (uy_b.astype(np.float32), ux_b.astype(np.float32), w_b.astype(np.float32))
-        return phi96, bp96, fg96, grad, (id_to_local_band[tid], re_i, im_i, sw_i, g2d)
+        return part, (id_to_local_band[tid], re_i, im_i, sw_i, g2d)
 
     tile_stats: list[tuple[int, float, float, float, tuple[np.ndarray, np.ndarray, np.ndarray] | None]] = []
     loc_z2: list[tuple[int, int, int, float]] = []
     loc_raw: list[tuple[int, int, int, int, int, float, float]] = []
 
-    prev_slab: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = {}
+    # Keep as little as possible. `window` holds the parts of tiles that open pairs still read. A pair is computed as soon
+    # as both of its tiles are in the window. Then both parts shrink to what their other open pairs read.
+    @functools.lru_cache(maxsize=None)
+    def _read_slices(ti: int, tj: int):
+        """The slices of tiles ti and tj that their pair reads, or None without enough overlap."""
+        return _tile_overlap_slices(orig96_band[ti], (s2, s2, s2), orig96_band[tj], (s2, s2, s2))
+
+    def _pair(ti: int, tj: int, part_i: _TilePart, part_j: _TilePart):
+        """The sign edge and the offset edge of one pair, or None for each one that it doesn't have."""
+        sl_i, sl_j = _read_slices(ti, tj)
+        pi_o, bi, fgi, gi = part_i.at(sl_i)
+        pj_o, bj, fgj, gj = part_j.at(sl_j)
+        tap_w = taper_96[sl_i] * taper_96[sl_j]
+        w_fg = (fgi & fgj).astype(np.float32) * tap_w
+        w_fg_sum = float(w_fg.sum())
+        if w_fg_sum < 4.0:
+            return None, None
+        w_z2 = ((bi > band_thresh_z2) & (bj > band_thresh_z2) & fgi & fgj).astype(np.float32) * tap_w
+        if float(w_z2.sum()) < 4.0:
+            w_z2 = w_fg
+        gi_o = gi.astype(np.float32, copy=False)
+        gj_o = gj.astype(np.float32, copy=False)
+        dot = (gi_o * gj_o).sum(axis=0)
+        norm_prod = np.sqrt((gi_o * gi_o).sum(axis=0) * (gj_o * gj_o).sum(axis=0)) + 1e-8
+        signed_sum = float((w_z2 * dot).sum())
+        denom = float((w_z2 * norm_prod).sum())
+        conf = abs(signed_sum) / max(denom, 1e-8)
+        s_ij = 1 if signed_sum >= 0.0 else -1
+        li, lj = id_to_local_band[ti], id_to_local_band[tj]
+        z2 = (li, lj, s_ij, abs(signed_sum)) if conf >= min_cosine_conf else None
+        # Stride large overlaps (>= 16k voxels) by 2x per axis (~22k voxels kept) for 8x faster Huber median
+        if pi_o.size >= 16384:
+            diff_sub = pi_o[::2, ::2, ::2].astype(np.float64) - float(s_ij) * pj_o[::2, ::2, ::2].astype(np.float64)
+            w_sub = w_fg[::2, ::2, ::2]
+        else:
+            diff_sub = pi_o.astype(np.float64) - float(s_ij) * pj_o.astype(np.float64)
+            w_sub = w_fg
+        raw_diff = _weighted_huber_offset(diff_sub, w_sub)
+        return z2, (ti, tj, li, lj, s_ij, raw_diff, w_fg_sum)
+
+    def _open_pairs(gz_k: int | None) -> dict[int, dict[int, tuple[int, int]]]:
+        """For each tile, the pairs of a slab that read it: `{place in the pair list: (ti, tj)}`."""
+        todo: dict[int, dict[int, tuple[int, int]]] = {}
+        for n, (ti, tj) in enumerate(slab_pairs_map.get(gz_k, ())):
+            if _read_slices(ti, tj) is not None:
+                for t in (ti, tj):
+                    todo.setdefault(t, {})[n] = (ti, tj)
+        return todo
+
+    def _box(tid: int, pairs):
+        """The smallest box of a tile that all of `pairs` read."""
+        sls = [_read_slices(ti, tj)[0 if ti == tid else 1] for ti, tj in pairs]
+        return tuple(slice(min(s[a].start for s in sls), max(s[a].stop for s in sls)) for a in range(3))
+
+    todo = _open_pairs(band_z_keys[0]) if band_z_keys else {}
+    window: dict[int, _TilePart] = {}
     if prev_z_key is not None:
         for tid in slab_tids.get(prev_z_key, ()):
-            phi96, bp96, fg96, grad, _ = _load_tile(tid, collect_stats=False)
-            prev_slab[tid] = (phi96, bp96.astype(np.float16, copy=False), fg96, grad)
+            if tid in todo:
+                window[tid] = _load_tile(tid, collect_stats=False)[0].pack(_box(tid, todo[tid].values()))
 
-    for gz_k in band_z_keys:
-        curr_slab: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = {}
-        for tid in slab_tids.get(gz_k, ()):
-            phi96, bp96, fg96, grad, st = _load_tile(tid, collect_stats=True)
-            curr_slab[tid] = (phi96, bp96.astype(np.float16, copy=False), fg96, grad)
-            if st is not None:
-                tile_stats.append(st)
-
-        window_cache = {**prev_slab, **curr_slab}
-        for ti, tj in slab_pairs_map.get(gz_k, ()):
-            ov = _tile_overlap_slices(orig96_band[ti], (s2, s2, s2), orig96_band[tj], (s2, s2, s2))
-            if ov is None:
-                continue
-            sl_i, sl_j = ov
-            pi96, bi, fgi, gi = window_cache[ti]
-            pj96, bj, fgj, gj = window_cache[tj]
-            tap_w = taper_96[sl_i] * taper_96[sl_j]
-            w_fg = (fgi[sl_i] & fgj[sl_j]).astype(np.float32) * tap_w
-            w_fg_sum = float(w_fg.sum())
-            if w_fg_sum < 4.0:
-                continue
-            w_z2 = ((bi[sl_i] > band_thresh_z2) & (bj[sl_j] > band_thresh_z2) & fgi[sl_i] & fgj[sl_j]).astype(np.float32) * tap_w
-            if float(w_z2.sum()) < 4.0:
-                w_z2 = w_fg
-            gi_o = gi[(slice(None), *sl_i)].astype(np.float32, copy=False)
-            gj_o = gj[(slice(None), *sl_j)].astype(np.float32, copy=False)
-            dot = (gi_o * gj_o).sum(axis=0)
-            norm_prod = np.sqrt((gi_o * gi_o).sum(axis=0) * (gj_o * gj_o).sum(axis=0)) + 1e-8
-            signed_sum = float((w_z2 * dot).sum())
-            denom = float((w_z2 * norm_prod).sum())
-            conf = abs(signed_sum) / max(denom, 1e-8)
-            s_ij = 1 if signed_sum >= 0.0 else -1
-            li, lj = id_to_local_band[ti], id_to_local_band[tj]
-            if conf >= min_cosine_conf:
-                loc_z2.append((li, lj, s_ij, abs(signed_sum)))
-            # Stride large overlaps (>= 16k voxels) by 2x per axis (~22k voxels kept) for 8x faster Huber median
-            pi_o = pi96[sl_i]
-            pj_o = pj96[sl_j]
-            if pi_o.size >= 16384:
-                diff_sub = pi_o[::2, ::2, ::2].astype(np.float64) - float(s_ij) * pj_o[::2, ::2, ::2].astype(np.float64)
-                w_sub = w_fg[::2, ::2, ::2]
-            else:
-                diff_sub = pi_o.astype(np.float64) - float(s_ij) * pj_o.astype(np.float64)
-                w_sub = w_fg
-            raw_diff = _weighted_huber_offset(diff_sub, w_sub)
-            loc_raw.append((ti, tj, li, lj, s_ij, raw_diff, w_fg_sum))
-
-        prev_slab = curr_slab
+    for gz_k, next_k in zip(band_z_keys, [*band_z_keys[1:], None]):
+        tids = slab_tids.get(gz_k, ())
+        n_pairs = len({n for pairs in todo.values() for n in pairs})
+        next_todo = _open_pairs(next_k)
+        next_window: dict[int, _TilePart] = {}
+        stats: dict[int, tuple] = {}
+        done: dict[int, tuple] = {}
+        for tid in (*window, *sorted(set(tids), key=lambda t: orig96_band[t])):
+            if tid not in window:
+                window[tid], stats[tid] = _load_tile(tid, collect_stats=True)
+                if tid in next_todo:
+                    next_window[tid] = window[tid].pack(_box(tid, next_todo[tid].values()))
+            changed = {tid}
+            for n, (ti, tj) in list(todo.get(tid, {}).items()):
+                if ti in window and tj in window:
+                    for t in (ti, tj):
+                        if window[t].grad is None:
+                            window[t].unpack()
+                        todo[t].pop(n, None)
+                    done[n] = _pair(ti, tj, window[ti], window[tj])
+                    changed |= {ti, tj}
+            for t in changed:
+                if todo.get(t):
+                    window[t].shrink(_box(t, todo[t].values()))
+                else:
+                    del window[t]
+        if len(done) != n_pairs:
+            raise RuntimeError(f"Stage 2 computed {len(done)} of {n_pairs} tile pairs in Z-slab {gz_k}")
+        tile_stats.extend(stats[t] for t in tids)
+        for n in sorted(done):  # the solvers see the edges in the order of the pair list
+            z2, raw = done[n]
+            if z2 is not None:
+                loc_z2.append(z2)
+            if raw is not None:
+                loc_raw.append(raw)
+        todo, window = next_todo, next_window
 
     return tile_stats, loc_z2, loc_raw
 
