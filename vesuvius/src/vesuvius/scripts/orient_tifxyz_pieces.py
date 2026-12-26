@@ -7,15 +7,24 @@ samples along the grid normal N = dP/dcol x dP/drow, so with one
 --flip-normals setting some pieces are read from the side facing the scroll
 centre and the rest from the side facing away, with their layers reversed.
 
-This splits the surface into pieces (4-connected vertices, cut at grid edges
-longer than --max-edge grid steps), decides from the umbilicus whether each
-piece's N points away from the scroll axis, and writes
+This splits the surface into pieces (vertices joined by grid edges of at most
+--max-edge grid steps), decides from the umbilicus whether each piece's N
+points away from the scroll axis, and writes one folder
 
-  OUT           the pieces whose N points away from the axis, and every vertex
-                whose piece could not be decided, unchanged;
-  OUT_mirrored  the pieces whose N points toward the axis, in a grid of the
-                same size with its columns reversed (column c holds input
-                column W - 1 - c), which reverses their N.
+  OUT/kept         the pieces whose N points away from the axis, and every
+                   vertex whose piece could not be decided, unchanged;
+  OUT/mirrored     the pieces whose N points toward the axis, in a grid of the
+                   same size with its columns reversed (column c holds input
+                   column W - 1 - c), which reverses their N. Absent if there
+                   are none;
+  OUT/report.json  what was measured, and the settings.
+
+Render kept and mirrored separately, with the same flags. OUT appears only when
+all of it is written, so it never holds surfaces of two runs.
+
+The cuts only decide which vertices are classified together. Two pieces that end
+up in the same output keep the long edges between them, which vc_render_tifxyz
+interpolates across, as it does on the input.
 
 N away from the axis is how published segments on right-handed volumes are
 stored; they render with --flip-normals (see that option in vc_render_tifxyz).
@@ -28,6 +37,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import shutil
+import tempfile
 from pathlib import Path
 
 import numpy as np
@@ -35,6 +47,7 @@ from vc_reader import tifxyz
 from vc_reader.geometry import label_components
 
 STRIP_VERTICES = 1 << 20
+REPORT = "report.json"
 
 
 def _strips(rows, cols):
@@ -59,22 +72,36 @@ def long_edge_vertices(xyz, valid, max_len):
 
 
 def label_pieces(xyz, valid, max_len):
-    """(labels, count): 4-connected pieces after cutting long edges. A vertex with
-    a long edge joins the one piece it reaches over its short edges, if any."""
+    """(labels, count): pieces of vertices joined by edges of at most max_len.
+    The corners of a quad with four such edges always share a label."""
     seam = long_edge_vertices(xyz, valid, max_len)
     labels, count = label_components(valid & ~seam, connectivity=4)
+    # every vertex with a long edge starts as its own piece, then joins the pieces it reaches over short edges
     r, c = np.nonzero(seam)
+    labels[r, c] = count + 1 + np.arange(len(r))
     rows, cols = valid.shape
     limit = np.float32(max_len) ** 2
-    near = []  # each 4-neighbour's label over a short edge; off the grid, clip lands on the (unlabelled) vertex
+    ends = []
     for dr, dc in ((-1, 0), (1, 0), (0, -1), (0, 1)):
-        rn, cn = np.clip(r + dr, 0, rows - 1), np.clip(c + dc, 0, cols - 1)
-        d = xyz[rn, cn] - xyz[r, c]
-        near.append(np.where((d * d).sum(-1) <= limit, labels[rn, cn], 0))
-    near = np.stack(near)
-    low = np.where(near > 0, near, near.max(0)).min(0)
-    labels[r, c] = np.where(near.max(0) == low, low, 0)  # one distinct piece, else 0
-    return labels, count
+        rn, cn = r + dr, c + dc
+        k = (rn >= 0) & (rn < rows) & (cn >= 0) & (cn < cols)
+        a, b = (r[k], c[k]), (rn[k], cn[k])
+        d = xyz[b] - xyz[a]
+        short = valid[b] & ((d * d).sum(-1) <= limit)
+        ends.append((labels[a][short], labels[b][short]))
+    a, b = (np.concatenate(v) for v in zip(*ends))
+    # union-find: hang the larger root on the smaller one until both ends of every edge share a root
+    root = np.arange(count + len(r) + 1)  # 0 is "no piece"; it has no edges
+    while True:
+        ra, rb = root[a], root[b]
+        if np.array_equal(ra, rb):
+            break
+        np.minimum.at(root, np.maximum(ra, rb), np.minimum(ra, rb))
+        while not np.array_equal(root, root[root]):
+            root = root[root]
+    is_root = root == np.arange(len(root))
+    number = (np.cumsum(is_root) - 1).astype(np.int32)
+    return number[root][labels], int(number[-1])
 
 
 def grid_normals(xyz, valid, max_len=None):
@@ -138,8 +165,9 @@ def decide(away, total, min_votes=30, share=0.8):
     frac = away / np.maximum(total, 1)
     side = np.zeros(len(away), np.int8)
     enough = total >= min_votes
-    side[enough & (frac >= share)] = 1
-    side[enough & (frac <= 1 - share)] = -1
+    # the slack keeps a share that is met exactly: 1 - 0.8 is less than 0.2 in floating point
+    side[enough & (1 - frac >= share - 1e-9)] = -1
+    side[enough & (frac >= share - 1e-9)] = 1
     side[0] = 0
     return side
 
@@ -159,10 +187,37 @@ def away_share(xyz, valid, centre, cos_min=0.8, r_min=300.0, max_len=None):
     return float(away[1] / max(total[1], 1)), int(total[1])
 
 
+def check_output(out, overwrite):
+    """Refuse a folder this command did not write, or an earlier result without --overwrite."""
+    if out.exists() or out.is_symlink():
+        if not (out / REPORT).is_file():
+            raise FileExistsError(f"{out} exists and was not written by this command (no {REPORT})")
+        if not overwrite:
+            raise FileExistsError(f"{out} exists; use --overwrite to replace it")
+
+
+def publish(tmp, out, overwrite):
+    """Move the finished folder tmp to out. An earlier result is moved aside first and comes back if
+    this fails. If the process is killed in between, it is in the hidden folder ending in .previous."""
+    check_output(out, overwrite)
+    old = tmp.with_name(tmp.name + ".previous")
+    if out.exists():
+        os.rename(out, old)
+    try:
+        os.rename(tmp, out)  # fails if another run has published out in the meantime
+    except OSError:
+        if old.exists() and not out.exists():
+            os.rename(old, out)
+        raise
+    finally:
+        if old.exists() and out.exists():
+            shutil.rmtree(old, ignore_errors=True)
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("input", help="tifxyz folder")
-    ap.add_argument("output", nargs="?", help="output tifxyz folder; OUTPUT_mirrored is written beside it")
+    ap.add_argument("output", nargs="?", help="output folder; gets kept, mirrored and report.json")
     ap.add_argument("--umbilicus", required=True, help='umbilicus JSON ("control_points") or "X,Y" in level-0 voxels')
     ap.add_argument("--max-edge", type=float, default=2.0, help="cut grid edges longer than this many grid steps")
     ap.add_argument("--min-votes", type=int, default=30)
@@ -170,10 +225,14 @@ def main(argv=None):
     ap.add_argument("--r-min", type=float, default=300.0, help="ignore vertices closer to the axis (voxels)")
     ap.add_argument("--toward-axis", action="store_true", help="make N point toward the axis instead")
     ap.add_argument("--report", action="store_true", help="measure only; write nothing")
-    ap.add_argument("--overwrite", action="store_true")
+    ap.add_argument("--overwrite", action="store_true", help="replace an earlier result of this command")
     a = ap.parse_args(argv)
     if not a.report and not a.output:
         ap.error("output is required unless --report")
+    if not 0.5 < a.share <= 1:
+        ap.error("--share must be above 0.5 and at most 1")
+    if not a.report:
+        check_output(Path(a.output), a.overwrite)
 
     surface = tifxyz.read(a.input)
     xyz, valid = surface.xyz, surface.valid
@@ -201,18 +260,26 @@ def main(argv=None):
         out = Path(a.output)
         record = {"source": str(a.input), "umbilicus": str(a.umbilicus), "normals": "toward_axis" if a.toward_axis else "away_from_axis",
                   "max_edge": a.max_edge, "min_votes": a.min_votes, "share": a.share, "r_min": a.r_min}
-        shares = []
-        for grid, columns_reversed in split(xyz, move):
-            path = out.with_name(out.name + "_mirrored") if columns_reversed else out
-            ok = grid[..., 0] != -1
-            shares.append(away_share(grid, ok, centre, r_min=a.r_min, max_len=max_len))
-            extra = dict(surface.extra) | {"name": path.name, "piece_orientation": record | {"columns_reversed": columns_reversed}}
-            tifxyz.write(path, tifxyz.Surface(grid, scale=surface.scale, extra=extra), overwrite=a.overwrite)
-            report.setdefault("written", []).append(str(path))
-            del grid, ok
-        votes = sum(n for _, n in shares)
-        report["away_share_after"] = sum(s * n for s, n in shares) / max(votes, 1)
-        report["votes_after"] = votes
+        out.parent.mkdir(parents=True, exist_ok=True)
+        tmp = Path(tempfile.mkdtemp(prefix=f".{out.name}.", suffix=".partial", dir=out.parent))
+        try:
+            shares = []
+            for grid, columns_reversed in split(xyz, move):
+                name = "mirrored" if columns_reversed else "kept"
+                shares.append(away_share(grid, grid[..., 0] != -1, centre, r_min=a.r_min, max_len=max_len))
+                extra = dict(surface.extra) | {"name": f"{out.name}_{name}",
+                                               "piece_orientation": record | {"columns_reversed": columns_reversed}}
+                tifxyz.write(tmp / name, tifxyz.Surface(grid, scale=surface.scale, extra=extra))
+                report.setdefault("written", []).append(str(out / name))
+                del grid
+            votes = sum(n for _, n in shares)
+            report["away_share_after"] = sum(s * n for s, n in shares) / max(votes, 1)
+            report["votes_after"] = votes
+            (tmp / REPORT).write_text(json.dumps(report | {"settings": record}, indent=1))
+            os.chmod(tmp, 0o755)  # mkdtemp makes it private
+            publish(tmp, out, a.overwrite)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
     print(json.dumps(report, indent=1))
     return 0
 

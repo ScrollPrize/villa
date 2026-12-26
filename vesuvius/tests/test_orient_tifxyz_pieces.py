@@ -5,6 +5,7 @@ the axis) and sits next to A in the grid but far from it in space, C is flat
 import json
 
 import numpy as np
+import pytest
 from vc_reader import tifxyz
 
 from vesuvius.scripts import orient_tifxyz_pieces as op
@@ -69,7 +70,97 @@ def test_cli_writes_both_surfaces(tmp_path, capsys):
     report = json.loads(capsys.readouterr().out)
     assert report["pieces"] == {"away": 1, "toward": 1, "undecided": 1}
     assert report["away_share_before"] == 0.5 and report["away_share_after"] == 1.0
-    kept, mirrored = tifxyz.read(tmp_path / "out"), tifxyz.read(tmp_path / "out_mirrored")
+    kept, mirrored = tifxyz.read(tmp_path / "out" / "kept"), tifxyz.read(tmp_path / "out" / "mirrored")
     assert kept.extra["piece_orientation"]["columns_reversed"] is False
     assert mirrored.extra["piece_orientation"]["columns_reversed"] is True
     assert np.array_equal(mirrored.xyz[:10, :20][:, ::-1], _mosaic()[:10, 20:])
+
+
+def test_quads_with_four_short_edges_stay_whole():
+    """Random long edges everywhere: the corners of an intact quad must never get different labels."""
+    rng = np.random.default_rng(0)
+    rows, cols = 60, 80
+    xyz = np.stack([*np.meshgrid(np.arange(cols), np.arange(rows)), np.zeros((rows, cols))], -1).astype(np.float32) * STEP
+    xyz[..., 2] += rng.choice([0, 3 * STEP], size=(rows, cols), p=[0.8, 0.2])
+    valid = rng.random((rows, cols)) > 0.05
+    labels, count = op.label_pieces(xyz, valid, 2 * STEP)
+    assert ((labels > 0) == valid).all() and labels.max() == count
+    across = valid[:, 1:] & valid[:, :-1] & (np.linalg.norm(np.diff(xyz, axis=1), axis=-1) <= 2 * STEP)
+    down = valid[1:] & valid[:-1] & (np.linalg.norm(np.diff(xyz, axis=0), axis=-1) <= 2 * STEP)
+    assert (labels[:, 1:] == labels[:, :-1])[across].all() and (labels[1:] == labels[:-1])[down].all()
+    quad = across[1:] & across[:-1] & down[:, 1:] & down[:, :-1]
+    assert quad.any() and (~quad).any()
+
+
+def test_a_share_met_exactly_decides_the_piece():
+    side = op.decide(np.array([0, 11, 44, 12, 43]), np.array([0, 55, 55, 55, 55]))
+    assert side.tolist() == [0, -1, 1, 0, 0]
+
+
+def _run(tmp_path, *extra):
+    return op.main([str(tmp_path / "in"), str(tmp_path / "out"), "--umbilicus", "500,500", *extra])
+
+
+def test_a_rerun_replaces_the_whole_result(tmp_path):
+    tifxyz.write(tmp_path / "in", tifxyz.Surface(_mosaic(), scale=(1 / STEP, 1 / STEP)))
+    _run(tmp_path)
+    with pytest.raises(FileExistsError):
+        _run(tmp_path)
+    _run(tmp_path, "--overwrite", "--min-votes", "100000")  # nothing is decided, so nothing is mirrored
+    assert sorted(p.name for p in (tmp_path / "out").iterdir()) == ["kept", "report.json"]
+    assert np.array_equal(tifxyz.read(tmp_path / "out" / "kept").xyz, _mosaic())
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["in", "out"]
+
+
+@pytest.mark.parametrize("fail_at", ["mirrored", "publish"])
+def test_a_failed_rerun_leaves_the_earlier_result(tmp_path, monkeypatch, fail_at):
+    tifxyz.write(tmp_path / "in", tifxyz.Surface(_mosaic(), scale=(1 / STEP, 1 / STEP)))
+    _run(tmp_path)
+    before = (tmp_path / "out" / "report.json").read_text()
+    write, rename = tifxyz.write, op.os.rename
+
+    def broken_write(path, *args, **kwargs):
+        if path.name == "mirrored":
+            raise OSError("disk full")
+        return write(path, *args, **kwargs)
+
+    def broken_rename(src, dst):
+        if str(src).endswith(".partial"):
+            raise OSError("no rename")
+        return rename(src, dst)
+
+    if fail_at == "mirrored":
+        monkeypatch.setattr(op.tifxyz, "write", broken_write)
+    else:
+        monkeypatch.setattr(op.os, "rename", broken_rename)
+    with pytest.raises(OSError):
+        _run(tmp_path, "--overwrite", "--min-votes", "20")
+    assert (tmp_path / "out" / "report.json").read_text() == before
+    assert sorted(p.name for p in (tmp_path / "out").iterdir()) == ["kept", "mirrored", "report.json"]
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["in", "out"]
+
+
+def test_overlapping_runs_leave_one_whole_result(tmp_path, monkeypatch):
+    """A second run publishes while the first is about to: the first must fail, not mix with it."""
+    tifxyz.write(tmp_path / "in", tifxyz.Surface(_mosaic(), scale=(1 / STEP, 1 / STEP)))
+    publish = op.publish
+
+    def late(tmp, out, overwrite):
+        monkeypatch.setattr(op, "publish", publish)
+        _run(tmp_path, "--min-votes", "100000")
+        publish(tmp, out, overwrite)
+
+    monkeypatch.setattr(op, "publish", late)
+    with pytest.raises(FileExistsError):
+        _run(tmp_path)
+    assert sorted(p.name for p in (tmp_path / "out").iterdir()) == ["kept", "report.json"]
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["in", "out"]
+
+
+def test_a_folder_of_something_else_is_never_replaced(tmp_path):
+    tifxyz.write(tmp_path / "in", tifxyz.Surface(_mosaic(), scale=(1 / STEP, 1 / STEP)))
+    (tmp_path / "out").mkdir()
+    (tmp_path / "out" / "notes.txt").write_text("mine")
+    with pytest.raises(FileExistsError):
+        _run(tmp_path, "--overwrite")
+    assert (tmp_path / "out" / "notes.txt").read_text() == "mine"
