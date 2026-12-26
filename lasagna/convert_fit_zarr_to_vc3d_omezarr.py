@@ -301,11 +301,23 @@ def _contains_path(root: Path, path: Path) -> bool:
 	resolved = path.resolve()
 	if resolved.is_relative_to(root):
 		return True
-	# Overwriting a directory can remove an input symlink inside it. Check
-	# both paths by filesystem identity to catch case aliases on macOS.
-	return root.exists() and any(
-		p.exists() and root.samefile(p) for p in (resolved, *resolved.parents, *path.parents)
-	)
+	if not root.exists():
+		return False
+	# Resolving a link chain hides intermediate links that an overwrite
+	# could remove. Check each hop by identity, including case aliases.
+	pending = [resolved, path]
+	seen = set()
+	while pending:
+		current = pending.pop()
+		for entry in (current, *current.parents):
+			if entry in seen:
+				break
+			seen.add(entry)
+			if entry.exists() and root.samefile(entry):
+				return True
+			if entry.is_symlink():
+				pending.append(entry.parent.resolve() / entry.readlink())
+	return False
 
 
 def _overlaps_input(output: Path, source: Path) -> bool:
@@ -392,6 +404,11 @@ def run_from_manifest(
 	outputs = {ch: _channel_path(output_prefix, ch) for ch in selected}
 	# The documented single-suffix path may itself contain an input.
 	sources = [Path(manifest_path).absolute(), *(vol.zarr_abs_path(name) for name in vol.groups)]
+	# Preview conversion does not read these artifacts, but replacing a
+	# store can still delete them. Only local paths can overlap an output.
+	for ref in (vol.umbilicus_json, vol.init_shell_dir, vol.provenance_json):
+		if ref and "://" not in ref:
+			sources.append(vol.base_directory / ref)
 	for path in outputs.values():
 		for source in sources:
 			if _overlaps_input(path, source):

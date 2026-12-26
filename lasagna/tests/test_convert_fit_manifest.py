@@ -113,6 +113,60 @@ def test_output_cannot_remove_a_symlink_used_by_the_manifest(fit, tmp_path):
     assert link.is_symlink()
 
 
+@pytest.mark.parametrize("direct", [True, False])
+def test_later_output_cannot_break_an_input_link_chain(fit, tmp_path, direct):
+    manifest, data = fit
+    first = tmp_path / "out_cos.ome.zarr"
+    first.mkdir()
+    marker = first / "keep"
+    marker.touch()
+    later = tmp_path / "out_grad_mag.ome.zarr"
+    later.mkdir()
+    (later / "current").symlink_to("../fit.zarr", target_is_directory=True)
+    source = tmp_path / "active.zarr"
+    source.symlink_to("out_grad_mag.ome.zarr/current", target_is_directory=True)
+    if direct:
+        ZarrWriter.open(source).attrs["preprocess_params"] = {"channels": manifest.groups["fit"].channels}
+        with pytest.raises(ValueError, match="overlaps input"):
+            convert.run(input_path=str(source), output_prefix=str(tmp_path / "out"), levels=1, chunk=8, workers=1)
+    else:
+        manifest.groups["fit"].zarr_path = source.name
+        manifest.save()
+        with pytest.raises(ValueError, match="overlaps manifest input"):
+            _convert(manifest, ["cos", "grad_mag"])
+    assert marker.exists()
+    np.testing.assert_array_equal(open_zarr(source)[...], data)
+
+
+@pytest.mark.parametrize("field", ["umbilicus_json", "init_shell_dir", "provenance_json"])
+def test_later_output_cannot_delete_manifest_auxiliary_data(fit, tmp_path, field):
+    manifest, _ = fit
+    target = tmp_path / "out_grad_mag.ome.zarr"
+    target.mkdir()
+    asset = target / "input.json"
+    asset.write_text("{}")
+    path = target if field == "init_shell_dir" else asset
+    setattr(manifest, field, str(path.relative_to(tmp_path)))
+    manifest.save()
+    with pytest.raises(ValueError, match="overlaps manifest input"):
+        _convert(manifest, ["cos", "grad_mag"])
+    assert not (tmp_path / "out_cos.ome.zarr").exists()
+    assert asset.read_text() == "{}"
+
+
+def test_unrelated_links_and_optional_manifest_paths_allow_export(fit, tmp_path):
+    manifest, data = fit
+    (tmp_path / "active").symlink_to("current", target_is_directory=True)
+    (tmp_path / "current").symlink_to("fit.zarr", target_is_directory=True)
+    manifest.groups["fit"].zarr_path = "active"
+    manifest.umbilicus_json = "missing.json"
+    manifest.init_shell_dir = "init"
+    manifest.provenance_json = "inference.json"
+    manifest.save()
+    _convert(manifest, ["cos"])
+    np.testing.assert_array_equal(open_zarr(tmp_path / "out_cos.ome.zarr" / "1")[...], data[0])
+
+
 def test_new_output_cannot_be_nested_in_a_source(fit, tmp_path):
     manifest, _ = fit
     alias = tmp_path / "FIT.zarr"
