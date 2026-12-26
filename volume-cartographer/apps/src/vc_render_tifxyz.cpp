@@ -229,19 +229,16 @@ static RenderSurface renderSurface(const QuadSurface& surf, vcr::grid::Interpola
     return r;
 }
 
-// Which way a surface's normals point relative to the scroll centre, for --auto-flip-normals. The sheet wraps around
-// the umbilicus axis, so within each band of height along `axis` a circle fitted to the surface's positions (in the
-// plane across the axis) has its centre on the scroll's side of the sheet. Each sampled point then votes on whether
-// its normal points away from that centre. A band whose points cover less than kCurvedArcDeg of arc around its
-// centre is too flat to tell and does not vote. Positions and normals are the grid's own, as rendered.
 struct ScrollSide {
-    std::size_t away = 0, toward = 0;  // sampled points whose normal points away from / toward their band's centre
+    std::size_t away = 0, toward = 0;
     int bands = 0, curvedBands = 0;
 };
 
 static ScrollSide scrollSide(const vcr::grid::Surface& grid, const cv::Rect& roi, const cv::Vec3d& axis)
 {
-    constexpr double kCurvedArcDeg = 15.0;
+    constexpr double kCurvedArc = 15.0 * CV_PI / 180;
+    // Mean squared transverse component of unit normals on a uniform arc.
+    const double minSpread = (1.0 - std::sin(kCurvedArc) / kCurvedArc) / 2;
     constexpr double kMaxPoints = 200000.0;
     constexpr std::size_t kPointsPerBand = 2000;
     constexpr std::size_t kMaxBands = 16;
@@ -249,11 +246,12 @@ static ScrollSide scrollSide(const vcr::grid::Surface& grid, const cv::Rect& roi
     if (roi.width < 2 || roi.height < 2)
         return side;
 
-    // Patch centres on a stride that keeps the count near kMaxPoints.
-    const int step = std::max(1, int(std::ceil(std::sqrt(double(roi.area()) / kMaxPoints))));
+    // A local bend can face away from the scroll centre. Fit the whole band, but only let the crop vote.
+    const auto& vertices = grid.vertices();
+    const int step = std::max(1, int(std::ceil(std::sqrt(double(vertices.rows) * vertices.cols / kMaxPoints))));
     std::vector<float> xy;
-    for (int r = roi.y; r + 1 < roi.y + roi.height; r += step)
-        for (int c = roi.x; c + 1 < roi.x + roi.width; c += step) {
+    for (int r = 0; r + 1 < vertices.rows; r += step)
+        for (int c = 0; c + 1 < vertices.cols; c += step) {
             xy.push_back(float(c) + 0.5f);
             xy.push_back(float(r) + 0.5f);
         }
@@ -261,26 +259,42 @@ static ScrollSide scrollSide(const vcr::grid::Surface& grid, const cv::Rect& roi
     std::vector<float> xyz(3 * n), normals(3 * n);
     grid.pointsAt(xy.data(), n, xyz.data(), normals.data());
 
-    // Height along the axis, position and normal across it.
     const cv::Vec3d a = cv::normalize(axis);
     const cv::Vec3d e1 = cv::normalize(std::abs(a[0]) < 0.9 ? cv::Vec3d(1, 0, 0) - a * a[0] : cv::Vec3d(0, 1, 0) - a * a[1]);
     const cv::Vec3d e2 = a.cross(e1);
-    struct Sample { double h, x, y, nx, ny; };
+    const cv::Rect2f cells = roi - cv::Size(1, 1);
+    struct Sample { double h, x, y; cv::Vec2d normal; bool inCrop; };
     std::vector<Sample> samples;
     samples.reserve(n);
     for (std::size_t i = 0; i < n; ++i) {
         const cv::Vec3d p(xyz[3 * i], xyz[3 * i + 1], xyz[3 * i + 2]);
         const cv::Vec3d q(normals[3 * i], normals[3 * i + 1], normals[3 * i + 2]);
         if (std::isfinite(p.dot(p)) && std::isfinite(q.dot(q)))
-            samples.push_back({p.dot(a), p.dot(e1), p.dot(e2), q.dot(e1), q.dot(e2)});
+            samples.push_back({p.dot(a), p.dot(e1), p.dot(e2), {q.dot(e1), q.dot(e2)},
+                               cells.contains({xy[2 * i], xy[2 * i + 1]})});
     }
     if (samples.empty())
         return side;
     std::sort(samples.begin(), samples.end(), [](const Sample& l, const Sample& r) { return l.h < r.h; });
 
-    side.bands = int(std::clamp<std::size_t>(samples.size() / kPointsPerBand, 1, kMaxBands));
-    for (int b = 0; b < side.bands; ++b) {
-        const std::size_t i0 = samples.size() * b / side.bands, i1 = samples.size() * (b + 1) / side.bands;
+    const int bands = int(std::clamp<std::size_t>(samples.size() / kPointsPerBand, 1, kMaxBands));
+    for (int b = 0; b < bands; ++b) {
+        const std::size_t i0 = samples.size() * b / bands, i1 = samples.size() * (b + 1) / bands;
+        // A tilted plane can span a large arc in projection, but its normals are all parallel.
+        cv::Matx22d scatter = cv::Matx22d::zeros();
+        int count = 0;
+        for (std::size_t i = i0; i < i1; ++i) {
+            if (!samples[i].inCrop) continue;
+            const auto& normal = samples[i].normal;
+            scatter += normal * normal.t();
+            ++count;
+        }
+        if (!count) continue;
+        ++side.bands;
+        cv::Vec2d spread;
+        if (!cv::eigen(scatter, spread) || spread[1] < count * minSpread)
+            continue;
+
         // Least-squares circle x^2 + y^2 + Dx + Ey + F = 0, about the band's mean for conditioning.
         double mx = 0, my = 0;
         for (std::size_t i = i0; i < i1; ++i) {
@@ -305,18 +319,29 @@ static ScrollSide scrollSide(const vcr::grid::Surface& grid, const cv::Rect& roi
 
         std::vector<double> angle;
         angle.reserve(i1 - i0);
-        for (std::size_t i = i0; i < i1; ++i)
-            angle.push_back(std::atan2(samples[i].y - cy, samples[i].x - cx));
+        cv::Vec2d normalSum(0, 0);
+        double radialAlignment = 0;
+        for (std::size_t i = i0; i < i1; ++i) {
+            const cv::Vec2d radial(samples[i].x - cx, samples[i].y - cy);
+            angle.push_back(std::atan2(radial[1], radial[0]));
+            normalSum += samples[i].normal;
+            radialAlignment += samples[i].normal.dot(cv::normalize(radial));
+        }
+        // The best constant direction scores |sum of normals|. A local bend must fit the circle better.
+        if (std::abs(radialAlignment) <= cv::norm(normalSum))
+            continue;
+
         std::sort(angle.begin(), angle.end());
         double gap = angle.front() + 2 * CV_PI - angle.back();
         for (std::size_t i = 1; i < angle.size(); ++i)
             gap = std::max(gap, angle[i] - angle[i - 1]);
-        if (2 * CV_PI - gap < kCurvedArcDeg * CV_PI / 180)
+        if (2 * CV_PI - gap < kCurvedArc)
             continue;
 
         ++side.curvedBands;
         for (std::size_t i = i0; i < i1; ++i) {
-            const double out = samples[i].nx * (samples[i].x - cx) + samples[i].ny * (samples[i].y - cy);
+            if (!samples[i].inCrop) continue;
+            const double out = samples[i].normal.dot({samples[i].x - cx, samples[i].y - cy});
             if (out > 0)
                 ++side.away;
             else if (out < 0)
@@ -1010,12 +1035,9 @@ int main(int argc, char *argv[])
         // left-handed frame. So --flip-normals is usually what we want: it negates N so the
         // slice stack grows in front of the sheet rather than behind it.
         ("flip-normals", po::bool_switch()->default_value(false), "Negate surface normals (reverses slice ordering along the normal)")
-        // For surfaces whose orientation is not known (it differs between, and even within, published
-        // autosegmented sheets): the same choice made from the surface's own shape.
         ("auto-flip-normals", po::bool_switch()->default_value(false),
-            "Choose --flip-normals for each surface so that layer numbers grow toward the scroll centre: flip where the "
-            "normals point away from the centre, judged from how the rendered part (after any crop) bends around the "
-            "scan's z axis. Stops with an error if that part is too flat or too mixed to tell")
+            "Estimate the scroll centre from the full surface around the scan's z axis. Flip if the rendered "
+            "part's normals point away from it. Stops with an error if that part is too flat or too mixed to tell")
         // The output size comes from the surface's scale (meta.json). A surface whose measured vertex spacing is more
         // than kScaleTolerance off that scale is rendered anyway with a warning; this switch stops with an error instead.
         ("strict-scale", po::bool_switch()->default_value(false), "Stop with an error instead of rendering a surface whose scale disagrees with its measured vertex spacing by more than 10%")
@@ -1657,8 +1679,6 @@ int main(int argc, char *argv[])
                   tgt_size.width, tgt_size.height, double(tgt_scale),
                   crop.width, crop.height, crop.x, crop.y);
 
-        // --auto-flip-normals: decide before any output exists, from the part of the surface this crop renders,
-        // and render with the surface the decision was made on.
         std::optional<RenderSurface> prepared;
         if (g_autoFlipNormals) {
             prepared = renderSurface(*surf, interpolation, scale_seg, hasAffine, affineTransform, levelMap);

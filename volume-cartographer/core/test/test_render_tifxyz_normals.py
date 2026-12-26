@@ -26,6 +26,27 @@ class NormalsTest(unittest.TestCase):
             kink = np.abs(np.diff(layer, 2, axis=1).mean(axis=0)).max()  # mean over rows of the second difference along the columns
         self.assertLess(kink, 3.0, "kink of the offset layer at a cell edge, grey levels")
 
+    def test_auto_flip_rejects_tilted_plane_and_shallow_bend(self):
+        with tempfile.TemporaryDirectory() as t:
+            t = Path(t); mesh = t / "plane.tifxyz"; mesh.mkdir()
+            r, c = np.mgrid[:21, :21]
+            (mesh / "meta.json").write_text(json.dumps({"format": "tifxyz", "type": "seg", "uuid": "plane", "scale": [1 / STEP, 1 / STEP]}))
+            vol = t / "v.zarr"; (vol / "0").mkdir(parents=True); (vol / ".zgroup").write_text('{"zarr_format": 2}')
+            (vol / "0" / ".zarray").write_text(json.dumps({"zarr_format": 2, "shape": [192]*3, "chunks": [64]*3, "dtype": "|u1", "compressor": None, "filters": None, "fill_value": 0, "order": "C", "dimension_separator": "."}))
+            for bend in (0, -0.1):
+                x = 100 + 2*r + bend*(c - 10)**2
+                for name, v in (("x", x), ("y", 8 + STEP*c), ("z", 8 + STEP*r)):
+                    masked = np.where(abs(c - 10) <= r / 2, v, -1)
+                    tifffile.imwrite(mesh / f"{name}.tif", masked.astype(np.float32))
+                for mode in ("linear", "bicubic"):
+                    out = t / f"{mode}-{bend}"
+                    result = subprocess.run([RENDERER, "-v", vol, "-s", mesh, "-g", "0", "--scale", "1", "--num-slices", "3",
+                                             "--surface-interpolation", mode, "--auto-flip-normals", "--tif-output", out],
+                                            text=True, capture_output=True)
+                    self.assertEqual(result.returncode, 1)
+                    self.assertIn("--auto-flip-normals cannot tell", result.stderr)
+                    self.assertFalse(any(out.glob("*.tif")))
+
     def test_auto_flip_normals_turns_layers_toward_the_centre(self):
         # A sheet bent around the z axis (centre x = y = 150, radius 100) stored in both grid orientations. Each voxel
         # holds its distance from that axis, so a layer's mean grey level is its radius.
