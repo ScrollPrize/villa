@@ -424,8 +424,9 @@ def generate(args: argparse.Namespace, report: Reporter) -> dict[str, Any]:
                 ct_support = CTSupport(RegionReader(volume, spill=Path(scratch) / "ct"), shape_xyz)
 
                 def score(proposals: list[dict[str, Any]], row: dict[str, Any]) -> np.ndarray:
+                    prepared: dict[int, Any] = {}  # the proposals of one endpoint share their context curves
                     features = np.stack(
-                        [geometry_features(p["a"], p["b"], p["context"], family=row["family"], voxel_microns=voxel_microns) for p in proposals]
+                        [geometry_features(p["a"], p["b"], p["context"], family=row["family"], voxel_microns=voxel_microns, prepared=prepared) for p in proposals]
                     )
                     return gap_model.score(features)
 
