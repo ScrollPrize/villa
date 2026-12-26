@@ -14,4 +14,11 @@ int pid();
 void* anonAlloc(std::size_t bytes);
 void anonFree(void* ptr, std::size_t bytes) noexcept;
 
+// The same for memory of which only parts are used: each part is committed
+// before it is touched (again is fine). Windows counts the committed bytes
+// against memory and the page file, touched or not; on POSIX untouched pages
+// cost nothing and committing does nothing.
+void* anonReserve(std::size_t bytes);
+void anonCommit(void* ptr, std::size_t bytes);
+
 }  // namespace vc::pages

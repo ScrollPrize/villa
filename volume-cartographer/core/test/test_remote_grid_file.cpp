@@ -10,6 +10,8 @@
 #include "vc/core/util/GridStore.hpp"
 #include "vc/core/util/RemoteGridFile.hpp"
 
+#include <vc_reader/native/platform_io.hpp>
+
 #include <atomic>
 #include <cstring>
 #include <filesystem>
@@ -153,13 +155,13 @@ namespace {
 bool publishHere(const std::string& path, const std::function<bool(int)>& fill)
 {
     const std::string temporary = path + ".tmp";
-    const int fd = ::open(temporary.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    const int fd = vcr::platform::open_file(temporary, O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (fd < 0) return false;
     const bool ok = fill(fd);
     ::close(fd);
-    if (ok && ::rename(temporary.c_str(), path.c_str()) == 0) return true;
-    ::unlink(temporary.c_str());
-    return false;
+    if (ok) vcr::platform::replace_file(temporary, path, false);
+    else fs::remove(temporary);
+    return ok;
 }
 
 // A budget asking `charge` whether each write fits (a whole pack, or what an
@@ -293,6 +295,20 @@ TEST_CASE("Remote grid: a later opener replays the pack; a damaged, cut-off or s
         for (const auto& rect : rects) CHECK(points(again.get(rect)) == points(whole.get(rect)));
     }
     CHECK(remote.requests == 1);  // only its version, checked once
+
+    // One that another reader is appending to, and so has locked, is waited for.
+    {
+        const int appending = vcr::platform::open_file(pack, O_RDWR | O_APPEND);
+        REQUIRE(vcr::platform::lock_exclusive(appending, true) == 0);
+        std::jthread release([appending] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            ::close(appending);
+        });
+        remote.requests = 0;
+        GridStore again(open(remote, local));
+        for (const auto& rect : rects) CHECK(points(again.get(rect)) == points(whole.get(rect)));
+        CHECK(remote.requests == 1);
+    }
 
     // Not a pack: a new one.
     {

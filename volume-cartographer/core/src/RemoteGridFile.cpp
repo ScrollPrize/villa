@@ -1,5 +1,9 @@
 #include "vc/core/util/RemoteGridFile.hpp"
 
+#include "vc/core/util/AnonymousPages.hpp"
+
+#include <vc_reader/native/platform_io.hpp>
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -14,16 +18,14 @@
 #include <map>
 #include <random>
 #include <set>
-
-namespace fs = std::filesystem;
-
-#ifndef _WIN32
+#include <thread>
+#include <utility>
 
 #include <fcntl.h>
-#include <sys/mman.h>
-#include <sys/file.h>
-#include <sys/stat.h>
 #include <unistd.h>
+
+namespace fs = std::filesystem;
+namespace platform = vcr::platform;
 
 namespace vc::core::util {
 
@@ -59,7 +61,7 @@ uint64_t newIdentity()
 {
     std::random_device random;
     const uint64_t r = (uint64_t(random()) << 32) ^ random();
-    return r ^ uint64_t(std::chrono::steady_clock::now().time_since_epoch().count()) ^ (uint64_t(::getpid()) << 17);
+    return r ^ uint64_t(std::chrono::steady_clock::now().time_since_epoch().count()) ^ (uint64_t(platform::process_id()) << 17);
 }
 
 uint32_t be32(const char* p)
@@ -156,8 +158,13 @@ std::vector<std::pair<uint64_t, uint64_t>> addRange(std::map<uint64_t, uint64_t>
 bool preadAll(int fd, char* out, size_t n, uint64_t at)
 {
     while (n > 0) {
-        const ssize_t r = ::pread(fd, out, n, static_cast<off_t>(at));
+        const auto r = platform::pread(fd, out, n, static_cast<std::int64_t>(at));
         if (r < 0 && errno == EINTR) continue;
+        // Windows does not read a pack while an append has it locked.
+        if (r < 0 && errno == EWOULDBLOCK) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            continue;
+        }
         if (r <= 0) return false;
         out += r;
         n -= size_t(r);
@@ -170,7 +177,8 @@ bool writeAll(int fd, const std::string& bytes)
 {
     size_t at = 0;
     while (at < bytes.size()) {
-        const ssize_t w = ::write(fd, bytes.data() + at, bytes.size() - at);
+        // At most 1 GiB per call: Windows write() takes a 32-bit count.
+        const auto w = ::write(fd, bytes.data() + at, std::min<size_t>(bytes.size() - at, size_t(1) << 30));
         if (w < 0 && errno == EINTR) continue;
         if (w <= 0) return false;
         at += size_t(w);
@@ -300,7 +308,7 @@ RemoteGridFile::RemoteGridFile(std::string url, const std::string& local_path, R
 
 RemoteGridFile::~RemoteGridFile()
 {
-    if (map_) ::munmap(map_, size_);
+    vc::pages::anonFree(map_, size_);
     g_resident -= resident_.load();
     owner_.reset();  // releases the pack
 }
@@ -314,9 +322,10 @@ std::string RemoteGridFile::version() const
 namespace {
 std::optional<uint64_t> fileSize(const std::string& path)
 {
-    struct stat st{};
-    if (::stat(path.c_str(), &st) != 0) return std::nullopt;
-    return uint64_t(st.st_size);
+    std::error_code ec;
+    const auto size = fs::file_size(path, ec);
+    if (ec) return std::nullopt;
+    return uint64_t(size);
 }
 }  // namespace
 
@@ -359,14 +368,24 @@ void RemoteGridFile::withPack(const Options::Write& write)
 // the disk is under its free-space floor, the pack stops growing (it is still
 // read as it is).
 namespace {
+// stat(2) of the file at `path`.
+bool statPath(const std::string& path, platform::FileStat& out)
+{
+    const int fd = platform::open_file(path, O_RDONLY);
+    if (fd < 0) return false;
+    const bool ok = platform::fstat(fd, out) == 0;
+    ::close(fd);
+    return ok;
+}
+
 // The pack opened and locked against the other readers that append to it, here
 // or in another process (-1: not there). Held until the budget has settled
 // what the pack holds, so a measurement is never overtaken by an append.
 int lockedPack(const std::string& path, int flags)
 {
-    const int fd = ::open(path.c_str(), flags | O_CLOEXEC);
+    const int fd = platform::open_file(path, flags);
     if (fd < 0) return -1;
-    while (::flock(fd, LOCK_EX) != 0)
+    while (platform::lock_exclusive(fd, true) != 0)
         if (errno != EINTR) {
             ::close(fd);
             return -1;
@@ -395,9 +414,9 @@ void RemoteGridFile::chargePack()
 // Memory for the whole file; pages nothing is written to stay unallocated.
 void RemoteGridFile::allocate()
 {
-    map_ = ::mmap(nullptr, size_, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (map_ == MAP_FAILED) {
-        map_ = nullptr;
+    try {
+        map_ = vc::pages::anonReserve(size_);
+    } catch (const std::bad_alloc&) {
         throw std::runtime_error("cannot map memory for " + url_);
     }
 }
@@ -407,12 +426,16 @@ void RemoteGridFile::allocate()
 // no usable pack: none, another remote size, or marked stale.
 bool RemoteGridFile::reuse()
 {
-    const int fd = ::open(pack_path_.c_str(), O_RDONLY | O_CLOEXEC);
+    const int fd = platform::open_file(pack_path_, O_RDONLY);
     if (fd < 0) return false;
-    struct Closer { int fd; ~Closer() { ::close(fd); } } closer{fd};
-    struct stat st{};
-    if (::fstat(fd, &st) != 0) return false;
-    const uint64_t length = uint64_t(st.st_size);
+    struct Closer {
+        int fd;
+        void close() { if (fd >= 0) ::close(std::exchange(fd, -1)); }
+        ~Closer() { close(); }
+    } closer{fd};
+    platform::FileStat st;
+    if (platform::fstat(fd, st) != 0) return false;
+    const uint64_t length = uint64_t(st.size);
 
     char fixed[kPackFixed];
     if (length < sizeof(fixed) + 4 || !preadAll(fd, fixed, sizeof(fixed), 0)) return false;
@@ -493,7 +516,7 @@ bool RemoteGridFile::reuse()
     const auto first = packed.find(0);
     if (stale || first == packed.end() || first->second < kHeaderBytes ||
         (all && !(first->second >= size_))) {
-        ::munmap(map_, size_);
+        vc::pages::anonFree(map_, size_);
         map_ = nullptr;
         std::lock_guard lock(held_mutex_);
         held_.clear();
@@ -509,11 +532,13 @@ bool RemoteGridFile::reuse()
     packed_ = std::move(packed);
     tiles_done_ = std::move(done);
     all_done_ = all;
-    pack_dev_ = uint64_t(st.st_dev);
-    pack_ino_ = uint64_t(st.st_ino);
+    pack_dev_ = st.device;
+    pack_ino_ = st.inode;
     if (pos < length) {
         // A record that does not check out: what follows it would never be
-        // read, so write the records that did into a new pack.
+        // read, so write the records that did into a new pack. The old one is
+        // closed first: Windows does not replace a file that is open.
+        closer.close();
         std::string records;
         for (const auto& [a, b] : packed_) putData(records, a, data() + a, b - a);
         records += tilesRecord({tiles_done_.begin(), tiles_done_.end()});
@@ -549,8 +574,8 @@ bool RemoteGridFile::writePack(const std::string& records)
         pack_ino_ = 0;
         return false;
     }
-    struct stat st{};
-    const auto fill = [&](int fd) { return writeAll(fd, out) && ::fstat(fd, &st) == 0; };
+    platform::FileStat st;
+    const auto fill = [&](int fd) { return writeAll(fd, out) && platform::fstat(fd, st) == 0; };
     bool published = false;
     if (publish_) {
         // Reserved before it is written, reclaimed if interrupted, counted once published.
@@ -560,21 +585,26 @@ bool RemoteGridFile::writePack(const std::string& records)
             published = false;
         }
     } else {
-        const std::string temporary = pack_path_ + ".tmp." + std::to_string(::getpid());
-        const int fd = ::open(temporary.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+        const std::string temporary = pack_path_ + ".tmp." + std::to_string(platform::process_id());
+        const int fd = platform::open_file(temporary, O_WRONLY | O_CREAT | O_TRUNC, 0644);
         if (fd >= 0) {
             const bool ok = fill(fd);
             ::close(fd);
-            published = ok && ::rename(temporary.c_str(), pack_path_.c_str()) == 0;
-            if (!published) ::unlink(temporary.c_str());
+            try {
+                if (ok) platform::replace_file(temporary, pack_path_, false);
+                published = ok;
+            } catch (const fs::filesystem_error&) {
+            }
+            std::error_code ignored;
+            if (!published) fs::remove(temporary, ignored);
         }
     }
     if (!published) {
         pack_ino_ = 0;
         return false;
     }
-    pack_dev_ = uint64_t(st.st_dev);  // the temporary's inode, now the pack's
-    pack_ino_ = uint64_t(st.st_ino);
+    pack_dev_ = st.device;  // the temporary's inode, now the pack's
+    pack_ino_ = st.inode;
     pack_identity_ = identity;
     return true;
 }
@@ -657,6 +687,7 @@ void RemoteGridFile::place(uint64_t offset, const char* bytes, uint64_t n)
 {
     std::lock_guard lock(held_mutex_);
     for (const auto& [a, b] : addRange(held_, offset, offset + n)) {
+        vc::pages::anonCommit(static_cast<char*>(map_) + a, b - a);
         std::memcpy(static_cast<char*>(map_) + a, bytes + (a - offset), b - a);
         resident_ += b - a;
         g_resident += b - a;
@@ -719,17 +750,17 @@ void RemoteGridFile::commit(const Pieces& pieces, const std::string& tail)
         return;
     }
     withPack([&](const Options::Fits& fits) -> std::optional<uint64_t> {
-        struct stat st{}, at{};
+        platform::FileStat st, at;
         char identity[8];
-        if (::fstat(fd, &st) == 0 && uint64_t(st.st_dev) == pack_dev_ && uint64_t(st.st_ino) == pack_ino_ &&
+        if (platform::fstat(fd, st) == 0 && st.device == pack_dev_ && st.inode == pack_ino_ &&
             // still the file at the pack's path (not replaced by a rewrite)
-            ::stat(pack_path_.c_str(), &at) == 0 && at.st_ino == st.st_ino && at.st_dev == st.st_dev &&
+            statPath(pack_path_, at) && at.inode == st.inode && at.device == st.device &&
             preadAll(fd, identity, 8, 16) && get(identity, 8) == pack_identity_ &&
-            fits(uint64_t(st.st_size) + out.size())) {
-            const ssize_t n = ::write(fd, out.data(), out.size());
-            ok = n == ssize_t(out.size());
+            fits(uint64_t(st.size) + out.size())) {
+            const auto n = ::write(fd, out.data(), out.size());
+            ok = n >= 0 && size_t(n) == out.size();
             // A short write is cut off again: the pack holds only what was charged.
-            if (!ok && n > 0 && ::ftruncate(fd, st.st_size) != 0) {}
+            if (!ok && n > 0 && ::ftruncate(fd, st.size) != 0) {}
         }
         return fileSize(pack_path_);  // what the path holds is what is charged
     });
@@ -970,58 +1001,3 @@ void RemoteGridFile::loadTiles(const std::vector<std::pair<int, int>>& tiles, Pi
 }
 
 }  // namespace vc::core::util
-
-#else  // _WIN32
-
-// Range reads use POSIX files and anonymous memory and are not built on
-// Windows: NormalGridVolume reads every grid whole there (it never enables
-// them), and a RemoteGridFile cannot be opened.
-namespace vc::core::util {
-
-namespace {
-std::atomic<uint64_t> g_failures{0};
-}
-
-uint64_t RemoteGridFile::residentTotal()
-{
-    return 0;
-}
-
-RemoteGridFile::Stats RemoteGridFile::globalStats()
-{
-    Stats stats;
-    stats.failures = g_failures.load();
-    return stats;
-}
-
-void RemoteGridFile::reportFailure(const std::string& what)
-{
-    ++g_failures;
-    std::cerr << "normal-grid range read failed (those normals are not used): " << what << std::endl;
-}
-
-RemoteGridFile::RemoteGridFile(std::string url, const std::string&, RangeFetcher, const Options&) : url_(std::move(url))
-{
-    throw std::runtime_error("normal-grid range reads are not available on Windows: " + url_);
-}
-
-RemoteGridFile::~RemoteGridFile() = default;
-
-std::string RemoteGridFile::version() const
-{
-    return {};
-}
-
-void RemoteGridFile::ensureBuckets(int, int, int, int, bool)
-{
-    throw std::logic_error("normal-grid range reads are not available on Windows");
-}
-
-void RemoteGridFile::ensureAll()
-{
-    throw std::logic_error("normal-grid range reads are not available on Windows");
-}
-
-}  // namespace vc::core::util
-
-#endif  // _WIN32
