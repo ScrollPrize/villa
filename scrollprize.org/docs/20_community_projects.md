@@ -343,6 +343,8 @@ For state-of-the-art updates join our [Discord server](https://discord.com/invit
 
 - [first-letters-survey](https://github.com/Bullo27/first-letters-survey) by Matteo Bulloni. `fls.py` goes from a First Letters scroll to `ink_9um` maps on a freshly grown patch in one command (a seed on the m7 surface prediction inside the scan mask, the tracer and parameters of VC3D's GrowPatch, a native-resolution render, both depth directions), streaming from the open-data bucket. Includes a survey of the 21 scrolls on the First Letters list without catalog segments (65 patches, 971 cm², no letters found) and a calibration, planned before inference, on PHerc0841, a scroll the models never saw: the ink shows only at blob level on the team's surfaces and automatically grown patches leave the text-bearing sheet, so a null from this pipeline says little.
 
+- [vesuvius-ink-toolkit](https://github.com/davidgoldberg6060-oss/vesuvius-ink-toolkit) by Treyvon Pattillo. CPU-only ink-claim tools: Letter Hunter ranks candidate-letter windows by cross-family model agreement (AUC 0.993 on w035 known ink vs negative pockets), Claim Verifier PASS/FAILs ink maps (w035 PASS 98.8, false-blob FAIL 28.3), plus scroll triage, a 52-entry negative-results registry, 10 letter-finding tools and 10 synthetic-validated GPU ink tools. MIT, no letters claimed.
+
 #### 📦 Materials
 
 - [Scroll 1 Ink Labels](https://discord.com/channels/1079907749569237093/1223849912467460116). Nicola Bodill produced more accurate labels for ink detection based on the prediction of the Grand Prize winner model
