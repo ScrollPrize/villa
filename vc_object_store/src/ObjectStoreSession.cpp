@@ -360,6 +360,17 @@ std::vector<uint8_t> ObjectStoreSession::readGeometryArray(const AttachmentIdent
     });
 }
 
+void ObjectStoreSession::setCatalogTransforms(const std::shared_ptr<const vcr::catalog::RegistrationGraph>& graph)
+{
+    std::vector<std::shared_ptr<Attachment>> attached;
+    {
+        std::lock_guard lock(mutex_);
+        attached = attached_;
+    }
+    for (const auto& attachment : attached)
+        if (attachment->local) attachment->local->setCatalogTransforms(graph);
+}
+
 VolumeTransforms ObjectStoreSession::volumeTransforms(const AttachmentIdentity& identity)
 {
     return withAttachment(identity, false, [](Attachment& attachment) {

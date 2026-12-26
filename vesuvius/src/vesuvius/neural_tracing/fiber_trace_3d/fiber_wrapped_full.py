@@ -136,7 +136,7 @@ def extraction_settings(config, variant, *, joint_normals=True):
     root=Path(config['output_root']);out=root/variant;out.mkdir(parents=True,exist_ok=True)
     settings=dict(config.get('extraction',{}),**source_settings(config,variant),
         fibers=str(root/'fibers.vcobj'),coordinate_space=config['coordinate_space'],
-        full_volume=True,repetitions=1,remote_cache=str(out/'remote_cache'),
+        full_volume=True,repetitions=1,
         progress_interval_seconds=5,progress_file=str(out/'extraction_progress.jsonl'),
         database=str(out/'raw.vcobj'),output=str(out/'extraction.json'))
     settings.setdefault('normal_cache_mode','auto')

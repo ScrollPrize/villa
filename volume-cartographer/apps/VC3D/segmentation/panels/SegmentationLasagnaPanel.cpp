@@ -1598,14 +1598,6 @@ SegmentationLasagnaPanel::startOptimizationWithOverrides(
         }
     }
     const QJsonArray volumeShapeZyx = volumeShapeZyxForState(state);
-    const QString modelInit = args[QStringLiteral("model-init")].toString().trimmed().toLower();
-    if (!isNewModel && modelInit == QStringLiteral("model") && !hasModel) {
-        auto msg = tr("Re-optimize needs a surface made by a Lasagna fit (one with its model in the object store).");
-        std::cerr << "[lasagna] " << msg.toStdString() << " surface=" << activeUuid << std::endl;
-        showStatus(msg, 7000);
-        return SubmissionResult::failure(msg);
-    }
-
     QJsonObject request;
     request[QStringLiteral("data_input")] = dataInput;
     request[QStringLiteral("single_segment")] = true;

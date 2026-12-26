@@ -21,7 +21,7 @@ vc_fiber_constraints extraction.json
 
 The first configuration names the readonly AFV `source`, new geometry `output`, catalog `volume_id` and optional JSON `report`. For parallel packed bulk import, use `shards:32`, `readers:32`, `packed:true`, `memory_first:true`, `background_flush:false` and a sufficient `resident_bytes` budget. `fiber_limit:0` imports the full source; `verify_readback:false` is the production setting. See the [AFV import options](../../vc_object_store/docs/afv-import.md) for the complete schema and bounded-memory choices. Import uses32 readers/writers by default; these are independent of extraction's compute-worker count.
 
-The second configuration names `fibers` (the sealed geometry store), `coordinate_space`, `normal_manifest`/`normal_provenance`, and for a compound normal source an independent `winding_manifest`/`winding_provenance`. Set `normal_source:"fiber"`, `orient_normals:true`, `repetitions:1`, `umbilicus` and its `umbilicus_sha256`, plus `remote_cache`, `database`, `output` and `normal_prior_output`. `full_volume:true` selects all source fibers; otherwise provide the intended spatial bounds. The shared Python `fiber_wrapped_full.extraction_settings` constructs these settings and preserves explicit overrides. Relevant controls are `chunk_size_base_voxels:2048`, compute `threads`, `import_workers:32`, `packed_store:true`, `normal_cache_mode:"auto"`, `normal_cache_fraction:0.5` and `normal_channel_cache:true`; `pair_owned_geometry:true` selects the measured fast geometry scheduler. Compute workers, reader helpers, geometry-loading workers and SQLite writers are independent pools, not a process-wide thread limit. Do not enable `saturated_chunk_benchmark` in a production import: that mode intentionally discards output.
+The second configuration names `fibers` (the sealed geometry store), `coordinate_space`, `normal_manifest`/`normal_provenance`, and for a compound normal source an independent `winding_manifest`/`winding_provenance`. Set `normal_source:"fiber"`, `orient_normals:true`, `repetitions:1`, `umbilicus` and its `umbilicus_sha256`, plus `database`, `output` and `normal_prior_output`. Remote data is always cached under the one global VC3D cache root (`$VC3D_CONFIG_DIR/cache.json`, default `~/.VC3D/cache.json`), shared with VC3D and every other tool; no config or command line names its own cache directory (a former `remote_cache` / `--remote-cache-dir` setting is an error), so cached data is never duplicated or hidden in a per-run directory. `full_volume:true` selects all source fibers; otherwise provide the intended spatial bounds. The shared Python `fiber_wrapped_full.extraction_settings` constructs these settings and preserves explicit overrides. Relevant controls are `chunk_size_base_voxels:2048`, compute `threads`, `import_workers:32`, `packed_store:true`, `normal_cache_mode:"auto"`, `normal_cache_fraction:0.5` and `normal_channel_cache:true`; `pair_owned_geometry:true` selects the measured fast geometry scheduler. Compute workers, reader helpers, geometry-loading workers and SQLite writers are independent pools, not a process-wide thread limit. Do not enable `saturated_chunk_benchmark` in a production import: that mode intentionally discards output.
 
 | Artifact | Contents |
 |---|---|
@@ -130,9 +130,29 @@ Full-source comparisons can use `fiber_wrapped_full --config FILE`. It calls the
 
 Native extraction optionally accepts `winding_manifest` and `winding_provenance` separately from `normal_manifest`/`normal_provenance`. Both must name the same scan and base dimensions. With `normal_source: "fiber"`, the compound `sheet_nx`, `sheet_ny` channels provide sheet normals masked by the volume's declared validity (chunk existence for current inference output); a separate Lasagna winding source is required for extraction because the compound volume carries no winding density. Winding-distance integration continues to use the Lasagna sampler and unchanged thresholds. No missing compound normal is filled from Lasagna. Both source identities are recorded. Omitting the separate source preserves the existing Lasagna-only behavior.
 
+**Crossing kind, angle and parallel spacing.** Every row is parallel or perpendicular: `angular_tolerance_degrees` (default 45) is the largest angle between the fibres' tangents a parallel row has, and perpendicular rows have at least 90 minus it, at the crossing and along its probes. At 45 the two kinds split every crossing and none is dropped for its angle; a smaller value (e.g. 30, the former fixed rule) drops the band between. Each row stores the acute angle between the two fibres' tangents at the crossing (`angle`, degrees, centred over the tangent span), and the stages filter on it (`angle_band`, [wgraph](wgraph.md#angle-band)). `parallel_spacing_base_voxels` (default 0: all) keeps one parallel row per that much arc along fibre A of each fibre pair, in arc order from the pair's first row, so every pair keeps at least one; the kept rows' evidence support grows over the dropped ones' arcs. `maximum_distance_base_voxels` (default 128) bounds the gap of both kinds.
+
+`winding_distances: false` runs the extractor without any winding-distance measurement: candidates are found, refined and given normals exactly as before, but no winding sampler is consulted, so `normal_source: "fiber"` needs no `winding_manifest`, and the winding-based rejections (`invalid_central_winding`, `winding_cutoff`) do not apply. The stored measurements carry the no-distance code (winding-distance byte 0, read back as NaN). Such a store supports sign alignment, enclosure relations and manual links, but no parallel/perpendicular winding arcs, UV layouts or winding-distance diagnostics; the extraction report records `winding_distances`.
+
+`normal_source: "geometry"` takes the endpoint normals from a per-fiber strip solve on the fiber geometry alone (chunk pipeline only): each resampled chain node carries a unit normal whose rotation about the fiber (twist, `strip_twist_weight`, default 100) and whose in-plane tangent turning (`strip_lateral_weight`, default 1) are minimized with Ceres, after Gaussian smoothing of the polyline (`strip_smoothing_sigma`, voxels) and resampling at `strip_resample_spacing` (voxels); `strip_iterations` bounds the solve. The whole-fiber sign is left to the sign stage. `normal_source: "fused"` adds the compound prediction's sheet axis to that solve: the axis and presence are sampled on the traced vertices, gathered per chain node as the presence-weighted principal axis, and each node is pulled towards it with weight `fused_axis_weight` (default 1) times a presence ramp from `fused_presence_floor` (default 0, weight 0) to `fused_presence_full` (default 128, weight 1). The geometry-only solution orients the axes first, so the sign stays continuous along the fiber, and nodes without a prediction (masked-out chunks, low presence) are bridged by the geometry terms. On the PHerc0332 manual scaffold, twist 1000 / lateral 1 / smoothing 64 / spacing 64 / axis weight 100 kept the geometry run's side consistency and tightened the normals' agreement with perpendicular crossings; a softer twist or finer spacing lets the prediction's own orientation errors back in.
+
+Neighbour normals give the strip solve a dense, signed target from other fibers' solved normals, without the fiber's own normal sampling. Every input and output is a store table; there are no side files:
+
+1. Strip samples: an extraction with `strip_samples: true` stores every fiber's solved (unsigned) strip normal every `strip_samples_spacing` voxels (default 16) along the arc, with the point and the prediction axis there, as its run's strip samples and a spatial cell index of `strip_cell_size` voxels (default 384) (vc_object_store `docs/extensions.md`, strip samples).
+2. Inference: the `neighbours` stage (`vc_wgraph neighbours`, native `vc_fiber_neighbours`) reads a sign stage's store: the whole-fiber signs of its normal-sign run, the strip samples of the extraction run it references, and the extraction's constraints. Every signed fiber is a query and leaves out its strict crossing partners (perpendicular, both normals valid, |dot| > cos 30°, |winding distance| < 1), so a strict-crossing check stays independent of the result. At every sample of a query fiber it takes the signed samples of other fibers within `radius`, weighted by a gap falloff (`none`, `inverse`, `inverse_square`, `gaussian`, `cauchy`, `inverse_smooth`) of the offset scaled per axis in a `frame`: `isotropic` (`sigma`), `prediction` / `own` / `two_pass` (own tangent, side, and as normal the prediction axis, the solved normal, or an isotropic first estimate; `scales` tangent, side, normal) or `fiber` (distances along the fibers: each neighbour fiber's samples belong to its nearest contact, a local minimum of its gap to the own fiber; at a crossing contact, more than 30°, `scales` are own arc to the contact, gap at the contact and partner arc from the contact; along a parallel contact `parallel_scales` apply in the prediction frame). `fiber_cap` limits each neighbour fiber to its largest weight. The result is the principal axis of the weighted outer products perpendicular to the own tangent, signed by the weighted majority. Settings go in `variant` (default: `gaussian`, `fiber` frame, scales 128 / 32 / 128, parallel scales 192 / 192 / 64, radius 384). The stage works in batches of `batch_fibers` nearby query fibers (Morton order of their cells) and loads, through the cell index, only the fibers within the radius of a batch, so memory follows the batch, not the volume; the batching does not change the result (byte-identical outputs for one batch and for 21 batches on a 1,025-fiber test set). Its output store holds a `neighbours` run whose strip samples are the inferred signed normals with their summed weights, and `_inputs` rows naming the sign and extraction runs.
+3. The extraction reads them with `neighbour_normals` (the neighbours store; `neighbour_run` selects one of several) and records that run as its `neighbour_normals` input. Per chain node they are averaged with a Gaussian of `neighbour_sigma` (default 32) along the arc; the signed mean is a soft target pulled as given (never re-oriented) with weight `neighbour_weight` × min(1, summed weight) × agreement (|mean| / summed weight), and its weighted majority decides the fiber's facing.
+
+The chain with neighbour normals is `extract (strip_samples) → hvb → sign → neighbours → extract (neighbour_normals, strip_samples) → hvb → sign → winding`.
+
+On PHerc0332, with neighbour normals inferred from a first pass (Gaussian σ 64, radius 192, each fiber leaving out its strict-crossing partners), `neighbour_weight` 300 lowered the strict-crossing sign disagreements from 0.038 % to 0.015 % and the fibers with a sign flip from 6 to 0. That first pass also used a crossing-axes term that has since been removed (its 512-voxel crossing search held every candidate of the volume in memory: 206 GB on PHerc0332, more than 450 GB on PHercParis4); on its own it had lowered the disagreements from 0.050 % to 0.038 %. Neighbour normals alone (no own sampling) put the axis a median 11° from the fiber's own solved normal and agree in sign at 99.87 % of samples; σ above 64 pulls in other windings and turning sheets. The same term as a sign-free axis does not help: the flips are 180° turns that only signed information can deny.
+
+The scaffold solve reads the same field for manually annotated fibers: `vc_scaffold_solve` / the fiber map take a sign store (`neighbours.sign_store`, optional `sign_run`) and read its extraction run's strip samples signed by its normal-sign run (`vc/fiber_tracer/FiberStripStore.hpp`, `readSignedStripField`), as `normals.source: neighbours` (volume-cartographer `docs/fiber_map_scaffold_solve.md`). The inference itself is `vc::fiber_tracer::FiberNeighbourField` (`vc/fiber_tracer/FiberNeighbourNormals.hpp`), shared by both; the scaffold solve finds its crossings in the field's grid (`setFiberCrossingTargets`, `vc/fiber_tracer/FiberCrossingAxes.hpp`).
+
+Sign errors are counted as the minimal number of sign switches along all fibers that explains every strict-crossing disagreement jointly (each crossing forces the two fibers' corrections at its point to match; an integer program over the conflicts' neighbourhood). By that count the twist-300 / crossing-weight-100 run has 125 flips, the isotropic neighbour vote (σ 64) 55 and the `fiber` frame with crossing scales 128 / 32 / 128 and parallel scales 128 / 128 / 64 (radius 384) 43, with 2.7× the isotropic vote's effective samples. Wider kernels gather more samples but agree less: at equal effective samples, more distinct fibers means more errors, so long co-running support is what counts, and a gap scale of 64 instead of 32 at a crossing contact loses the gain.
+
 Constraint export uses the shared `ParallelImportStream` and `importInitialCollection` APIs. Normal sampling uses spatial ROI jobs before arc-ordered sign propagation and typed record preparation. Prepared batches emit directly to bounded UUID-routed shard queues; independent SQLite writers are controlled by `import_workers`. Materialized-report export uses `import_readers` and `import_batch_rows` for preparation. Native records go directly to the typed extension encoder without a JSON round-trip. Exact measurements, invalid normals and endpoint ordering are unchanged. Live source event IDs encode `(job << 32) + eventWithinJob`, leaving gaps while preserving deterministic source ordering independently of scheduling; they are not dense array indices. Rebuild graph caches when replacing an earlier extraction.
 
-Scoring volume reads partition actual constraint positions into Z/Y/X ROIs (`scoring_region_base_voxels`, default 4096), with at most `candidate_batch_size` candidates per spatial batch (default 65536). Fiber identity never selects a read job. Pure geometry reads no volume data and keeps cache-friendly source order. CPU-only deduplication and refinement use coarse blocks that retain complete pair evidence. Winding integration independently groups its actual sample points into spatial batches (`winding_region_base_voxels`, default the scoring ROI; `winding_batch_points`, default 262144), then integrates in the original connector order. ROI planning counts points per coarse source block and uses stable region prefixes, sorting only distinct region keys. This is scheduling, not clipped tile extraction: complete geometry remains available, and probes crossing ROI boundaries are neither clipped nor dropped. Compound sheet-normal aliases retain one runtime group per source packed array. Diagnostics expose encoded channel bytes read and decoded bytes separately from remote network traffic.
+Scoring volume reads partition actual constraint positions into Z/Y/X ROIs (`scoring_region_base_voxels`, default 4096), with at most `candidate_batch_size` candidates per spatial batch (default 65536). Fiber identity never selects a read job. Pure geometry reads no volume data and keeps cache-friendly source order. Local-event extraction streams its candidate search: every candidate of a piece pair comes from querying the lower piece's own samples, so runs of whole pieces (about 1024 query samples) are queried, ordered, scored, deduplicated, refined and thinned on their own from a work queue, and only accepted encounters are kept; memory no longer grows with the candidate count (5 billion at a 256-voxel gap on PHercParis4). Results and their order equal the former volume-wide sort. Winding integration independently groups its actual sample points into spatial batches (`winding_region_base_voxels`, default the scoring ROI; `winding_batch_points`, default 262144), then integrates in the original connector order. ROI planning counts points per coarse source block and uses stable region prefixes, sorting only distinct region keys. This is scheduling, not clipped tile extraction: complete geometry remains available, and probes crossing ROI boundaries are neither clipped nor dropped. Compound sheet-normal aliases retain one runtime group per source packed array. Diagnostics expose encoded channel bytes read and decoded bytes separately from remote network traffic.
 
 Refinement visits every configured scale, including scales after an empty round: later rounds lower the eligible arc-gap threshold. The former early stop depended on unrelated candidates sharing a small CPU batch and could omit finer events. Removing that stop intentionally corrects batch-dependent event selection; it does not change measured winding distances or interpolation. Historical graphs can therefore differ by a small number of additional refined events, rather than matching byte-for-byte.
 
@@ -201,6 +221,34 @@ No sign estimation, H/V classification or constraint extraction is repeated.
 Use `include_sgd:false`, `exact_lp:false`, `capacity_scales:[]` and
 `uv_methods:["irls"]` for IRLS only followed by fixed-label U/V fitting.
 These filters must match when reusing a `prepared_root`.
+
+### Sign reliability and fold diagnostics
+
+`vc_fiber_sign` with `support_output` solves nothing. It reads the store's normal-sign run (`sign_run` selects one when there are several) and reports how well each fiber's sign is tied to the rest of the crossing graph, over the sign solve's crossings and weights (`support_min_weight`, default 0.1, drops weak crossings; crossings that disagree with the signs support nothing). The output file (magic `VCSUPP1`, u64 fibers, per fiber a 16-byte uuid, u64 n and n samples of four doubles) holds per sample, every `support_spacing` voxels (default 64) of arc:
+
+- arc position;
+- missed chain length (voxels) and missed crossing cost (sum of 1 / weight): the bridges between the sample and the largest 2-edge-connected component, where a single unnoticed flip suffices (`fiberSignSupport`);
+- local cut (`fiberSignCut`): the smallest total crossing weight that separates the fiber piece, alone or with fibers around it, from the graph beyond its neighbourhood (`support_cut_hops` 2, `support_cut_fibers` 200), capped at `support_cut_cap` (4). Fibers are split at chain bridges, which weigh `support_cut_chain_length` (50 voxels) / length.
+
+The JSON summary next to it carries the calibration (`fiberSignCalibration`): flips per voxel of chain and wrong crossings per unit of 1 / weight, measured where every flip is detectable, with per-bin bounds (`calibration_min_bin_flips`).
+
+On PHerc0332 (239,064 fibers), against the 985 fibers whose signed normal flips between eleven runs with different extraction settings, a local cut below 2 flags 20 % of the fibers and catches 91 % of the flipping ones; adding the fibers whose disagreeing crossing weight is at least 10 % of their crossing weight catches 96 % at the same share. The bridge terms add only fiber tails, where no crossing can detect a flip.
+
+The remaining sign conflicts sit at sharp folds, not at wrongly signed islands: around two thirds of the disagreeing strong crossings, the fibers within 400 voxels fall into two internally parallel groups whose mean normals are about 100° apart (never near 180°), 90 % of them within 256 voxels of a fiber end. The hinges lie mostly across the scroll axis, so the folds show in vertical sections, not in z slices. The strip-normal fit follows its inputs there; a crossing between the two sides counts as a disagreement although both normals are right. Two extraction options serve that analysis:
+
+- `strip_targets_output` (fused extraction): every chain node's solved normal next to its prediction axis, crossing axis and signed neighbour target with their weights (21 doubles per node; fiber ids in `<output>.json`).
+- `bend_seeds_output` with `bend_seed_classes` (a store with a classification run): pairs of same-family chain nodes of different fibers within `bend_seed_radius` (100) whose directions differ by at least `bend_seed_min_angle` (45°), then exits (`fiberBendSeeds`; magic `VCBSEED1`, u64 count, 16 doubles per pair). On PHerc0332 these pairs do not mark the folds: they mostly pick up fibers at different angles within one sheet. The predicted sheet normals averaged over 128-voxel cells do follow the folds.
+
+### Crossing findings and the crossing filter
+
+A perpendicular crossing is measured at the closest point of two fibers. The extraction also follows the partner through each fiber's normal surface (fiber point + h × strip normal, |h| ≤ `crossing_surface_half_height`, default 512 voxels; no angle limit on these further passages; passages more than `crossing_encounter_arc_gap`, default 3000 voxels of arc, apart belong to other turns). On each side of the fiber a passage and its return cancel, the pair farthest from the fiber first.
+
+- **Extraction** (`crossing_findings`, on by default with a strip normal source, `normal_source` `geometry` or `fused`, which it needs): what the two surfaces find is stored with the constraint row in the vcobj store (the row's `extra` object, key `crossing`: finding bits and the |dot| of the nearest strong crossing that states the other relation of the two normals), and the constraint table's provisioning states `crossing_findings`. The findings are evidence, not a verdict. Bits: a surface crossing matches the measured one, several crossings, nothing left after cancelling, mixed (strong crossings of both relations in the encounter), mixed within `crossing_near_height`, several left. A finding holds when either fiber's surface states it. A crossing with a single passage stores nothing.
+- **One rule for every stage** (`fiberCrossingUse` in vc_object_store `geometry/FiberCrossingFilter.hpp`, `fiber_crossing_use` in Python): without whole-fiber signs a crossing with a nothing-left or mixed finding is dropped; with signs only a nothing-left crossing is dropped, and one that disagrees takes the dot of its closest agreeing crossing.
+- **`vc_wgraph sign`** with `crossing_filter: true` (default profile) solves twice: a first pass without signs, then a pass under the first pass's signs. `crossing_filter_first_pass` names the findings the first pass drops.
+- **`vc_wgraph winding`** with `crossing_filter: true` (default profile) applies the rule under the signs it has. A crossing that would have to take another crossing's dot is left out, because that crossing has no measured winding separation.
+- Filtering a store whose extraction recorded no findings is an error; `crossing_filter: false` runs without.
+- **Normals-only pass** (`vc_fiber_constraints` `renormal_database`): the rewritten rows keep the extraction's table definition, so the findings follow it. Over an extraction with findings the pass recomputes them from its new strip normals (required: a strip normal source); over one without findings it cannot add them (an overlay cannot change the table's provisioning) and rejects `crossing_findings`.
 
 ### Normal-source reader cache
 
@@ -547,11 +595,11 @@ log are retained separately; it never overwrites the source graph or old logs.
 ### Optional specialized integer-capacity flow benchmark
 
 `fiber_lemon_benchmark` compares LEMON network simplex and cost-scaling on an
-already solved dataset. It requires the optional system LEMON development package,
-`pkg-config`, and a C++17 compiler; it never installs these automatically. The
-explicit benchmark builds its small native adapter in the output directory with
-Release optimization and records source hash, compiler and LEMON versions.
-No GPU is required. Configure, for example:
+already solved dataset. The solver is the LEMON circulation built into
+`vc_object_store` (`solve_winding_min_cost_flow`, see
+[`vc_wgraph`](wgraph.md#lemon-backend)); the store must be built with
+`VC_OBJECT_STORE_WITH_LEMON` (default ON, needs `liblemon-dev`). Nothing is
+compiled at run time. No GPU is required. Configure, for example:
 
 ```json
 {
@@ -595,7 +643,7 @@ Run the optional native regression tests with:
 python -m pytest -q vesuvius/tests/test_fiber_lemon.py
 ```
 
-They skip if the optional compiler/package is unavailable; no setup is performed.
+They skip when the `vc_object_store` build lacks LEMON; no setup is performed.
 
 ### Full cached-graph LEMON solve
 
@@ -630,8 +678,7 @@ full-volume preparation. It does not repeat extraction or run HiGHS first.
   "source_root": "/results/full-preparation",
   "output_root": "/results/cost-scaling",
   "scale": 1,
-  "reference_mean": 0.27,
-  "progress_interval": 20
+  "reference_mean": 0.27
 }}
 ```
 
@@ -639,20 +686,13 @@ Choose `reference_mean` from the actual small reference report, not the example
 above. Capacity quantization is explicit and reported, including discarded arc
 weight. Progress and final L1 use **all original arc weights**, including arcs
 discarded by quantization. `factor_vs_small` divides that normalized L1 by the
-supplied reference mean. Intermediate snapshots evaluate rounded current node
-potentials: they are not the intermediate flow objective printed by HiGHS and
-are not a convergence percentage. Excess imbalance is separately recorded in
-quantized capacity units. Final output requires the ordinary primal/dual,
+supplied reference mean. Final output requires the ordinary primal/dual,
 conservation and capacity certificate for the quantized problem.
 
-The optional progress build generates a local instrumented copy of the installed
-LEMON header, preserving its license and algorithm. It inserts read-only hooks
-at cost-scaling phase starts and periodically within partial augmentation; it
-does not edit system headers or change solver arithmetic. Header source hashes
-are recorded, and incompatible layouts fail closed. Reporting is same-thread
-and time-throttled, so no unsynchronized access to solver state occurs. A long
-internal heuristic may delay a snapshot. Scanning the original graph has some
-overhead; no per-arc Python callbacks are used. The backend remains single-core.
+The former runtime-compiled adapter and its instrumented-header progress
+snapshots (`progress_interval`) were removed with the move of the solver into
+`vc_object_store`; `progress.json` now only records the setup and completion
+stages. The backend remains single-core and is intended for small graphs.
 
 ### Reference evaluation of cached whole-fiber flow solutions
 
@@ -865,8 +905,10 @@ winding labels are not passed to the combined solve.
 # Enclosure-only constraints and frozen-reference normal signs
 
 The `fiber_eval_enclosures` workflow imports a directory listing of annotated
-fiber JSONs, preserves full `line_points`, and uses the existing native local-event
-extractor and fiber-local normal sweep. It does not fit winding widths or UV.
+fiber JSONs, stores each raw `line_points` with its `control_points` (so readers drop
+the extrapolated tails past the first and last control; catalog lengths are
+annotated lengths), and uses the existing native local-event extractor and
+fiber-local normal sweep. It does not fit winding widths or UV.
 
 Set `sign_alignment: "reference_constraints"` and provide
 `reference_constraint_alignment` (the `fiber_reference_constraint_signs` workflow

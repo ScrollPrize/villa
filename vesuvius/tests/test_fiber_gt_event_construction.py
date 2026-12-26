@@ -77,7 +77,7 @@ def test_real_enclosure_initializer(tmp_path):
     print('REAL_ENCLOSURE_INIT', len(data['source_id']), 'fibers', len(brackets), 'brackets')
 
 
-def test_build_real_gt_cache_from_scratch_and_score(tmp_path):
+def test_build_real_gt_cache_from_scratch_and_score(tmp_path, vc3d_cache):
     gt_path = os.environ.get('FIBER_GT_ROOT')
     binary = os.environ.get('VC_CONSTRAINT_TEST_BINARY')
     if not gt_path or not binary:
@@ -90,7 +90,7 @@ def test_build_real_gt_cache_from_scratch_and_score(tmp_path):
     (local_gt / 'uv_whole/solution.npz').symlink_to(gt / 'uv_whole/solution.npz')
     for name in ('extract', 'orient'):
         native = json.loads((gt / (name + '_config.json')).read_text())
-        native['remote_cache'] = str(tmp_path / 'normal-cache')
+        native.pop('remote_cache', None)  # the global VC3D cache root (here the test's vc3d_cache)
         (local_gt / (name + '_config.json')).write_text(json.dumps(native))
     # The native exporter verifies endpoint normals to 1e-12. Prepare matching
     # orientation evidence with this build instead of using normals baked by a

@@ -376,7 +376,7 @@ void SeedingWidget::computeDistanceTransform()
     if (auto* plane = dynamic_cast<PlaneSurface*>(_state->surfaceRaw("xy plane")))
         planeZ = plane->origin()[2];
     const auto zIndex = std::clamp<std::int64_t>(
-        std::llround(level.array->placement.fromLevel0(0, level.working.toLevel0(0, planeZ))), 0, meta.shape[0] - 1);
+        std::llround(level.index({0.0, 0.0, planeZ})[0]), 0, meta.shape[0] - 1);
     level.array->array->read_many_float({{zIndex, 0, 0}}, {{1, height, width}},
                                         {reinterpret_cast<std::uint8_t*>(values.ptr<float>())}, meta.type, false);
     cv::Mat_<uint8_t> sliceData;

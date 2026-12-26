@@ -1,17 +1,30 @@
 #include "FiberConstraintChunks.hpp"
+#include "FiberConstraintStripNormals.hpp"
+#include "vc/fiber_tracer/FiberStripStore.hpp"
+using vc::fiber_tracer::FiberStripSample;
+#include "vc/fiber_tracer/FiberGapFalloff.hpp"
+#include "vc/fiber_tracer/FiberStripNormals.hpp"
+#include "vc/lasagna/ChannelSampler.hpp"
 #include "ChunkSaturationWindow.hpp"
 #include "vc/fiber_tracer/PolylineGeometry.hpp"
 #include "vc/fiber_tracer/FiberNormalOrientation.hpp"
+#include <vc_reader/cache.hpp>
 #include <vc_reader/zarr.hpp>
 #include <vc_reader/zarr_write.hpp>
 #include <vc_object_store/objects/InitialImport.hpp>
 #include <vc_object_store/objects/FiberGraphSolveExtension.hpp>
+#include <vc_object_store/objects/FiberImportExtension.hpp>
 #include <algorithm>
+#include <fstream>
 #include <atomic>
 #include <chrono>
 #include <bit>
 #include <cstring>
 #include <ctime>
+#include <unistd.h>
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
 #include <future>
 #include <iostream>
 #include <map>
@@ -25,6 +38,13 @@ using Json=nlohmann::json;
 using Clock=std::chrono::steady_clock;
 using Cell=std::array<int64_t,3>;
 double elapsed(Clock::time_point a){return std::chrono::duration<double>(Clock::now()-a).count();}
+// The process's current resident set (Linux /proc; 0 elsewhere).
+uint64_t residentBytes(){
+    long pages=0,resident=0;
+    std::ifstream statm("/proc/self/statm");
+    if(!(statm>>pages>>resident))return 0;
+    return uint64_t(resident)*uint64_t(sysconf(_SC_PAGESIZE));
+}
 std::optional<double> threadCpu() {
 #ifdef CLOCK_THREAD_CPUTIME_ID
     timespec t{};
@@ -57,11 +77,15 @@ struct ChunkBenchmarkComplete:std::exception {
 // jobs referencing the same piece obtain the same frame independently of which
 // attachments they own. Spatial cuts add identical boundary references, not
 // scientific fiber endpoints or independent resampled curve geometries.
+// Geometry-only strip normals per original fiber vertex (normal_source
+// "geometry"): the sampled normal at an arc is the unit interpolation of the
+// two vertex normals of its segment. The fiber's whole-fiber sign is left to
+// the later sign stage, exactly like a Lasagna normal's.
 void sampleJob(Job& job,const std::vector<size_t>& owned,
     const std::vector<Frame>& frames,const std::vector<size_t>& offsets,
     const std::vector<PolylineArcGeometry>& geometries,
     const std::vector<PolylineGridPartition>& partitions,
-    const vc::lasagna::LasagnaNormalSampler& reader,double spacing,
+    const vc::lasagna::LasagnaNormalSampler& reader,const StripNormals* strips,double spacing,
     const vc::core::util::Umbilicus& axis,
     std::vector<std::pair<size_t,Frame>>& completed)
 {
@@ -116,7 +140,13 @@ void sampleJob(Job& job,const std::vector<size_t>& owned,
     std::vector<cv::Vec3d> points;points.reserve(samples.size());
     for(const auto& sample:samples)points.push_back(sample.point);
     std::vector<vc::lasagna::NormalSampleWithDerivative> values;
-    (void)reader.sampleNormalBatch(points,false,1,values);
+    if(strips){
+        values.resize(samples.size());
+        for(const auto& piece:pieces){
+            const auto source=frames[piece.id].source;
+            for(size_t i=piece.first;i<piece.last;++i)values[i].sample=stripNormalAt(*strips,source,geometries[source],samples[i].arc);
+        }
+    } else (void)reader.sampleNormalBatch(points,false,1,values);
     if(values.size()!=samples.size())throw std::runtime_error("Chunk normal sample count differs");
     job.normals.endpoints.resize(2*job.events.size());job.normals.valid.resize(2*job.events.size());
     size_t invalid=0;
@@ -162,7 +192,7 @@ Json extractFiberConstraintChunks(const Json& cfg,Json& metadata,
     const FiberTraceConstraintConfig& extraction,
     const vc::lasagna::LasagnaNormalSampler& normals,const vc::lasagna::LasagnaNormalSampler& windings,
     const vc::core::util::Umbilicus& axis,FiberConstraintDatabaseOptions databaseOptions,
-    std::function<Json()> memorySnapshot)
+    std::function<Json()> memorySnapshot,const vc::lasagna::LasagnaChannelBinding* presence)
 {
     const auto started=Clock::now();const double size=cfg.value("chunk_size_base_voxels",defaultFiberConstraintChunkSizeBaseVoxels);
     const double spacing=cfg.value("normal_sample_spacing",4.);
@@ -170,6 +200,11 @@ Json extractFiberConstraintChunks(const Json& cfg,Json& metadata,
     const bool benchmark=cfg.value("saturated_chunk_benchmark",false);
     if(benchmark)databaseOptions.packedOptions.memoryStats=std::make_shared<vc::objects::PackedStoreMemoryStats>();
     const size_t workers=std::max<size_t>(1,extraction.parallelThreads);
+    // The loops below hand out stripes of a few fibers (or one slice): an equal share of the
+    // range per worker would leave the workers with short fibers or empty regions idle until
+    // the slowest share ends. The pool's size bounds the workers.
+    cv::setNumThreads(int(workers));
+    const double fiberStripes=std::max(1.,double(lines.size())/64.);
     if(!(size>0.)||!std::isfinite(size)||!(spacing>0.)||!std::isfinite(spacing))
         throw std::invalid_argument("Invalid spatial chunk dimensions or normal spacing");
     if(ids.size()!=lines.size() || extraction.crossQueryPrefix || extraction.extraPieceCutsBaseVoxels.size())
@@ -187,6 +222,67 @@ Json extractFiberConstraintChunks(const Json& cfg,Json& metadata,
     std::exception_ptr preparationFailure;
     for(auto& task:preparation)try{task.get();}catch(...){if(!preparationFailure)preparationFailure=std::current_exception();}
     if(preparationFailure)std::rethrow_exception(preparationFailure);
+    std::unique_ptr<StripNormals> strips;
+    std::unique_ptr<std::vector<std::vector<FiberStripSample>>> stripSamples;
+    std::optional<vc::fiber_tracer::StoredStripRun> neighbourRun;
+    const auto normalSource=cfg.value("normal_source",std::string("lasagna"));
+    std::optional<ExtractionStripNormals> stripSolve;
+    if(normalSource=="geometry"||normalSource=="fused"){
+        stripSolve=solveExtractionStripNormals(cfg,ids,lines,normals,presence,workers);
+        metadata["strip_normals"]=stripSolve->metadata;neighbourRun=stripSolve->neighbourRun;
+        strips=std::make_unique<StripNormals>(std::move(stripSolve->strips));
+        auto& options=stripSolve->options;auto& polylines=stripSolve->polylines;auto& targets=stripSolve->targets;
+        if(normalSource=="fused"){
+            // The decoded prediction chunks served only the fused sampling: the
+            // whole-volume geometry search that follows reads no volume data, so
+            // they and the freed sampling buffers go back to the system first.
+            const auto cache=vcr::cache::processMemoryCache();
+            const auto cached=cache->nbytes();
+            cache->clear();
+#if defined(__GLIBC__)
+            malloc_trim(0);
+#endif
+            std::cout<<Json{{"event","normal_cache_released"},{"released_bytes",cached},{"rss_bytes",residentBytes()}}.dump()<<std::endl;
+        }
+        if(cfg.value("strip_samples",false)||crossingFindingsEnabled(cfg)){
+            // The solved normals at a regular arc spacing: stored as the run's strip
+            // samples (strip_samples, for the neighbours stage) and for the crossings'
+            // normal-surface findings.
+            stripSamples=std::make_unique<std::vector<std::vector<FiberStripSample>>>(
+                extractionStripSamples(*stripSolve,*strips,geometries,cfg.value("strip_samples_spacing",16.)));
+        }
+        if(cfg.contains("strip_targets_output")){
+            // Diagnostic: every chain node's targets next to the solved normal. Doubles per
+            // node: fiber index, arc, point (3), solved normal (3, zero if invalid), prediction
+            // axis (3) and weight, crossing axis (3) and weight, signed axis (3) and weight,
+            // fixed flag. The fiber ids go to <output>.json in index order.
+            if(!targets)throw std::invalid_argument("strip_targets_output needs fused axis targets");
+            const std::string output=cfg.at("strip_targets_output").get<std::string>();
+            std::vector<std::vector<double>> rows(lines.size());
+            cv::parallel_for_(cv::Range(0,int(lines.size())),[&](const cv::Range& range){
+                for(int fi=range.start;fi<range.end;++fi){
+                    const size_t i=size_t(fi);const auto& g=geometries[i];const auto& list=(*targets)[i];
+                    const auto chain=vc::fiber_tracer::fiberStripChain(polylines[i],options);
+                    if(chain.arc.size()!=list.size())continue;
+                    for(size_t k=0;k<list.size();++k){
+                        const double arc=std::min(chain.arc[k],g.length());
+                        const auto n=stripNormalAt(*strips,i,g,arc);
+                        const cv::Vec3d normal=n.valid?n.normal:cv::Vec3d(0,0,0),point=chain.points[k];
+                        const auto& t=list[k];
+                        rows[i].insert(rows[i].end(),{double(i),arc,point[0],point[1],point[2],normal[0],normal[1],normal[2],
+                            t.axis[0],t.axis[1],t.axis[2],t.weight,t.crossing[0],t.crossing[1],t.crossing[2],t.crossingWeight,
+                            t.signedAxis[0],t.signedAxis[1],t.signedAxis[2],t.signedWeight,t.fixed?1.:0.});
+                    }
+                }
+            },fiberStripes);
+            std::ofstream file(output,std::ios::binary);
+            if(!file)throw std::runtime_error("cannot write "+output);
+            for(const auto& r:rows)file.write(reinterpret_cast<const char*>(r.data()),std::streamsize(r.size()*sizeof(double)));
+            if(!file)throw std::runtime_error("write failed "+output);
+            std::ofstream(output+".json")<<Json{{"record_doubles",21},{"ids",ids}}.dump();
+        }
+        std::cout<<"strip normals "<<metadata["strip_normals"].dump()<<std::endl;
+    }
     std::map<Cell,size_t> cells;
     for(const auto& p:partitions)for(const auto& piece:p.pieces)cells.try_emplace(piece.cell,0);
     std::vector<Job> jobs(cells.size());size_t ordinal=0;
@@ -211,13 +307,28 @@ Json extractFiberConstraintChunks(const Json& cfg,Json& metadata,
     double geometrySeconds=0.;FiberTraceConstraintReport geometryReport;
     std::optional<Json> benchmarkResult;
     databaseOptions.batchNormalSamples=[&](size_t worker){return workerNormals.at(worker);};
+    if(neighbourRun)databaseOptions.neighbourInput=std::pair(neighbourRun->run,neighbourRun->source);
+    if(cfg.value("strip_samples",false)){
+        if(!stripSamples)throw std::invalid_argument("strip_samples needs solved strip normals (a strip normal source)");
+        databaseOptions.stripSamples=stripSamples.get();
+        databaseOptions.stripSpacing=cfg.value("strip_samples_spacing",16.);
+        databaseOptions.stripCellSize=cfg.value("strip_cell_size",128.);
+        if(!(databaseOptions.stripCellSize>0.))throw std::invalid_argument("strip_cell_size must be positive");
+    }
+    if(crossingFindingsEnabled(cfg)){
+        // Every perpendicular crossing is followed through its two fibers' normal
+        // surfaces and the findings are stored with its constraint row.
+        if(!stripSamples)throw std::invalid_argument("crossing_findings needs solved strip normals (a strip normal source)");
+        configureCrossingFindings(cfg,databaseOptions,stripSamples.get());
+    }
     std::promise<void> framesDone;auto framesReady=framesDone.get_future().share();
     std::vector<size_t> fusionInvalidated(databaseOptions.workers);
     // Per-piece frame bookkeeping is TEMP-only and removed by the transfer API.
+    const auto stagedWidth=vc::objects::fiberConstraintExtension({}).columns.size()+1; // the row and its staged payload
     databaseOptions.finalizeMeasurements=[&](size_t shard,vc::objects::InitialShardImport& writer) {
         framesReady.get();
         return writer.transferStagedExtensionRows(vc::objects::kFiberConstraintTable,[&](vc::objects::ExtensionRow& row) {
-            if(row.size()!=9)throw std::runtime_error("Missing transient normal-frame attachment payload");
+            if(row.size()!=stagedWidth)throw std::runtime_error("Missing transient normal-frame attachment payload");
             const auto& payload=std::get<std::vector<uint8_t>>(row.back());
             std::array<uint64_t,4> transient;
             if(payload.size()!=sizeof(transient))throw std::runtime_error("Invalid normal-frame attachment payload");
@@ -350,7 +461,7 @@ Json extractFiberConstraintChunks(const Json& cfg,Json& metadata,
                     c.pieceB=sourcePieces[c.pieceB].traceIndex;
                 }
                 std::vector<std::pair<size_t,Frame>> completed;
-                sampleJob(job,job.ownedFrames,frames,offsets,geometries,partitions,normals,spacing,axis,completed);
+                sampleJob(job,job.ownedFrames,frames,offsets,geometries,partitions,normals,strips.get(),spacing,axis,completed);
                 if(benchmark)throughput[1].fetch_add(job.metrics.at("normal_samples").get<uint64_t>());
                 if(benchmark&&window.done()){liveJobs.fetch_sub(1);activeChunks.fetch_sub(1);break;}
                 job.metrics["compute_seconds"]=elapsed(jobStarted);
@@ -417,10 +528,24 @@ Json extractFiberConstraintChunks(const Json& cfg,Json& metadata,
         if(cpuStart!=std::clock_t(-1)&&cpuEnd!=std::clock_t(-1))poolCpu=double(cpuEnd-cpuStart)/CLOCKS_PER_SEC;
         };
         const auto geometryStart=Clock::now();
+        // Geometry-stage progress: a line per phase start and end, and at the
+        // progress interval in between.
+        const double progressInterval=cfg.value("progress_interval_seconds",10.);
+        std::string lastPhase;auto lastLine=geometryStart;
         geometryReport=extractFiberTraceConstraints(lines,extraction,
             [&](const auto& a,const auto& b,double step){return windings.normalAlignedWindingDistance(a,b,step);},
             [&](const auto& pairs,double step,int inner){return windings.normalAlignedWindingDistancesBatch(pairs,step,inner);},
             {},nullptr,[&](const auto& progress) {
+                if(progressInterval>0){
+                    std::lock_guard lock(logMutex);
+                    const bool edge=progress.phase!=lastPhase||progress.completed==0||progress.completed==progress.total;
+                    if(edge||elapsed(lastLine)>=progressInterval){
+                        std::cout<<Json{{"event","geometry_progress"},{"phase",progress.phase},{"completed",progress.completed},
+                            {"total",progress.total},{"candidates",progress.candidates},{"seconds",elapsed(geometryStart)},
+                            {"rss_bytes",residentBytes()}}.dump()<<std::endl;
+                        lastPhase=progress.phase;lastLine=Clock::now();
+                    }
+                }
                 if(profile && (progress.completed==0 || progress.completed==progress.total)) {
                     std::lock_guard lock(logMutex);
                     std::cout<<"GEOMETRY_PROFILE "<<Json{{"phase",progress.phase},

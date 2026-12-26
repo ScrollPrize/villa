@@ -1,4 +1,5 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <algorithm>
 #include <doctest/doctest.h>
 
 #include "vc/core/util/PlaneSurface.hpp"
@@ -59,6 +60,22 @@ void checkVec(const cv::Vec3f& actual, const cv::Vec3d& expected)
     CHECK(actual[0] == doctest::Approx(expected[0]));
     CHECK(actual[1] == doctest::Approx(expected[1]));
     CHECK(actual[2] == doctest::Approx(expected[2]));
+}
+
+// The cut up at every line point is the strip's own normal there: the
+// direction the side slice's rows are offset in at that point's column.
+void checkUpsAreTheStripNormal(const vc::lasagna::LineViewSurfaces& views)
+{
+    const auto side = views.lineSideSlice->rawPoints();
+    for (size_t i = 0; i < views.lineUpVectors.size(); ++i) {
+        const double column = views.stripPositionMap.originalPositionToStripGridColumn(static_cast<double>(i));
+        const int col = std::clamp(static_cast<int>(std::llround(column)), 0, side.cols - 1);
+        cv::Vec3f stripNormal = side(side.rows - 1, col) - side(0, col);
+        stripNormal /= static_cast<float>(cv::norm(stripNormal));
+        const cv::Vec3f up = views.lineUpVectors[i];
+        CHECK(cv::norm(up) == doctest::Approx(1.0));
+        CHECK(std::abs(up.dot(stripNormal)) > 0.999);
+    }
 }
 
 bool finitePoint(const cv::Vec3f& point)
@@ -278,22 +295,12 @@ TEST_CASE("LineViewBuilder flips frames and ups to agree with oriented point nor
     }
 }
 
-TEST_CASE("LineViewBuilder oriented point normals pin ups against a moving display anchor")
+TEST_CASE("LineViewBuilder oriented point normals pin the ups whatever the display anchor")
 {
-    // Alternating sampled normals: without hints the display anchor picks the
-    // global up sign, so anchors 1 and 2 produce opposite ups.
+    // Alternating sampled normals. The ups are the strip's normals; the
+    // caller's oriented normals decide their sign, and the display anchor
+    // does not enter.
     auto line = alternatingNormalLine();
-
-    line.displayFrameAnchorIndex = 1;
-    const auto anchorOne = vc::lasagna::buildLineViewSurfaces(line);
-    line.displayFrameAnchorIndex = -1;
-    const auto anchorFallback = vc::lasagna::buildLineViewSurfaces(line);
-
-    REQUIRE(anchorOne.lineUpVectors.size() == 5);
-    REQUIRE(anchorFallback.lineUpVectors.size() == 5);
-    checkVec(anchorOne.lineUpVectors[0], {0.0, 0.0, -1.0});
-    checkVec(anchorFallback.lineUpVectors[0], {0.0, 0.0, 1.0});
-
     vc::lasagna::LineViewConfig config;
     config.orientedPointNormals.assign(5, {0.0f, 0.0f, 1.0f});
     line.displayFrameAnchorIndex = 1;
@@ -301,11 +308,13 @@ TEST_CASE("LineViewBuilder oriented point normals pin ups against a moving displ
     line.displayFrameAnchorIndex = -1;
     const auto pinnedFallback = vc::lasagna::buildLineViewSurfaces(line, config);
 
+    REQUIRE(pinnedOne.lineUpVectors.size() == 5);
     REQUIRE(pinnedOne.lineUpVectors.size() == pinnedFallback.lineUpVectors.size());
     for (size_t i = 0; i < pinnedOne.lineUpVectors.size(); ++i) {
         checkVec(pinnedOne.lineUpVectors[i], toVec3d(pinnedFallback.lineUpVectors[i]));
         checkVec(pinnedOne.lineUpVectors[i], {0.0, 0.0, 1.0});
     }
+    checkUpsAreTheStripNormal(pinnedOne);
 }
 
 TEST_CASE("LineViewBuilder diagnostics flag sampled normal axis jumps")
@@ -324,22 +333,22 @@ TEST_CASE("LineViewBuilder diagnostics flag sampled normal axis jumps")
     CHECK(diagnostics.issues.front().reason == "sampled_normal_axis_jump");
 }
 
-TEST_CASE("LineViewBuilder uses transported up vectors for cross-slice orientation")
+TEST_CASE("LineViewBuilder orients every cut by the strip's own normal")
 {
+    // Sampled normals that turn along the line: the strip turns with them,
+    // and so does the up of every cut. Nothing else orients a cut.
     auto line = simpleLine();
     line.points[0].sampledNormal = normal({0.0, 1.0, 0.0});
-    line.points[1].sampledNormal = normal({0.0, 0.0, 1.0});
-    line.points[2].sampledNormal = normal({0.0, 1.0, 0.0});
+    line.points[1].sampledNormal = normal({0.0, 0.7071067811865476, 0.7071067811865476});
+    line.points[2].sampledNormal = normal({0.0, 0.0, 1.0});
 
     const auto views = vc::lasagna::buildLineViewSurfaces(line);
 
     REQUIRE(views.lineUpVectors.size() == 3);
-    for (const auto& up : views.lineUpVectors) {
-        checkVec(up, {0.0, 0.0, 1.0});
-    }
-    for (const auto& slice : views.lineZSlices) {
-        REQUIRE(slice);
-        checkVec(slice->basisY(), {0.0, 0.0, 1.0});
+    checkUpsAreTheStripNormal(views);
+    for (size_t i = 0; i < views.lineZSlices.size(); ++i) {
+        REQUIRE(views.lineZSlices[i]);
+        checkVec(views.lineZSlices[i]->basisY(), toVec3d(views.lineUpVectors[i]));
     }
 }
 
@@ -665,4 +674,94 @@ TEST_CASE("LineViewBuilder validates target spacing")
     config.targetSpacingBaseVoxels = 0.0;
     CHECK_THROWS_AS(vc::lasagna::buildLineViewSurfaces(simpleLine(), config),
                     std::invalid_argument);
+}
+
+TEST_CASE("A normal set by hand is shown as set at its control point, not smoothed away")
+{
+    // A straight fiber along x, one line point per voxel, control points every
+    // 40 voxels. The control point at 120 carries a normal turned 40 degrees
+    // about the fiber; the display normals blend back to the baseline (z) at
+    // its neighbours, as the annotation's display field does.
+    vc::lasagna::LineModel line;
+    const int count = 241;
+    for (int i = 0; i < count; ++i)
+        line.points.push_back({{double(i), 0.0, 0.0}, normal({0.0, 0.0, 1.0}), true});
+    vc::lasagna::LineViewConfig config;
+    for (int i = 0; i < count; i += 40) config.controlPointLinePositions.push_back(double(i));
+    const double peak = 40.0 * std::acos(-1.0) / 180.0;
+    for (int i = 0; i < count; ++i) {
+        const double t = std::clamp(1.0 - std::abs(double(i) - 120.0) / 40.0, 0.0, 1.0);
+        const double angle = peak * t * t * (3.0 - 2.0 * t);
+        config.displayPointNormals.push_back(cv::Vec3f(0.f, float(std::sin(angle)), float(std::cos(angle))));
+        config.orientedPointNormals.push_back(cv::Vec3f(0.f, 0.f, 1.f));
+    }
+    config.buildLineZSlices = false;
+    const auto shownAngle = [&](const vc::lasagna::LineViewConfig& c, int index) {
+        const auto views = vc::lasagna::buildLineViewSurfaces(line, c);
+        const cv::Vec3d shown = toVec3d(views.lineUpVectors.at(size_t(index)));
+        return std::atan2(std::abs(shown[1]), std::abs(shown[2])) * 180.0 / std::acos(-1.0);
+    };
+    // Unpinned, the roll smoothing along the strip flattens the peak.
+    CHECK(shownAngle(config, 120) < 37.0);
+    // Pinned, the strip shows what was set, and still blends to the baseline beside it.
+    config.pinnedNormalLinePositions = {120.0};
+    CHECK(shownAngle(config, 120) == doctest::Approx(40.0).epsilon(0.01));
+    CHECK(shownAngle(config, 100) > 10.0);
+    // Its neighbours are not held here: the smoothing carries part of the turn onto them.
+    CHECK(shownAngle(config, 80) > 3.0);
+    // Held as well (as the annotation does), the correction ends where the display field ends it.
+    config.pinnedNormalLinePositions = {80.0, 120.0, 160.0};
+    CHECK(shownAngle(config, 120) == doctest::Approx(40.0).epsilon(0.01));
+    CHECK(shownAngle(config, 80) < 0.5);
+    CHECK(shownAngle(config, 160) < 0.5);
+    CHECK(shownAngle(config, 100) > 10.0);
+    CHECK(shownAngle(config, 40) < 0.5);
+}
+
+TEST_CASE("joinLineViewParts shows stretches of several lines end to end with a blank gap")
+{
+    const auto first = vc::lasagna::buildLineViewSurfaces(simpleLine());
+    auto shifted = simpleLine();
+    for (auto& point : shifted.points) point.position[1] += 100.0;
+    for (auto& segment : shifted.segmentSamples)
+        for (auto& sample : segment.samples) sample.position[1] += 100.0;
+    const auto second = vc::lasagna::buildLineViewSurfaces(shifted);
+
+    // All of the first line, then the second from its middle point on.
+    const auto joined = vc::lasagna::joinLineViewParts({{&first, 0, 2}, {&second, 1, 2}}, 40.0);
+    REQUIRE(joined.partOffsets == std::vector<size_t>{0, 3});
+    const auto& map = joined.views.stripPositionMap;
+    REQUIRE(map.valid());
+    REQUIRE(map.originalArclengths.size() == 5);
+    CHECK(map.originalArclengths[2] == doctest::Approx(20.0));
+    CHECK(map.originalArclengths[3] == doctest::Approx(60.0));
+    CHECK(map.originalArclengths[4] == doctest::Approx(70.0));
+    CHECK(joined.views.lineUpVectors.size() == 5);
+
+    const auto* points = joined.views.lineSurface->rawPointsPtr();
+    REQUIRE(points->cols == static_cast<int>(map.stripGridColumnCount));
+    REQUIRE(joined.views.lineSideSlice->rawPointsPtr()->cols == points->cols);
+    const int middle = points->rows / 2;
+    const auto at = [&](double position) {
+        const double column = map.originalPositionToStripGridColumn(position);
+        REQUIRE(column == doctest::Approx(std::round(column)));
+        return (*points)(middle, static_cast<int>(std::lround(column)));
+    };
+    // Each line's own points are where the joined line has them.
+    checkVec(at(0.0), {0.0, 0.0, 0.0});
+    checkVec(at(2.0), {20.0, 0.0, 0.0});
+    checkVec(at(3.0), {10.0, 100.0, 0.0});
+    checkVec(at(4.0), {20.0, 100.0, 0.0});
+    // Between the two lies the gap: columns without a surface, and nothing else.
+    const int gapFrom = static_cast<int>(std::lround(map.originalPositionToStripGridColumn(2.0))) + 1;
+    const int gapTo = static_cast<int>(std::lround(map.originalPositionToStripGridColumn(3.0)));
+    REQUIRE(gapTo > gapFrom);
+    for (int column = 0; column < points->cols; ++column)
+        CHECK(((*points)(middle, column)[0] == -1.f) == (column >= gapFrom && column < gapTo));
+    // A grid column maps back onto the joined line.
+    CHECK(map.stripGridColumnToOriginalPosition(map.originalPositionToStripGridColumn(3.5)) == doctest::Approx(3.5));
+
+    CHECK_THROWS_AS(vc::lasagna::joinLineViewParts({}, 40.0), std::invalid_argument);
+    CHECK_THROWS_AS(vc::lasagna::joinLineViewParts({{&first, 2, 2}}, 40.0), std::invalid_argument);
+    CHECK_THROWS_AS(vc::lasagna::joinLineViewParts({{&first, 0, 3}}, 40.0), std::invalid_argument);
 }

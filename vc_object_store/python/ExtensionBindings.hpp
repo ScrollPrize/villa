@@ -1,5 +1,9 @@
 #pragma once
 #include "vc_object_store/objects/FiberGraphSolveExtension.hpp"
+#include "vc_object_store/objects/FiberConstraintApprovalExtension.hpp"
+#include "vc_object_store/objects/FiberApprovalExtension.hpp"
+#include "vc_object_store/objects/StoreReader.hpp"
+#include <nanobind/stl/tuple.h>
 #include "vc_object_store/objects/TransactionJson.hpp"
 
 // Included after StorageBindings.hpp: use the same transaction wrappers and
@@ -24,7 +28,8 @@ vo::FiberGraphTable fiberGraphTableFromPy(const std::string& name)
     const std::map<std::string, Table> names = {{"runs", Table::Runs}, {"inputs", Table::Inputs},
         {"fibers", Table::FiberResults}, {"samples", Table::Samples}, {"hypotheses", Table::Hypotheses},
         {"widths", Table::Widths}, {"positions", Table::Positions}, {"relations", Table::ConstraintResults},
-        {"metrics", Table::Metrics}};
+        {"metrics", Table::Metrics}, {"residuals", Table::Residuals},
+        {"residual_pieces", Table::ResidualPieces}, {"run_constraints", Table::RunConstraints}};
     const auto found = names.find(name);
     if (found == names.end()) throw std::invalid_argument("unknown fiber graph table role: " + name);
     return found->second;
@@ -159,6 +164,8 @@ nb::dict extensionTableToPy(const Table& table)
     return result;
 }
 
+inline nb::dict fiberApprovalLayerToPy(const vo::FiberApprovalLayer& layer);
+
 template<class T>
 void bindExtensionApi(nb::class_<T>& cls)
 {
@@ -214,11 +221,233 @@ void bindExtensionApi(nb::class_<T>& cls)
                 vo::relationshipVersionFromJson(jsonDumps(ref)), visitor);
         });
         return result;
-    }, nb::arg("table"), nb::arg("reference"));
+    }, nb::arg("table"), nb::arg("reference"))
+    .def("read_fiber_approval", [](T& self, const std::string& fiberUuid) -> nb::object {
+        const auto layer = self.withRead([&](auto& db, auto& txn) {
+            return vo::readFiberApproval(vo::LocalStoreReader(db, txn), fiberUuid);
+        });
+        return layer ? nb::object(fiberApprovalLayerToPy(*layer)) : nb::none();
+    }, nb::arg("fiber_uuid"), "The newest generation of the fiber's approval layer as a dict, or None.");
+}
+
+// ---- Fiber approval layer (docs/fiber-approval.md) -------------------------
+inline vo::FiberApprovalAspect fiberApprovalAspectFromPy(const std::string& name)
+{
+    if (name == "geometry") return vo::FiberApprovalAspect::Geometry;
+    if (name == "normals") return vo::FiberApprovalAspect::Normals;
+    throw std::invalid_argument("fiber approval aspect is geometry or normals");
+}
+inline vo::FiberStretchState fiberStretchStateFromPy(const std::string& name)
+{
+    if (name == "undefined") return vo::FiberStretchState::Undefined;
+    if (name == "approved") return vo::FiberStretchState::Approved;
+    if (name == "broken") return vo::FiberStretchState::Broken;
+    throw std::invalid_argument("fiber stretch state is undefined, approved or broken");
+}
+inline const char* fiberStretchStateName(vo::FiberStretchState state)
+{
+    switch (state) {
+    case vo::FiberStretchState::Undefined: return "undefined";
+    case vo::FiberStretchState::Approved: return "approved";
+    case vo::FiberStretchState::Broken: return "broken";
+    }
+    throw std::invalid_argument("fiber approval: unknown stretch state");
+}
+inline nb::list fiberStretchesToPy(const std::vector<vo::FiberStretch>& stretches)
+{
+    nb::list result;
+    for (const auto& s : stretches) {
+        nb::dict d;
+        d["aspect"] = s.aspect == vo::FiberApprovalAspect::Normals ? "normals" : "geometry";
+        d["state"] = fiberStretchStateName(s.state);
+        d["from"] = s.from; d["to"] = s.to; d["fingerprint"] = s.fingerprint;
+        result.append(d);
+    }
+    return result;
+}
+inline std::vector<vo::FiberStretch> fiberStretchesFromPy(const nb::handle& input)
+{
+    std::vector<vo::FiberStretch> result;
+    for (const auto item : input) {
+        const auto d = nb::cast<nb::dict>(item);
+        result.push_back({fiberApprovalAspectFromPy(nb::cast<std::string>(d["aspect"])),
+                          fiberStretchStateFromPy(nb::cast<std::string>(d["state"])), nb::cast<double>(d["from"]),
+                          nb::cast<double>(d["to"]), nb::cast<uint64_t>(d["fingerprint"])});
+    }
+    return result;
+}
+inline nb::list fiberNormalPointsToPy(const std::vector<vo::FiberNormalPoint>& points)
+{
+    nb::list result;
+    for (const auto& p : points) {
+        nb::dict d; d["position"] = p.position; d["normal"] = p.normal; d["fingerprint"] = p.fingerprint;
+        result.append(d);
+    }
+    return result;
+}
+inline std::vector<vo::FiberNormalPoint> fiberNormalPointsFromPy(const nb::handle& input)
+{
+    std::vector<vo::FiberNormalPoint> result;
+    for (const auto item : input) {
+        const auto d = nb::cast<nb::dict>(item);
+        result.push_back({nb::cast<double>(d["position"]), nb::cast<std::array<double, 3>>(d["normal"]),
+                          nb::cast<uint64_t>(d["fingerprint"])});
+    }
+    return result;
+}
+inline nb::dict fiberApprovalLayerToPy(const vo::FiberApprovalLayer& layer)
+{
+    nb::dict d;
+    d["fiber_uuid"] = layer.fiberUuid; d["generation"] = layer.generation; d["fiber_version"] = layer.fiberVersion;
+    d["author"] = layer.author; d["saved_at"] = layer.savedAt; d["host"] = layer.host;
+    d["baseline_run"] = layer.baselineRun;
+    d["stretches"] = fiberStretchesToPy(layer.stretches);
+    d["normal_points"] = fiberNormalPointsToPy(layer.normalPoints);
+    d["line_normals"] = layer.lineNormals;
+    return d;
+}
+// Only "fiber_uuid" is required; everything else defaults as in FiberApprovalLayer.
+inline vo::FiberApprovalLayer fiberApprovalLayerFromPy(const nb::dict& d)
+{
+    vo::FiberApprovalLayer layer;
+    const auto textOf = [&](const char* key) {
+        return d.contains(key) && !d[key].is_none() ? nb::cast<std::string>(d[key]) : std::string();
+    };
+    layer.fiberUuid = nb::cast<std::string>(d["fiber_uuid"]);
+    if (d.contains("generation")) layer.generation = nb::cast<int64_t>(d["generation"]);
+    if (d.contains("fiber_version")) layer.fiberVersion = nb::cast<int64_t>(d["fiber_version"]);
+    layer.author = textOf("author"); layer.savedAt = textOf("saved_at"); layer.host = textOf("host");
+    layer.baselineRun = textOf("baseline_run");
+    if (d.contains("stretches")) layer.stretches = fiberStretchesFromPy(d["stretches"]);
+    if (d.contains("normal_points")) layer.normalPoints = fiberNormalPointsFromPy(d["normal_points"]);
+    if (d.contains("line_normals"))
+        layer.lineNormals = nb::cast<std::vector<std::array<double, 3>>>(d["line_normals"]);
+    return layer;
+}
+
+inline nb::dict fiberConstraintApprovalToPy(const vo::FiberConstraintApproval& row)
+{
+    nb::dict d;
+    d["crossing_uuid"] = row.crossingUuid;
+    d["row_uuid"] = row.rowUuid; d["approval_uuid"] = row.approvalUuid;
+    d["state"] = row.state == vo::FiberConstraintApprovalState::Revoked ? "revoked" : "approved";
+    d["distance"] = row.distance == vo::FiberConstraintDistance::Distant ? "distant" : "direct";
+    d["supersedes"] = row.supersedes ? nb::cast(*row.supersedes) : nb::none();
+    d["author"] = row.author; d["approved_at"] = row.approvedAt; d["host"] = row.host;
+    d["changed_by"] = row.changedBy ? nb::cast(*row.changedBy) : nb::none();
+    d["changed_at"] = row.changedAt ? nb::cast(*row.changedAt) : nb::none();
+    return d;
+}
+inline vo::FiberConstraintApproval fiberConstraintApprovalFromPy(const nb::dict& d)
+{
+    vo::FiberConstraintApproval row;
+    const auto optionalText = [&](const char* key) -> std::optional<std::string> {
+        if (!d.contains(key) || d[key].is_none()) return std::nullopt;
+        return nb::cast<std::string>(d[key]);
+    };
+    row.crossingUuid = nb::cast<std::string>(d["crossing_uuid"]);
+    row.rowUuid = nb::cast<std::string>(d["row_uuid"]);
+    row.approvalUuid = nb::cast<std::string>(d["approval_uuid"]);
+    const auto state = nb::cast<std::string>(d["state"]);
+    if (state == "approved") row.state = vo::FiberConstraintApprovalState::Approved;
+    else if (state == "revoked") row.state = vo::FiberConstraintApprovalState::Revoked;
+    else throw std::invalid_argument("fiber constraint approval: state must be approved or revoked");
+    const auto distance = nb::cast<std::string>(d["distance"]);
+    if (distance == "direct") row.distance = vo::FiberConstraintDistance::Direct;
+    else if (distance == "distant") row.distance = vo::FiberConstraintDistance::Distant;
+    else throw std::invalid_argument("fiber constraint approval: distance must be direct or distant");
+    row.supersedes = optionalText("supersedes");
+    row.author = nb::cast<std::string>(d["author"]);
+    row.approvedAt = nb::cast<std::string>(d["approved_at"]);
+    row.host = nb::cast<std::string>(d["host"]);
+    row.changedBy = optionalText("changed_by");
+    row.changedAt = optionalText("changed_at");
+    return row;
+}
+
+inline void bindFiberConstraintApproval(nb::module_& module)
+{
+    module.attr("FIBER_CONSTRAINT_APPROVAL_TABLE") = vo::kFiberConstraintApprovalTable;
+    module.def("fiber_constraint_approval_table", [] { return extensionTableToPy(vo::fiberConstraintApprovalTable()); },
+        "The ext_fiber_constraint_approval definition (docs/extensions.md).")
+    .def("fiber_constraint_approval_from_row", [](const nb::sequence& values) {
+        return fiberConstraintApprovalToPy(vo::decodeFiberConstraintApprovalRow(extensionRowFromPy(values)));
+    }, nb::arg("values"), "Decode a typed row of ext_fiber_constraint_approval into a dict.")
+    .def("fiber_constraint_approval_to_row", [](const nb::dict& row) {
+        return extensionRowToPy(vo::fiberConstraintApprovalRow(fiberConstraintApprovalFromPy(row)));
+    }, nb::arg("row"), "Encode an approval dict as the typed row to append.")
+    .def("revoke_fiber_constraint_approval", [](const nb::dict& row, const std::string& changedBy,
+                                                const std::string& now) {
+        return fiberConstraintApprovalToPy(
+            vo::revokeFiberConstraintApproval(fiberConstraintApprovalFromPy(row), changedBy, now));
+    }, nb::arg("row"), nb::arg("changed_by"), nb::arg("now"),
+       "The revocation row superseding a live constraint approval.");
+}
+
+inline void bindFiberApproval(nb::module_& module)
+{
+    using Line = std::vector<std::array<double, 3>>;
+    module.attr("FIBER_APPROVAL_TABLE") = vo::kFiberApprovalTable;
+    module.attr("FIBER_APPROVAL_STRETCH_TABLE") = vo::kFiberApprovalStretchTable;
+    module.attr("FIBER_APPROVAL_NORMAL_POINT_TABLE") = vo::kFiberApprovalNormalPointTable;
+    module.def("fiber_approval_tables", [] {
+        nb::list result;
+        for (const auto& table : vo::fiberApprovalTables()) result.append(extensionTableToPy(table));
+        return result;
+    }, "The three ext_fiber_approval* definitions: header, stretches, normal points (docs/fiber-approval.md).")
+    .def("fiber_approval_rows", [](const nb::dict& layer) {
+        const auto rows = vo::fiberApprovalRows(fiberApprovalLayerFromPy(layer));
+        nb::list stretches, normalPoints;
+        for (const auto& row : rows.stretches) stretches.append(extensionRowToPy(row));
+        for (const auto& row : rows.normalPoints) normalPoints.append(extensionRowToPy(row));
+        nb::dict d;
+        d["header"] = extensionRowToPy(rows.header); d["stretches"] = stretches; d["normal_points"] = normalPoints;
+        return d;
+    }, nb::arg("layer"), "The typed rows of one generation of a layer dict: one header row, its stretch and normal point rows.")
+    .def("fiber_line_fingerprint", [](const Line& line, double from, double to) {
+        return vo::fiberLineFingerprint(line, from, to);
+    }, nb::arg("line"), nb::arg("from_position"), nb::arg("to_position"),
+       "FNV-1a 64 over the line points floor(from) .. ceil(to), clamped to the line.")
+    .def("set_fiber_stretch_state", [](const nb::sequence& stretches, const std::string& aspect, double from, double to,
+                                       const std::string& state, const Line& line) {
+        auto values = fiberStretchesFromPy(stretches);
+        vo::setFiberStretchState(values, fiberApprovalAspectFromPy(aspect), from, to, fiberStretchStateFromPy(state), line);
+        return fiberStretchesToPy(values);
+    }, nb::arg("stretches"), nb::arg("aspect"), nb::arg("from_position"), nb::arg("to_position"), nb::arg("state"),
+       nb::arg("line"),
+       "The stretches with `state` painted over [from, to] of one aspect; undefined only clears.")
+    .def("fiber_stretch_state_at", [](const nb::sequence& stretches, const std::string& aspect, double position) {
+        return fiberStretchStateName(vo::fiberStretchStateAt(fiberStretchesFromPy(stretches),
+                                                             fiberApprovalAspectFromPy(aspect), position));
+    }, nb::arg("stretches"), nb::arg("aspect"), nb::arg("position"))
+    .def("set_fiber_normal_point", [](const nb::sequence& points, double position, const std::array<double, 3>& normal,
+                                      const Line& line, double tolerance) {
+        auto values = fiberNormalPointsFromPy(points);
+        const auto index = vo::setFiberNormalPoint(values, position, normal, line, tolerance);
+        return nb::make_tuple(fiberNormalPointsToPy(values), index);
+    }, nb::arg("normal_points"), nb::arg("position"), nb::arg("normal"), nb::arg("line"), nb::arg("tolerance") = 0.5,
+       "(normal points, index): the points with the one at `position` added or replaced, and where it is.")
+    .def("fiber_approval_status", [](const nb::dict& layer, const Line& line) {
+        const auto status = vo::fiberApprovalStatus(fiberApprovalLayerFromPy(layer), line);
+        nb::dict d;
+        d["stretch_current"] = std::vector<bool>(status.stretchCurrent.begin(), status.stretchCurrent.end());
+        d["normal_point_current"] = std::vector<bool>(status.normalPointCurrent.begin(), status.normalPointCurrent.end());
+        d["line_normals_usable"] = status.lineNormalsUsable;
+        d["stale_stretches"] = status.staleStretches; d["stale_normal_points"] = status.staleNormalPoints;
+        return d;
+    }, nb::arg("layer"), nb::arg("line"), "Which items of a layer dict still describe `line`, the fiber's stored line points.")
+    .def("approved_fiber_line_normals", [](const nb::dict& layer, const Line& line) {
+        const auto value = fiberApprovalLayerFromPy(layer);
+        return vo::approvedFiberLineNormals(value, vo::fiberApprovalStatus(value, line), line.size());
+    }, nb::arg("layer"), nb::arg("line"),
+       "Per line point: the saved normal on the current stretches approved for normals and at current normal points, "
+       "zero elsewhere. Empty when there is none.");
 }
 
 inline void bindExtensionHelpers(nb::module_& module)
 {
+    bindFiberApproval(module);
+    bindFiberConstraintApproval(module);
     module.def("encode_fiber_arc",[](double value){const auto b=vo::encodeFiberArc(value);return nb::bytes(reinterpret_cast<const char*>(b.data()),b.size());});
     module.def("encode_fiber_direction",[](const std::array<double,3>& value){const auto b=vo::encodeFiberDirection(value);return nb::bytes(reinterpret_cast<const char*>(b.data()),b.size());});
     module.def("encode_fiber_winding",[](double value)->nb::object{const auto b=vo::encodeFiberWindingDistance(value);if(!b)return nb::none();const char c=char(*b);return nb::bytes(&c,1);});

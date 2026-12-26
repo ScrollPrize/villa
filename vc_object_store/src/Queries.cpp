@@ -47,6 +47,14 @@ std::string objectReferencesDigest(std::span<const ObjectVersion> references,con
     return hash.finish();
 }
 
+std::vector<ObjectVersion> ObjectStore::selectObjectReferences(const Txn& txn,const ObjectSelection& selection)const
+{
+    std::vector<ObjectVersion> out;
+    scanVisibleObjectReferences(static_cast<sqlite3*>(connection(txn)),selection,
+        [&](ObjectVersion&& reference){out.push_back(std::move(reference));return true;});
+    return out;
+}
+
 std::string ObjectStore::selectedReferenceDigest(const Txn& txn,const ObjectSelection& selection,const std::string& domain)const
 {
     if(selection.orderBy!="uuid"||selection.connectedTo||selection.volume||selection.includeUnbound||selection.minLength)
@@ -116,6 +124,7 @@ void validateObjectFilterSelection(const ObjectSelection& selection)
     if (selection.afterUuid && selection.offset)
         throw std::invalid_argument("cursor and offset cannot be combined");
     if(selection.afterUuid)(void)parseUuid(*selection.afterUuid);
+    if(selection.uuidRange){(void)parseUuid((*selection.uuidRange)[0]);(void)parseUuid((*selection.uuidRange)[1]);}
     if(selection.connectedTo)(void)parseUuid(*selection.connectedTo);
     if(selection.coordinates)(void)coordinateFilterValue(*selection.coordinates);
     if(selection.bbox)validateBounds(*selection.bbox);
@@ -171,6 +180,14 @@ SelectionFilter objectFilter(sqlite3* db, const ObjectSelection& selection)
              "(SELECT value FROM json_each(?)))", nlohmann::json(selection.withoutTags).dump());
     if (selection.family) bind(" AND d.family=?", *selection.family);
     if (selection.minLength) bind(" AND d.length>=?", nlohmann::json(*selection.minLength).dump());
+    if (selection.uuidRange) {
+        const auto blob = [](const std::string& id) {
+            auto hex = formatUuid(parseUuid(id));
+            hex.erase(std::remove(hex.begin(), hex.end(), '-'), hex.end());
+            return "X'" + hex + "'";
+        };
+        filter.sql += " AND o.uuid>=" + blob((*selection.uuidRange)[0]) + " AND o.uuid<" + blob((*selection.uuidRange)[1]);
+    }
     if (selection.afterUuid) {
         auto hex = formatUuid(parseUuid(*selection.afterUuid));
         hex.erase(std::remove(hex.begin(), hex.end(), '-'), hex.end());

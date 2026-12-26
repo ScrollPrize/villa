@@ -369,7 +369,7 @@ weight disabled for models without a width channel. The source identity must
 identify immutable model, volume, normal data and coordinate transforms, not
 just a generic model name. `open_prediction_field` and `open_normal_sampler` take
 no cache arguments: every dataset reads through the caches of the process, set
-once with `ft.configure_caches(memory_bytes=..., remote_cache_root=...)`.
+once with `ft.configure_caches(memory_bytes=...)`; remote data under the global VC3D cache root.
 
 `cache.route(center_base, direction, metric, maximum_distance_base,
 maximum_steps)` traces without GT evaluation. `metric` is the positive-definite

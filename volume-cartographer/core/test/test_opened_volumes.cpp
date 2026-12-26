@@ -7,6 +7,7 @@
 #include "../../apps/VC3D/OpenedVolumes.hpp"
 #include "support/LoopbackHttpServer.hpp"
 #include "vc/core/types/Volume.hpp"
+#include "vc/core/types/VolumePkg.hpp"
 #include <nlohmann/json.hpp>
 #include <vc_reader/zarr.hpp>
 #include <vc_reader/zarr_write.hpp>
@@ -101,6 +102,72 @@ TEST_CASE("OpenedVolumes describes each working base of one source, sharing the 
         CHECK(levels[0] == std::vector<int>{0, 1});
         CHECK(levels[1] == std::vector<int>{0, 1, 2});
     }
+    fs::remove_all(dir);
+}
+
+namespace {
+// A 3D uint8 volume of `edge` voxels per axis whose voxel (z, y, x) holds `value(z)`,
+// stating `voxelSizeUm` when positive.
+std::shared_ptr<Volume> slabVolume(const fs::path& root, const std::string& id, int edge, double voxelSizeUm,
+                                   std::uint8_t (*value)(int))
+{
+    const vcr::zarr::CreateOptions level{.shape = {edge, edge, edge}, .chunks = {edge, edge, edge}, .compressor = "", .overwrite = true};
+    vcr::zarr::Writer::create(root / "0", level);
+    nlohmann::json meta{{"type", "vol"}, {"uuid", id}, {"name", id}, {"format", "zarr"},
+                        {"width", edge}, {"height", edge}, {"slices", edge}};
+    if (voxelSizeUm > 0) meta["voxelsize"] = voxelSizeUm;
+    std::ofstream(root / "meta.json") << meta.dump();
+    std::vector<std::uint8_t> data(std::size_t(edge) * edge * edge);
+    for (int z = 0; z < edge; ++z)
+        std::fill_n(data.begin() + std::ptrdiff_t(z) * edge * edge, edge * edge, value(z));
+    vcr::zarr::Writer::open(root / "0").writeRegion({0, 0, 0}, {edge, edge, edge}, data.data());
+    return Volume::New(root);
+}
+}  // namespace
+
+TEST_CASE("The reference frame is the finest volume, and a placed volume is sampled at world points")
+{
+    const auto dir = fs::temp_directory_path() /
+                     ("vc-reference-frame-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    const auto fine = slabVolume(dir / "fine", "fine", 16, 2.0, [](int z) { return std::uint8_t(10 * z); });
+    const auto coarse = slabVolume(dir / "coarse", "coarse", 8, 4.0, [](int z) { return std::uint8_t(20 * z + 5); });
+    const auto unsized = slabVolume(dir / "unsized", "unsized", 8, 0.0, [](int z) { return std::uint8_t(z); });
+    REQUIRE(fine);
+    REQUIRE(coarse);
+    REQUIRE(unsized);
+
+    // The smallest voxel wins, wherever it stands; a volume without a size never does.
+    for (const auto& order : {std::vector{coarse, unsized, fine}, std::vector{fine, coarse, unsized}}) {
+        const auto reference = vc::project::referenceVolume(nullptr, order);
+        REQUIRE(reference);
+        CHECK(reference->volume == "fine");
+        CHECK(reference->scale == 1);
+        CHECK(reference->voxelSizeUm == doctest::Approx(2.0));
+    }
+    // Without any size, the first given.
+    CHECK(vc::project::referenceVolume(nullptr, {unsized})->volume == "unsized");
+    CHECK_FALSE(vc::project::referenceVolume(nullptr, {}));
+
+    // The coarse volume lies in the world at half scale, shifted by one of its voxels along Z.
+    OpenedVolumes opened(64 << 20);
+    auto placement = vcr::catalog::Affine::scale(0.5);
+    placement(2, 3) = 1.0;
+    opened.setWorldPlacements({{"coarse", placement}});
+    const auto level = opened.level(*coarse, 0);
+    const auto index = level.index({6.0, 4.0, 8.0});  // world XYZ
+    CHECK(index[0] == doctest::Approx(5.0));  // Z: 8 / 2 + 1
+    CHECK(index[1] == doctest::Approx(2.0));
+    CHECK(index[2] == doctest::Approx(3.0));
+    // vcr::grid samples the same voxel through the level's map: z = 5 holds 20 * 5 + 5.
+    vcr::grid::Request request;
+    request.levels = {level.grid(nullptr)};
+    request.order = 0;
+    const auto sampled = vcr::grid::sample(
+        vcr::grid::Plane{{6.0f, 4.0f, 8.0f}, {1, 0, 0}, {0, 1, 0}, {0, 0, 1}, 1, 1}, request);
+    REQUIRE(sampled.values.size() == 1);
+    CHECK(sampled.values[0] == doctest::Approx(105.0));
+    // A volume without an entry lies at the identity.
+    CHECK(opened.level(*fine, 0).index({6.0, 4.0, 8.0})[0] == doctest::Approx(8.0));
     fs::remove_all(dir);
 }
 

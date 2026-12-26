@@ -1,8 +1,11 @@
 #pragma once
+#include <nanobind/stl/optional.h>
 #include "vc_object_store/objects/InitialImport.hpp"
 #include "vc_object_store/objects/PackedStore.hpp"
 #include "vc_object_store/objects/imports/ParallelImportStream.hpp"
 #include "vc_object_store/objects/FiberConstraintGraph.hpp"
+#include "vc_object_store/objects/FiberGraphRegion.hpp"
+#include "vc_object_store/objects/FieldCrossingStore.hpp"
 #include "vc_object_store/objects/TrackCrossingStore.hpp"
 #include "vc_object_store/objects/VolumeTransforms.hpp"
 #include "vc_object_store/geometry/ArrayBytes.hpp"
@@ -158,7 +161,7 @@ inline void bindCollectionApi(nb::module_& module) {
     .def("geometry_array_columns",[](PyCollectionReader& self,
         nb::ndarray<const uint8_t,nb::ndim<2>,nb::c_contig,nb::device::cpu> uuids,
         const std::string& name,const std::optional<std::string>& kind,const std::optional<std::string>& volume,
-        const std::optional<nb::dict>& expected,size_t workers,bool profile,bool trustedImmutable){
+        const std::optional<nb::dict>& expected,size_t workers,bool profile,bool trustedImmutable,bool includeTails){
         self.check();
         if(uuids.shape(1)!=16)throw std::invalid_argument("geometry object UUIDs must be a uint8 [N,16] column");
         const auto position=vc::python::storePositionFromPy(expected);
@@ -174,7 +177,7 @@ inline void bindCollectionApi(nb::module_& module) {
                     std::copy_n(uuids.data()+i*16,16,keys[i].data());
             });
             *columns=self.collection->readGeometryArrayColumns(*self.txn,
-                keys,name,kind,volume,position,workers,profile,trustedImmutable);
+                keys,name,kind,volume,position,workers,profile,trustedImmutable,includeTails);
             text=vo::fiberGraphUuidAscii(columns->objectUuids,workers);
         }
         auto* raw=columns.release();
@@ -193,8 +196,9 @@ inline void bindCollectionApi(nb::module_& module) {
         result["timings"]=timings;
         return result;
     },"object_uuid"_a,"array_name"_a,"object_kind"_a=nb::none(),"volume"_a=nb::none(),
-       "expected_position"_a=nb::none(),"workers"_a=32,"profile"_a=false,"trusted_immutable"_a=false,
-       "Owned packed geometry and UUID columns; parallel sealed-store reads share one native routing topology.")
+       "expected_position"_a=nb::none(),"workers"_a=32,"profile"_a=false,"trusted_immutable"_a=false,"include_tails"_a=false,
+       "Owned packed geometry and UUID columns; parallel sealed-store reads share one native routing topology. "
+       "Fiber line_points are the annotated lines (no tails) unless include_tails=True.")
     .def("edges",[](PyCollectionReader& self,const std::string& kind){
         self.check();std::vector<vo::CollectionEdge> edges;
         edges=self.collection->edgesByKind(*self.txn,kind);
@@ -204,8 +208,15 @@ inline void bindCollectionApi(nb::module_& module) {
         self.check();const auto edge=self.collection->edge(*self.txn,{"",uuid});
         return edge?nb::object(recordToPy(edge->record)):nb::object(nb::none());
     },"uuid"_a)
-    .def("fiber_graph_columns",[](PyCollectionReader& self,size_t workers,bool progress){
+    .def("fiber_graph_columns",[](PyCollectionReader& self,size_t workers,bool progress,
+            std::optional<nb::ndarray<const uint8_t,nb::ndim<2>,nb::c_contig,nb::device::cpu>> fibers){
         self.check();vo::FiberGraphColumns columns;
+        std::optional<std::vector<vo::FiberGraphUuid>> filter;
+        if(fibers){
+            if(fibers->shape(1)!=16)throw std::invalid_argument("fibers must be [N,16] uint8 UUIDs");
+            const auto* u=reinterpret_cast<const vo::FiberGraphUuid*>(fibers->data());filter.emplace(u,u+fibers->shape(0));
+            std::sort(filter->begin(),filter->end());
+        }
         std::function<void(const char*,size_t,size_t)> report;
         const auto started=std::chrono::steady_clock::now();
         if(progress)report=[started](const char* stage,size_t rows,size_t partition){
@@ -213,9 +224,42 @@ inline void bindCollectionApi(nb::module_& module) {
                      <<",\"partition\":"<<partition<<",\"seconds\":"
                      <<std::chrono::duration<double>(std::chrono::steady_clock::now()-started).count()<<"}\n"<<std::flush;
         };
-        {nb::gil_scoped_release release;columns=vo::readFiberGraphColumns(*self.collection,*self.txn,workers,report);}
+        {nb::gil_scoped_release release;columns=vo::readFiberGraphColumns(*self.collection,*self.txn,workers,report,filter?&*filter:nullptr);}
         return fiberGraphColumnsToPy(std::move(columns),workers);
-    },"workers"_a=32,"progress"_a=false,"One native parallel numeric graph snapshot; dense endpoints, binary edge UUIDs and selected node lengths.")
+    },"workers"_a=32,"progress"_a=false,"fibers"_a=nb::none(),
+      "One native parallel numeric graph snapshot; dense endpoints, binary edge UUIDs and selected node lengths. "
+      "`fibers` ([N,16] uint8 UUIDs): the graph of those fibers only (readFiberGraphColumns).")
+    .def("strip_fibers_in_box",[](PyCollectionReader& self,const std::array<double,6>& box){
+        self.check();auto out=std::make_unique<std::vector<vo::FiberGraphUuid>>();
+        {nb::gil_scoped_release release;
+            *out=vo::stripFibersInBox(*self.collection,*self.txn,vo::FiberBox{{box[0],box[1],box[2]},{box[3],box[4],box[5]}});}
+        auto* raw=out.release();const size_t n=raw->size();
+        nb::capsule owner(raw,[](void* q)noexcept{delete static_cast<std::vector<vo::FiberGraphUuid>*>(q);});
+        return nb::ndarray<uint8_t,nb::numpy,nb::ndim<2>>(reinterpret_cast<uint8_t*>(raw->data()),{n,size_t(16)},owner);
+    },"box"_a,"The fibers (sorted [N,16] uint8 UUIDs) with extraction strip samples near the box [x0,y0,z0,x1,y1,z1].")
+    .def("crossing_strip_points",[](PyCollectionReader& self,
+            nb::ndarray<const uint8_t,nb::ndim<2>,nb::c_contig,nb::device::cpu> fibers,
+            nb::ndarray<const int64_t,nb::ndim<2>,nb::c_contig,nb::device::cpu> endpoints,
+            nb::ndarray<const double,nb::ndim<2>,nb::c_contig,nb::device::cpu> arcs,
+            const std::optional<std::array<double,6>>& box,size_t workers){
+        self.check();
+        if(fibers.shape(1)!=16||endpoints.shape(1)!=2||arcs.shape(1)!=2||endpoints.shape(0)!=arcs.shape(0))
+            throw std::invalid_argument("crossing_strip_points needs fibers [N,16] uint8, endpoints [M,2] int64, arcs [M,2] float64");
+        auto out=std::make_unique<std::vector<std::array<double,6>>>();
+        std::optional<vo::FiberBox> region;
+        if(box)region=vo::FiberBox{{(*box)[0],(*box)[1],(*box)[2]},{(*box)[3],(*box)[4],(*box)[5]}};
+        {nb::gil_scoped_release release;
+            *out=vo::crossingStripPoints(*self.collection,*self.txn,
+                std::span(reinterpret_cast<const vo::FiberGraphUuid*>(fibers.data()),fibers.shape(0)),
+                std::span(reinterpret_cast<const std::array<int64_t,2>*>(endpoints.data()),endpoints.shape(0)),
+                std::span(reinterpret_cast<const std::array<double,2>*>(arcs.data()),arcs.shape(0)),
+                region?&*region:nullptr,workers);}
+        auto* raw=out.release();const size_t m=raw->size();
+        nb::capsule owner(raw,[](void* q)noexcept{delete static_cast<std::vector<std::array<double,6>>*>(q);});
+        return nb::ndarray<double,nb::numpy,nb::ndim<3>>(raw->data()->data(),{m,size_t(2),size_t(3)},owner);
+    },"fibers"_a,"endpoints"_a,"arcs"_a,"box"_a=nb::none(),"workers"_a=32,
+      "Per crossing its two points [M,2,3] (xyz, NaN without strip samples): the extraction strip samples of each "
+      "fiber at the crossing's arc, read in the box [x0,y0,z0,x1,y1,z1], or with box None every strip sample of the fibers.")
     .def("fiber_constraints",[](PyCollectionReader& self){
         self.check();std::vector<vo::CompactFiberConstraint> records;
         {nb::gil_scoped_release release;records=vo::readCompactFiberConstraintGraph(*self.collection,*self.txn);}
@@ -255,6 +299,37 @@ inline void bindCollectionApi(nb::module_& module) {
 
     // These records are already decoded/prepared. Native source imports use
     // the same InitialImport and ParallelImportStream, not another SQL writer.
+    module.def("read_field_crossing_columns",[](const std::filesystem::path& path,size_t workers){
+        vo::FieldCrossingColumns c;vo::FieldCrossingStoreInfo info;
+        {nb::gil_scoped_release release;
+            vo::OpenOptions options;options.readOnly=true;
+            auto store=vo::ObjectCollection::open(path,options);const auto txn=store.read();
+            info=vo::fieldCrossingStoreInfo(store,txn);c=vo::readFieldCrossingColumns(store,txn,workers);}
+        const auto n=c.rows;
+        const auto owned=[](auto&& values,std::initializer_list<size_t> shape){
+            using T=typename std::decay_t<decltype(values)>::value_type;
+            auto held=std::make_unique<std::vector<T>>(std::move(values));T* data=held->data();
+            nb::capsule owner(held.release(),[](void* q)noexcept{delete static_cast<std::vector<T>*>(q);});
+            return nb::ndarray<nb::numpy,T>(data,shape.size(),shape.begin(),owner);
+        };
+        nb::dict out;
+        out["inputs"]=nb::str(info.inputs.c_str());
+        out["crossing"]=owned(std::move(c.crossing),{n,size_t(16)});out["scaffold_fiber"]=owned(std::move(c.scaffoldFiber),{n,size_t(16)});
+        out["traced_fiber"]=owned(std::move(c.tracedFiber),{n,size_t(16)});
+        out["scaffold_version"]=owned(std::move(c.scaffoldVersion),{n});out["scaffold_family"]=owned(std::move(c.scaffoldFamily),{n});
+        out["traced_family"]=owned(std::move(c.tracedFamily),{n});out["sign"]=owned(std::move(c.sign),{n});
+        out["transport"]=owned(std::move(c.transport),{n});out["has_transport"]=owned(std::move(c.hasTransport),{n});
+        out["filtered"]=owned(std::move(c.filtered),{n});out["parallel"]=owned(std::move(c.parallel),{n});
+        out["arc_scaffold"]=owned(std::move(c.arcScaffold),{n});out["arc_traced"]=owned(std::move(c.arcTraced),{n});
+        out["point_scaffold"]=owned(std::move(c.pointScaffold),{n,size_t(3)});out["point_traced"]=owned(std::move(c.pointTraced),{n,size_t(3)});
+        out["distance"]=owned(std::move(c.distance),{n});out["closest_distance"]=owned(std::move(c.closestDistance),{n});
+        return out;
+    },"path"_a,"workers"_a=32,"A field crossing store (FieldCrossingStore.hpp) as columns: UUIDs as 16 bytes per row, its inputs statement.");
+    module.def("pack_collection",[](const std::filesystem::path& source,const std::filesystem::path& destination){
+        nb::gil_scoped_release release;vo::packObjectCollection(source,destination);
+    },"source"_a,"destination"_a,
+      "Package a sealed collection and its complete dependency closure into one new, portable container "
+      "(packObjectCollection): store identities, lineage and commit sequences are kept, only physical locators change.");
     module.def("import_initial_records",[](const std::filesystem::path& destination,const nb::sequence& objects,
             const nb::sequence& edges,const nb::sequence& definitions,const std::vector<std::filesystem::path>& dependencies,
             size_t workers,bool packed,bool edgeAdjacencyIndex,

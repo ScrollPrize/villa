@@ -1,5 +1,7 @@
 #pragma once
 #include "vc_object_store/geometry/Geometry.hpp"
+#include "vc_object_store/geometry/FiberCache.hpp"
+#include "vc_object_store/geometry/FiberWinding.hpp"
 
 #include <nlohmann/json.hpp>
 
@@ -38,6 +40,10 @@ struct UmbilicusFile {
 };
 // Throws when the file cannot be read or holds no points.
 UmbilicusFile readUmbilicusFile(const std::filesystem::path&);
+
+// The winding seam of a fiber cache (geometry/FiberCache.hpp): its own umbilicus file and handedness (its key and
+// provenance), the seam at kFiberCacheSeamAngle.
+geometry::WindingSeam fiberCacheSeam(const geometry::FiberCacheInfo&);
 
 // A volume grid: XYZ voxel counts and voxel size.
 struct UmbilicusTargetGrid {

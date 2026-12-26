@@ -125,6 +125,13 @@ struct ObjectStore::Impl {
     std::unique_ptr<detail::OwnershipGuard> ownership;
     std::filesystem::path path;
     OpenOptions options;
+    // Guards options.catalogTransforms, the one option replaced while open.
+    mutable std::mutex catalogTransformsMutex;
+    std::shared_ptr<const vcr::catalog::RegistrationGraph> catalogTransforms() const
+    {
+        std::lock_guard lock(catalogTransformsMutex);
+        return options.catalogTransforms;
+    }
     std::string hostname;
     bool immutableInitial = false;
     sqlite3* writer = nullptr;
@@ -170,8 +177,9 @@ struct ObjectStoreImplAccess {
         return store.geometryReadViewImpl(txn,selection,expected,true);
     }
     static PackedGeometryArray trustedCurrentGeometryArrays(const ObjectStore& store,const Txn& txn,
-        std::span<const ObjectRevision> selected,const std::string& name,const std::optional<std::string>& volume) {
-        return store.readSelectedGeometryArraysImpl(txn,selected,name,volume,true);
+        std::span<const ObjectRevision> selected,const std::string& name,const std::optional<std::string>& volume,
+        bool includeTails) {
+        return store.readSelectedGeometryArraysImpl(txn,selected,name,volume,true,includeTails);
     }
     static ObjectStore createInitial(const std::filesystem::path& path,const OpenOptions& options) {
         return ObjectStore(ObjectStore::openImpl(path,options,true,true));

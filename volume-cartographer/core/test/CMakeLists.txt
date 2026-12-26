@@ -116,7 +116,7 @@ vc_add_test(NAME test_ink_detection_overlay
             ${cstate_ink_detection_moc}
             ${vccollection_ink_detection_moc}
             ${surface_catalog_ink_detection_moc}
-    LIBS opencv_imgcodecs vc_object_store::vc_objects vc_object_store::vc_object_geometry doctest::doctest Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Test vc_core
+    LIBS opencv_imgcodecs vc_object_store::vc_objects vc_object_store::vc_object_geometry doctest::doctest Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Test vc_core vc_lasagna
     INCLUDES ${PROJECT_SOURCE_DIR}/apps/VC3D
     DEFS VC_TESTING)
 
@@ -205,7 +205,7 @@ vc_add_test(NAME test_segmentation_lasagna_panel_ui
             ${cstate_lasagna_panel_moc}
             ${vccollection_lasagna_panel_moc}
             ${surface_catalog_lasagna_panel_moc}
-    LIBS vc_object_store::vc_objects vc_object_store::vc_object_geometry Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Concurrent Qt6::Test vc_core
+    LIBS vc_object_store::vc_objects vc_object_store::vc_object_geometry Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Concurrent Qt6::Test vc_core vc_lasagna
     INCLUDES ${PROJECT_SOURCE_DIR}/apps/VC3D
     DEFS VC_TEST_DISABLE_LASAGNA_DISCOVERY VC_TEST_DISABLE_LASAGNA_DIALOGS)
 
@@ -279,10 +279,22 @@ vc_add_test(NAME test_fiber_trace3d
 vc_add_test(NAME test_fiber_anchors LIBS doctest::doctest vc_fiber_tracer)
 vc_add_test(NAME test_fiber_json LIBS doctest::doctest vc_fiber_tracer)
 vc_add_test(NAME test_fiber_trace_winding_bp LIBS doctest::doctest vc_fiber_tracer)
+vc_add_test(NAME test_fiber_normal_sign LIBS doctest::doctest vc_fiber_tracer)
+vc_add_test(NAME test_fiber_uv_solve LIBS doctest::doctest vc_fiber_tracer)
+vc_add_test(NAME test_fiber_sign_support LIBS doctest::doctest vc_fiber_tracer)
+vc_add_test(NAME test_fiber_bend_seeds LIBS doctest::doctest vc_fiber_tracer)
+vc_add_test(NAME test_fiber_ribbon_crossings LIBS doctest::doctest vc_fiber_tracer)
+vc_add_test(NAME test_fiber_neighbour_normals LIBS doctest::doctest vc_fiber_tracer)
+vc_add_test(NAME test_scaffold_winding_solve LIBS doctest::doctest vc_fiber_graph_solve)
+vc_add_test(NAME test_scaffold_constraints LIBS doctest::doctest vc_fiber_graph_solve)
+vc_add_test(NAME test_crossing_planes LIBS doctest::doctest vc_fiber_graph_solve)
+vc_add_test(NAME test_fiber_cache LIBS doctest::doctest vc_fiber_graph_solve)
 
 # The native constraint-store regression shares the app's import adapter.
 # Register it after the common test-target helpers are available.
 if(TARGET test_fiber_normal_publication)
+    # The app directory keeps it out of its default build; with tests on it belongs to it.
+    set_target_properties(test_fiber_normal_publication PROPERTIES EXCLUDE_FROM_ALL OFF)
     add_test(NAME test_fiber_normal_publication COMMAND test_fiber_normal_publication)
     vc_register_test_target(test_fiber_normal_publication)
     vc_register_ctest(test_fiber_normal_publication test_fiber_normal_publication)

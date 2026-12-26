@@ -64,6 +64,9 @@ def test_internal_release_and_owned_output_do_not_drain_other_stream(torch_cuda)
     unused = cuda.asarray(np.zeros((1,4,4,4),np.float32)).reshape(4,4,4)
     other = torch.cuda.Stream()
     done = torch.cuda.Event()
+    # A full collection of the test process's heap can outlast the sleep kernel; only what is
+    # allocated from here on may be collected while the other stream is busy.
+    gc.collect(); gc.freeze()
     with torch.cuda.stream(other):
         torch.cuda._sleep(500_000_000)
         done.record()
@@ -73,4 +76,5 @@ def test_internal_release_and_owned_output_do_not_drain_other_stream(torch_cuda)
         gc.collect()
         assert not done.query(), 'Internal release or out= synchronized unrelated CUDA work'
     finally:
+        gc.unfreeze()
         other.synchronize()

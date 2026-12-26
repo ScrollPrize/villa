@@ -28,6 +28,7 @@ void usage()
         << "  --track-dataset <ref>          restrict to stored dataset identity\n"
         << "  --track-uuid <uuid>            select track (repeatable)\n"
         << "  --surface-uuid <uuid>            select surface (repeatable)\n"
+        << "  --surface-tag <tag>              select the surfaces with this tag\n"
         << "  --fiber-uuid <uuid>            select fiber (repeatable)\n"
         << "  --collection-uuid <uuid>       select collection (repeatable)\n"
         << "  --track-workers <n>            crossing workers (default 1)\n"
@@ -80,6 +81,7 @@ try {
     vc::object_links::TrackTrackParams trackParams;
     std::string author;
     vc::object_links::SurfaceOverlapParams overlapParams;
+    std::optional<std::string> surfaceTag;
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
         auto next = [&](const char* flag) -> std::string {
@@ -103,6 +105,7 @@ try {
             fiberSurfaceParams.surfaceUuids.push_back(uuid);
             pclParams.surfaceUuids.push_back(uuid);
         }
+        else if (arg == "--surface-tag") surfaceTag = next(arg.c_str());
         else if (arg == "--fiber-uuid") fiberSurfaceParams.fiberUuids.push_back(next(arg.c_str()));
         else if (arg == "--collection-uuid") pclParams.collectionUuids.push_back(next(arg.c_str()));
         else if (arg == "--strip-cache") fiberSurfaceParams.cacheDirectory = next(arg.c_str());
@@ -166,6 +169,16 @@ try {
         progress.finish();
         return store;
     }();
+    if (surfaceTag) {
+        ObjectSelection selection;
+        selection.kind = "surface";
+        selection.tag = *surfaceTag;
+        std::vector<std::string> tagged;
+        for (const auto& record : db.selectObjects(db.read(), selection)) tagged.push_back(record.uuid);
+        if (tagged.empty()) throw std::runtime_error("no surface has the tag " + *surfaceTag);
+        for (auto* uuids : {&overlapParams.surfaceUuids, &fiberSurfaceParams.surfaceUuids, &pclParams.surfaceUuids})
+            uuids->insert(uuids->end(), tagged.begin(), tagged.end());
+    }
     if (!exists)
         std::cout << "created " << dbPath.string() << "\n";
 

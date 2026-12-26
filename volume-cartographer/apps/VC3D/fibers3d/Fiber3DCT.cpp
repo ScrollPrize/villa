@@ -28,13 +28,14 @@ cv::Mat_<cv::Vec2b> sampleCoordinates(const cv::Mat_<cv::Vec3f>& points, OpenedV
     indices.reserve(points.total());
     for (int r=0; r<points.rows; ++r)
         for (int c=0; c<points.cols; ++c) {
-            const auto v = points(r,c);
+            // The point in the volume's own working voxels.
+            const auto v = opened.fromWorld.apply({points(r,c)[0], points(r,c)[1], points(r,c)[2]});
             if (!(std::isfinite(v[0]) && std::isfinite(v[1]) && std::isfinite(v[2]) &&
                   v[0]>=0 && v[1]>=0 && v[2]>=0 && v[0]<=shape[0]-1 && v[1]<=shape[1]-1 && v[2]<=shape[2]-1))
                 continue;
             result(r,c)[1] = 255;
             for (int axis=0; axis<3; ++axis)
-                coords.push_back(placement.fromLevel0(axis, opened.working.toLevel0(axis, v[2-axis])));
+                coords.push_back(placement.fromLevel0(axis, opened.working.toLevel0(axis, v[std::size_t(2-axis)])));
             indices.push_back(size_t(r) * points.cols + c);
         }
     std::vector<float> values(indices.size());
@@ -79,7 +80,9 @@ int levelForSpacing(OpenedVolumes& volumes, const Volume& volume, double spacing
     const auto& levels = volumes.pyramid(volume).levels;
     if (levels.empty())
         throw std::runtime_error("CT volume has no present levels");
-    const int requested = int(std::clamp(std::floor(std::log2(std::max(1., spacing))), 0., 20.));
+    // `spacing` is in world voxels; the levels are the volume's own.
+    const double own = spacing * volumes.level(volume, levels.front()).fromWorld.lengthScale();
+    const int requested = int(std::clamp(std::floor(std::log2(std::max(1., own))), 0., 20.));
     int chosen = levels.front();
     for (int level : levels)
         if (level <= requested)

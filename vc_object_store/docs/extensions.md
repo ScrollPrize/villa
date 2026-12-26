@@ -85,6 +85,8 @@ store.scanExtensionRows(read, table.name, [&](const ExtensionRow& row) {
 
 `extensionTables(transaction)` returns registered descriptors. `scanExtensionRows` streams in primary-key order within a physical table; an optional equality prefix uses that key's index. `ExtensionValue` is a variant of null, signed 64-bit integer, double, string and byte vector. `extensionUuid()` converts between UUID text and the common binary representation. The shared `extensionSourcesJson()`/`extensionSourcesFromJson()` codec can also be used by extension-owned run metadata.
 
+Immutable rows can be neither updated nor deleted; an extension that needs to retract or narrow a row appends a *superseding* row that names the replaced one (see [Measured constraint approval](#measured-constraint-approval) for the pattern); an extension whose state is replaced as a whole appends a new *generation* (see [fiber-approval.md](fiber-approval.md)). Inside a transaction request, `CreateExtensionTableOp` and `AppendExtensionRowsOp` (`objects/Transactions.hpp`) register a table and append immutable rows under the request's version expectations, so a row can be committed together with the object edit it describes; `StoreReader::scanExtensionRows` reads immutable rows through any local attachment (a hosted reader throws).
+
 Registration does not replace an existing table definition or its input provenance. Repeating the same definition is a no-op; incompatible definitions fail. A table containing immutable results uses `versioned=false` and accepts appended rows with distinct keys. Manual data uses the versioned operations described below, not an append that bypasses owner versioning.
 
 Extension writes share the caller's SQLite transaction. Failed append operations and rolled-back transactions do not leave partial rows or change stamps. Committing a logical write advances the destination store's commit sequence once, not once per inserted row. Sealed stores reject writes. Because the object/relationship change feed does not encode arbitrary extension rows, extension writes invalidate older record-only feed cursors rather than reporting a misleading empty change.
@@ -159,11 +161,27 @@ Operations that preserve complete databases retain optional tables. `exportJson`
 
 Generic extension read/write methods are currently local C++/Python APIs. `HostedStore`, server transaction operations and hosted extension-row queries have not been added. Hosting a store does not make its optional rows remotely queryable through core object listings. Existing core reads remain usable, but remote consumers must not treat those listings or object-copy operations as a complete extension export.
 
+## Listing and dropping tables
+
+`vc_object_extensions` lists a store's extension tables and removes tables of extensions that no longer exist:
+
+```
+vc_object_extensions --db objects.vcobj --list
+vc_object_extensions --db objects.vcobj --author NAME --drop TABLE [--drop TABLE ...] [--yes]
+```
+
+- `--list` prints name, extension, format version and row count of every table.
+- `--drop` without `--yes` only prints what would be dropped.
+- A drop removes the table, all its rows and its registration in one commit. It cannot be undone and the store
+  records nothing about the table's contents; copy the store first if they may still be needed.
+- A name the store does not register fails the whole call. Close every program that has the store open first.
+- Native: `ObjectStore::dropExtensionTable(WriteTxn&, name)`. There is no transaction-request operation for it.
+
 ## Fiber graph solve extension
 
 The shared extension family is `ext_fiber_graph_solve`. Import definitions and row builders are in [`objects/FiberImportExtension.hpp`](../include/vc_object_store/objects/FiberImportExtension.hpp); workflow-result definitions are in [`objects/FiberGraphSolveExtension.hpp`](../include/vc_object_store/objects/FiberGraphSolveExtension.hpp). These are optional typed tables, not additional core-schema columns. Importers create only the applicable source/constraint tables; merely requesting a solver-table definition creates nothing. This supplies storage for workflows without changing or rerunning any solver algorithm.
 
-Formats are table-specific. Source and workflow-result tables use format 1. Native extraction and AFC import publish compact constraint format 4 on core schema 22. The numerical graph reader rejects earlier measurement formats explicitly; a core-schema conversion preserves unknown extension tables but does not reinterpret their payloads.
+Formats are table-specific. Source and workflow-result tables use format 1. Native extraction and AFC import publish compact constraint format 5 on core schema 22 (format 4, without the `angle` column, is still read). The numerical graph reader rejects earlier measurement formats explicitly; a core-schema conversion preserves unknown extension tables but does not reinterpret their payloads.
 
 ### Imported observations
 
@@ -184,7 +202,7 @@ Fiber line geometry and source identity remain in the core objects and source ex
 | `arc_a`, `arc_b` | Separate little-endian float32 BLOBs, base voxels | 4 each |
 | `normal_a`, `normal_b` | Lasagna compact XY plus hemisphere sign | 3 each |
 | `connector` | Compact signed unit direction from canonical A to B | 3 |
-| `winding_distance` | Unsigned byte; code 0 invalid, otherwise (code−1)/16 turns | 1 |
+| `winding_distance` | Unsigned byte; code 0 means no winding distance (a geometry/normal-only measurement, read back as NaN), otherwise (code−1)/16 turns | 1 |
 | `extra` | Explicitly supplied optional JSON | NULL normally |
 
 The maximum winding distance is 15.875 turns. Extraction/import skips larger measurements before quantization; it never clamps them into range. Endpoint arcs use the canonical core A/B order. A normal blob is two unsigned Lasagna hemisphere coordinates plus an int8 sign: 0 undefined, +1 positive Z, −1 negative Z. The shared `vc_reader/compact_normal.hpp` implementation is also used by the Lasagna sampler. The connector supplies ordering direction only, not physical connector length. Coincident endpoints have an undefined connector.
@@ -218,6 +236,12 @@ Every following table name begins with `ext_fiber_graph_solve`. Multiple runs sh
 | `_positions` | `fiber_uuid, run_uuid, layer, hypothesis, node_index` | Arc position, optional constraint UUID/source endpoint, continuous U in turns and/or U/V in base voxels |
 | `_relations` | `edge_uuid, run_uuid, layer, evaluation_index` | Inclusion, endpoint hypotheses, fulfillment/sign result, probabilities, meeting weight, required/realized step, winding/U/V residuals and loss |
 | `_metrics` | `run_uuid, iteration, scope, name` | One floating value or integer count, with units |
+| `_residuals` | `run_uuid, residual_index` | One violated constraint of a winding run: kind, both fibers and anchor arcs, optional link UUID, target, weight, residual, the shortest cycle it lies on (hops, total piece length, how many edge-disjoint alternatives were found), and the crossing it was measured at (`crossing_uuid`, NULL for a link or a continuation) |
+| `_residual_pieces` | `run_uuid, residual_index, member_index` | A fiber stretch that residual's cycle runs along: fiber UUID, arc range, optional control-point range and the piece's share of the violated costs |
+| `_run_constraints` | `run_uuid, constraint_index` | One constraint a winding run was asked to satisfy, satisfied or not: kind, both fibers and anchor arcs, the step asserted at the anchors and the whole-fiber target, weight, the residual the run left, the run's node of each end and its solved winding, and optionally the link UUID, the crossing it was measured at (`crossing_uuid`) and the measured separation in turns |
+
+| `_strips` | `run_uuid, cell, ordinal, first` | A run's strip samples stored by space: one row per stretch of a fiber inside one cell (`cell`: Morton code of the cell indices at the run's `cell_size`), samples `first` .. `first + count - 1` of the fiber with that ordinal; per sample (blobs, little endian) the arc (float32), point (3 × float32, base voxels), normal and prediction axis (2 × int16 octahedral unit vectors; (-32768, -32768) for none) and optional `weights` (float32). A region is a few key-range scans over its cells |
+| `_strip_fibers` | `run_uuid, ordinal` | The run's fibers with strip samples, ordinals in UUID order: `fiber_uuid`, `spacing`, `count`, `cell_size` and `stretches` (cell int64, first uint32 per stretch, in arc order), indexed by `fiber_uuid` |
 
 Fiber-owned tables route with object UUIDs and relation results with edge UUIDs. Run-oriented tables are not object aliases; each run/input/width/metric record is stored once in a chosen database and found by ordinary collection scans. Run-to-fiber and run-to-edge indexes support lookup from the result as well as from its source entity.
 
@@ -227,7 +251,11 @@ For numerical stage setup, `CollectionReader.fiber_result_columns(run_uuid)` ret
 
 `fiberGraphSolveRow` constructs rows by named fields, fills omitted nullable values with NULL, and rejects missing required fields, unknown fields, wrong types and invalid scalar/vector conventions. UUID values are binary. Family codes are H=0, V=1, broken=2; NULL means unresolved. Normal sign is −1 or +1, flags are 0/1 and probabilities lie in [0,1]. Invalid normal samples can omit their XYZ values; a valid normal requires all three coordinates. These builders validate representation; they do not normalize probabilities, invent normals or perform optimization. Hot bulk paths can supply the same declared column order directly.
 
+Strip samples (`objects/FiberStripSamples.hpp`) are written by an extraction run (`strip_samples`) and a `neighbours` run (the inferred signed normals). `StripSampleReader` loads the ordinals and the cell index once, reads a fiber's samples on demand or after `preload()` decodes them from the run's rows held in their stored form (24 bytes per sample), and lists the fibers with samples within a radius of given points (`fibersNear`, a cell-level superset), so consumers read only the region they work on. Normals are stored unsigned for an extraction run; a consumer applies a sign run explicitly. The octahedral encoding errs by less than 1e-4 rad.
+
 `p_h`, `p_v` and `p_broken` are joint classification probabilities (not H/V probabilities conditional on being enabled). `selected_probability` and `_hypotheses.probability` are winding probabilities conditional on being enabled; `joint_probability` includes disablement. An explicit `enabled` flag records the output selection rather than imposing a probability threshold in storage. Sample directions and normal axes are in the fiber's core XYZ coordinate frame. `normal_sign` is the whole-fiber multiplier applied to the locally aligned sample axes; `sign_probability` is the probability of multiplier +1, not an inward/outward label. A downstream stage can reference the sampling/classification run through `_inputs` instead of repeating its rows.
+
+`_residuals` rows are ranked within their run: `residual_index` 0 is the most expensive violation. A violated constraint whose two fibers are not otherwise connected lies on no cycle and leaves `cycle_hops`, `cycle_piece_length` and `redundancy` NULL together; a row with one of them must have all three. `redundancy` counts the edge-disjoint alternative paths a run looked for, so it is at least 1 whenever a cycle was found and is capped by the solve's own setting. `_residual_pieces` names the stretches between the constraints that enter and leave each fiber of that cycle; `control_from`/`control_to` bracket the stretch outward, so it covers the spans `control_from` to `control_to - 1` (NULL only for a fiber without control points). These rows are a solver's ranking of its own violations, not a verdict about the annotation.
 
 Metrics use exactly one of `value` or `count`. For example, a mean residual and its sample count are two separately named metrics, not a floating value with an overloaded count field. Missing metrics stay absent/NULL rather than pretending to be zero.
 
@@ -265,7 +293,94 @@ with results.write() as tx:
         tx.append_extension_rows(row["table"], [row["values"]])
 ```
 
+The Python table roles are the suffixes without their underscore: `runs`,
+`inputs`, `fibers`, `samples`, `hypotheses`, `widths`, `positions`,
+`relations`, `metrics`, `residuals`, `residual_pieces` and `run_constraints`.
+
 Use a new run UUID for another independently saved result/checkpoint. Metric progression can be appended under the same run UUID at distinct iterations. The definitions provision the full data path; existing solver/checkpoint producers are not automatically migrated to these new tables.
+
+## Scaffold derived results (normals and crossings)
+
+A measured scaffold run spends its time on two computations over stored
+geometry: each fiber's strip normals, and the crossings of every H/V pair,
+whose winding separations are sampled out of the volume. Both are cached as
+immutable rows of the `fiber-scaffold-cache` extension (format 1,
+`keySpace="objects"`), so a later run reads what has not changed and computes
+only what has. Nothing is hashed: a row names the versions of the records it
+was computed from and states its parameters as readable `name=value;` text.
+
+`ext_fiber_strip_normals`:
+
+| Column | Type | Value |
+| --- | --- | --- |
+| `fiber_uuid` | BLOB, 16 bytes | The fiber |
+| `fiber_version` | INTEGER | The object version the normals were solved from |
+| `normals_uuid` | BLOB, 16 bytes | This row's own identity; crossings extracted with these normals name it |
+| `inputs` | TEXT | What else the normals were solved from: the frame, the parameters, the prediction a fused run read, and one `by=` entry per anchoring record (`link <uuid>@<version> peer <uuid>@<version>`, or `control <index> <source>`) |
+| `sign_source` | INTEGER | What fixed the sign (the scaffold's own enumeration) |
+| `sign` | INTEGER | +1 for an anchored fiber, 0 when the sign solve decides it |
+| `converged` | INTEGER | The strip solve's own verdict |
+| `normals` | BLOB | Three float64 per line point, little endian, in stored order |
+| `author`, `computed_at` | TEXT | Who computed them and when (ISO-8601 UTC) |
+
+`ext_fiber_pair_crossings`, one row per crossing of one pair:
+
+| Column | Type | Value |
+| --- | --- | --- |
+| `fiber_a`, `fiber_b` | BLOB, 16 bytes | The pair, in ascending UUID order |
+| `version_a`, `version_b` | INTEGER | Both object versions at extraction time |
+| `normals_a`, `normals_b` | BLOB, 16 bytes | The normals rows of the two fibers the extraction read |
+| `inputs` | TEXT | The extraction parameters |
+| `event_index` | INTEGER | The crossing within this pair, or -1: the pair has none |
+| `crossing_uuid` | BLOB, 16 bytes, NULL | The crossing's identity, given when it is extracted; what a run's constraints and an approval name it by. NULL only on the -1 row |
+| `arc_a`, `arc_b` | REAL | The anchors' arclengths on each fiber |
+| `point_a_x/y/z`, `point_b_x/y/z` | REAL | The two anchor points, base voxels |
+| `parallel_score`, `perpendicular_score` | REAL | The extraction's own verdict |
+| `winding_distance`, `parallel_winding_distance` | REAL, NULL | The measured separation in turns; NULL when none was measured |
+| `parallel` | INTEGER | Whether the pair runs side by side here |
+| `author`, `computed_at` | TEXT | Who extracted it and when |
+
+Nothing is invalidated by hand. A fiber edit advances its object version, so
+its normals row and every crossing row naming it stop matching; a parameter
+change moves the digest, so nothing matches. A pair with no crossing is cached
+as the `event_index = -1` marker, because an empty answer is an answer and
+re-extracting it costs the same as any other pair.
+
+## Measured constraint approval
+
+A link between two fibers carries its approval state on its edge record. A
+*measured* constraint - a crossing an extraction found rather than an
+annotation - has no record of its own to carry one, so its approval is a row of
+`ext_fiber_constraint_approval` (extension `fiber-constraint-approval`, format
+3, `keySpace="objects"`, immutable). The row names the crossing by its identity,
+`ext_fiber_pair_crossings.crossing_uuid`, and holds what the reviewer stated;
+nothing of the crossing is copied. Revoking appends a superseding row, and so
+does changing the stated distance (an approved row that supersedes the previous
+one); live rows of one crossing never overlap.
+
+| Column | Type | Value |
+| --- | --- | --- |
+| `crossing_uuid` | BLOB, 16 bytes | The crossing approved |
+| `row_uuid` | BLOB, 16 bytes | This row; with the crossing the primary key |
+| `approval_uuid` | BLOB, 16 bytes | The approval event, shared by the rows derived from it |
+| `state` | INTEGER | approved=1, revoked=2 |
+| `distance` | INTEGER | What the approval states: direct=1 (the two fibers lie on neighbouring sheets), distant=2 (farther apart than that). Neither says which fiber lies outside |
+| `supersedes` | BLOB, 16 bytes, NULL | The row this one replaces; required on a revocation |
+| `author`, `approved_at`, `host` | TEXT | Who approved it, when (ISO-8601 UTC) and where |
+| `changed_by`, `changed_at` | TEXT, NULL | Who wrote a superseding row, and when |
+
+A crossing belongs to the fiber versions it was extracted from. An edit of
+either fiber extracts the pair again, as new crossings with identities of their
+own, so an approval applies exactly while the crossing it names is the one the
+fibers have; afterwards it names a crossing no run reads.
+
+These rows record a reviewer's decision about one measured crossing. A solver
+reads them to decide which separation a crossing states.
+
+Python has the same definitions and constructors:
+`fiber_constraint_approval_table()`, `fiber_constraint_approval_to_row(row)`,
+`fiber_constraint_approval_from_row(values)` and
+`revoke_fiber_constraint_approval(row, changed_by, now)`.
 
 ## Track crossing cache
 

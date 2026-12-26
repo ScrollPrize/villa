@@ -55,13 +55,27 @@ std::array<double,3> decodeFiberDirection(std::span<const uint8_t> bytes){
     return vcr::normal::decodeSignedCompact({bytes[0],bytes[1],bytes[2]});
 }
 std::optional<uint8_t> encodeFiberWindingDistance(double distance){
+    // NaN is the explicit "no winding distance" measurement (byte 0); other
+    // non-finite or negative values are errors, and too-large ones are skipped.
+    if(std::isnan(distance))return kFiberWindingDistanceUnknown;
     if(!std::isfinite(distance)||distance<0.)throw std::invalid_argument("fiber winding distance must be finite and nonnegative");
     if(distance>kMaximumCompactWindingDistance)return {};
     return uint8_t(std::lround(distance*16.)+1);
 }
 double decodeFiberWindingDistance(std::span<const uint8_t> bytes){
-    if(bytes.size()!=1||bytes[0]==0)throw std::invalid_argument("invalid encoded fiber winding distance");
+    if(bytes.size()!=1)throw std::invalid_argument("invalid encoded fiber winding distance");
+    if(bytes[0]==kFiberWindingDistanceUnknown)return std::numeric_limits<double>::quiet_NaN();
     return (unsigned(bytes[0])-1)/16.;
+}
+std::vector<uint8_t> encodeFiberAngle(std::optional<double> angle){
+    if(!angle)return {0};
+    if(!std::isfinite(*angle)||*angle<0.||*angle>90.)throw std::invalid_argument("fiber crossing angle must be within 0-90 degrees");
+    return {uint8_t(std::lround(*angle*2.)+1)};
+}
+double decodeFiberAngle(std::span<const uint8_t> bytes){
+    if(bytes.size()!=1||bytes[0]>181)throw std::invalid_argument("invalid encoded fiber crossing angle");
+    if(!bytes[0])return std::numeric_limits<double>::quiet_NaN();
+    return (unsigned(bytes[0])-1)/2.;
 }
 ExtensionTable fiberSourceExtension(const FiberSourceInfo& source){
     ExtensionTable spec;spec.name=kFiberSourceTable;spec.extension=kFiberGraphSolveExtension;spec.keySpace="objects";
@@ -78,7 +92,8 @@ ExtensionTable fiberConstraintExtension(const FiberConstraintSourceInfo& source,
     spec.formatVersion=kFiberConstraintFormat;
     Json provisioning={{"length_units","base_voxels"},{"winding_units","turns"},{"endpoint_order","canonical"},
         {"arc_encoding","float32-le"},{"direction_encoding","lasagna-xy-u8-hemisphere-i8"},
-        {"connector_direction","a_to_b"},{"winding_scale",16},{"winding_code_offset",1},{"winding_invalid_code",0}};
+        {"connector_direction","a_to_b"},{"winding_scale",16},{"winding_code_offset",1},{"winding_invalid_code",0},
+        {"angle_units","degrees"},{"angle_scale",2},{"angle_code_offset",1},{"angle_invalid_code",0}};
     if(!source.fiberSourceUuid.empty())provisioning["fiber_source_uuid"]=util::canonicalUuid(source.fiberSourceUuid);
     if(source.coordinateSpace){
         if(source.coordinateSpace->empty())throw std::invalid_argument("fiber extension: empty measurement frame");
@@ -88,7 +103,7 @@ ExtensionTable fiberConstraintExtension(const FiberConstraintSourceInfo& source,
     spec.provisioning=provisioning.dump();
     spec.columns={{"edge_uuid",ExtensionType::Blob},{"arc_a",ExtensionType::Blob},{"arc_b",ExtensionType::Blob},
         {"normal_a",ExtensionType::Blob},{"normal_b",ExtensionType::Blob},{"connector",ExtensionType::Blob},
-        {"winding_distance",ExtensionType::Blob}};
+        {"winding_distance",ExtensionType::Blob},{"angle",ExtensionType::Blob}};
     spec.columns.push_back({"extra",ExtensionType::Text,true});
     spec.primaryKey={"edge_uuid"};
     return spec;
@@ -116,8 +131,15 @@ InitialExtensionRow fiberConstraintRow(const std::string& uuid,int64_t id,int64_
     std::array<std::array<double,3>,2> normals{normal(data.normals[0]),normal(data.normals[1])};
     if(reversed){std::swap(arcs[0],arcs[1]);std::swap(normals[0],normals[1]);for(auto& x:connector)x=-x;}
     InitialExtensionRow out{kFiberConstraintTable,{extensionUuid(uuid),encodeFiberArc(arcs[0]),encodeFiberArc(arcs[1]),
-        encodeFiberDirection(normals[0]),encodeFiberDirection(normals[1]),encodeFiberDirection(connector),std::vector<uint8_t>{*code},std::monostate{}}};
-    if(data.extra){auto value=Json::parse(*data.extra);if(!value.is_object())throw std::invalid_argument("fiber extra must be a JSON object");if(!value.empty())out.values.back()=value.dump();}
+        encodeFiberDirection(normals[0]),encodeFiberDirection(normals[1]),encodeFiberDirection(connector),std::vector<uint8_t>{*code},encodeFiberAngle(data.angle),std::monostate{}}};
+    Json extra=Json::object();
+    if(data.extra){extra=Json::parse(*data.extra);if(!extra.is_object())throw std::invalid_argument("fiber extra must be a JSON object");}
+    if(data.crossing){
+        if(data.crossing->first<0||data.crossing->first>255||!std::isfinite(data.crossing->second)||data.crossing->second<0)
+            throw std::invalid_argument("invalid crossing findings");
+        extra["crossing"]=Json::array({data.crossing->first,data.crossing->second});
+    }
+    if(!extra.empty())out.values.back()=extra.dump();
     return out;
 }
 InitialExtensionRow fiberConstraintRow(const std::string& uuid,int64_t id,int64_t a,int64_t b,bool reversed,

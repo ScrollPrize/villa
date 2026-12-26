@@ -19,11 +19,50 @@ else()
 endif()
 
 # Shared owned geometry and operations; no SQLite, OpenCV or application types.
-add_library(vc_geometry ${_vc_store_library_type} geometry/TypedGeometry.cpp geometry/PointMap.cpp)
+add_library(vc_geometry ${_vc_store_library_type} geometry/TypedGeometry.cpp geometry/PointMap.cpp geometry/FiberWindingFlow.cpp
+    geometry/WindingField.cpp
+    geometry/WindingSlab.cpp
+    geometry/WindingMap.cpp
+    geometry/SheetPairing.cpp
+    geometry/FiberCache.cpp
+    geometry/FiberCachePoints.cpp
+    Npz.cpp)
 target_include_directories(vc_geometry PUBLIC "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/../include>" "$<INSTALL_INTERFACE:include>"
     PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
-target_link_libraries(vc_geometry PUBLIC nlohmann_json::nlohmann_json PRIVATE vc_reader::catalog)
+find_package(ZLIB REQUIRED)
+target_link_libraries(vc_geometry PUBLIC nlohmann_json::nlohmann_json PRIVATE vc_reader::catalog ZLIB::ZLIB)
 target_compile_features(vc_geometry PUBLIC cxx_std_20)
+if(VC_OBJECT_STORE_WITH_LEMON)
+    # LEMON 1.3.1 uses std::allocator members removed in C++20: keep it in a C++17 unit.
+    add_library(vc_winding_lemon STATIC geometry/FiberWindingFlowLemon.cpp)
+    set_target_properties(vc_winding_lemon PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+    target_include_directories(vc_winding_lemon SYSTEM PRIVATE ${LEMON_INCLUDE_DIRS})
+    target_include_directories(vc_winding_lemon PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+    target_link_libraries(vc_geometry PRIVATE vc_winding_lemon)
+    target_compile_definitions(vc_geometry PRIVATE VC_OBJECT_STORE_HAS_LEMON=1)
+endif()
+
+if(VC_OBJECT_STORE_WITH_CUDA)
+    # The CUDA solve of the local winding field (geometry/WindingField.hpp) and the fiber cache's device copy.
+    add_library(vc_winding_field_cuda STATIC geometry/WindingFieldCuda.cu geometry/WindingMapCuda.cu geometry/WindingFieldSelect.cu geometry/FiberCacheCuda.cu geometry/SheetPairingCuda.cu)
+    set_target_properties(vc_winding_field_cuda PROPERTIES CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED ON POSITION_INDEPENDENT_CODE ON)
+    target_include_directories(vc_winding_field_cuda PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/../include")
+    target_link_libraries(vc_winding_field_cuda PRIVATE CUDA::cudart)
+    if(VC_OBJECT_STORE_SHARED)
+        # Whole archive: the fiber cache's device loader is called only from outside vc_geometry, and the shared
+        # library resolves its fiber_cache references itself (CMake allows no cycle through a shared library).
+        target_link_libraries(vc_geometry PRIVATE "$<LINK_LIBRARY:WHOLE_ARCHIVE,vc_winding_field_cuda>")
+    else()
+        # The fiber cache's device loader (FiberCacheCuda.cu) reads through vc_geometry's fiber_cache: a static
+        # cycle, so static links repeat vc_geometry after this whole archive.
+        target_link_libraries(vc_winding_field_cuda PRIVATE vc_geometry)
+        # A plain static link (consumers get it as link-only after vc_geometry, and the cycle above repeats
+        # vc_geometry after it): a whole archive put FiberCacheCuda.o into every link, also those that never load a
+        # fiber cache, and its fiber_cache references then had no vc_geometry after it.
+        target_link_libraries(vc_geometry PRIVATE vc_winding_field_cuda)
+    endif()
+    target_compile_definitions(vc_geometry PRIVATE VC_OBJECT_STORE_HAS_CUDA=1)
+endif()
 
 # Primary SQLite object database; no dependency on vc_core or Qt.
 add_library(vc_objects ${_vc_store_library_type}
@@ -64,6 +103,14 @@ add_library(vc_objects ${_vc_store_library_type}
     imports/FiberImportExtension.cpp
     imports/FiberConstraintGraph.cpp
     imports/FiberGraphSolveExtension.cpp
+    imports/FiberStripSamples.cpp
+    imports/FiberGraphRegion.cpp
+    imports/FiberConstraintApprovalExtension.cpp
+    imports/FiberScaffoldCacheExtension.cpp
+    imports/EdgeTableStore.cpp
+    imports/FieldCrossingStore.cpp
+    imports/FiberContent.cpp
+    imports/FiberApprovalExtension.cpp
     imports/FiberUvExport.cpp
     imports/TrackCrossingStore.cpp
     VolumeTransforms.cpp
@@ -180,11 +227,16 @@ endif()
 # The detectors. Only TrackCrossings.cpp uses OpenMP, so the rest is compiled
 # once, and each copy of vc_object_links below is built from these objects.
 add_library(vc_object_links_objects OBJECT
-    CtSheetNormal.cpp
+    CtSheetNormal.cpp geometry/FiberCrossingStream.cpp geometry/FiberCrossingExport.cpp geometry/FiberCrossingSampler.cpp
     linking/LinkCandidates.cpp linking/SurfaceOverlap.cpp linking/FiberSurface.cpp
     linking/TrackTrack.cpp linking/StoredGeometry.cpp linking/LineSurface.cpp
     linking/TrackSurface.cpp linking/PointCollectionSurface.cpp linking/LinkObjects.cpp)
 target_include_directories(vc_object_links_objects PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+if(VC_OBJECT_STORE_WITH_CUDA)
+    target_sources(vc_object_links_objects PRIVATE geometry/FiberCrossingPools.cu)
+    target_compile_definitions(vc_object_links_objects PRIVATE VC_OBJECT_STORE_HAS_CUDA=1)
+    set_target_properties(vc_object_links_objects PROPERTIES CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED ON)
+endif()
 target_link_libraries(vc_object_links_objects PRIVATE vc_objects vc_object_formats vc_resident_geometry vc_reader::reader opencv_core nlohmann_json::nlohmann_json)
 # vc_track_crossings<suffix> and vc_object_links<suffix>, with or without OpenMP.
 function(vc_object_store_detectors suffix use_openmp)
@@ -196,6 +248,9 @@ function(vc_object_store_detectors suffix use_openmp)
     target_compile_features(vc_track_crossings${suffix} PUBLIC cxx_std_20)
     add_library(vc_object_links${suffix} STATIC $<TARGET_OBJECTS:vc_object_links_objects>)
     target_link_libraries(vc_object_links${suffix} PUBLIC vc_objects PRIVATE vc_track_crossings${suffix} vc_object_formats vc_resident_geometry vc_reader::reader opencv_core nlohmann_json::nlohmann_json)
+    if(VC_OBJECT_STORE_WITH_CUDA)
+        target_link_libraries(vc_object_links${suffix} PRIVATE CUDA::cudart)
+    endif()
 endfunction()
 # The copy the native tools, the server and the installed package use.
 vc_object_store_detectors("" ${VC_OBJECT_STORE_DETECTORS_OPENMP})
