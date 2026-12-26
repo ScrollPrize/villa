@@ -7,6 +7,8 @@ del _os
 import argparse
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import contextmanager
+import hashlib
 import json
 import math
 import os
@@ -39,7 +41,7 @@ except ImportError:
 	_HAS_NUMBA = False
 import torch
 import vc_reader
-from vc_reader.reader import ZarrWriter, create_group, open_zarr
+from vc_reader.reader import ArrayMeta, ZarrWriter, create_group, open_zarr
 from vc_reader.reader.auth import is_remote
 
 try:
@@ -84,6 +86,7 @@ try:
 		_resolve_base_shape,
 		build_product_omezarr_pyramids,
 		create_product_omezarr_groups,
+		omezarr_compressor_config,
 		resolve_inference_devices,
 		run_tiled_inference_3d,
 		write_lasagna_product_manifest,
@@ -115,6 +118,7 @@ except ImportError:
 		_resolve_base_shape,
 		build_product_omezarr_pyramids,
 		create_product_omezarr_groups,
+		omezarr_compressor_config,
 		resolve_inference_devices,
 		run_tiled_inference_3d,
 		write_lasagna_product_manifest,
@@ -178,6 +182,111 @@ def _grad_mag_factor_from_input_sd(input_sd: int) -> float:
 
 
 CONV3D_2D_KERNELS_MARKER = "conv3d_2d_kernels"
+TILING_MARKER = "lasagna_inference_tiling"
+_TILING_FIELDS = ("tile_size", "overlap", "border")
+
+
+class _ResumeMismatch(ValueError):
+	"""Reject a resume without replacing the previous inference provenance."""
+
+
+def _store_has_chunks(store: Path) -> bool:
+	# rglob hides scan errors. Only a missing root is a new store.
+	def scan(directory):
+		with os.scandir(directory) as entries:
+			for entry in entries:
+				if entry.is_dir(follow_symlinks=False):
+					if scan(entry.path):
+						return True
+				elif not entry.name.startswith(".") and entry.is_file():
+					return True
+		return False
+
+	try:
+		return scan(store)
+	except FileNotFoundError as error:
+		if error.filename != os.fspath(store):
+			raise
+		return False
+
+
+def _compatible_pyramid_depth(store: Path, first_level: int, n_levels: int, *, packed: bool) -> bool:
+	# Writes only invalidate ancestors below n_levels. Shortening the pyramid
+	# would leave stale chunks behind. Only packed groups can add levels.
+	# A failed glob can hide the highest stored level.
+	try:
+		entries = list(store.iterdir())
+	except FileNotFoundError:
+		return True
+	levels = []
+	for entry in entries:
+		if not entry.name.isdecimal():
+			continue
+		try:
+			(entry / ".zarray").stat()
+		except FileNotFoundError:
+			continue
+		levels.append(int(entry.name))
+	levels.sort()
+	if not levels:
+		return True
+	if levels != list(range(first_level, first_level + len(levels))):
+		return False
+	if not packed:
+		return levels[-1] + 1 == n_levels
+	# An older run may have hidden stale arrays by shortening the dataset list.
+	try:
+		attrs = json.loads((store / ".zattrs").read_text())
+		datasets = attrs["multiscales"][0]["datasets"]
+		return levels[-1] < n_levels and [int(d["path"]) for d in datasets] == levels
+	except (FileNotFoundError, KeyError, IndexError, TypeError, ValueError):
+		return False
+
+
+def _input_location_sha256(location: str) -> str:
+	# Do not copy local paths or signed URLs into the prediction stores.
+	canonical = location.rstrip("/") if is_remote(location) else str(Path(location).resolve())
+	return hashlib.sha256(os.fsencode(canonical)).hexdigest()
+
+
+def _recorded_tiling(record: dict) -> dict[str, int]:
+	# A partial record is not an unrecorded tiling. Don't adopt it.
+	if not isinstance(record, dict) or any(type(record.get(k)) is not int for k in _TILING_FIELDS):
+		raise ValueError("expected integer tile_size, overlap and border in the recorded tiling")
+	return {k: record[k] for k in _TILING_FIELDS}
+
+
+def _sidecar_identities(output: Path) -> tuple[str | None, str | None, dict[str, int] | None]:
+	# Older outputs have no store markers. Sibling outputs share inference.json.
+	try:
+		previous = json.loads((output.parent / "inference.json").read_text(encoding="utf-8"))
+	except FileNotFoundError:
+		return None, None, None
+	if not isinstance(previous, dict):
+		raise ValueError("expected a provenance object")
+
+	# Older records can lack either identity. Do not treat a broken record as
+	# missing and overwrite the only evidence of which run produced the chunks.
+	def optional_string(record, key):
+		if key not in record:
+			return None
+		value = record[key]
+		if not isinstance(value, str) or not value:
+			raise ValueError(f"expected a non-empty string for {key}")
+		return value
+
+	if optional_string(previous, "manifest") != output.name:
+		return None, None, None
+	checkpoint = previous.get("checkpoint", {})
+	inference = previous.get("inference", {})
+	if not isinstance(checkpoint, dict) or not isinstance(inference, dict):
+		raise ValueError("expected checkpoint and inference objects")
+	source = inference.get("input", {})
+	if not isinstance(source, dict):
+		raise ValueError("expected an input object")
+	location = optional_string(source, "location")
+	tiling = _recorded_tiling(inference) if any(k in inference for k in _TILING_FIELDS) else None
+	return optional_string(checkpoint, "sha256"), _input_location_sha256(location) if location else None, tiling
 
 
 class _MPSResumeRequired(ValueError):
@@ -1394,6 +1503,9 @@ def run_preprocess_3d(
 	profile_pipeline: bool = False,
 	product_accumulator_dtype: str = "float16",
 	output_format: str = "compact",
+	checkpoint_sha256: str | None = None,
+	adopt_unrecorded_tiling: bool = False,
+	adopt_unrecorded_identity: bool = False,
 	on_output_start: Callable[[], None] | None = None,
 ) -> None:
 	"""Run 3D UNet inference and write .lasagna.json with OME-Zarr pyramids.
@@ -1415,6 +1527,13 @@ def run_preprocess_3d(
 			)
 		tile_size = int(_ckpt_meta["patch_size"])
 		print(f"[predict3d] tile_size={tile_size} from checkpoint metadata", flush=True)
+	# The blend ramp discards both tile borders. A larger stride leaves gaps.
+	if not 0 <= 2 * border <= overlap < tile_size:
+		raise _ResumeMismatch(
+			f"predict3d requires 0 <= 2 * border <= overlap < tile_size "
+			f"(border={border}, overlap={overlap}, tile_size={tile_size})"
+		)
+	tiling = {"tile_size": int(tile_size), "overlap": int(overlap), "border": int(border)}
 	if int(input_connections) <= 0:
 		raise ValueError("input_connections must be a positive integer")
 	if int(read_ahead_tiles) <= 0:
@@ -1432,8 +1551,13 @@ def run_preprocess_3d(
 	if int(prefetch_tiles_per_gpu) <= 0 or int(input_io_threads) <= 0:
 		raise ValueError("prefetch_tiles_per_gpu and input_io_threads must be > 0")
 
-	from lasagna.compact_zarr import CompactOutputAdapter, resolve_output
-	output_location, output_format = resolve_output(output_path, output_format)
+	from lasagna.compact_zarr import CompactOutputAdapter, output_path_exists, resolve_output, validate_packed_array
+	from lasagna.lasagna_volume import LasagnaVolume
+	try:
+		output_location, output_format = resolve_output(output_path, output_format)
+	except (OSError, ValueError) as error:
+		# The CLI has already opened the input. Preserve its previous provenance.
+		raise _ResumeMismatch(f"{output_path}: cannot resolve prediction output ({error})") from error
 	output_path = str(output_location)
 
 	# The caller may hand over an already opened level (the CLI does); otherwise open one here.
@@ -1658,18 +1782,109 @@ def run_preprocess_3d(
 		),
 	)
 	# Only stores holding chunks constrain a resume: an interrupted setup can leave empty ones.
-	# The marker is a store attribute so it stays with the chunks it describes.
+	# Keep the resume markers with their chunks, even when a store is copied on its own.
 	kernel_stores = [Path(output_path)] if output_format == "compact" else [
 		Path(path) for path in (cos_omezarr_path, gm_omezarr_path, nx_omezarr_path, ny_omezarr_path)]
+
+	@contextmanager
+	def read_resume_metadata(path):
+		# A metadata error must not overwrite inference.json or try to inventory
+		# a broken store. The native array reader reports parse errors as RuntimeError.
+		try:
+			yield
+		except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError, RuntimeError) as error:
+			if owned_input_level:
+				input_level.close()
+			raise _ResumeMismatch(
+				f"{path}: cannot resume from existing metadata ({error}). "
+				"Check the metadata and original settings or use a new output path."
+			) from error
+
 	stored_kernels = set()
+	input_location_sha256 = _input_location_sha256(input_level.location)
+	stored_inputs = []
+	stored_checkpoints = []
+	stored_tilings = []
 	for store in kernel_stores:
-		if any(path.is_file() and not path.name.startswith(".") for path in store.rglob("*")):
+		with read_resume_metadata(store):
+			has_chunks = _store_has_chunks(store)
+		if has_chunks:
 			attrs_path = store / ".zattrs"
-			stored_kernels.add(attrs_path.is_file()
-				and json.loads(attrs_path.read_text()).get(CONV3D_2D_KERNELS_MARKER, False))
+			with read_resume_metadata(attrs_path):
+				attrs = json.loads(attrs_path.read_text()) if output_path_exists(attrs_path, require_file=True) else {}
+				kernels = attrs.get(CONV3D_2D_KERNELS_MARKER, False)
+				if not isinstance(kernels, bool):
+					raise ValueError(f"{CONV3D_2D_KERNELS_MARKER} must be boolean")
+				stored_kernels.add(kernels)
+				stored_checkpoints.append(attrs.get("checkpoint_sha256"))
+				stored_inputs.append(attrs.get("input_location_sha256"))
+				stored_tilings.append(_recorded_tiling(attrs[TILING_MARKER]) if TILING_MARKER in attrs else None)
+	missing_identity = None in stored_inputs or (checkpoint_sha256 is not None and None in stored_checkpoints)
+	if missing_identity or None in stored_tilings:
+		# A later attempt can replace inference.json before it writes any chunks.
+		# Check for conflicts without filling in missing store markers.
+		with read_resume_metadata(output_location.parent / "inference.json"):
+			old_checkpoint, old_input, old_tiling = _sidecar_identities(output_location)
+		if None in stored_tilings:
+			stored_tilings.append(old_tiling)
+		if None in stored_checkpoints:
+			stored_checkpoints.append(old_checkpoint)
+		if None in stored_inputs:
+			stored_inputs.append(old_input)
+	mismatch = None
+	previous = None
+	if checkpoint_sha256 is not None and any(d not in (None, checkpoint_sha256) for d in stored_checkpoints):
+		mismatch = "checkpoint"
+	elif any(d not in (None, input_location_sha256) for d in stored_inputs):
+		mismatch = "input location"
+	elif any(t is not None and t != tiling for t in stored_tilings):
+		mismatch = "tiling (--tile-size, --overlap, --border)"
+	elif None in stored_tilings and not adopt_unrecorded_tiling:
+		if owned_input_level:
+			input_level.close()
+		raise _ResumeMismatch(
+			f"{output_path}: at least one populated prediction store has no recorded tiling. "
+			"Use a new output path or pass --adopt-unrecorded-tiling only if these chunks "
+			"were predicted with the same --tile-size, --overlap and --border."
+		)
+	elif missing_identity and not adopt_unrecorded_identity:
+		if owned_input_level:
+			input_level.close()
+		raise _ResumeMismatch(
+			f"{output_path}: at least one populated prediction store lacks a checkpoint or input marker. "
+			"Use a new output path or pass --adopt-unrecorded-identity only if these chunks "
+			"were predicted with the same checkpoint and input location."
+		)
+	elif stored_kernels:
+		with read_resume_metadata(output_location):
+			if output_path_exists(output_location):
+				previous = LasagnaVolume.load(output_location)
+	if previous is not None:
+		# Distinct base shapes can round up to identical downsampled arrays.
+		if previous.base_shape_zyx is not None and previous.base_shape_zyx != base_shape_zyx:
+			mismatch = "base shape"
+		# A coarser array may already exist as a pooled pyramid level. It is
+		# not a native prediction. Compact groups can hold several channels.
+		levels = {name: group.scaledown for group in previous.groups.values() for name in group.channels}
+		if not mismatch and any(
+			name in levels and levels[name] != product.level
+			for product in predict_adapter.output_products for name in product.channel_names
+		):
+			mismatch = "native level"
+	if mismatch:
+		if owned_input_level:
+			input_level.close()
+		raise _ResumeMismatch(
+			f"{output_path}: existing prediction chunks use a different {mismatch}. "
+			f"Resume with the original {mismatch} or choose a new output path."
+		)
 	if len(stored_kernels) > 1:
-		raise ValueError(f"{output_path}: stores hold chunks from both 3-D convolution kernel paths; "
-			"delete them and rerun")
+		if owned_input_level:
+			input_level.close()
+		raise _ResumeMismatch(
+			f"{output_path}: stores hold chunks from both 3-D convolution kernel paths. "
+			"Use stores from the same run or choose a new output path."
+		)
 	predict_adapter.conv3d_2d_kernels = _conv3d_2d_kernels_for_run(
 		device=torch_device,
 		output_exists=bool(stored_kernels),
@@ -1685,10 +1900,64 @@ def run_preprocess_3d(
 	if output_format == "compact":
 		output_adapter = CompactOutputAdapter(root=output_path, products=predict_adapter.output_products,
 			n_levels=n_levels, validity_channel="grad_mag")
+		with read_resume_metadata(output_location):
+			output_adapter.validate_resume(base_shape_zyx=base_shape_zyx,
+				source_to_base=source_to_base, grad_mag_factor=1.0/input_sd)
 	else:
 		output_adapter = OmeZarrOutputAdapter(
 			products=predict_adapter.output_products, n_levels=n_levels,
 		)
+	# Resume looks up chunks on the requested grid, but writes replace whole stored
+	# chunks. Check every level before publishing provenance or touching any store.
+	output_stores = {
+		Path(output_adapter.channel_path(channel)): product.level
+		for product in predict_adapter.output_products for channel in product.channels
+	}
+	if dt_omezarr_path and output_format == "compact":
+		output_stores[Path(dt_omezarr_path)] = cos_level  # Separate staging pyramid.
+	for store, first_level in output_stores.items():
+		# The separate pred_dt staging store uses the legacy writer.
+		packed = output_format == "compact" and store.parent == output_location
+		with read_resume_metadata(store):
+			if not _compatible_pyramid_depth(store, first_level, n_levels, packed=packed):
+				raise ValueError("different pyramid depth or inconsistent level metadata. Check --levels")
+		if packed:
+			channels, dtype = output_adapter.group_layout(first_level)
+			packed_codec = None
+		for level in range(first_level, n_levels):
+			array = store / str(level)
+			metadata = array / ".zarray"
+			with read_resume_metadata(metadata):
+				try:
+					header = metadata.read_text()
+				except FileNotFoundError:
+					continue  # New store or an additional packed pyramid level.
+				meta = ArrayMeta.from_zarray(json.loads(header))
+				if meta.compressor is not None and (
+					not isinstance(meta.compressor, dict) or not isinstance(meta.compressor.get("id"), str)
+				):
+					raise ValueError("invalid array compressor")
+				shape = _omezarr_level_shape(base_shape_zyx, level)
+				# A shape mismatch can recreate a legacy store even when its chunks fit.
+				if meta.shape[-3:] != shape:
+					raise ValueError(
+						f"{array}: different array shape (stored {meta.shape[-3:]}, requested {shape}). "
+						"Check --base-ref and --base-scale"
+					)
+				stored = meta.chunks[-3:]
+				expected = tuple(min(size, oc) for size in shape)
+				if stored != expected:
+					raise ValueError(
+						f"{array}: different chunk grid (stored {stored}, requested {expected}). "
+						"Resume with the original --ome-chunk"
+					)
+				if packed:
+					# As in prepare(), inherit the native codec separately for each group.
+					if level == first_level:
+						packed_codec = (meta.compressor if ome_compressor is None
+							else omezarr_compressor_config(ome_compressor, ndim=4))
+					validate_packed_array(array, meta, (len(channels), *shape),
+						(len(channels), *expected), dtype, packed_codec)
 	cos_product = predict_adapter.cos_product
 	normal_product = predict_adapter.normal_product
 	output_regions = {
@@ -1747,6 +2016,11 @@ def run_preprocess_3d(
 	kernel_groups = [create_group(output_path)] if output_format == "compact" else [
 		output_groups[name] for name in ("cos", "grad_mag", "nx", "ny")]
 	for group in kernel_groups:
+		group.attrs[TILING_MARKER] = tiling
+		if group.attrs.get("input_location_sha256") != input_location_sha256:
+			group.attrs["input_location_sha256"] = input_location_sha256
+		if checkpoint_sha256 is not None and group.attrs.get("checkpoint_sha256") != checkpoint_sha256:
+			group.attrs["checkpoint_sha256"] = checkpoint_sha256
 		if group.attrs.get(CONV3D_2D_KERNELS_MARKER, False) != predict_adapter.conv3d_2d_kernels:
 			group.attrs[CONV3D_2D_KERNELS_MARKER] = predict_adapter.conv3d_2d_kernels
 
@@ -2661,7 +2935,11 @@ def main_predict3d(argv: list[str] | None = None) -> int:
 	p.add_argument("--unet-checkpoint", required=True, help="3D UNet checkpoint (.pt).")
 	p.add_argument("--tile-size", type=int, default=None,
 		help="Inference tile size (default: checkpoint patch_size).")
-	p.add_argument("--overlap", type=int, default=64, help="Tile overlap in voxels.")
+	p.add_argument("--overlap", type=int, default=64, help="Tile overlap in voxels (>= twice the border and < tile size).")
+	p.add_argument("--adopt-unrecorded-identity", action="store_true",
+		help="Confirm the original checkpoint and input location for populated stores missing either marker.")
+	p.add_argument("--adopt-unrecorded-tiling", action="store_true",
+		help="Confirm the original tile settings for populated stores without a tiling marker, even if inference.json matches.")
 	p.add_argument("--border", type=int, default=16, help="Hard discard border at tile edges.")
 	p.add_argument("--cos-scaledown", type=int, default=2, help="Downsample factor for cos channel.")
 	p.add_argument("--scaledown", type=int, default=4, help="Downsample factor for other channels.")
@@ -2770,9 +3048,10 @@ def main_predict3d(argv: list[str] | None = None) -> int:
 	checkpoint_payload = torch.load(args.unet_checkpoint, map_location="cpu", weights_only=True)
 	checkpoint_meta = checkpoint_payload if isinstance(checkpoint_payload, dict) else {}
 	effective_tile_size = args.tile_size if args.tile_size is not None else checkpoint_meta.get("patch_size")
+	checkpoint_sha256 = sha256_file(args.unet_checkpoint)
 	provenance.update({
 		"checkpoint": {
-			"sha256": sha256_file(args.unet_checkpoint),
+			"sha256": checkpoint_sha256,
 			"name": Path(args.unet_checkpoint).name,
 			"architecture": "lasagna_3d",
 			"model_patch_size": checkpoint_meta.get("model_patch_size"),
@@ -2880,6 +3159,9 @@ def main_predict3d(argv: list[str] | None = None) -> int:
 		input_connections=int(args.input_connections),
 		read_ahead_tiles=int(args.read_ahead_tiles),
 		input_level=input_level,
+		checkpoint_sha256=checkpoint_sha256,
+		adopt_unrecorded_tiling=args.adopt_unrecorded_tiling,
+		adopt_unrecorded_identity=args.adopt_unrecorded_identity,
 		on_output_start=lambda: write_provenance(provenance_path, provenance),
 		)
 		input_level.close()
@@ -2890,6 +3172,8 @@ def main_predict3d(argv: list[str] | None = None) -> int:
 			manifest_path=output_manifest,
 		)
 	except _MPSResumeRequired:
+		raise
+	except _ResumeMismatch:
 		raise
 	except BaseException as error:
 		if input_level is not None:

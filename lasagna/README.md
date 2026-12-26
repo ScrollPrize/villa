@@ -173,9 +173,9 @@ and managed Lasagna inference write portable provenance.
 
 New Fiber and Lasagna outputs default to the [compact schema v3](docs/volume_schema_v3.md):
 one Zarr store, an embedded manifest, and resolution-based full-channel chunks.
-Existing sidecar outputs remain resumable; Fiber outputs written before stores
-recorded their tiling resume only with `--adopt-unrecorded-tiling`, to be passed
-only when they were predicted with the same tiling. Fiber output declares
+Existing sidecar outputs remain resumable. For both Fiber and Lasagna, if any
+populated store lacks a tiling marker, verify the original tile settings before
+passing `--adopt-unrecorded-tiling` to resume. Fiber output declares
 `validity_channel: chunks` (every stored chunk is a complete prediction; the
 input region is widened to the output chunk grid) and rounds/clamps width to
 uint8 base-volume voxels; `--blank-invalid` additionally zeroes the other
@@ -413,6 +413,53 @@ The `predict3d` subcommand is the Lasagna cos/normal wrapper around the shared
 manifest, fixed-depth circular Z accumulation, chunk-resume, and OME-Zarr pyramid
 behavior; product-specific Lasagna logic remains in
 `preprocess_cos_omezarr.py`.
+
+To resume, use the same input location and checkpoint. The CLI checks the
+resolved local path or remote URL and the checkpoint file digest before
+reusing prediction chunks. A symlink to the original input works. Use a
+new output path if the input data changes in place, since the location
+check cannot detect that. If any populated store lacks a checkpoint or
+input marker, use a new output path or pass `--adopt-unrecorded-identity`
+only after verifying both the original checkpoint and input location.
+
+Keep the same `--tile-size`, `--overlap` and `--border` when resuming,
+even for a different crop. Overlap must cover both discarded borders
+and be smaller than the tile size. For example, a border of 16 needs
+at least 32 voxels of overlap. If any populated store lacks a tiling
+marker, use a new output path or pass `--adopt-unrecorded-tiling` only
+after verifying the original settings.
+
+If both the identity and tiling markers are missing, both flags are
+required. A later run can replace `inference.json` without writing
+chunks, so a match there is insufficient. Neither flag overrides a
+recorded mismatch.
+
+Keep the original base dimensions when resuming. If you change
+`--base-ref` or `--base-scale`, the resulting base shape and the shapes
+of existing pyramid levels must still match. To change dimensions, use
+a new output path.
+
+Keep `--cos-scaledown` and `--scaledown` at their original values when
+adding crops. A coarser pyramid level can contain pooled values that
+differ from predictions made directly at that level. Use a new output
+path to change a channel's native level.
+
+For compact output, keep the same `--source-to-base` value and channel
+set when resuming. To add or remove `--pred-dt`, use a new output path.
+Omit `--ome-compressor` to keep each packed group's original compressor.
+All levels of a group must use the same encoding. Rejected changes leave
+the previous `inference.json` and pyramid levels intact.
+
+Keep the same pyramid depth when adding crops. Reducing `--levels`
+would leave stale values in coarser levels. Compact output can add
+levels on resume, but legacy output and the `--pred-dt` staging store
+require the original depth. The minimum depth imposed by the channel
+scales still applies.
+
+Keep the original `--ome-chunk` when resuming. A different value is safe
+only if it gives the same spatial chunk sizes at every existing level
+after clipping to the array dimensions. To change the grid, write to a
+new output path.
 
 Whole-volume predict3d can use every visible CUDA device through the shared
 runner:
