@@ -480,23 +480,19 @@ HR_HD float luminosity_diff(float A_ha, float B_ha, float A_tot, float B_tot) {
     return sub(lum1, lum0);
 }
 
-// What takes the scans before and the added one to one level at their seam, as factors. Scans of one sample differ by
-// the beam and the flats, which scale a ray: a shift that is right at the seam takes the rays behind dense material
-// to zero and below, and the logarithm makes streaks of them.
 struct LuminosityGains {
     float before = 1.f, added = 1.f;
+
+    HR_HD float apply(float previous, float total) const {
+        return add(mul(before, previous), mul(added, sub(total, previous)));
+    }
 };
 HR_HD LuminosityGains luminosity_gains(float A_ha, float B_ha, float A_tot, float B_tot, float rep) {
     const float w1 = B_tot - B_ha;
     const float lum0 = B_ha > 0.f ? A_ha / B_ha : 0.f, lum1 = w1 > 0.f ? (A_tot - A_ha) / w1 : 0.f;
-    if (!(lum0 > 0.f) || !(lum1 > 0.f)) return {};   // no light at the seam: nothing to compare
+    if (!(lum0 > 0.f) || !(lum1 > 0.f)) return {};
     const float level = lum1 + (lum0 - lum1) * (rep + 100.f) / 200.f;
     return {level / lum0, level / lum1};
-}
-// the factor of a sum of both, by the added scan's share of the weight
-HR_HD float luminosity_gain(const LuminosityGains& g, float w_prev, float w) {
-    const float share = w > 0.f ? fminf(fmaxf(1.f - w_prev / w, 0.f), 1.f) : 0.f;
-    return g.before + (g.added - g.before) * share;
 }
 
 // ---------------------------------------------------------------- mend

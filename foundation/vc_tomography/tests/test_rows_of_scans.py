@@ -91,17 +91,15 @@ def test_the_luminosity_step_joins_the_scans_of_each_row(tmp_path, device):
 
 @pytest.mark.parametrize("gain", [1.05, 0.95])
 def test_the_luminosity_step_keeps_the_rays_behind_dense_material(tmp_path, device, gain):
-    """The second scan reads 5 % off, and a rod in its own part lets 1 % of the light through: less than the levels at
-    the seam differ by. The rod keeps its attenuation (a shift of the levels would take its rays below zero, or make
-    them several times brighter)."""
+    """The overlap stays uniform and the rod outside the seam window keeps its 1 % transmission."""
     p = np.arange(NGRID + 1)
     light = np.full(ND + 16, 0.6)
-    light[34:37] = 0.01                                    # (clear of the window at the seam)
+    light[34:37] = 0.01
     scans = [raw_scan(tmp_path / f"{c}.h5", np.broadcast_to(np.rint(LEVEL * g * light[16 * c:16 * c + ND]).astype(np.uint16), (len(p), NR, ND)),
                       p * (360.0 / NGRID), shift_x=16 * c, flats=LEVEL) for c, g in enumerate((1.0, gain))]
     r = recon(scans, device, backprojector="fbp", grid_size=0, rot_center=11.5, luminosity_repartition=100.)
     sino = r.reconstruct(5, 6, debug=True)["sino"][:, 0, 2:-2]
-    np.testing.assert_allclose(sino, np.broadcast_to(-np.log(light[2:-2]), sino.shape), atol=2e-3)
+    np.testing.assert_allclose(sino, np.broadcast_to(-np.log(light[2:-2]), sino.shape), atol=2e-5)
 
 
 def test_rows_the_beam_does_not_light_are_not_seen_through(tmp_path, device):
