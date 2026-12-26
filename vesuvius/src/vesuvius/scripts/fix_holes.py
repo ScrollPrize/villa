@@ -307,6 +307,81 @@ def _list_subfolders(root: Path) -> List[Path]:
     return sorted([p for p in root.iterdir() if p.is_dir()])
 
 
+def _load_veto(path: Optional[Path]) -> dict:
+    """Holes to leave open -> {crop: [(z, y, x), ...]}.
+
+    ``path`` is either a ``crop,center_zyx`` list of holes to keep, or a file with a
+    ``verdict`` column (review_holes.py's ``verdicts.csv``) or a ``human_verdict`` column
+    (the audit's ``errata.csv``), whose CUT rows only are used. A ``veto.csv`` written by
+    review_holes.py must hold the same CUTs as the ``verdicts.csv`` beside it, so a review
+    session killed between its two writes stops the repair instead of filling a CUT.
+    """
+    import csv, json
+
+    def read(p: Path) -> Tuple[set, bool]:
+        with open(p, newline="") as f:
+            rows = csv.DictReader(f)
+            fields = rows.fieldnames or []
+            col = "verdict" if "verdict" in fields else ("human_verdict" if "human_verdict" in fields else None)
+            cuts = {(r["crop"], tuple(json.loads(r["center_zyx"]))) for r in rows
+                    if col is None or r[col].strip().upper() == "CUT"}
+        return cuts, col is not None
+
+    out: dict = {}
+    if path is None:
+        return out
+    cuts, has_verdict = read(path)
+    sibling = path.parent / "verdicts.csv"
+    if not has_verdict and path.name == "veto.csv" and sibling.exists():
+        expected, sibling_has_verdict = read(sibling)
+        if sibling_has_verdict and expected != cuts:
+            raise SystemExit(f"{path} does not match the CUT rows of {sibling} (a review session stopped "
+                             f"between its two writes?): pass --veto {sibling} or rerun review_holes.py")
+    for crop, center in sorted(cuts):
+        out.setdefault(crop, []).append(center)
+    return out
+
+
+def label_holes(hole_mask: np.ndarray) -> Tuple[np.ndarray, int]:
+    """26-connected components of a hole mask: (labels, count)."""
+    return ndi.label(hole_mask.astype(bool), structure=np.ones((3, 3, 3), bool))
+
+
+def nearest_components(lbl: np.ndarray, n: int, centers, max_dist: float = 8.0) -> List[int]:
+    """For each centre, the id of the component in ``lbl`` whose centre of mass is nearest,
+    or 0 when none lies within ``max_dist`` voxels. Shared by the veto here and by
+    review_holes.py, which applies one verdict to one hole."""
+    if n == 0:
+        return [0] * len(centers)
+    cents = np.asarray(ndi.center_of_mass(np.ones(lbl.shape, bool), lbl, range(1, n + 1)))
+    ids = []
+    for c in centers:
+        d = np.linalg.norm(cents - np.asarray(c, dtype=float), axis=1)
+        k = int(np.argmin(d))
+        ids.append(k + 1 if d[k] <= max_dist else 0)
+    return ids
+
+
+def _apply_veto(hole_mask: np.ndarray, centers, max_dist: float = 8.0) -> Tuple[np.ndarray, np.ndarray, int, list]:
+    """Split off the 26-connected hole-mask component nearest each vetoed centre (within max_dist voxels).
+
+    Returns (kept_mask, protected_mask, n_vetoed, missed_centres). The protected mask holds the vetoed
+    components; the caller must keep those voxels unchanged. Centres with no component within max_dist
+    are returned in missed_centres so the caller can report them instead of skipping them silently.
+    """
+    hole_mask = hole_mask.astype(bool)
+    protected = np.zeros_like(hole_mask)
+    if not centers:
+        return hole_mask, protected, 0, []
+    lbl, n = label_holes(hole_mask)
+    ids = nearest_components(lbl, n, centers, max_dist)
+    drop = sorted({i for i in ids if i})
+    missed = [tuple(c) for c, i in zip(centers, ids) if not i]
+    if drop:
+        protected = np.isin(lbl, drop)
+    return hole_mask & ~protected, protected, len(drop), missed
+
+
 def _process_folder(
     folder: Path,
     *,
@@ -320,6 +395,7 @@ def _process_folder(
     alpha: float,
     iters: int,
     mask_dilate: int,
+    veto_centers=None,
 ) -> Tuple[bool, str]:
     hole_path = folder / hole_mask_name
     if not hole_path.exists():
@@ -334,6 +410,13 @@ def _process_folder(
 
     if label.shape != hole_mask.shape:
         return False, f"[WARN] Shape mismatch in {folder}: label {label.shape} vs hole_mask {hole_mask.shape}"
+
+    hole_mask, protected, n_veto, missed = _apply_veto(hole_mask, veto_centers or [])
+    # Dilate here, once, so the vetoed voxels can be cut out of the dilated mask; the methods then get
+    # mask_dilate=0. Each method dilates the same input mask on every iteration, so this is equivalent.
+    if mask_dilate and mask_dilate > 0:
+        hole_mask = A.Morphology("dilate", radius=int(mask_dilate), footprint="cross")(hole_mask[None])[0]
+    hole_mask = hole_mask & ~protected
 
     before_n = _count_components_26(
         label,
@@ -350,7 +433,7 @@ def _process_folder(
                     hole_mask,
                     fg_value=int(fg_value),
                     ignore_value=None if ignore_value is None else int(ignore_value),
-                    mask_dilate=int(mask_dilate),
+                    mask_dilate=0,
                 )
             elif method == "close":
                 fixed = _fix_morph_close(
@@ -359,7 +442,7 @@ def _process_folder(
                     fg_value=int(fg_value),
                     ignore_value=None if ignore_value is None else int(ignore_value),
                     kernel=int(closing_kernel),
-                    mask_dilate=int(mask_dilate),
+                    mask_dilate=0,
                 )
             elif method == "alpha_wrap":
                 fixed = _fix_alpha_wrap(
@@ -368,10 +451,13 @@ def _process_folder(
                     fg_value=int(fg_value),
                     ignore_value=None if ignore_value is None else int(ignore_value),
                     alpha=float(alpha),
-                    mask_dilate=int(mask_dilate),
+                    mask_dilate=0,
                 )
             else:
                 return False, f"[WARN] Unknown method '{method}' in {folder}"
+
+    if not np.array_equal(fixed[protected], label[protected]):
+        return False, f"[ERROR] Vetoed voxels changed in {folder.name}; nothing written"
 
     after_n = _count_components_26(
         fixed,
@@ -387,6 +473,10 @@ def _process_folder(
     out_path = folder / out_name
     images.write_tiff(str(out_path), fixed.astype(label.dtype))
     ok_msg = f"[OK] Wrote {out_path}"
+    if n_veto:
+        ok_msg = f"[VETO] {n_veto} hole(s) left open in {folder.name} | " + ok_msg
+    if missed:
+        ok_msg = f"[WARN] {len(missed)} veto centre(s) in {folder.name} matched no hole within 8 voxels: {missed} | " + ok_msg
     if msg:
         ok_msg = msg + " | " + ok_msg
     return True, ok_msg
@@ -420,6 +510,12 @@ def parse_args() -> argparse.Namespace:
                     help="Number of iterations of the selected method (default: 1).")
     ap.add_argument("--suffix", type=str, default=None,
                     help="Suffix for output file (default depends on method).")
+    ap.add_argument("--veto", type=Path, default=None,
+                    help="holes to leave open: a crop,center_zyx CSV listing only such holes, or a CSV with a "
+                         "verdict or human_verdict column (review_holes.py's verdicts.csv, the audit's errata.csv), "
+                         "of which only the CUT rows are used. The hole-mask component nearest each centre, within 8 voxels, "
+                         "is protected: its voxels stay unchanged through --mask-dilate, every method and every "
+                         "iteration. Centres with no hole within 8 voxels are reported.")
     ap.add_argument("--workers", type=int, default=0,
                     help="Number of parallel workers (0=sequential).")
     return ap.parse_args()
@@ -465,6 +561,8 @@ def main() -> None:
         if int(args.iters) > 1:
             suffix = f"{suffix}_x{int(args.iters)}"
 
+    veto = _load_veto(args.veto)
+
     if args.workers and args.workers > 0:
         from concurrent.futures import ProcessPoolExecutor
         with ProcessPoolExecutor(max_workers=args.workers) as ex:
@@ -482,6 +580,7 @@ def main() -> None:
                     alpha=float(args.alpha),
                     iters=int(args.iters),
                     mask_dilate=int(args.mask_dilate),
+                    veto_centers=veto.get(folder.name),
                 )
                 for folder in subfolders
             ]
@@ -503,6 +602,7 @@ def main() -> None:
                 alpha=float(args.alpha),
                 iters=int(args.iters),
                 mask_dilate=int(args.mask_dilate),
+                veto_centers=veto.get(folder.name),
             )
             if msg:
                 print(msg)
