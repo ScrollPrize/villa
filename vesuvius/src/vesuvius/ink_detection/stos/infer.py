@@ -238,6 +238,8 @@ def infer_near_surface(
     side, stride = model.config.view_side, model.config.field_stride
     if step < stride or step > side or step % stride:
         raise ValueError(f"step {step}: expected multiple of {stride} in [{stride}, {side}]")
+    if batch_size <= 0:
+        raise ValueError("batch_size must be positive")
     if margin < 0:
         raise ValueError(f"margin {margin} must not be negative")
     # Up to one node further, which interpolation needs; offsets no wider than a cell, so none is skipped.

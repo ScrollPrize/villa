@@ -81,6 +81,17 @@ def test_read_aligned_windows_matches_global_mask_tile() -> None:
     assert torch.equal(raw_BDHW[0], torch.from_numpy(vol_DHW[0:16, 11:27, 11:27]))
 
 
+@pytest.mark.parametrize("batch_size", (-1, 0))
+def test_near_surface_rejects_invalid_batch_size(batch_size: int) -> None:
+    from types import SimpleNamespace
+
+    model = SimpleNamespace(config=SimpleNamespace(view_side=8, field_stride=4))
+    volume = _ArrayVolume(np.ones((8, 8, 8), dtype=np.uint8))
+    with pytest.raises(ValueError, match="batch_size"):
+        next(infer_near_surface(model, volume, np.zeros((1, 3)), margin=0, batch_size=batch_size,
+                                step=8, device=torch.device("cpu"), use_autocast=False))
+
+
 @pytest.mark.parametrize("step", (32, 16))
 def test_infer_surface_arbitrary_step_matches_bruteforce(tmp_path: Path, step: int) -> None:
     from vc_reader import tifxyz
