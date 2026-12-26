@@ -7,6 +7,8 @@
 #include "vc/tracer/Tracer.hpp"
 #include <utility>
 
+#include <set>
+
 using namespace vc::objects;
 
 SurfaceStoreEdit::SurfaceStoreEdit(std::shared_ptr<ObjectStoreSession> session, PinnedObject pin,
@@ -23,10 +25,11 @@ PinnedObject SurfaceStoreEdit::pin() const
     return _pin;
 }
 
-void SurfaceStoreEdit::repin(const TransactionReceipt& receipt)
+void SurfaceStoreEdit::repin(const TransactionReceipt& receipt, bool followCommit)
 {
     if (_collections) {
-        _collections->snapshot.commitSequence = receipt.commitSequence.value_or(_collections->snapshot.commitSequence);
+        if (followCommit)
+            _collections->snapshot.commitSequence = receipt.commitSequence.value_or(_collections->snapshot.commitSequence);
         if (const auto owner = receipt.objectReference(_uuid)) _collections->owner = *owner;
         for (auto& collection : _collections->collections)
             if (const auto reference = receipt.objectReference(collection.uuid)) collection.reference = *reference;
@@ -93,12 +96,12 @@ void SurfaceStoreEdit::settlePending()
     } catch (const std::invalid_argument&) {
         // Resolved meanwhile (on reattachment), or concluded: its receipt, if any.
         const auto request = *std::exchange(_pending, std::nullopt);
-        if (const auto saved = _session->receipt(_pin.attachment, request)) repin(*saved);
+        if (const auto saved = _session->receipt(_pin.attachment, request)) repin(*saved, _pendingFollowsCommit);
         return;
     }
     // Other failures (still unreachable) propagate and keep it pending.
     _pending.reset();
-    repin(receipt);
+    repin(receipt, _pendingFollowsCommit);
 }
 
 std::shared_ptr<QuadSurface> SurfaceStoreEdit::snapshotForSave(QuadSurface& surface)
@@ -127,7 +130,25 @@ void SurfaceStoreEdit::save(QuadSurface& surface, const cv::Rect& rect, const st
     request.generation = _pin.writeGeneration;
     vc::objects::expectObject(request, _pin.reference());
     guardAttached(request);
+    const auto loaded = request.expectedCommitSequence;
     _session->readStore(_pin.attachment, [&](const StoreReader& reader, const auto&) {
+        // This save retains the corrections attached when it reads them below,
+        // so while they are still the loaded ones it is guarded as of this
+        // read: commits to other objects since they were loaded (a point
+        // collection's autosave, another surface) do not refuse it. A change
+        // to the loaded collections or to which are attached still does.
+        // The commit sequence is taken before the attachments are read: on a
+        // hosted store each is a separate request, and any commit after the
+        // sequence refuses this save.
+        std::vector<EdgeRecord> attached;
+        if (_collections) {
+            const auto sequence = reader.status().commitSequence;
+            attached = attachments(reader, _uuid, _collections->role);
+            std::set<std::string> attachedUuids, loadedUuids;
+            for (const auto& edge : attached) attachedUuids.insert(edge.otherEndpoint(_uuid));
+            for (const auto& collection : _collections->collections) loadedUuids.insert(collection.uuid);
+            if (attachedUuids == loadedUuids) request.expectedCommitSequence = sequence;
+        }
         const GeometrySnapshot snapshot(reader);
         std::optional<TransformedGeometryView> transformed;
         if (_view) {
@@ -140,6 +161,9 @@ void SurfaceStoreEdit::save(QuadSurface& surface, const cv::Rect& rect, const st
         const auto stored = std::find_if(revision->arrays.begin(), revision->arrays.end(),
                                          [](const auto& array) { return array.name == "points"; });
         if (stored == revision->arrays.end() || stored->shape[0] != points.rows || stored->shape[1] != points.cols) {
+            // A resize can shift the corrections' grid anchors, so it keeps the
+            // loaded guard: refused, like their write, after other commits.
+            request.expectedCommitSequence = loaded;
             auto data = quad_surface_geometry(surface);
             if(transformed) {
                 vc::geometry::Surface desired;
@@ -216,13 +240,14 @@ void SurfaceStoreEdit::save(QuadSurface& surface, const cv::Rect& rect, const st
         // results keep their original evidence rather than being made current.
         if (_collections && !request.operations.empty()) {
             std::vector<GeometryRelationshipEdit> corrections;
-            for (const auto& edge : attachments(reader, _uuid, _collections->role))
-                corrections.push_back({edge.uuid, "retain"});
+            for (const auto& edge : attached) corrections.push_back({edge.uuid, "retain"});
             for (auto& operation : request.operations) std::visit([&](auto& edit) {
                 using T = std::decay_t<decltype(edit)>;
                 if constexpr (std::is_same_v<T, PutGeometryOp> || std::is_same_v<T, EditGeometryOp> || std::is_same_v<T, SetSurfaceChannelsOp>)
                     edit.relationships.insert(edit.relationships.end(), corrections.begin(), corrections.end());
             }, operation);
+            for (const auto& collection : _collections->collections)
+                if (collection.mapping) request.operations.push_back(*collection.mapping);
         }
     });
     // A save of unchanged channels still submits its checks and records the draft as saved.
@@ -231,6 +256,10 @@ void SurfaceStoreEdit::save(QuadSurface& surface, const cv::Rect& rect, const st
     durable.keepDrafts = true;
     if (draftRevision && *draftRevision && *draftRevision <= _session->draftRevision(_uuid))
         durable.drafts.push_back({_uuid, *draftRevision});
+    // Guarded later than the loaded corrections, the commit does not move their
+    // guard on: other writers' commits stay unseen by it, so a correction write
+    // still asks for a reload.
+    const bool followCommit = request.expectedCommitSequence == loaded;
     TransactionReceipt receipt;
     try {
         receipt = _session->submitDurably(_pin.attachment, request, durable);
@@ -238,9 +267,11 @@ void SurfaceStoreEdit::save(QuadSurface& surface, const cv::Rect& rect, const st
         throw;
     } catch (...) {
         const auto pending = _session->pendingSubmissions();
-        if (std::any_of(pending.begin(), pending.end(), [&](const auto& p) { return p.requestUuid == request.requestUuid; }))
+        if (std::any_of(pending.begin(), pending.end(), [&](const auto& p) { return p.requestUuid == request.requestUuid; })) {
             _pending = request.requestUuid;
+            _pendingFollowsCommit = followCommit;
+        }
         throw;
     }
-    repin(receipt);
+    repin(receipt, followCommit);
 }
