@@ -8,6 +8,7 @@ import torch
 
 from vesuvius.ink_detection.stos.data import MASK_TILE, normalize_raw_ct, tile_validity
 from vesuvius.ink_detection.stos.infer import (
+    _level_transforms,
     _read_aligned_windows,
     dense_window_logits,
     infer_bbox,
@@ -396,9 +397,9 @@ def test_near_surface_refuses_a_level_without_transforms_before_inference(tmp_pa
 
     monkeypatch.setattr(infer, "infer_near_surface", start)
 
-    def run(name, datasets, resolution):
+    def run(name, datasets, resolution, **series):
         ct = tmp_path / f"{name}.zarr"
-        group = create_group(ct, attrs={"multiscales": [{"version": "0.4", "datasets": datasets}]}, auth=None)
+        group = create_group(ct, attrs={"multiscales": [{"version": "0.4", "datasets": datasets, **series}]}, auth=None)
         for path in ("0", "1"):
             group.create_array(path, shape=(16, 16, 16), chunks=(16, 16, 16), dtype=np.uint8, separator="/")[:] = 1
         infer.main(["--checkpoint", "x", "--volume", str(ct), "--tifxyz", str(tmp_path / "surf"), "--device", "cpu",
@@ -411,6 +412,37 @@ def test_near_surface_refuses_a_level_without_transforms_before_inference(tmp_pa
         run("selected", [level("0"), level("1", scale)], 1)
     with pytest.raises(Started):  # no transforms at all: a warning
         run("none", [level("0"), level("1")], 1)
+    with pytest.raises(ValueError, match="for the whole series and not for this one"):
+        run("series", [level("0"), level("1")], 1, coordinateTransformations=[scale])
+    with pytest.raises(ValueError, match="declares no OME scale for this level"):
+        run("unscaled", [level("0", {"type": "translation", "translation": [1, 1, 1]})], 0)
+
+
+@pytest.mark.parametrize(
+    ("transforms", "series", "message"),
+    [
+        ([{"type": "scale", "scale": [2.4, 2.4]}], {}, "OME scale of .* three finite positive"),
+        ([{"type": "scale", "scale": [9.6, -4, 0]}], {}, "OME scale of .* three finite positive"),
+        ([{"type": "scale", "scale": [2.4, 2.4, float("nan")]}], {}, "OME scale of .* three finite positive"),
+        ([{"type": "scale", "path": "scale"}], {}, "OME scale of None"),
+        ([{"type": "scale", "scale": [2.4] * 3}, {"type": "translation", "translation": [1, 1]}], {}, "OME translation of"),
+        ([{"type": "scale", "scale": [2.4] * 3}, {"type": "translation", "translation": [0, 0, float("inf")]}], {},
+         "OME translation of"),
+        ([{"type": "translation", "translation": [1, 1, 1]}], {}, "declares no OME scale for this level"),
+        ([{"type": "scale", "scale": [2.4] * 3}], {"coordinateTransformations": [{"type": "affine"}]}, "type 'affine'"),
+        ([{"type": "scale", "scale": [2.4] * 3}], {"axes": [{"name": a} for a in "xyz"]}, "needs z, y, x"),
+        ([], {"axes": ["c", "z", "y", "x"]}, "needs z, y, x"),
+    ],
+)
+def test_level_transforms_refuses_what_cannot_place_the_ink(transforms, series, message) -> None:
+    with pytest.raises(ValueError, match=message):
+        _level_transforms({"datasets": [{"path": "0", "coordinateTransformations": transforms}], **series}, 0)
+
+
+def test_level_transforms_accepts_negative_translations_and_named_axes() -> None:
+    transforms = [{"type": "scale", "scale": [2, 2.4, 2.4]}, {"type": "translation", "translation": [-1, 0, 0.5]}]
+    ct = {"axes": ["z", "y", "x"], "datasets": [{"path": "0", "coordinateTransformations": transforms}]}
+    assert _level_transforms(ct, 0) == transforms
 
 
 def test_write_cells_refuses_a_level_without_transforms(tmp_path: Path) -> None:

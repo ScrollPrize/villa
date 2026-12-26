@@ -323,17 +323,37 @@ def _halve_logits(data_u8_DHW: np.ndarray) -> np.ndarray:
 
 
 def _level_transforms(multiscales: dict | None, resolution: int) -> list[dict]:
-    """OME transforms of one CT level, then those of the series; none if no level declares any."""
-    levels = {str(d.get("path")): d.get("coordinateTransformations") for d in (multiscales or {}).get("datasets", [])}
-    if not any(levels.values()):
+    """OME transforms of one CT level, then those of the series; none if the CT declares none."""
+    multiscales = multiscales or {}
+    axes = [a.get("name") if isinstance(a, dict) else a for a in multiscales.get("axes") or "zyx"]
+    if axes != ["z", "y", "x"]:
+        raise ValueError(f"the CT has OME axes {axes}: 3D ink around a surface needs z, y, x")
+    levels = {str(d.get("path")): d.get("coordinateTransformations") for d in multiscales.get("datasets", [])}
+    series = multiscales.get("coordinateTransformations") or []
+    if not any(levels.values()) and not series:
         return []
     if not levels.get(str(resolution)):
         raise ValueError(
-            f"--resolution {resolution}: the CT declares OME transforms for level(s) "
-            f"{', '.join(level for level, transforms in levels.items() if transforms)} and not for this one, "
-            "so the ink cannot be placed over it"
+            f"--resolution {resolution}: the CT declares OME transforms for "
+            f"{'level(s) ' + ', '.join(k for k, v in levels.items() if v) if any(levels.values()) else 'the whole series'} "
+            "and not for this one, so the ink cannot be placed over it"
         )
-    return levels[str(resolution)] + multiscales.get("coordinateTransformations", [])
+    transforms = levels[str(resolution)] + series
+    for t in transforms:
+        kind = t.get("type")
+        if kind == "identity":
+            continue
+        if kind not in ("scale", "translation"):
+            raise ValueError(f"the CT has an OME transform of type {kind!r}: only scale and translation are supported")
+        values = t.get(kind)
+        if (
+            not isinstance(values, list) or len(values) != 3
+            or not all(type(v) in (int, float) and np.isfinite(v) and (v > 0 or kind == "translation") for v in values)
+        ):
+            raise ValueError(f"the CT has an OME {kind} of {values}: expected three finite{' positive' * (kind == 'scale')} numbers")
+    if all(t.get("type") != "scale" for t in levels[str(resolution)]):
+        raise ValueError(f"--resolution {resolution}: the CT declares no OME scale for this level")
+    return transforms
 
 
 def write_cells(
