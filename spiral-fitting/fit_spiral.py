@@ -145,6 +145,8 @@ from spiral_progress import ProgressReporter, progress_or_null
 configure_torch_threads_from_env()
 
 
+# The headless CLI overrides this from FIT_SPIRAL_AUTOSAVE_INTERVAL; the
+# interactive service imports this module and must not read it.
 _HEADLESS_AUTOSAVE_INTERVAL = AUTOSAVE_INTERVAL_ITERATIONS
 
 
@@ -4484,6 +4486,11 @@ if __name__ == '__main__':
         parser.error(f'--object-store is a directory: {cli_args.object_store}{hint}')
     cache_dir = (cli_args.cache or os.environ.get('FIT_SPIRAL_CACHE_DIR')
                  or default_user_cache_dir())
+    autosave_interval = os.environ.get('FIT_SPIRAL_AUTOSAVE_INTERVAL')
+    if autosave_interval:
+        if not autosave_interval.isdigit() or int(autosave_interval) < 1:
+            parser.error('FIT_SPIRAL_AUTOSAVE_INTERVAL must be a positive integer')
+        _HEADLESS_AUTOSAVE_INTERVAL = int(autosave_interval)
 
     overrides = get_env_config_overrides()
     # Configure store access through CLI flags, not environment overrides.

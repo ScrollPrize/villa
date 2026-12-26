@@ -84,6 +84,13 @@ FIT_SPIRAL_CONFIG_OVERRIDES='{"z_begin":9000,"z_end":9100,"input_use_tracks":tru
   --gpus 0 --session-name scroll-fit
 ```
 
+A headless fit rewrites `checkpoint_fitted.ckpt` as a resumable checkpoint
+every 1,000 iterations. `FIT_SPIRAL_AUTOSAVE_INTERVAL=N` sets that to every N
+iterations (a positive integer; unset keeps 1,000). Each save writes the full
+model and optimizer state and pauses training while it does, so on large fits
+a longer interval saves time, at the cost of redoing up to N iterations if the
+run is interrupted.
+
 For the service, enable tracks and choose the z window in VC3D before
 Initialize Fit. Localhost mode can launch the service itself. A service on
 another host that VC3D should edit against needs its store served by
