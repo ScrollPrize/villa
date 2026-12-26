@@ -111,7 +111,7 @@ def connected_keep(confs: np.ndarray, threshold: float) -> np.ndarray:
 
 @torch.no_grad()
 def trace(model, cfg, seed: np.ndarray, direction: np.ndarray, steps: int, device, stop_on_disconnect: bool = True,
-          follow: bool = False, fibers: dict | None = None):
+          follow: bool = False, fibers: dict | None = None, *, volume=None):
     """Rows (T+1, C, 3) including the seed and per-column confidences (T+1, C).
 
     C is the number of dense Hermite samples; each gets the lower confidence of its gap's two control points. With ``stop_on_disconnect`` (default), tracing stops at the first row with no
@@ -119,7 +119,7 @@ def trace(model, cfg, seed: np.ndarray, direction: np.ndarray, steps: int, devic
     form separate components. That row is not returned. Use ``connected_keep`` for the points to write.
     ``follow``: fiber-following mode (a front across a fiber, advancing along it). ``fibers``: the fibers around the
     trace (``data.fibers.episode_fibers``, the seed fiber as instance 0), shown to a model with
-    ``model.fiber_tokens``.
+    ``model.fiber_tokens``. Pass ``volume`` (a reader at ``cfg.data.volume_level``) to share CT reads across traces.
     """
     d = cfg.data
     count = len(seed)
@@ -131,7 +131,8 @@ def trace(model, cfg, seed: np.ndarray, direction: np.ndarray, steps: int, devic
     pos = torch.tensor(seed, dtype=torch.float32, device=device)[None]
     prev = torch.tensor(seed-d.step*unit, dtype=torch.float32, device=device)[None]
     front = Front(pos, prev, torch.ones(1, count, device=device))
-    volume = open_zarr(d.volume, level=d.volume_level, memory_cache=1 << 30)
+    if volume is None:
+        volume = open_zarr(d.volume, level=d.volume_level, memory_cache=1 << 30)
     pad = view_radius(cfg.model)+d.step+4
     columns = lambda pos, conf, dense=None: tuple(x[0].cpu().numpy() for x in tracer.output_columns(pos, conf, dense))
     p, c = columns(front.pos, front.conf)
@@ -393,8 +394,9 @@ def main(argv=None):
     direction = np.stack([np.interp(np.linspace(0, len(points)-1, len(seed)), np.arange(len(points)), direction[:, i])
                           for i in range(3)], 1)
     if args.piece_points:
+        shared = open_zarr(cfg.data.volume, level=cfg.data.volume_level, memory_cache=1 << 30) if len(seed) > args.piece_points else None
         rows, confs = trace_in_pieces(model, cfg, seed, direction, args.steps, args.device, args.piece_points,
-                                      args.piece_stride)
+                                      args.piece_stride, volume=shared)
     else:
         rows, confs = trace(model, cfg, seed, direction, args.steps, args.device)
     out = Path(args.out)
