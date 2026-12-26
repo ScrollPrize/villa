@@ -551,14 +551,12 @@ def run_preprocess(
 				torch.cuda.synchronize(torch_device)
 			t_infer_sum += float(time.time() - t_inf0)
 
-			cos = pred_i[:, 0:1]
-			grad_mag = pred_i[:, 1:2] if int(pred_i.shape[1]) > 1 else pred_i[:, 0:1]
-			dir0 = pred_i[:, 2:3] if int(pred_i.shape[1]) > 2 else pred_i[:, 0:1]
-			dir1 = pred_i[:, 3:4] if int(pred_i.shape[1]) > 3 else pred_i[:, 0:1]
-			cos_np = cos[0, 0].detach().cpu().numpy().astype(np.float32)
-			grad_mag_np = grad_mag[0, 0].detach().cpu().numpy().astype(np.float32)
-			dir0_np = dir0[0, 0].detach().cpu().numpy().astype(np.float32)
-			dir1_np = dir1[0, 0].detach().cpu().numpy().astype(np.float32)
+			# A single tile can return CPU autocast bfloat16, which NumPy cannot read.
+			pred_np = pred_i[0].detach().cpu().float().numpy()
+			cos_np = pred_np[0]
+			grad_mag_np = pred_np[1] if len(pred_np) > 1 else cos_np
+			dir0_np = pred_np[2] if len(pred_np) > 2 else cos_np
+			dir1_np = pred_np[3] if len(pred_np) > 3 else cos_np
 			if scaledown > 1:
 				cos_np = _pyrdown2d(cos_np, factor=int(scaledown))
 				grad_mag_np = _pyrdown2d(grad_mag_np, factor=int(scaledown))
