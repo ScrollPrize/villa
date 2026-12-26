@@ -21,6 +21,9 @@
 #include <algorithm>
 #include <string>
 #include <vc_object_store/Uuid.hpp>
+#include <vc_object_store/objects/GeometryCoordinates.hpp>
+#include <vc_object_store/objects/StoreReader.hpp>
+#include <vc_object_store/store/GeometryViews.hpp>
 #include <limits>
 
 
@@ -131,19 +134,184 @@ static cv::Mat_<int> sampled_components(const cv::Mat_<cv::Vec3f>& full, int str
     return sampled;
 }
 
-static bool supported_face(const cv::Mat1i& components, const vc::meshing::GridMesh& mesh, const cv::Vec3i& face)
+enum class InpaintMode { None, Ceres, Koiter };
+
+static inline bool is_valid_point(const cv::Vec3f& p) {
+    return p[0] != -1.f && finite3(p);
+}
+
+struct InteriorHoles {
+    int components = 0;
+    int cells = 0;
+    cv::Mat1b mask;
+};
+
+struct DeliberateExclusions {
+    int cells = 0;
+    cv::Mat1b mask;
+};
+
+// Matches GrowPatch.cpp's growth_exclusions / mask contract: a non-zero mask
+// entry reactivates the cell and overrides a stale growth_exclusions marker;
+// otherwise a cell is deliberately excluded iff growth_exclusions is non-zero
+// or mask is present and hides a valid stored XYZ sample.
+static bool read_deliberate_exclusions(QuadSurface& surf, DeliberateExclusions& out)
 {
-    if (components.empty()) return true;
-    int a = components(mesh.cells[face[0]]);
-    return a > 0 && a == components(mesh.cells[face[1]]) && a == components(mesh.cells[face[2]]);
+    out = {};
+    try {
+        const auto mask = surf.vertexMask();
+        const auto marker = surf.channel("growth_exclusions", SURF_CHANNEL_NORESIZE);
+        if (mask.empty() && marker.empty()) return true;
+
+        const auto stored = surf.pointsForStorage();
+        if (!marker.empty() && (marker.size() != stored.size() || marker.type() != CV_8UC1)) {
+            std::cerr << "error: growth_exclusions must be an 8-bit channel at the surface grid resolution\n";
+            return false;
+        }
+
+        cv::Mat1b excluded(stored.size(), uchar(0));
+        for (int r = 0; r < stored.rows; ++r) {
+            for (int c = 0; c < stored.cols; ++c) {
+                if (!mask.empty() && mask(r, c) != 0) continue;
+                const bool marked = !marker.empty() && marker.at<uint8_t>(r, c) != 0;
+                const bool has_hidden_xyz = !mask.empty()
+                    && (surf.maskedVertices.get({c, r}).has_value() || is_valid_point(stored(r, c)));
+                if (marked || has_hidden_xyz) {
+                    excluded(r, c) = 1;
+                    ++out.cells;
+                }
+            }
+        }
+        if (out.cells > 0) out.mask = std::move(excluded);
+        return true;
+    } catch (const std::exception& error) {
+        std::cerr << "error: " << error.what() << "\n";
+        return false;
+    }
+}
+
+// Finds 8-connected invalid components strictly inside the grid border
+// (matching InpaintSurface.cpp's interior-hole notion so exterior cutouts are
+// not reported as skipped holes). Pure deliberate exclusions are omitted when
+// excluded_mask is provided so only unexpected/mixed skipped holes warn.
+static InteriorHoles find_interior_holes(const cv::Mat_<cv::Vec3f>& points,
+                                         const cv::Mat1b& excluded_mask = {})
+{
+    InteriorHoles result;
+    if (points.rows < 3 || points.cols < 3) return result;
+
+    cv::Mat1b missing(points.size(), uchar(0));
+    bool any_missing = false;
+    for (int r = 0; r < points.rows; ++r) {
+        for (int c = 0; c < points.cols; ++c) {
+            if (!is_valid_point(points(r, c))) {
+                missing(r, c) = 1;
+                any_missing = true;
+            }
+        }
+    }
+    if (!any_missing) return result;
+
+    cv::Mat labels, stats, centroids;
+    const int count = cv::connectedComponentsWithStats(missing, labels, stats, centroids, 8, CV_32S);
+    std::vector<uchar> has_unmarked(static_cast<std::size_t>(count), 0);
+    for (int r = 0; r < points.rows; ++r) {
+        for (int c = 0; c < points.cols; ++c) {
+            const int id = labels.at<int>(r, c);
+            if (id > 0 && (excluded_mask.empty() || excluded_mask(r, c) == 0)) {
+                has_unmarked[static_cast<std::size_t>(id)] = 1;
+            }
+        }
+    }
+    std::vector<uchar> interior(static_cast<std::size_t>(count), 0);
+    for (int i = 1; i < count; ++i) {
+        if (!has_unmarked[static_cast<std::size_t>(i)]) continue;
+        const int* s = stats.ptr<int>(i);
+        const int left = s[cv::CC_STAT_LEFT];
+        const int top = s[cv::CC_STAT_TOP];
+        const int width = s[cv::CC_STAT_WIDTH];
+        const int height = s[cv::CC_STAT_HEIGHT];
+        if (left > 0 && top > 0 && left + width < points.cols && top + height < points.rows) {
+            interior[static_cast<std::size_t>(i)] = 1;
+            ++result.components;
+            result.cells += s[cv::CC_STAT_AREA];
+        }
+    }
+    if (result.components == 0) return result;
+
+    result.mask = cv::Mat1b::zeros(points.size());
+    for (int r = 0; r < points.rows; ++r) {
+        for (int c = 0; c < points.cols; ++c) {
+            if (interior[static_cast<std::size_t>(labels.at<int>(r, c))]) {
+                result.mask(r, c) = 1;
+            }
+        }
+    }
+    return result;
+}
+
+// Marks each coarse quad (qr, qc) as clear (1) iff its native stride x stride
+// inclusive footprint contains no cell set in blocked_mask.
+static cv::Mat1b coarse_quads_without_mask(const cv::Mat1b& blocked_mask, int stride)
+{
+    const int dec_rows = (blocked_mask.rows + stride - 1) / stride;
+    const int dec_cols = (blocked_mask.cols + stride - 1) / stride;
+    if (blocked_mask.empty() || stride <= 1 || dec_rows < 2 || dec_cols < 2) {
+        return cv::Mat1b();
+    }
+    cv::Mat1i integral_sum;
+    cv::integral(blocked_mask, integral_sum, CV_32S);
+    cv::Mat1b clear(dec_rows - 1, dec_cols - 1, uchar(0));
+    for (int qr = 0; qr < clear.rows; ++qr) {
+        const int r0 = qr * stride;
+        const int r1 = (qr + 1) * stride;
+        for (int qc = 0; qc < clear.cols; ++qc) {
+            const int c0 = qc * stride;
+            const int c1 = (qc + 1) * stride;
+            const int hits = integral_sum(r1 + 1, c1 + 1)
+                           - integral_sum(r0, c1 + 1)
+                           - integral_sum(r1 + 1, c0)
+                           + integral_sum(r0, c0);
+            clear(qr, qc) = (hits == 0) ? 1 : 0;
+        }
+    }
+    return clear;
+}
+
+static bool supported_face(const cv::Mat1i& components,
+                           const cv::Mat1b& coarse_quad_clear,
+                           const vc::meshing::GridMesh& mesh,
+                           const cv::Vec3i& face)
+{
+    if (!components.empty()) {
+        int a = components(mesh.cells[face[0]]);
+        if (a <= 0 || a != components(mesh.cells[face[1]]) || a != components(mesh.cells[face[2]])) {
+            return false;
+        }
+    }
+    if (!coarse_quad_clear.empty()) {
+        const auto& c0 = mesh.cells[face[0]];
+        const auto& c1 = mesh.cells[face[1]];
+        const auto& c2 = mesh.cells[face[2]];
+        const int qr = std::min({c0[0], c1[0], c2[0]});
+        const int qc = std::min({c0[1], c1[1], c2[1]});
+        if (qr < 0 || qc < 0 || qr >= coarse_quad_clear.rows || qc >= coarse_quad_clear.cols
+            || coarse_quad_clear(qr, qc) == 0) {
+            return false;
+        }
+    }
+    return true;
 }
 
 static cv::Mat_<cv::Vec3f> build_vertex_normals_from_faces(
-        const cv::Mat_<cv::Vec3f>& P, const vc::meshing::GridMesh& mesh, const cv::Mat1i& components)
+        const cv::Mat_<cv::Vec3f>& P,
+        const vc::meshing::GridMesh& mesh,
+        const cv::Mat1i& components,
+        const cv::Mat1b& coarse_quad_clear)
 {
     cv::Mat_<cv::Vec3f> nsum(P.size(), cv::Vec3f(0,0,0));
     for (const auto& f : mesh.faces) {
-        if (!supported_face(components, mesh, f)) continue;
+        if (!supported_face(components, coarse_quad_clear, mesh, f)) continue;
         const auto& a = mesh.cells[f[0]];
         const auto& b = mesh.cells[f[1]];
         const auto& c = mesh.cells[f[2]];
@@ -167,7 +335,7 @@ static cv::Mat_<cv::Vec3f> build_vertex_normals_from_faces(
     return nsum;
 }
 
-static bool surf_write_obj(QuadSurface *surf, const std::filesystem::path &out_fn, bool normalize_uv, bool align_grid, float keep_percent, bool clean_surface, float clean_sigma_k, bool inpaint_holes)
+static bool surf_write_obj(QuadSurface *surf, const std::filesystem::path &out_fn, bool normalize_uv, bool align_grid, float keep_percent, bool clean_surface, float clean_sigma_k, InpaintMode inpaint_mode, QuadSurface *exclusion_source = nullptr)
 {
     cv::Mat_<cv::Vec3f> points = surf->rawPoints();
     
@@ -206,7 +374,48 @@ static bool surf_write_obj(QuadSurface *surf, const std::filesystem::path &out_f
         }
     }
     
+    // The Koiter (K=0) solver assumes native ~2-voxel grid spacing and rejects
+    // ineligible, unsafe, or deliberately excluded holes atomically, so it runs
+    // before --keep.
+    InteriorHoles skipped_koiter_holes;
+    DeliberateExclusions exclusions;
+    if (inpaint_mode == InpaintMode::Koiter) {
+        if (!read_deliberate_exclusions(exclusion_source ? *exclusion_source : *surf, exclusions)) {
+            return false;
+        }
+        if (!exclusions.mask.empty() && exclusions.mask.size() != points.size()) {
+            std::cerr << "error: exclusion mask size differs from surface grid\n";
+            return false;
+        }
+        if (exclusions.cells > 0) {
+            for (int r = 0; r < points.rows; ++r) {
+                for (int c = 0; c < points.cols; ++c) {
+                    if (exclusions.mask(r, c)) {
+                        points(r, c) = {-1.f, -1.f, -1.f};
+                    }
+                }
+            }
+        }
+        const int filled = vc::core::util::inpaintSurfaceHolesKoiter(points, 50, exclusions.mask);
+        if (filled > 0) {
+            std::cerr << "warning: inpainted " << filled
+                      << " invalid surface cell(s) at native resolution via Koiter (K=0) "
+                      << "(inferred geometry; inspect against CT; pass --no-inpaint to disable)\n";
+        }
+        if (exclusions.cells > 0) {
+            std::cerr << "warning: preserved " << exclusions.cells
+                      << " deliberately excluded surface cell(s) (growth_exclusions/mask)\n";
+        }
+        skipped_koiter_holes = find_interior_holes(points, exclusions.mask);
+        if (skipped_koiter_holes.components > 0) {
+            std::cerr << "warning: Koiter inpainting left " << skipped_koiter_holes.components
+                      << " interior hole(s) (" << skipped_koiter_holes.cells
+                      << " cell(s)) open (ineligible or rejected by safety guards; no fallback to --inpaint)\n";
+        }
+    }
+
     cv::Mat1i components;
+    cv::Mat1b coarse_quad_clear;
     // Apply decimation if requested: one pass, stride derived from the
     // requested keep fraction (decimationStride: round(1/sqrt(p))). Skip
     // when keep_percent >= 100 (no decimation).
@@ -217,9 +426,26 @@ static bool surf_write_obj(QuadSurface *surf, const std::filesystem::path &out_f
         const float ratio = keep_percent / 100.0f;
         const int rows = points.rows, cols = points.cols;
         stride = vc::meshing::decimationStride(ratio);
-        // Explicit inpainting permits inferred geometry. The ordinary export
-        // may only join vertices belonging to the same full-resolution mesh.
-        if (!inpaint_holes) components = sampled_components(points, stride);
+        // Explicit --inpaint permits inferred geometry after decimation.
+        // Ordinary export and --inpaint-koiter may only join vertices that
+        // belong to the same full-resolution mesh (post-Koiter for the latter),
+        // and --inpaint-koiter must never bridge a skipped or excluded hole.
+        if (inpaint_mode != InpaintMode::Ceres) {
+            components = sampled_components(points, stride);
+        }
+        if (inpaint_mode == InpaintMode::Koiter) {
+            cv::Mat1b coarse_blocked;
+            if (!skipped_koiter_holes.mask.empty() && !exclusions.mask.empty()) {
+                cv::bitwise_or(skipped_koiter_holes.mask, exclusions.mask, coarse_blocked);
+            } else if (!skipped_koiter_holes.mask.empty()) {
+                coarse_blocked = skipped_koiter_holes.mask;
+            } else if (!exclusions.mask.empty()) {
+                coarse_blocked = exclusions.mask;
+            }
+            if (!coarse_blocked.empty()) {
+                coarse_quad_clear = coarse_quads_without_mask(coarse_blocked, stride);
+            }
+        }
         points = vc::meshing::decimateGrid(points, stride);
         float actual_ratio = float(points.rows * points.cols) / float(rows * cols);
         std::cout << "Decimation with ratio " << ratio << " (stride=" << stride << "): "
@@ -230,7 +456,7 @@ static bool surf_write_obj(QuadSurface *surf, const std::filesystem::path &out_f
 
     // Fill isolated interior holes that would otherwise create extra boundary
     // loops in the OBJ and break downstream flattening (SLIM goes NaN).
-    if (inpaint_holes) {
+    if (inpaint_mode == InpaintMode::Ceres) {
         const int filled = vc::core::util::inpaintSurfaceHoles(points);
         if (filled > 0) {
             std::cerr << "warning: inpainted " << filled
@@ -241,9 +467,9 @@ static bool surf_write_obj(QuadSurface *surf, const std::filesystem::path &out_f
 
     const auto mesh = vc::meshing::meshGrid(points);
     std::size_t removed = 0;
-    if (!components.empty()) {
+    if (!components.empty() || !coarse_quad_clear.empty()) {
         for (const auto& face : mesh.faces)
-            removed += !supported_face(components, mesh, face);
+            removed += !supported_face(components, coarse_quad_clear, mesh, face);
     }
     if (removed == mesh.faces.size() && removed != 0) {
         std::cerr << "error: every coarse face crossed a gap in the source mesh; increase --keep\n";
@@ -254,7 +480,7 @@ static bool surf_write_obj(QuadSurface *surf, const std::filesystem::path &out_f
         std::cerr << "warning: skipped " << removed << " coarse face(s) without full-resolution support\n";
         face_ids.assign(mesh.cells.size(), -1);
         for (const auto& face : mesh.faces) {
-            if (!supported_face(components, mesh, face)) continue;
+            if (!supported_face(components, coarse_quad_clear, mesh, face)) continue;
             for (int corner = 0; corner < 3; ++corner)
                 face_ids[face[corner]] = 0;
         }
@@ -269,7 +495,7 @@ static bool surf_write_obj(QuadSurface *surf, const std::filesystem::path &out_f
         return false;
     }
 
-    cv::Mat_<cv::Vec3f> normals = build_vertex_normals_from_faces(points, mesh, components);
+    cv::Mat_<cv::Vec3f> normals = build_vertex_normals_from_faces(points, mesh, components, coarse_quad_clear);
 
     std::cout << "Point dims: " << points.size()
               << " cols: " << points.cols
@@ -297,7 +523,7 @@ static bool surf_write_obj(QuadSurface *surf, const std::filesystem::path &out_f
     // Each quad's new vertices precede its retained faces.
     std::string text;
     const auto write_face = [&](const cv::Vec3i& face) {
-        if (!supported_face(components, mesh, face)) return;
+        if (!supported_face(components, coarse_quad_clear, mesh, face)) return;
         // same index for v/vt/vn (1-based)
         text += 'f';
         for (int corner = 0; corner < 3; ++corner) {
@@ -333,16 +559,17 @@ static bool surf_write_obj(QuadSurface *surf, const std::filesystem::path &out_f
 int main(int argc, char *argv[])
 {
     const auto usage = [&] {
-        std::cout << "usage: " << argv[0] << " <tiffxyz> <obj> [--normalize-uv] [--align-grid] [--keep=<p>] [--clean [K]] [--no-inpaint]\n"
+        std::cout << "usage: " << argv[0] << " <tiffxyz> <obj> [--normalize-uv] [--align-grid] [--keep=<p>] [--clean [K]] [--inpaint | --inpaint-koiter | --no-inpaint]\n"
                   << "       " << argv[0] << " --store <store> --surface <uuid> --name <obj-name> [--volume-uuid <id>] [options]\n"
                   << "  store mode writes the OBJ into the surface's artifact directory and prints obj: <path>\n"
                   << "  --volume-uuid <id> : store mode: export in that volume's voxels, through the store's view of the surface\n"
-                  << "  --normalize-uv : Normalize UVs to [0,1] range\n"
-                  << "  --align-grid   : Align grid Z only (flatten Z per row)\n"
-                  << "  --keep=<p>     : Percent of source points to keep (1..100). 100 = no decimation. One pass; stride = round(1/sqrt(p/100)).\n"
-                  << "  --clean [K]    : Remove outlier points far from surface using robust distance threshold; K is sigma multiplier (default 5.0)\n"
-                  << "  --inpaint      : Fill isolated invalid cells via Ceres-smoothness solve before emitting OBJ. Off by default.\n"
-                  << "  --no-inpaint   : Legacy alias (inpaint is off by default now).\n";
+                  << "  --normalize-uv   : Normalize UVs to [0,1] range\n"
+                  << "  --align-grid     : Align grid Z only (flatten Z per row)\n"
+                  << "  --keep=<p>       : Percent of source points to keep (1..100). 100 = no decimation. One pass; stride = round(1/sqrt(p/100)).\n"
+                  << "  --clean [K]      : Remove outlier points far from surface using robust distance threshold; K is sigma multiplier (default 5.0)\n"
+                  << "  --inpaint        : Fill isolated invalid cells via Ceres-smoothness solve before emitting OBJ. Off by default.\n"
+                  << "  --inpaint-koiter : Fill isolated interior holes at native resolution (before --keep) via geometry-only Koiter (K=0) solve. Skipped holes stay open (no fallback to --inpaint) and are not bridged by --keep. Off by default; cannot be combined with --inpaint.\n"
+                  << "  --no-inpaint     : Legacy alias (inpaint is off by default now).\n";
     };
     if (argc == 2 && (std::string(argv[1]) == "-h" || std::string(argv[1]) == "--help")) {
         usage();
@@ -363,7 +590,9 @@ int main(int argc, char *argv[])
     bool clean_surface = false;
     float clean_sigma_k = 5.0f; // default K
     float keep_percent = 100.0f; // 100 = no decimation
-    bool inpaint_holes = false;
+    InpaintMode inpaint_mode = InpaintMode::None;
+    bool saw_inpaint = false;
+    bool saw_inpaint_koiter = false;
     std::vector<std::string> positional;
 
     // Parse optional arguments
@@ -386,9 +615,13 @@ int main(int argc, char *argv[])
                 return EXIT_FAILURE;
             }
         } else if (arg == "--inpaint") {
-            inpaint_holes = true;
+            saw_inpaint = true;
+            inpaint_mode = InpaintMode::Ceres;
+        } else if (arg == "--inpaint-koiter") {
+            saw_inpaint_koiter = true;
+            inpaint_mode = InpaintMode::Koiter;
         } else if (arg == "--no-inpaint") {
-            inpaint_holes = false;
+            inpaint_mode = InpaintMode::None;
         } else if (arg == "--clean") {
             clean_surface = true;
             // Optional numeric K argument following --clean
@@ -411,6 +644,10 @@ int main(int argc, char *argv[])
             positional.push_back(arg);
         }
     }
+    if (saw_inpaint && saw_inpaint_koiter) {
+        std::cerr << "error: --inpaint and --inpaint-koiter cannot be combined\n";
+        return EXIT_FAILURE;
+    }
     if (store_options ? !positional.empty() || store_options->surfaces.size() != 1 || !store_options->name
                       : positional.size() != 2) {
         std::cerr << "error: give <tiffxyz> <obj>, or --store with one --surface and --name\n";
@@ -419,6 +656,7 @@ int main(int argc, char *argv[])
     }
 
     std::unique_ptr<QuadSurface> surf;
+    std::unique_ptr<QuadSurface> exclusion_surf;
     std::filesystem::path obj_path;
     std::unique_ptr<StoreSurfaces> store;
     std::filesystem::path scratch;
@@ -431,7 +669,33 @@ int main(int argc, char *argv[])
         }
         try {
             store = std::make_unique<StoreSurfaces>(store_options->store, "vc_tifxyz2obj");
-            surf = store->load(uuid, true, store_options->volume);
+            if (store_options->volume && inpaint_mode == InpaintMode::Koiter) {
+                const auto& session = store->objects().session();
+                const auto& attachment = store->objects().attachment();
+                std::optional<vc::objects::PinnedObject> pin;
+                bool identity = true;
+                std::optional<vc::objects::CheckVolumeMappingOp> mapping;
+                session->readStore(attachment, [&](const vc::objects::StoreReader& reader, const auto&) {
+                    const auto activeGeneration = reader.status().generation;
+                    const auto head = reader.currentObject(vc::objects::util::canonicalUuid(uuid));
+                    if (!head || !head->geometryRevision) {
+                        throw std::runtime_error("not a stored surface: " + uuid);
+                    }
+                    const auto view = vc::objects::GeometrySnapshot(reader).viewTransformedAt(
+                        *head, store_options->volume->volume, store_options->volume->scale);
+                    identity = view.mapping() == vc::objects::VolumeAffine::identity();
+                    mapping = view.checkMappingOperation();
+                    surf = load_quad_from_store(reader, *head, true, &view);
+                    exclusion_surf = load_quad_from_store(reader, *head, true);
+                    pin = vc::objects::pinOf(attachment, *head, activeGeneration);
+                });
+                store->objects().noteRead(*pin, store_options->volume, identity, mapping);
+                auto loader = store_channel_loader(session, attachment, *pin->geometryRevision);
+                surf->setChannelLoader(loader);
+                exclusion_surf->setChannelLoader(loader);
+            } else {
+                surf = store->load(uuid, true, store_options->volume);
+            }
             // Written here, then published as an artifact of the surface version read.
             scratch = std::filesystem::temp_directory_path() / ("vc_tifxyz2obj-" + vc::objects::util::newUuid());
             std::filesystem::create_directories(scratch);
@@ -452,7 +716,7 @@ int main(int argc, char *argv[])
         }
     }
 
-    if (!surf_write_obj(surf.get(), obj_path, normalize_uv, align_grid, keep_percent, clean_surface, clean_sigma_k, inpaint_holes)) {
+    if (!surf_write_obj(surf.get(), obj_path, normalize_uv, align_grid, keep_percent, clean_surface, clean_sigma_k, inpaint_mode, exclusion_surf.get())) {
         if (store_options) {
             std::error_code ignored;
             std::filesystem::remove_all(scratch, ignored);

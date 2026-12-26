@@ -127,7 +127,7 @@ if(VC_USE_PCH)
 endif()
 
 add_library(vc_inpaint src/InpaintSurface.cpp)
-target_link_libraries(vc_inpaint PUBLIC vc_core PRIVATE Ceres::ceres)
+target_link_libraries(vc_inpaint PUBLIC vc_core PRIVATE Ceres::ceres Eigen3::Eigen)
 
 add_library(vc_lasagna
     src/lasagna/ChannelSampler.cpp
