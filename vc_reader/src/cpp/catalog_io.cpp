@@ -83,13 +83,15 @@ CatalogLoadResult loadCatalog(const std::string& source,const CatalogLoadOptions
         bool onDisk=response.status==304;
         // A cache folder that cannot be written does not make the downloaded catalog unusable,
         // but readers of the cache file do not see it: onDisk stays false.
+        // Not atomic_cache_write: nothing else in this static library uses its path check, so on
+        // Windows it would link platform_io a second time beside the copy in libvc_objects.dll.
         if(!options.cacheFile.empty())try {
             if(response.status!=304) {
-                atomic_cache_write(utf8String(options.cacheFile), reinterpret_cast<const std::uint8_t*>(body.data()), body.size());
+                atomic_write(utf8String(options.cacheFile), reinterpret_cast<const std::uint8_t*>(body.data()), body.size());
                 onDisk=true;
             }
             const auto infoText = nlohmann::json{{"source",source},{"checked_at",now},{"etag",response.etag.empty()?info.value("etag",std::string{}):response.etag}}.dump();
-            atomic_cache_write(infoPath, reinterpret_cast<const std::uint8_t*>(infoText.data()), infoText.size());
+            atomic_write(infoPath, reinterpret_cast<const std::uint8_t*>(infoText.data()), infoText.size());
         }catch(const std::exception& e){if(cached&&!onDisk)throw;warning=std::string("catalog not cached: ")+e.what();}
         return {std::move(manifest),response.status==304,onDisk,std::move(warning)};
     }catch(const std::exception& e){if(cached)return {*cached,true,true,e.what()};throw;}
