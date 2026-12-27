@@ -13,6 +13,7 @@
 #include <vc_reader/native/platform_io.hpp>
 
 #include <atomic>
+#include <bit>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -576,14 +577,16 @@ TEST_CASE("Remote grid: corrupt files raise or read nothing, never past the mirr
     {
         remote.bytes = good;
         // paths offset beyond the metadata
-        const uint32_t huge = __builtin_bswap32(0x7fffffffu);
+        const uint32_t huge = std::byteswap(0x7fffffffu);
         std::memcpy(remote.bytes.data() + 40, &huge, 4);
+        const auto baseline = RemoteGridFile::residentTotal();
         CHECK_THROWS(open(remote, s.dir / "b" / "g.grid"));
+        CHECK(RemoteGridFile::residentTotal() == baseline);
     }
     SUBCASE("bucket index out of bounds")
     {
         remote.bytes = good;
-        const uint32_t huge = __builtin_bswap32(0x7ffffff0u);
+        const uint32_t huge = std::byteswap(0x7ffffff0u);
         for (int i = 0; i < 2000; ++i) std::memcpy(remote.bytes.data() + 52 + 4 * i, &huge, 4);
         GridStore partial(open(remote, s.dir / "c" / "g.grid"));
         for (const auto& rect : randomRects(13, 40)) (void)partial.get(rect);  // no crash
@@ -594,10 +597,10 @@ TEST_CASE("Remote grid: corrupt files raise or read nothing, never past the mirr
         remote.bytes = good;
         uint32_t buckets = 0;
         std::memcpy(&buckets, good.data() + 28, 4);
-        buckets = __builtin_bswap32(buckets);
+        buckets = std::byteswap(buckets);
         const uint32_t bucketsOffset = 52;
         const uint64_t flat = bucketsOffset + (uint64_t(buckets) + 1) * 4;
-        const uint32_t huge = __builtin_bswap32(0x7ffffff0u);
+        const uint32_t huge = std::byteswap(0x7ffffff0u);
         for (int i = 0; i < 3000; ++i) std::memcpy(remote.bytes.data() + flat + 4 * i, &huge, 4);
         GridStore partial(open(remote, s.dir / "d" / "g.grid"));
         for (const auto& rect : randomRects(14, 40)) (void)partial.get(rect);  // no crash

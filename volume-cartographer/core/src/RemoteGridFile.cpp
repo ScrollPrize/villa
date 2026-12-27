@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cerrno>
 #include <chrono>
 #include <cstring>
@@ -68,7 +69,8 @@ uint32_t be32(const char* p)
 {
     uint32_t v;
     std::memcpy(&v, p, 4);
-    return __builtin_bswap32(v);
+    if constexpr (std::endian::native == std::endian::little) return std::byteswap(v);
+    return v;
 }
 
 uint32_t crc32(const char* p, size_t n, uint32_t crc = 0)
@@ -257,16 +259,19 @@ std::shared_ptr<void> ownHere(const std::string& path)
 
 }  // namespace
 
+RemoteGridFile::RemoteGridFile(const Options& options)
+    : version_(options.version), version_decided_(!version_.empty()), in_memory_(options.in_memory),
+      budgeted_(options.budgeted), publish_(options.publish), min_free_bytes_(options.min_free_bytes)
+{}
+
 RemoteGridFile::RemoteGridFile(std::string url, const std::string& local_path, RangeFetcher fetcher, const Options& options)
-    : url_(std::move(url)), pack_path_(local_path + ".ranges"), fetch_(std::move(fetcher)), budgeted_(options.budgeted),
-      publish_(options.publish),
-      min_free_bytes_(options.min_free_bytes)
+    : RemoteGridFile(options)
 {
     ++g_opens;
+    url_ = std::move(url);
+    pack_path_ = local_path + ".ranges";
+    fetch_ = std::move(fetcher);
     const fs::path dir = fs::path(local_path).parent_path();
-    in_memory_ = options.in_memory;
-    version_ = options.version;  // pinned by the trace, or empty for a first read
-    version_decided_ = !version_.empty();
     bool below_floor = false;
     if (!in_memory_) {
         std::error_code ec;
@@ -680,14 +685,12 @@ void RemoteGridFile::writeAt(uint64_t offset, std::string bytes, Pieces* log)
     if (log && !in_memory_) log->push_back({offset, std::move(bytes)});
 }
 
-// Copies in the bytes memory does not hold yet. Bytes already held are never
-// written again, so queries reading them race with nothing; and the copy is
-// made under the lock, so once any writer of a range returns, it is in place.
+// Queries may already be reading held bytes, so only copy the gaps.
 void RemoteGridFile::place(uint64_t offset, const char* bytes, uint64_t n)
 {
     std::lock_guard lock(held_mutex_);
+    vc::pages::anonCommit(static_cast<char*>(map_) + offset, n);
     for (const auto& [a, b] : addRange(held_, offset, offset + n)) {
-        vc::pages::anonCommit(static_cast<char*>(map_) + a, b - a);
         std::memcpy(static_cast<char*>(map_) + a, bytes + (a - offset), b - a);
         resident_ += b - a;
         g_resident += b - a;
