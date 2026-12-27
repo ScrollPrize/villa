@@ -418,6 +418,11 @@ void remote(const fs::path& root, const std::vector<uint16_t>& v)
     require(fs::exists(decoded / ".vc_reader_source" / ".zarray"), "array metadata cached");
 
     // Offline: metadata and chunks only from the caches, even with the source gone.
+    {
+        const vcr::zarr::Store sftpStore(groupUrl, {});
+        require(sftpStore.exists(".zgroup"), "sftp Store::exists returns true for present object");
+        require(!sftpStore.exists("does_not_exist"), "sftp Store::exists returns false for absent object");
+    }
     fs::rename(group, root / "moved.zarr");
     options.offline = true;
     {

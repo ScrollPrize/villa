@@ -7,6 +7,9 @@
 #include "vc_reader/native/rounding.hpp"
 #include "vc_reader/native/sigv4.hpp"
 #include "vc_reader/native/reader_types.hpp"
+#ifndef _WIN32
+#include "../support/LoopbackHttpServer.hpp"
+#endif
 
 #include <algorithm>
 #include <barrier>
@@ -971,6 +974,127 @@ void shardedPyramids(const fs::path& root)
     require(vcr::zarr::omeZarrAttributes(m).at("multiscales")[0].at("version") == "0.4", "0.4 as before");
 }
 
+#ifndef _WIN32
+// Store::exists and Store::isNode on unsigned HTTP stores must use HEAD (0 GETs,
+// 0 body bytes), follow redirects, and preserve 200/204/404/403/405/500 semantics.
+void storeExistsUsesHead(const fs::path& root)
+{
+    const auto served = root / "head-served";
+    const auto seg = served / "seg";
+    fs::create_directories(seg);
+    fs::create_directories(served / "node");
+    fs::create_directories(served / "empty");
+    {
+        std::ofstream(seg / "meta.json") << R"({"type":"seg","format":"tifxyz","uuid":"head-test"})";
+        const std::vector<char> bigTif(64 * 1024, 'X');
+        for (const char* name : {"x.tif", "y.tif", "z.tif"}) {
+            std::ofstream out(seg / name, std::ios::binary);
+            out.write(bigTif.data(), std::streamsize(bigTif.size()));
+        }
+        std::ofstream(served / "node/.zarray")
+            << R"({"zarr_format":2,"shape":[4,4,4],"chunks":[2,2,2],"dtype":"<u2","compressor":null,"filters":null,"fill_value":0,"order":"C"})";
+    }
+
+    vcr::test::LoopbackHttpServer server;
+    server.setHandler([&](const vcr::test::LoopbackHttpServer::Request& req)
+                          -> std::optional<vcr::test::LoopbackHttpServer::Response> {
+        if (req.path == "/seg/no_content.tif")
+            return vcr::test::LoopbackHttpServer::Response{204, "", {}, false};
+        if (req.path == "/seg/forbidden.tif")
+            return vcr::test::LoopbackHttpServer::Response{403, "denied", {}, false};
+        if (req.path == "/seg/method_not_allowed.tif")
+            return vcr::test::LoopbackHttpServer::Response{405, "no head", {}, false};
+        if (req.path == "/seg/error.tif")
+            return vcr::test::LoopbackHttpServer::Response{500, "boom", {}, false};
+        if (req.path == "/seg/redirect.tif")
+            return vcr::test::LoopbackHttpServer::Response{302, "", {{"Location", "/seg/x.tif"}}, false};
+        return std::nullopt;
+    });
+    server.serveDirectory(served);
+
+    const auto countMethods = [&] {
+        std::size_t gets = 0, heads = 0;
+        for (const auto& r : server.requests()) {
+            if (r.method == "GET") ++gets;
+            else if (r.method == "HEAD") ++heads;
+        }
+        return std::pair{gets, heads};
+    };
+
+    // 1. Store::exists on unsigned HTTP store: present files (200, 204), missing (404), redirect (302->200).
+    server.clearRequests();
+    const vcr::zarr::Store segStore(fs::path(server.url() + "/seg"), vcr::zarr::Access{});
+    require(segStore.exists("meta.json"), "HEAD exists: meta.json");
+    require(segStore.exists("x.tif"), "HEAD exists: x.tif");
+    require(segStore.exists("y.tif"), "HEAD exists: y.tif");
+    require(segStore.exists("z.tif"), "HEAD exists: z.tif");
+    require(segStore.exists("no_content.tif"), "HEAD exists: 204 returns true");
+    require(!segStore.exists("missing.tif"), "HEAD exists: 404 returns false");
+    require(segStore.exists("redirect.tif"), "HEAD exists: 302 redirect followed");
+    {
+        const auto [gets, heads] = countMethods();
+        require(gets == 0, "Store::exists must send 0 GET requests on HTTP store, got " + std::to_string(gets));
+        require(heads == 8, "Store::exists expected 8 HEAD requests (6 direct + 2 via redirect), got " + std::to_string(heads));
+    }
+
+    // 2. Store::isNode uses HEAD and 0 GETs.
+    server.clearRequests();
+    const vcr::zarr::Store nodeStore(fs::path(server.url() + "/node"), vcr::zarr::Access{});
+    const vcr::zarr::Store emptyStore(fs::path(server.url() + "/empty"), vcr::zarr::Access{});
+    require(nodeStore.isNode(), "Store::isNode returns true when .zarray exists");
+    require(!emptyStore.isNode(), "Store::isNode returns false when no Zarr metadata exists");
+    {
+        const auto [gets, heads] = countMethods();
+        require(gets == 0, "Store::isNode must send 0 GET requests on HTTP store, got " + std::to_string(gets));
+        require(heads == 5, "Store::isNode expected 5 HEAD requests (1 hit + 4 misses), got " + std::to_string(heads));
+    }
+
+    // 3. 403 throws HttpDenied (with anonymous hint); 405 and 500 throw std::runtime_error.
+    server.clearRequests();
+    bool denied = false;
+    try {
+        (void)segStore.exists("forbidden.tif");
+    } catch (const vcr::HttpDenied& e) {
+        denied = std::string(e.what()).find("requested anonymously") != std::string::npos;
+    }
+    require(denied, "Store::exists on 403 must throw HttpDenied with anonymous hint");
+    {
+        const auto [gets, heads] = countMethods();
+        require(gets == 0 && heads == 1, "403 check sent 1 HEAD and 0 GETs");
+    }
+
+    server.clearRequests();
+    bool notAllowed = false;
+    try {
+        (void)segStore.exists("method_not_allowed.tif");
+    } catch (const vcr::HttpDenied&) {
+        require(false, "405 must not throw HttpDenied");
+    } catch (const std::runtime_error& e) {
+        notAllowed = std::string(e.what()).find("HTTP 405") != std::string::npos;
+    }
+    require(notAllowed, "Store::exists on 405 must throw std::runtime_error");
+    {
+        const auto [gets, heads] = countMethods();
+        require(gets == 0 && heads == 1, "405 check sent 1 HEAD and 0 GETs");
+    }
+
+    server.clearRequests();
+    bool serverError = false;
+    try {
+        (void)segStore.exists("error.tif");
+    } catch (const vcr::HttpDenied&) {
+        require(false, "500 must not throw HttpDenied");
+    } catch (const std::runtime_error&) {
+        serverError = true;
+    }
+    require(serverError, "Store::exists on 500 must throw std::runtime_error");
+    {
+        const auto [gets, heads] = countMethods();
+        require(gets == 0 && heads >= 1, "500 check sent only HEAD requests");
+    }
+}
+#endif
+
 int main()
 {
     const auto root = fs::temp_directory_path() /
@@ -1009,6 +1133,9 @@ int main()
         concurrentShards(root);
         pyramids(root);
         shardedPyramids(root);
+#ifndef _WIN32
+        storeExistsUsesHead(root);
+#endif
         std::cout << "every codec round-trips; skip-empty, regions, attributes and validation passed\n";
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n';

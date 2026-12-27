@@ -446,7 +446,7 @@ private:
         { std::lock_guard lock(mutex_); auth = auth_; }
         float delay = 0.25f;
         std::string last_error;
-        const bool get = std::strcmp(method, "GET") == 0, post = std::strcmp(method, "POST") == 0, put = std::strcmp(method, "PUT") == 0 || post;
+        const bool get = std::strcmp(method, "GET") == 0, head = std::strcmp(method, "HEAD") == 0, post = std::strcmp(method, "POST") == 0, put = std::strcmp(method, "PUT") == 0 || post;
         const bool upload_body = put || (any_status && upload_size > 0);
         const std::string payload = put && auth->kind == "s3" ? payload_hash(upload, upload_size) : sigv4_empty_payload();
         for (int attempt = 0; attempt <= options_.retries; ++attempt) {
@@ -459,7 +459,7 @@ private:
             if (options_.bypass_proxy) curl_easy_setopt(h, CURLOPT_PROXY, "");
             curl_easy_setopt(h, CURLOPT_PATH_AS_IS, options_.path_as_is ? 1L : 0L);
             curl_easy_setopt(h, CURLOPT_NOSIGNAL, 1L);
-            curl_easy_setopt(h, CURLOPT_FOLLOWLOCATION, get ? 1L : 0L);  // a redirected write is an error
+            curl_easy_setopt(h, CURLOPT_FOLLOWLOCATION, (get || head) ? 1L : 0L);  // a redirected write is an error
             curl_easy_setopt(h, CURLOPT_USERAGENT, "vc_reader");
             curl_easy_setopt(h, CURLOPT_ACCEPT_ENCODING, "");
             curl_easy_setopt(h, CURLOPT_CONNECTTIMEOUT_MS, options_.connect_timeout_ms);
@@ -499,7 +499,7 @@ private:
                 curl_easy_setopt(h, CURLOPT_READDATA, &body);
                 curl_easy_setopt(h, CURLOPT_INFILESIZE_LARGE, static_cast<curl_off_t>(upload_size));
                 headers.append("Expect:");  // no extra round trip per chunk
-            } else if (std::strcmp(method, "HEAD") == 0) {
+            } else if (head) {
                 curl_easy_setopt(h, CURLOPT_NOBODY, 1L);
             } else if (!get) {
                 curl_easy_setopt(h, CURLOPT_CUSTOMREQUEST, method);

@@ -2,6 +2,7 @@
 #include <fstream>
 #include <unistd.h>
 #include "vc_reader/s3_listing.hpp"
+#include "vc_reader/sftp.hpp"
 #include "../chunk_io.hpp"
 #include "vc_reader/zarr_write.hpp"
 #include "vc_reader/native/http.hpp"
@@ -216,8 +217,17 @@ bool Store::exists(const std::string& name) const
         std::error_code ec;
         return fs::exists(utf8Path(impl_->location) / utf8Path(name), ec);
     }
-    if (!impl_->signs) return read(name).has_value();
-    return impl_->signedRequest([&] { return impl_->client()->head(impl_->url(name)); });
+    if (sftp::isSftpUrl(impl_->location))
+        return read(name).has_value();
+    return impl_->signedRequest([&] {
+        try {
+            return impl_->client()->head(impl_->url(name));
+        } catch (const HttpDenied& e) {
+            if (impl_->access.kind == Access::Kind::Anonymous)
+                throw HttpDenied(std::string(e.what()) + " (requested anonymously: pass credentials)");
+            throw;
+        }
+    });
 }
 
 bool Store::remove(const std::string& name) const
