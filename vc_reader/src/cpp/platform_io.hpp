@@ -45,8 +45,8 @@ struct FileStat {
 // Shorter and network paths are returned as they are. open_file and replace_file use it.
 std::filesystem::path long_path(const std::filesystem::path& path);
 
-// Whether code that opens files by their plain name can open `path`.
-bool fits_plain_path(const std::filesystem::path& path);
+// Cache lookups and eviction use plain paths.
+void require_plain_path(const std::string& path);
 
 // open(2). The descriptor is binary and not inherited, and the file is shared for
 // read, write and delete, so it can be renamed over or removed while open, as on POSIX.
@@ -76,7 +76,7 @@ long process_id();
 
 // Only Windows limits a path below what the file system takes.
 inline std::filesystem::path long_path(std::filesystem::path path) { return path; }
-inline bool fits_plain_path(const std::filesystem::path&) { return true; }
+inline void require_plain_path(const std::string&) {}
 
 // open(2) with close-on-exec.
 inline int open_file(const std::filesystem::path& path, int flags, int mode = 0644)

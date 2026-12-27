@@ -451,6 +451,7 @@ bool EncodedFiles::publishFile(const std::string& location, const std::string& p
     std::optional<zarr::OpenOptions> options;
     if (zarr::isRemote(location)) options = resolve(location, roots);
     if (!options || roots.empty() || !options->cacheWrites) {
+        platform::require_plain_path(path);
         AtomicFile output(path);
         try {
             if (!fill(output.fd())) return false;

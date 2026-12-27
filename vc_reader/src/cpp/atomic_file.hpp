@@ -33,10 +33,6 @@ class AtomicFile {
 public:
     explicit AtomicFile(const std::string& path) : path_(path)
     {
-        // Only the temporary may be longer than a plain path: the disk cache lists, measures and
-        // evicts published files by plain name, so it would neither count nor remove a longer one.
-        if (!platform::fits_plain_path(utf8Path(path)))
-            throw std::system_error(ENAMETOOLONG, std::generic_category(), "create " + path);
         const auto parent = utf8Path(path).parent_path();
         if (!parent.empty()) std::filesystem::create_directories(platform::long_path(parent));
         tmp_ = vcr::temporary_path(path);
@@ -89,6 +85,12 @@ inline void atomic_write(const std::string& path, const std::uint8_t* data, std:
     AtomicFile file(path);
     file.write(data, n);
     file.publish();
+}
+
+inline void atomic_cache_write(const std::string& path, const std::uint8_t* data, std::size_t n)
+{
+    platform::require_plain_path(path);
+    atomic_write(path, data, n);
 }
 
 } // namespace vcr

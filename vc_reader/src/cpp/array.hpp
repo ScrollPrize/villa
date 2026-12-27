@@ -2317,7 +2317,7 @@ private:
         if (spec_.disk_cache)
             spec_.disk_cache->write(path, data, size);
         else
-            atomic_write(path, data, size);
+            atomic_cache_write(path, data, size);
     }
 
     void store_missing(const std::string& k)
@@ -2328,7 +2328,7 @@ private:
         if (path.empty())
             return;
         try {
-            atomic_write(path, nullptr, 0);
+            atomic_cache_write(path, nullptr, 0);
         } catch (const std::exception& e) {
             write_failed(e.what());
         }

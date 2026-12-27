@@ -788,7 +788,7 @@ namespace {
 // A file written by appending, read back by offset, renamed into place or removed when dropped.
 class SpoolFile {
 public:
-    explicit SpoolFile(fs::path path) : path_(std::move(path))
+    explicit SpoolFile(fs::path path) : path_(platform::long_path(std::move(path)))
     {
         if (path_.has_parent_path()) fs::create_directories(path_.parent_path());
         fd_ = platform::open_file(path_, O_RDWR | O_CREAT | O_TRUNC, 0644);

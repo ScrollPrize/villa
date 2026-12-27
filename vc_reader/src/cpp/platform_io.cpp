@@ -91,11 +91,13 @@ std::filesystem::path long_path(const std::filesystem::path& path)
     return L"\\\\?\\" + full.lexically_normal().make_preferred().native();
 }
 
-bool fits_plain_path(const std::filesystem::path& path)
+void require_plain_path(const std::string& path)
 {
+    const auto native = utf8Path(path);
     std::error_code error;
-    const auto full = std::filesystem::absolute(path, error);
-    return error || starts_with_two_separators(path) || full.native().size() < MAX_PATH;  // which counts the final null
+    const auto full = std::filesystem::absolute(native, error);
+    if (!error && !starts_with_two_separators(native) && full.native().size() >= MAX_PATH)
+        throw std::system_error(ENAMETOOLONG, std::generic_category(), "create " + path);
 }
 
 int open_file(const std::filesystem::path& path, int flags, int /*mode*/)
@@ -149,7 +151,7 @@ void sync_directory(const std::filesystem::path&, const std::string&) {}
 void replace_file(const std::filesystem::path& from, const std::filesystem::path& to, bool durable)
 {
     const DWORD flags = MOVEFILE_REPLACE_EXISTING | (durable ? MOVEFILE_WRITE_THROUGH : 0);
-    if (!::MoveFileExW(long_path(from).c_str(), long_path(to).c_str(), flags)) {
+    if (!::MoveFileExW(long_path(from).c_str(), to.c_str(), flags)) {
         const std::error_code error(static_cast<int>(::GetLastError()), std::system_category());
         throw std::filesystem::filesystem_error("cannot replace file", from, to, error);
     }
