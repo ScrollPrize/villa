@@ -170,6 +170,19 @@ void atomicFiles()
     }
     check(fs::file_size(longest) == 2 && std::distance(fs::directory_iterator(directory), {}) == 1,
           "publication under a name that leaves no room for its temporary");
+
+    // Network paths are passed on as written, with either separator.
+    for (const std::string server : {"//server/share/", "\\\\server\\share\\"}) {
+        const auto name = vcr::utf8Path(server + std::string(250 - server.size(), 'n'));
+        check(vcr::platform::long_path(name) == name, "a long network path was rewritten");
+    }
+#ifdef _WIN32
+    bool refused = false;
+    try { vcr::atomic_write((directory / std::string(60, 'g')).string(), first, 3); }
+    catch (const std::system_error& e) { refused = e.code() == std::errc::filename_too_long; }
+    check(refused && std::distance(fs::directory_iterator(directory), {}) == 1,
+          "a name of more than 259 characters was published");
+#endif
 }
 }
 int main()

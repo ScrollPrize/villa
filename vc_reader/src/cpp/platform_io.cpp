@@ -72,6 +72,12 @@ int adopt(HANDLE handle, int flags)
     }
     return fd;
 }
+
+// \\server\share, //server/share (as Qt writes it) or the \\?\ form.
+bool starts_with_two_separators(const std::filesystem::path& path)
+{
+    return path.native().find_first_not_of(L"\\/") > 1;
+}
 }  // namespace
 
 std::filesystem::path long_path(const std::filesystem::path& path)
@@ -79,10 +85,17 @@ std::filesystem::path long_path(const std::filesystem::path& path)
     constexpr std::size_t kPlainDirectoryLimit = 248;
     std::error_code error;
     const auto full = std::filesystem::absolute(path, error);
-    if (error || full.native().size() < kPlainDirectoryLimit || path.native().starts_with(L"\\\\"))
+    if (error || full.native().size() < kPlainDirectoryLimit || starts_with_two_separators(path))
         return path;
     // This form is passed on as it is written, so it takes no '/', "." or "..".
     return L"\\\\?\\" + full.lexically_normal().make_preferred().native();
+}
+
+bool fits_plain_path(const std::filesystem::path& path)
+{
+    std::error_code error;
+    const auto full = std::filesystem::absolute(path, error);
+    return error || starts_with_two_separators(path) || full.native().size() < MAX_PATH;  // which counts the final null
 }
 
 int open_file(const std::filesystem::path& path, int flags, int /*mode*/)
