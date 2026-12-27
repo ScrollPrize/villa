@@ -197,8 +197,6 @@ std::vector<std::pair<uint64_t, uint64_t>> mergeSpans(std::vector<std::pair<uint
     return out;
 }
 
-// The parts of [a, b) not in `ranges`. Two with at most kPathGap bytes between
-// them are one: those bytes cost less than another request.
 std::vector<std::pair<uint64_t, uint64_t>> notIn(const std::map<uint64_t, uint64_t>& ranges, uint64_t a, uint64_t b)
 {
     std::vector<std::pair<uint64_t, uint64_t>> parts;
@@ -209,7 +207,7 @@ std::vector<std::pair<uint64_t, uint64_t>> notIn(const std::map<uint64_t, uint64
         a = std::max(a, it->second);
     }
     if (a < b) parts.push_back({a, b});
-    return mergeSpans(std::move(parts), kPathGap);
+    return parts;
 }
 
 bool belowFloor(const fs::path& dir, uint64_t min_free_bytes, uint64_t needed)
@@ -666,11 +664,7 @@ void RemoteGridFile::writeAt(uint64_t offset, std::string bytes, Pieces* log)
     if (log && !in_memory_) log->push_back({offset, std::move(bytes)});
 }
 
-// Makes `ranges` (offset, length) readable. Neighbouring tiles name many of the
-// same paths, so only what the mirror lacks is fetched, and what another thread
-// is fetching is waited for. All of `ranges` goes to `log`, whoever fetched it:
-// a tile's record never reaches the pack before the bytes it needs (commit()
-// appends only those the pack lacks).
+// Log even bytes fetched by other threads so they reach the pack before the tile record.
 void RemoteGridFile::readMissing(const std::vector<std::pair<uint64_t, uint64_t>>& ranges, Pieces& log)
 {
     std::unique_lock lock(held_mutex_);
@@ -680,11 +674,14 @@ void RemoteGridFile::readMissing(const std::vector<std::pair<uint64_t, uint64_t>
             for (const auto& [offset, length] : others) addRange(coming, offset, offset + length);
         bool all_held = true;
         std::vector<std::pair<uint64_t, uint64_t>> mine;
-        for (const auto& [offset, length] : ranges)
-            for (const auto& [a, b] : notIn(held_, offset, offset + length)) {
-                all_held = false;
-                for (const auto& [from, to] : notIn(coming, a, b)) mine.push_back({from, to - from});
-            }
+        for (const auto& [offset, length] : ranges) {
+            if (notIn(held_, offset, offset + length).empty()) continue;
+            all_held = false;
+            // Bridge small held gaps only between bytes this thread still needs to fetch.
+            for (const auto& [a, b] : notIn(coming, offset, offset + length))
+                for (const auto& [from, to] : mergeSpans(notIn(held_, a, b), kPathGap))
+                    mine.push_back({from, to - from});
+        }
         if (all_held) break;
         if (mine.empty()) {
             arrived_.wait(lock);
