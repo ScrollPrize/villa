@@ -11,6 +11,8 @@ _order_margin = 0.05
 _edge_step_global_scale = 1.0
 _EDGE_STEP_ERRORS = ("absolute", "relative")
 _edge_step_error = "absolute"
+_stretch_confidence_power = 0.0
+_stretch_confidence_cache: tuple[tuple, tuple[torch.Tensor, ...]] | None = None
 _diagnostics_enabled = True
 _last_stats: dict[str, float] = {}
 _prev_point_mask: torch.Tensor | None = None
@@ -33,10 +35,12 @@ def configure(
 	order_margin: float | None = None,
 	edge_step_global_scale: float | None = None,
 	edge_step_error: str | None = None,
+	stretch_confidence_power: float | None = None,
 	diagnostics: bool = True,
 	reset_history: bool = True,
 ) -> None:
 	global _sdir_eps, _orient_min_det, _order_margin, _edge_step_global_scale, _edge_step_error
+	global _stretch_confidence_power
 	global _diagnostics_enabled, _last_stats, _prev_point_mask
 	if sdir_eps is not None:
 		_sdir_eps = max(1.0e-12, float(sdir_eps))
@@ -48,6 +52,11 @@ def configure(
 		_edge_step_global_scale = max(0.0, float(edge_step_global_scale))
 	if edge_step_error is not None:
 		_edge_step_error = _normalize_edge_step_error(edge_step_error)
+	if stretch_confidence_power is not None:
+		power = float(stretch_confidence_power)
+		if not power >= 0.0:
+			raise ValueError(f"flatten_stretch_confidence_power must be >= 0, got {stretch_confidence_power!r}")
+		_stretch_confidence_power = power
 	_diagnostics_enabled = bool(diagnostics)
 	if reset_history or not _diagnostics_enabled:
 		_last_stats = {}
@@ -76,6 +85,65 @@ def _edge_step_residual(uv_len: torch.Tensor, target: torch.Tensor, relative: bo
 	else:
 		err = uv_len - target
 	return torch.nan_to_num(err.square(), nan=0.0, posinf=1.0e12, neginf=0.0)
+
+
+def _edge_confidence(length: torch.Tensor, ok: torch.Tensor, power: float) -> torch.Tensor:
+	"""1 / (1 + max(0, length / median - 1) ** power) per edge, the median taken over the ok edges of this
+	class; 1 where not ok (such edges are masked by the losses anyway)."""
+	if not bool(ok.any()):
+		return torch.ones_like(length)
+	sel = length[ok]
+	if sel.numel() > 10_000_000:  # deterministic subsample: the median of a large class is stable
+		sel = sel[:: sel.numel() // 10_000_000]
+	ref = sel.median().clamp_min(1.0e-12)
+	w = 1.0 / (1.0 + torch.relu(length / ref - 1.0) ** power)
+	return torch.where(ok, w, torch.ones_like(w))
+
+
+@torch.no_grad()
+def stretch_confidence_weights(
+	xyz: torch.Tensor,
+	vertex_valid: torch.Tensor,
+	cell_valid: torch.Tensor,
+	power: float,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+	"""Per-cell and per-edge confidence of the source metric, from how much longer each source edge is than
+	the median edge of its class (row, column, and the two diagonals).
+
+	A source edge s times the median length gets weight 1 / (1 + max(0, s - 1) ** power): edges at or below the
+	median keep weight 1 and a stretched edge (a tear, where the source grid spans a gap) tends to s ** -power,
+	so its prescribed length counts as an uncertain target and the flat may open or close it. A cell takes the
+	smallest weight of its two row and two column edges. Returns (cell (H-1,W-1), row (H-1,W), column (H,W-1),
+	diag00 (H-1,W-1), diag01 (H-1,W-1)), float32 on the device of xyz.
+	"""
+	valid = vertex_valid.to(dtype=torch.bool) & torch.isfinite(xyz).all(dim=-1)
+	cell_valid = cell_valid.to(device=xyz.device, dtype=torch.bool)
+	xyz = xyz.float()
+	row = _edge_confidence(torch.linalg.vector_norm(xyz[1:] - xyz[:-1], dim=-1), valid[1:] & valid[:-1], power)
+	col = _edge_confidence(torch.linalg.vector_norm(xyz[:, 1:] - xyz[:, :-1], dim=-1),
+						   valid[:, 1:] & valid[:, :-1], power)
+	d00 = _edge_confidence(torch.linalg.vector_norm(xyz[1:, 1:] - xyz[:-1, :-1], dim=-1), cell_valid, power)
+	d01 = _edge_confidence(torch.linalg.vector_norm(xyz[1:, :-1] - xyz[:-1, 1:], dim=-1), cell_valid, power)
+	cell = torch.minimum(torch.minimum(row[:, :-1], row[:, 1:]), torch.minimum(col[:-1], col[1:]))
+	return cell, row, col, d00, d01
+
+
+def _stretch_weights_for(
+	xyz: torch.Tensor,
+	vertex_valid: torch.Tensor,
+	cell_valid: torch.Tensor,
+) -> tuple[torch.Tensor, ...] | None:
+	"""stretch_confidence_weights at the configured power, cached for the (immutable) source buffers; None when
+	the power is 0 (off)."""
+	global _stretch_confidence_cache
+	if _stretch_confidence_power <= 0.0:
+		return None
+	key = (xyz.data_ptr(), tuple(xyz.shape), str(xyz.device), vertex_valid.data_ptr(), cell_valid.data_ptr(),
+		   _stretch_confidence_power)
+	if _stretch_confidence_cache is None or _stretch_confidence_cache[0] != key:
+		_stretch_confidence_cache = (key, stretch_confidence_weights(
+			xyz, vertex_valid, cell_valid, _stretch_confidence_power))
+	return _stretch_confidence_cache[1]
 
 
 def configure_compile(
@@ -336,6 +404,7 @@ def _flatten_forward_sdir_core(
 	cell_valid: torch.Tensor,
 	domain_step: torch.Tensor,
 	eps: float,
+	cell_weight: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
 	u00 = uv[:-1, :-1]
 	u10 = uv[1:, :-1]
@@ -373,9 +442,12 @@ def _flatten_forward_sdir_core(
 		& (det_uv > eps)
 	)
 	mask = valid.to(dtype=uv.dtype)
+	if cell_weight is not None:
+		mask = mask * cell_weight.to(dtype=uv.dtype)
 	wsum = mask.sum()
 	weighted = (lm * mask).sum()
-	loss = torch.where(wsum > 0, weighted / wsum.clamp_min(1.0), weighted * 0.0)
+	loss = torch.where(wsum > 0, weighted / wsum.clamp_min(1.0e-12 if cell_weight is not None else 1.0),
+					   weighted * 0.0)
 	return loss, lm, mask, valid
 
 
@@ -398,6 +470,7 @@ def _flatten_forward_combined_core(
 	use_edge_step: bool,
 	edge_step_global_scale: float,
 	edge_step_relative: bool = False,
+	stretch_weights: tuple[torch.Tensor, ...] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
 	"""Combined diagnostics-free forward flatten objective.
 
@@ -445,11 +518,13 @@ def _flatten_forward_combined_core(
 		& (det_uv > eps)
 	)
 	sdir_mask = sdir_valid.to(dtype=uv.dtype)
+	if stretch_weights is not None:
+		sdir_mask = sdir_mask * stretch_weights[0].to(dtype=uv.dtype)
 	sdir_weight = sdir_mask.sum()
 	sdir_sum = (sdir_lm * sdir_mask).sum()
 	sdir_loss = torch.where(
 		sdir_weight > 0,
-		sdir_sum / sdir_weight.clamp_min(1.0),
+		sdir_sum / sdir_weight.clamp_min(1.0e-12 if stretch_weights is not None else 1.0),
 		sdir_sum * 0.0,
 	)
 
@@ -481,6 +556,7 @@ def _flatten_forward_combined_core(
 			domain_step,
 			edge_step_global_scale,
 			edge_step_relative,
+			None if stretch_weights is None else stretch_weights[1:],
 		)
 
 	avg_mask_f = avg_mask.to(dtype=uv.dtype)
@@ -551,8 +627,13 @@ def _flatten_edge_step_core(
 	domain_step: torch.Tensor,
 	global_scale: float,
 	relative: bool = False,
+	edge_weights: tuple[torch.Tensor, ...] | None = None,
 ) -> torch.Tensor:
-	"""Match each local UV edge length to its measured physical source length."""
+	"""Match each local UV edge length to its measured physical source length.
+
+	edge_weights (row, column, diag00, diag01 confidences, see stretch_confidence_weights) weight each edge's
+	error and its share of the global-scale average; None weighs every edge 1.
+	"""
 	step = domain_step.to(device=uv.device, dtype=uv.dtype).clamp_min(1.0e-12)
 	valid = (
 		vertex_valid.to(device=uv.device, dtype=torch.bool)
@@ -563,12 +644,18 @@ def _flatten_edge_step_core(
 		valid,
 		cell_valid.to(device=uv.device, dtype=torch.bool),
 	)
+	row_w, col_w, d00_w, d01_w = (None,) * 4 if edge_weights is None else edge_weights
 	sum_loss = uv.sum() * 0.0
 	sum_weight = uv.new_zeros(())
 	sum_ratio = uv.new_zeros(())
 	sum_ratio_weight = uv.new_zeros(())
 
-	def _ratio_contribution(delta_uv: torch.Tensor, delta_xyz: torch.Tensor, mask: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+	def _ratio_contribution(
+		delta_uv: torch.Tensor,
+		delta_xyz: torch.Tensor,
+		mask: torch.Tensor,
+		weight: torch.Tensor | None = None,
+	) -> tuple[torch.Tensor, torch.Tensor]:
 		uv_len = torch.linalg.vector_norm(delta_uv, dim=-1)
 		phys_len = torch.linalg.vector_norm(delta_xyz, dim=-1)
 		ok = (
@@ -579,6 +666,8 @@ def _flatten_edge_step_core(
 			& (phys_len > 0.0)
 		)
 		mask_f = ok.to(dtype=uv.dtype)
+		if weight is not None:
+			mask_f = mask_f * weight.to(dtype=uv.dtype)
 		return ((phys_len / uv_len.clamp_min(1.0e-12)) * mask_f).sum(), mask_f.sum()
 
 	def _loss_contribution(
@@ -586,6 +675,7 @@ def _flatten_edge_step_core(
 		delta_xyz: torch.Tensor,
 		mask: torch.Tensor,
 		target_scale: torch.Tensor,
+		weight: torch.Tensor | None = None,
 	) -> tuple[torch.Tensor, torch.Tensor]:
 		uv_len = torch.linalg.vector_norm(delta_uv, dim=-1)
 		phys_len = torch.linalg.vector_norm(delta_xyz, dim=-1)
@@ -598,6 +688,8 @@ def _flatten_edge_step_core(
 			& (phys_len > 0.0)
 		)
 		mask_f = ok.to(dtype=uv.dtype)
+		if weight is not None:
+			mask_f = mask_f * weight.to(dtype=uv.dtype)
 		return (lm * mask_f).sum(), mask_f.sum()
 
 	if int(uv.shape[0]) > 1:
@@ -605,6 +697,7 @@ def _flatten_edge_step_core(
 				uv[1:, :] - uv[:-1, :],
 				xyz[1:, :] - xyz[:-1, :],
 				row_edge_valid & valid[1:, :] & valid[:-1, :],
+				row_w,
 			)
 		sum_ratio = sum_ratio + part_ratio
 		sum_ratio_weight = sum_ratio_weight + part_ratio_weight
@@ -613,6 +706,7 @@ def _flatten_edge_step_core(
 				uv[:, 1:] - uv[:, :-1],
 				xyz[:, 1:] - xyz[:, :-1],
 				col_edge_valid & valid[:, 1:] & valid[:, :-1],
+				col_w,
 			)
 		sum_ratio = sum_ratio + part_ratio
 		sum_ratio_weight = sum_ratio_weight + part_ratio_weight
@@ -621,6 +715,7 @@ def _flatten_edge_step_core(
 				uv[1:, 1:] - uv[:-1, :-1],
 				xyz[1:, 1:] - xyz[:-1, :-1],
 				diag00_valid & valid[1:, 1:] & valid[:-1, :-1],
+				d00_w,
 			)
 		sum_ratio = sum_ratio + part_ratio
 		sum_ratio_weight = sum_ratio_weight + part_ratio_weight
@@ -628,6 +723,7 @@ def _flatten_edge_step_core(
 				uv[1:, :-1] - uv[:-1, 1:],
 				xyz[1:, :-1] - xyz[:-1, 1:],
 				diag01_valid & valid[1:, :-1] & valid[:-1, 1:],
+				d01_w,
 			)
 		sum_ratio = sum_ratio + part_ratio
 		sum_ratio_weight = sum_ratio_weight + part_ratio_weight
@@ -644,6 +740,7 @@ def _flatten_edge_step_core(
 				xyz[1:, :] - xyz[:-1, :],
 				row_edge_valid & valid[1:, :] & valid[:-1, :],
 				target_scale,
+				row_w,
 			)
 		sum_loss = sum_loss + part_loss
 		sum_weight = sum_weight + part_weight
@@ -653,6 +750,7 @@ def _flatten_edge_step_core(
 				xyz[:, 1:] - xyz[:, :-1],
 				col_edge_valid & valid[:, 1:] & valid[:, :-1],
 				target_scale,
+				col_w,
 			)
 		sum_loss = sum_loss + part_loss
 		sum_weight = sum_weight + part_weight
@@ -662,6 +760,7 @@ def _flatten_edge_step_core(
 				xyz[1:, 1:] - xyz[:-1, :-1],
 				diag00_valid & valid[1:, 1:] & valid[:-1, :-1],
 				target_scale,
+				d00_w,
 			)
 		sum_loss = sum_loss + part_loss
 		sum_weight = sum_weight + part_weight
@@ -670,10 +769,15 @@ def _flatten_edge_step_core(
 				xyz[1:, :-1] - xyz[:-1, 1:],
 				diag01_valid & valid[1:, :-1] & valid[:-1, 1:],
 				target_scale,
+				d01_w,
 			)
 		sum_loss = sum_loss + part_loss
 		sum_weight = sum_weight + part_weight
-	return torch.where(sum_weight > 0, sum_loss / sum_weight.clamp_min(1.0), sum_loss * 0.0)
+	return torch.where(
+		sum_weight > 0,
+		sum_loss / sum_weight.clamp_min(1.0e-12 if edge_weights is not None else 1.0),
+		sum_loss * 0.0,
+	)
 
 
 def flatten_combined_loss(
@@ -747,6 +851,7 @@ def flatten_combined_loss_parts(
 		step_loss == "edge",
 		float(_edge_step_global_scale),
 		_edge_step_error == "relative",
+		_stretch_weights_for(xyz, vertex_valid, cell_valid),
 	)
 
 
@@ -781,6 +886,7 @@ def _flatten_forward_sdir_loss(
 		cell_valid,
 		domain_step,
 		eps,
+		None if (sw := _stretch_weights_for(xyz, vertex_valid, cell_valid)) is None else sw[0],
 	)
 
 	if _diagnostics_enabled:
@@ -972,6 +1078,7 @@ def flatten_edge_step_loss(
 		domain_step,
 		float(_edge_step_global_scale),
 		_edge_step_error == "relative",
+		None if (sw := _stretch_weights_for(xyz, vertex_valid, cell_valid)) is None else sw[1:],
 	)
 	if not _diagnostics_enabled:
 		return loss, (), ()

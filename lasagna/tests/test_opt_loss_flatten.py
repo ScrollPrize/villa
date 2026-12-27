@@ -642,19 +642,24 @@ class FlattenLossTest(unittest.TestCase):
 		backend: str | None,
 		step_loss: str = "map",
 		edge_step_error: str = "absolute",
+		stretch_confidence_power: float = 0.0,
 	) -> None:
 		weights = torch.tensor([1.0, 0.1, 1.0, 10.0], device=device, dtype=torch.float32)
+		xyz = _flat_grid(8, 9)
+		if stretch_confidence_power > 0.0:
+			xyz[4:, :5, 1] += 3.0  # a tear: one row interval 4x the others over five columns
 
 		def _evaluate(*, combined: bool) -> tuple[torch.Tensor, list[torch.Tensor]]:
 			opt_loss_flatten.configure(
 				orient_min_det=1.1,
 				edge_step_error=edge_step_error,
+				stretch_confidence_power=stretch_confidence_power,
 				diagnostics=False,
 				reset_history=True,
 			)
 			opt_loss_flatten.configure_compile(enabled=combined, backend=backend)
 			mdl = _make_flatten_model(
-				_flat_grid(8, 9),
+				xyz,
 				device=device,
 				mesh_step=1,
 				flatten_direction="forward",
@@ -695,6 +700,7 @@ class FlattenLossTest(unittest.TestCase):
 				diagnostics=True,
 				orient_min_det=0.0,
 				edge_step_error="absolute",
+				stretch_confidence_power=0.0,
 				reset_history=True,
 			)
 			opt_loss_flatten.configure_compile(enabled=False)
@@ -718,6 +724,15 @@ class FlattenLossTest(unittest.TestCase):
 			backend="eager",
 			step_loss="edge",
 			edge_step_error="relative",
+		)
+
+	def test_combined_forward_stretch_confidence_loss_matches_individual_losses_and_gradients(self) -> None:
+		self._assert_combined_forward_flatten_loss_matches_individual_losses_and_gradients(
+			device=torch.device("cpu"),
+			backend="eager",
+			step_loss="edge",
+			edge_step_error="relative",
+			stretch_confidence_power=2.0,
 		)
 
 	@unittest.skipUnless(torch.cuda.is_available(), "CUDA is not available")
@@ -849,6 +864,37 @@ class FlattenLossTest(unittest.TestCase):
 			self.assertEqual(opt_loss_flatten._edge_step_error, "relative")
 		finally:
 			opt_loss_flatten.configure(diagnostics=True, edge_step_error="absolute", reset_history=True)
+
+	def test_optimizer_applies_stretch_confidence_stage_arg(self) -> None:
+		mdl = _make_flatten_model(_flat_grid(6, 7), mesh_step=1, flatten_direction="forward")
+		stages = optimizer.load_stages_cfg({
+			"args": {"model-init": "flatten"},
+			"base": {"flatten_sdir": 1.0, "flatten_edge_step": 0.1},
+			"stages": [{
+				"name": "flatten",
+				"steps": 1,
+				"lr": 0.0,
+				"params": ["map_flatten_ms"],
+				"args": {
+					"flatten_stretch_confidence_power": 3.0,
+					"flatten_diagnostics": False,
+					"flatten_max_update": 0.0,
+					"status_interval": 0,
+				},
+			}],
+		})
+		try:
+			optimizer.optimize(
+				model=mdl,
+				data=fit._dummy_flatten_data(),
+				stages=stages,
+				snapshot_interval=0,
+				snapshot_fn=lambda **_kw: None,
+				progress_fn=lambda **_kw: None,
+			)
+			self.assertEqual(opt_loss_flatten._stretch_confidence_power, 3.0)
+		finally:
+			opt_loss_flatten.configure(diagnostics=True, stretch_confidence_power=0.0, reset_history=True)
 
 	def test_requested_output_step_overrides_measured_source_step(self) -> None:
 		mdl = _make_flatten_model(_flat_grid(5, 5, sx=3.0, sy=3.0), mesh_step=20)
@@ -1057,6 +1103,71 @@ class FlattenLossTest(unittest.TestCase):
 			opt_loss_flatten.configure(edge_step_global_scale=1.0, edge_step_error="absolute", reset_history=True)
 		# The tear's squared misfit no longer scales with its physical length.
 		self.assertLess(losses["relative"] * 10.0, losses["absolute"])
+
+	def _tear_model(self) -> tuple[fit_model.Model3D, fit_model.FitResult3D]:
+		# One source row interval is 4x the nominal 20 (a tear); the UV map is the uniform grid.
+		xyz = _flat_grid(4, 3, sx=20.0, sy=20.0)
+		xyz[2:, :, 1] += 60.0
+		mdl = _make_flatten_model(
+			xyz,
+			mesh_step=20,
+			flatten_direction="forward",
+			flatten_output_step=20.0,
+			flatten_output_margin=0.0,
+		)
+		map_yx = torch.empty(4, 3, 2, dtype=torch.float32)
+		map_yx[..., 0] = torch.arange(4, dtype=torch.float32).view(4, 1)
+		map_yx[..., 1] = torch.arange(3, dtype=torch.float32).view(1, 3)
+		_set_flatten_map(mdl, map_yx)
+		return mdl, mdl(fit._dummy_flatten_data(), needs=fit_model.ModelForwardNeeds(flatten=True))
+
+	def test_stretch_confidence_weights_follow_edge_length_over_class_median(self) -> None:
+		mdl, _res = self._tear_model()
+		cell, row, col, d00, d01 = opt_loss_flatten.stretch_confidence_weights(
+			mdl.flatten_source_xyz, mdl.flatten_source_valid, mdl.flatten_source_cell_valid, 2.0)
+		# rows: median row edge 20, the tear interval (row 1) is 80 -> 1 / (1 + 3^2)
+		expected_row = torch.ones(3, 3)
+		expected_row[1] = 0.1
+		self.assertTrue(torch.allclose(row, expected_row))
+		self.assertTrue(torch.equal(col, torch.ones(4, 2)))
+		self.assertTrue(torch.allclose(cell, expected_row[:, :2]))
+		# diagonals: median sqrt(2) * 20, the tear cells' sqrt(17) * 20
+		s = (17.0 / 2.0) ** 0.5
+		expected_diag = torch.ones(3, 2)
+		expected_diag[1] = 1.0 / (1.0 + (s - 1.0) ** 2)
+		self.assertTrue(torch.allclose(d00, expected_diag))
+		self.assertTrue(torch.allclose(d01, expected_diag))
+		# a higher power trusts the tear less
+		cell4 = opt_loss_flatten.stretch_confidence_weights(
+			mdl.flatten_source_xyz, mdl.flatten_source_valid, mdl.flatten_source_cell_valid, 4.0)[0]
+		self.assertAlmostEqual(float(cell4[1, 0]), 1.0 / 82.0, places=6)
+
+	def test_stretch_confidence_downweights_tear_in_edge_step_and_sdir(self) -> None:
+		_mdl, res = self._tear_model()
+		edge_count = 3 * 3 + 4 * 2 + 2 * 3 * 2
+		diag_uv, diag_target = 2.0 ** 0.5, 17.0 ** 0.5
+		w_row = 0.1
+		w_diag = 1.0 / (1.0 + ((17.0 / 2.0) ** 0.5 - 1.0) ** 2)
+		weight_sum = edge_count - 3 * (1.0 - w_row) - 4 * (1.0 - w_diag)
+		expected_edge = (3 * w_row * (1.0 / 4.0 - 1.0) ** 2
+						 + 4 * w_diag * (diag_uv / diag_target - 1.0) ** 2) / weight_sum
+		try:
+			opt_loss_flatten.configure(edge_step_global_scale=0.0, edge_step_error="relative", reset_history=True)
+			unweighted_sdir = float(opt_loss_flatten.flatten_sdir_loss(res=res)[0].detach())
+			opt_loss_flatten.configure(stretch_confidence_power=2.0, reset_history=True)
+			edge = float(opt_loss_flatten.flatten_edge_step_loss(res=res)[0].detach())
+			sdir = float(opt_loss_flatten.flatten_sdir_loss(res=res)[0].detach())
+		finally:
+			opt_loss_flatten.configure(edge_step_global_scale=1.0, edge_step_error="absolute",
+									   stretch_confidence_power=0.0, reset_history=True)
+		self.assertAlmostEqual(edge, expected_edge, places=5)
+		# sdir: only the two tear cells (weight 0.1) misfit; the 4 others are isometric
+		self.assertAlmostEqual(sdir, unweighted_sdir * 6.0 / 2.0 * (2 * 0.1) / (4 + 2 * 0.1), places=5)
+
+	def test_stretch_confidence_power_rejects_negative(self) -> None:
+		with self.assertRaises(ValueError):
+			opt_loss_flatten.configure(stretch_confidence_power=-1.0, reset_history=True)
+		self.assertEqual(opt_loss_flatten._stretch_confidence_power, 0.0)
 
 	def test_edge_step_error_rejects_unknown_name(self) -> None:
 		with self.assertRaises(ValueError):
