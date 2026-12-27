@@ -28,16 +28,17 @@ output geometry is never taken from a decimated mesh. A level of 1 solves at ful
   * tall meshes: with the default levels the solve cannot move the map far from its first-level start at long
     range (Adam moves every pyramid scale of the map by about lr output pixels per step), so where the surface's
     row lengths drift with z (whole-height scroll exports) rows keep the start's column spacing and the flat is
-    distorted band by band. Coarser levels first (--levels 32,16,8,4,2; each coarse grid is small, so they are
-    cheap) let the long-range layout settle before the fine levels. With --handoff residual each level starts
+    distorted band by band. Coarser levels first, down to a grid of a few tens of rows (e.g. --levels
+    128,64,32,16,8,4,2 for ~3000 rows, 32,16,8,4,2 for ~1000; each coarse grid is small, so they are cheap), let
+    the long-range layout settle before the fine levels. With --handoff residual each level starts
     from its own --init start plus the previous level's correction to that level's start, instead of from the
     previous map itself: a coarse grid's edges are chords that shorten as it coarsens, and handing over the
     absolute map would carry that shortening (a few % at f=32 on a tightly wound scroll) into the flat for
     good. lasagna/configs/flatten_fast_nofilter_nosnap_reledge_stretchconf.json also weights each source edge and
     cell by its stretch confidence (lasagna stage arg flatten_stretch_confidence_power; a source edge s times its
     class median counts 1 / (1 + max(0, s-1)^4)), so torn strips can open or shear instead of spreading their
-    distortion into the intact surface around them. For a whole-height export:
-      --levels 32,16,8,4,2 --steps-scale 1,1,1,0.5,0.3 --handoff residual
+    distortion into the intact surface around them. For a whole-height export of ~3000 rows:
+      --levels 128,64,32,16,8,4,2 --steps-scale 1,1,1,1,1,0.5,0.3 --handoff residual
       --config ../lasagna/configs/flatten_fast_nofilter_nosnap_reledge_stretchconf.json
 
   * --metric also reports the non-tear within10 share per 4000-voxel z band ('non_tear zLO-HI').

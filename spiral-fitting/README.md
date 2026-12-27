@@ -650,10 +650,11 @@ CUDA_VISIBLE_DEVICES=0,1,2,3 runners/run_chain.sh --tag s1 --preset pherc0332 \
 ```
 
 For tall exports (thousands of rows, e.g. a whole-height scroll), pass
-`--flatten-args "--levels 32,16,8,4,2 --steps-scale 1,1,1,0.5,0.3 --handoff
-residual --config
-../lasagna/configs/flatten_fast_nofilter_nosnap_reledge_stretchconf.json"`:
-the coarser first levels let the flat's long-range layout settle (the default
+`--flatten-args "--levels 128,64,32,16,8,4,2 --steps-scale
+1,1,1,1,1,0.5,0.3 --handoff residual --config
+../lasagna/configs/flatten_fast_nofilter_nosnap_reledge_stretchconf.json"`
+(start the levels where the decimated grid has a few tens of rows: 128 for
+~3000 rows, 32 for ~1000): the coarser first levels let the flat's long-range layout settle (the default
 8,4,2 keeps each row near its starting length), the residual handoff stops
 the coarse grids' chord shortening from carrying into the flat, and the stretch-confidence
 config stops torn strips from distorting the intact surface around them (see
