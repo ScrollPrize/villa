@@ -485,6 +485,37 @@ turns (a wrong handedness or fiber scale) refuses the solve. The log reports
 the counts (fibers, dropped fibers, components, the largest one, kept fibers,
 pieces and points), the largest step of `w` and `c`.
 
+With `model_umbilicus_transform` `radial_fade` (below), `w` is first re-read
+in the fade's frame: each kept point's `w` gains the signed turn (within half
+a turn) from its step-0 angle under the umbilicus shear to its step-0 angle
+under the fade, so `c`, its spread, `w_s` and the sheet labels relate to the
+fade exactly as they relate to the shear (a label changes by one only where
+the two frames put a point on opposite sides of θ = 0). `w_min`/`w_max`, and
+so the gauge, are unchanged. The log adds the correction's size.
+
+#### Umbilicus placement
+
+The outermost step of spiral → slice places the canonical frame on the
+umbilicus. By default (`model_umbilicus_transform` `shear`) every slice is
+translated by the umbilicus smoothed over 75 slices, a z-dependent shear of
+the whole cross-section. Where the core is kinked, that shears the outer
+walls as much as the core, and the flow must undo it. `radial_fade`
+translates a canonical-frame point `p` of slice `z` by
+
+    u_bar(z) + w(|p|) (u(z) - u_bar(z)),   w(r) = 1 - 3t^2 + 2t^3, t = min(r/R, 1)
+
+with `u` the shear's umbilicus and `u_bar` the whole umbilicus Gaussian-smoothed
+along z by `model_umbilicus_fade_axis_sigma_fraction` × `model_flow_bounds_radius`
+(default 0.5; smoothed over the whole curve, not the fit window): the core
+follows the umbilicus, everything beyond `R` =
+`model_umbilicus_fade_radius_fraction` × `model_flow_bounds_radius` (default
+0.75) follows the smooth axis. The map is a diffeomorphism of each slice while
+`|u - u_bar| · max|w'| = 1.5 |u - u_bar| / R < 1`; the fit refuses a setting
+whose bound exceeds 0.8 over the flow domain. The inverse is solved by
+fixed-point then Newton steps and differentiated implicitly. The table
+`(z, u, u_bar)` is a model buffer, so a checkpoint keeps the axis it was
+trained with.
+
 #### Constraint cut
 
 One badly violated crossing can tie a mislabelled group of fibers into the

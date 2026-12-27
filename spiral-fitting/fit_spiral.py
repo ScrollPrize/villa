@@ -1534,18 +1534,46 @@ class FitContext:
         path = os.path.abspath(os.path.expanduser(path))
         return {'fiber_weights': read_fiber_weights(path), 'weights_source': path}
 
+    def _umbilicus_curve_zyx(self):
+        """The umbilicus at every fit z slice over its control points' z
+        extent and the flow domain's (float32 [N, 3]), from which the radial-
+        fade umbilicus transform smooths its axis so the axis does not depend
+        on the fit window; None with the shear."""
+        if self.config.get('model_umbilicus_transform', 'shear') == 'shear':
+            return None
+        margin = int(self.config['model_flow_bounds_z_margin'])
+        control_z = np.asarray(self.umbilicus.x, dtype=np.float64)
+        z_lo = int(np.floor(min(control_z.min(), self.model_z_begin - margin)))
+        z_hi = int(np.ceil(max(control_z.max(), self.model_z_end + margin)))
+        zs = np.arange(z_lo, z_hi + 1, dtype=np.float64)
+        return torch.from_numpy(np.concatenate(
+            [zs[:, None], self.umbilicus(zs)], axis=-1).astype(np.float32))
+
     def _measure_fiber_seam_offset(self):
         """c, the solve's seam against Spiral's theta = 0 under the step-0
         transform, and w_s at the kept fiber points (set_seam_offset); then
         the fiber CC loss over them (None when no fiber point is in the z
         window)."""
-        from fiber_solve_inputs import undeformed_theta
+        from fiber_solve_inputs import undeformed_theta, umbilicus_frame_correction_turns
         from fiber_cc_loss import FiberCCLoss
         self.fiber_cc_loss = None
         if self.fiber_solve is None:
             return
+        model = self.spiral_and_transform
+        theta0 = undeformed_theta(model, self.fiber_solve.zyx)
+        frame_correction = None
+        if model.umbilicus_fade_enabled:
+            # The solve's w is an angle around the umbilicus line; re-express
+            # it in the radial fade's step-0 frame by the angle each point
+            # turns between the shear's step-0 frame and the fade's, so the
+            # seam offset, the sheet labels and the loss targets relate to
+            # the fade exactly as they relate to the shear.
+            frame_correction = umbilicus_frame_correction_turns(
+                theta0, undeformed_theta(
+                    model, self.fiber_solve.zyx,
+                    umbilicus_transform=model.shear_umbilicus_transform))
         line = self.fiber_solve.set_seam_offset(
-            undeformed_theta(self.spiral_and_transform, self.fiber_solve.zyx))
+            theta0, frame_correction_turns=frame_correction)
         log = self.input_log if self.dist.is_main_process else (lambda line: None)
         log(line)
         self.fiber_cc_loss = FiberCCLoss.build(
@@ -2291,6 +2319,7 @@ class FitContext:
             flow_max_corner_zyx=self.flow_max_corner_spiral_zyx,
             config=self.config,
             spiral_outward_sense=self.spiral_outward_sense,
+            umbilicus_curve_zyx=self._umbilicus_curve_zyx(),
         )
         self.spiral_and_transform.to(self.device)
         self._measure_fiber_seam_offset()

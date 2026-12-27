@@ -180,21 +180,33 @@ def circular_median(turns):
     return c, np.mod(turns - c + 0.5, 1.0) - 0.5
 
 
-def undeformed_theta(model, zyx, chunk=200_000):
+def undeformed_theta(model, zyx, chunk=200_000, umbilicus_transform=None):
     """Wrapped Spiral angle theta_0 (float32 semantics, as float64) of fit-frame
     ZYX points under the model's step-0 slice-to-spiral transform, which
     does not depend on the trained parameters (ported from the frozen
-    winding_convention.undeformed_phi)."""
+    winding_convention.undeformed_phi); with ``umbilicus_transform``, under
+    that transform in place of the model's umbilicus placement."""
     import torch
     from sample_spiral import get_theta
     zyx = np.asarray(zyx, dtype=np.float32)
     out = np.empty(len(zyx), dtype=np.float64)
-    transform = model.get_slice_to_spiral_transform(truncate_at_step=0)
+    transform = model.get_slice_to_spiral_transform(
+        truncate_at_step=0, umbilicus_transform=umbilicus_transform)
     with torch.inference_mode():
         for lo in range(0, len(zyx), chunk):
             spiral = transform(torch.from_numpy(zyx[lo:lo + chunk]).to(model.device))
             out[lo:lo + chunk] = get_theta(spiral[:, 1:])[0].double().cpu().numpy()
     return out
+
+
+def umbilicus_frame_correction_turns(theta, reference_theta):
+    """The signed turn, in [-0.5, 0.5), from wrapped angles
+    ``reference_theta`` to ``theta`` (float64): what a winding coordinate
+    read in the reference frame gains when read in the other, as long as the
+    two frames' angles at a point differ by less than half a turn."""
+    delta = (np.asarray(theta, dtype=np.float64)
+             - np.asarray(reference_theta, dtype=np.float64)) / (2 * np.pi)
+    return np.mod(delta + 0.5, 1.0) - 0.5
 
 
 @dataclasses.dataclass
@@ -301,20 +313,32 @@ class WindingSolve:
             f'{len(self.w):,} of {self.window_point_count:,} points kept at spacing '
             f'{self.min_point_spacing:g}']
 
-    def set_seam_offset(self, theta0):
+    def set_seam_offset(self, theta0, frame_correction_turns=None):
         """Measure c, the circular median over the kept points of
         phi_seam - theta_0 / 2pi (phi_seam = w mod 1), and set w_s = w - c
         and the undeformed sheet labels n0.
         ``theta0`` is Spiral's wrapped angle at the kept points under the
         step-0 transform (undeformed_theta). Refuses the solve when the 99th
         percentile of the deviation from c exceeds SEAM_OFFSET_SPREAD_MAX
-        turns (a wrong handedness or fiber scale). Returns the log line."""
+        turns (a wrong handedness or fiber scale). Returns the log line.
+        ``frame_correction_turns`` (per kept point, see
+        umbilicus_frame_correction_turns) is added to w first, to read the
+        solve's winding in a model frame other than the umbilicus shear's;
+        ``w`` itself (and w_min / w_max) stay as read."""
+        w = self.w
+        correction_line = ''
+        if frame_correction_turns is not None and len(self.w):
+            correction = np.asarray(frame_correction_turns, dtype=np.float64)
+            w = self.w + correction
+            correction_line = (
+                f'; umbilicus frame correction |dw| p99 {np.percentile(np.abs(correction), 99):.4f}, '
+                f'max {np.abs(correction).max():.4f} turns')
         if not len(self.w):
             self.c, self.c_spread_p99, self.w_s = None, None, self.w.copy()
             self.n0 = np.zeros(0, dtype=np.int64)
             return 'winding solve: no fiber point in the z window; c not measured'
         c, deviation = circular_median(
-            np.mod(self.w, 1.0) - np.asarray(theta0, dtype=np.float64) / (2 * np.pi))
+            np.mod(w, 1.0) - np.asarray(theta0, dtype=np.float64) / (2 * np.pi))
         spread = float(np.percentile(np.abs(deviation), 99))
         if spread > SEAM_OFFSET_SPREAD_MAX:
             raise WindingSolveError(
@@ -322,11 +346,12 @@ class WindingSolve:
                 f'c = {c:.3f} turns, but the 99th percentile of the deviation from it is '
                 f'{spread:.3f} turns (at most {SEAM_OFFSET_SPREAD_MAX}); check the '
                 'handedness, the umbilicus and the fiber store\'s scale')
-        self.c, self.c_spread_p99, self.w_s = c, spread, self.w - c
+        self.c, self.c_spread_p99, self.w_s = c, spread, w - c
         self.n0 = np.round(
             self.w_s - np.asarray(theta0, dtype=np.float64) / (2 * np.pi)).astype(np.int64)
         return (f'winding solve: c = {c:.3f} turns (seam vs Spiral theta = 0), '
-                f'99th-percentile deviation {spread:.4f} turns over {len(self.w):,} points')
+                f'99th-percentile deviation {spread:.4f} turns over {len(self.w):,} points'
+                + correction_line)
 
 
 def read_fiber_uuid_list(path):

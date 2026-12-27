@@ -59,6 +59,7 @@ def filter_known_config_keys(values, allowed, *, label, warn=print):
 _ENUMS = {
     "model_flow_integration_solver": ["rk4"],
     "model_flow_field_type": ["cartesian", "cylindrical", "bspline", "bspline_cylindrical"],
+    "model_umbilicus_transform": ["shear", "radial_fade"],
     "track_radius_target": ["mean", "median"],
     "dense_spacing_mode": ["grad_mag", "winding_model"],
     "loss_gap_smoothness_norm": ["l2", "l1"],
@@ -216,6 +217,9 @@ def describe_catalog(catalog, descriptions=None):
 # checkpoint written under another count loads with a printed notice.
 CHECKPOINT_MODEL_SHAPE_KEYS = (
     "model_flow_integration_solver",
+    "model_umbilicus_transform",
+    "model_umbilicus_fade_radius_fraction",
+    "model_umbilicus_fade_axis_sigma_fraction",
     "model_num_flow_stages", "model_flow_bounds_z_margin",
     "model_flow_bounds_radius", "model_flow_voxel_resolution",
     "model_flow_field_type", "model_gap_expander_logit_resolution",
@@ -246,6 +250,9 @@ CHECKPOINT_MODEL_SHAPE_KEYS = (
 # construction — the safe answer.
 MODEL_STAGE_KEYS = frozenset({
     "model_flow_integration_solver",
+    "model_umbilicus_transform",
+    "model_umbilicus_fade_radius_fraction",
+    "model_umbilicus_fade_axis_sigma_fraction",
     "model_num_flow_stages",
     "model_flow_bounds_radius",
     "model_flow_voxel_resolution",
@@ -264,6 +271,9 @@ MODEL_STAGE_KEYS = frozenset({
 
 _MODEL_STRUCTURE_KEYS = frozenset({
     "model_flow_integration_solver",
+    "model_umbilicus_transform",
+    "model_umbilicus_fade_radius_fraction",
+    "model_umbilicus_fade_axis_sigma_fraction",
     "model_num_flow_stages",
     "model_flow_bounds_z_margin",
     "model_flow_bounds_radius",
@@ -493,6 +503,14 @@ class Config:
         self.model_num_flow_stages = 2
         self.model_flow_bounds_z_margin = 160
         self.model_flow_bounds_radius = 3200
+        # How the canonical frame is placed on the umbilicus: "shear" (a
+        # per-slice translation by the umbilicus) or "radial_fade" (the core
+        # follows the umbilicus, the outer walls a heavily smoothed axis; see
+        # transforms.RadialFadeUmbilicusTransform). The fade radius and the
+        # axis' Gaussian sigma are fractions of model_flow_bounds_radius.
+        self.model_umbilicus_transform = "shear"
+        self.model_umbilicus_fade_radius_fraction = 0.75
+        self.model_umbilicus_fade_axis_sigma_fraction = 0.5
         self.model_flow_voxel_resolution = 32
         self.model_flow_field_type = "bspline_cylindrical"
         self.model_flow_field_high_res_lr_scale_initial = 0.2

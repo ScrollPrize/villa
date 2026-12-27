@@ -478,6 +478,20 @@ class VaryingLinearTransform(pyro.distributions.transforms.Transform):
         return self._call(input_zyx, inverse=True)
 
 
+# The umbilicus shear's Gaussian smoothing of the umbilicus, in samples
+# (fit z slices: the fit samples the umbilicus at every slice).
+UMBILICUS_SMOOTHING_SIGMA = 75.
+
+
+def smoothed_umbilicus_yx(umbilicus_zyx, sigma=UMBILICUS_SMOOTHING_SIGMA):
+    """The umbilicus' yx (``umbilicus_zyx`` [N, 3], one row per z sample)
+    Gaussian-smoothed along z by ``sigma`` samples (nearest-edge padding),
+    as a float32 tensor on the umbilicus' device."""
+    yx_filtered = scipy.ndimage.gaussian_filter1d(
+        umbilicus_zyx[:, 1:].cpu().numpy(), sigma=float(sigma), axis=0, mode='nearest')
+    return torch.from_numpy(yx_filtered).to(umbilicus_zyx.device).contiguous()
+
+
 class UmbilicusTransform(pyro.distributions.transforms.Transform):
 
     # This translates in the yx plane by a z-dependent value (i.e. shears the volume) s.t. the origin is moved to the umbilicus
@@ -488,8 +502,7 @@ class UmbilicusTransform(pyro.distributions.transforms.Transform):
     def __init__(self, umbilicus_zyx, event_dim=2, cache_size=0):
         super().__init__(cache_size=cache_size)
         self._event_dim = event_dim
-        yx_filtered = scipy.ndimage.gaussian_filter1d(umbilicus_zyx[:, 1:].cpu().numpy(), sigma=75., axis=0, mode='nearest')
-        self._yx = torch.from_numpy(yx_filtered).to(umbilicus_zyx.device).contiguous()
+        self._yx = smoothed_umbilicus_yx(umbilicus_zyx)
         self._z = umbilicus_zyx[:, :1].contiguous()
 
     def _call(self, input_zyx, inverse=False):
@@ -505,9 +518,162 @@ class UmbilicusTransform(pyro.distributions.transforms.Transform):
         return self._call(input_zyx, inverse=True)
 
 
+# The radial-fade umbilicus transform refuses an axis whose contraction bound
+# |u - u_bar| * max|w'| exceeds this (it must stay below 1 for the transform
+# to be invertible; the margin keeps the inverse's iteration fast and the
+# Jacobian determinant >= 1 - this).
+UMBILICUS_FADE_MAX_CONTRACTION = 0.8
+# max over r of |w'(r)| * R for the fade profile below (at r = R / 2).
+UMBILICUS_FADE_MAX_SLOPE = 1.5
+# Iterations of the inverse solve: fixed-point steps (a contraction of factor
+# at most UMBILICUS_FADE_MAX_CONTRACTION) then Newton steps.
+UMBILICUS_FADE_FIXED_POINT_STEPS = 3
+UMBILICUS_FADE_NEWTON_STEPS = 4
+
+
+def umbilicus_fade_weight(p_yx, radius, with_gradient=False):
+    """The fade profile w at canonical-frame yx offsets ``p_yx`` [..., 2]:
+    w = 1 - 3 t^2 + 2 t^3 with t = min(|p| / radius, 1), so w(0) = 1,
+    w(radius) = 0, w' = 0 at both ends, and max |w'| = 1.5 / radius. Built
+    from s = |p|^2 / radius^2 (t^3 = s^1.5) so it is differentiable at
+    p = 0. With ``with_gradient`` also returns grad_p w [..., 2]
+    = -6 (1 - t) p / radius^2 (zero beyond the radius)."""
+    s = ((p_yx * p_yx).sum(dim=-1) / (radius * radius)).clamp(max=1.)
+    # s ** 1.5, not s * sqrt(s): its autograd derivative is finite (0) at 0.
+    w = 1. - 3. * s + 2. * s.pow(1.5)
+    if not with_gradient:
+        return w
+    grad = (-6. / (radius * radius)) * (1. - s.sqrt())[..., None] * p_yx
+    return w, grad
+
+
+class RadialFadeUmbilicusTransform(pyro.distributions.transforms.Transform):
+    """The umbilicus placement as a radius-dependent per-slice translation:
+
+        out_yx = p + u_bar(z) + w(|p|) (u(z) - u_bar(z)),   z unchanged,
+
+    ``p`` the canonical-frame (pre-transform) yx, u the umbilicus smoothed as
+    the shear smooths it (UmbilicusTransform), u_bar a heavily smoothed axis
+    and w the fade profile of radius R (umbilicus_fade_weight): the core
+    follows u, everything at or beyond R is translated by u_bar alone. With
+    u = u_bar it is the shear.
+
+    Along every ray the map is p -> p + w(|p|) d with d = u - u_bar, whose
+    Jacobian I + d grad_w^T has determinant 1 + grad_w . d >= 1 - |d| max|w'|;
+    it is a diffeomorphism of each slice when |d| max|w'| < 1 (the deviation
+    from the identity is then a contraction), which the owner checks
+    (check_umbilicus_fade_invertible). The inverse solves
+    p + w(|p|) d = q - u_bar by fixed-point then Newton steps without
+    gradients, then one Newton step with gradients from the (detached)
+    solution, whose gradient is the implicit-function one,
+    dp = J^-1 (dq - w dd - du_bar) (Sherman-Morrison for J^-1); the
+    umbilicus itself carries no gradient (it is not learned).
+
+    ``table`` is [N, 5]: z, u (yx), u_bar (yx), one row per z sample, read
+    by linear interpolation as the shear reads its centre."""
+
+    domain = pyro.distributions.constraints.real_vector
+    codomain = domain
+
+    def __init__(self, table, radius, event_dim=2, cache_size=0):
+        super().__init__(cache_size=cache_size)
+        self._event_dim = event_dim
+        self._z = table[:, :1].contiguous()
+        self._centres = table[:, 1:].contiguous()
+        self.radius = float(radius)
+
+    def _axes(self, z):
+        centres = interp1d(z.contiguous(), self._z, self._centres)
+        u_bar = centres[..., 2:]
+        return u_bar, centres[..., :2] - u_bar
+
+    def _call(self, input_zyx):
+        u_bar, d = self._axes(input_zyx[..., 0])
+        p = input_zyx[..., 1:]
+        w = umbilicus_fade_weight(p, self.radius)
+        return torch.cat([input_zyx[..., :1], p + u_bar + w[..., None] * d], dim=-1)
+
+    def _newton_step(self, p, target, d):
+        w, grad = umbilicus_fade_weight(p, self.radius, with_gradient=True)
+        residual = p + w[..., None] * d - target
+        # (I + d g^T)^-1 r = r - d (g . r) / (1 + g . d)
+        correction = residual - d * ((grad * residual).sum(-1) / (1. + (grad * d).sum(-1)))[..., None]
+        return p - correction
+
+    def _inverse(self, input_zyx):
+        u_bar, d = self._axes(input_zyx[..., 0])
+        target = input_zyx[..., 1:] - u_bar
+        with torch.no_grad():
+            d0, target0 = d.detach(), target.detach()
+            p = target0
+            for _ in range(UMBILICUS_FADE_FIXED_POINT_STEPS):
+                p = target0 - umbilicus_fade_weight(p, self.radius)[..., None] * d0
+            for _ in range(UMBILICUS_FADE_NEWTON_STEPS):
+                p = self._newton_step(p, target0, d0)
+        # A last Newton step from the detached solution, with gradients when
+        # they are enabled (always taken, so the value does not depend on
+        # the grad mode).
+        p = self._newton_step(p, target, d)
+        return torch.cat([input_zyx[..., :1], p], dim=-1)
+
+
+def check_umbilicus_fade_invertible(table, radius, z_lo=None, z_hi=None):
+    """Refuse (ValueError) a radial-fade table ([N, 5], see
+    RadialFadeUmbilicusTransform) whose contraction bound
+    max |u - u_bar| * max|w'| exceeds UMBILICUS_FADE_MAX_CONTRACTION over its
+    samples and, linearly extrapolated as the transform reads it, at ``z_lo``
+    / ``z_hi`` (the flow domain's ends). Returns the bound."""
+    zs = table[:, :1].contiguous()
+    probe = [zs.reshape(-1)]
+    extra = [float(z) for z in (z_lo, z_hi) if z is not None]
+    if extra:
+        probe.append(torch.tensor(extra, dtype=zs.dtype, device=zs.device))
+    probe = torch.cat(probe)
+    centres = interp1d(probe.contiguous(), zs, table[:, 1:].contiguous())
+    deviation = (centres[:, :2] - centres[:, 2:]).norm(dim=-1)
+    worst = int(deviation.argmax())
+    bound = float(deviation[worst]) * UMBILICUS_FADE_MAX_SLOPE / float(radius)
+    if not np.isfinite(bound) or bound > UMBILICUS_FADE_MAX_CONTRACTION:
+        raise ValueError(
+            f'radial-fade umbilicus transform would not be safely invertible: the umbilicus '
+            f'departs {float(deviation[worst]):.1f} voxels from the smoothed axis at z = '
+            f'{float(probe[worst]):.1f}, so |u - u_bar| * max|w\'| = {bound:.3f} with fade radius '
+            f'{float(radius):.1f} (at most {UMBILICUS_FADE_MAX_CONTRACTION} allowed); raise '
+            'model_umbilicus_fade_radius_fraction or lower model_umbilicus_fade_axis_sigma_fraction')
+    return bound
+
+
+def umbilicus_fade_table(umbilicus_zyx, axis_sigma, curve_zyx=None):
+    """The radial-fade table [N, 5] (z, u, u_bar) on ``umbilicus_zyx``'s z
+    samples: u smoothed as the shear smooths it, u_bar the Gaussian
+    smoothing (sigma ``axis_sigma`` fit voxels) of ``curve_zyx`` (the
+    umbilicus sampled at unit z spacing over a range at least as long as the
+    window, typically the whole scroll, so the axis does not depend on the
+    fit window; default ``umbilicus_zyx`` itself, nearest-edge padded),
+    interpolated onto those samples."""
+    zs = umbilicus_zyx[:, :1].contiguous()
+    u = smoothed_umbilicus_yx(umbilicus_zyx)
+    curve = umbilicus_zyx if curve_zyx is None else curve_zyx
+    curve = torch.as_tensor(curve, dtype=torch.float32)
+    spacing = np.diff(curve[:, 0].cpu().numpy())
+    if len(spacing) and not np.allclose(spacing, spacing[0]):
+        raise ValueError('the umbilicus curve for the radial-fade axis must be evenly sampled in z')
+    step = float(spacing[0]) if len(spacing) else 1.
+    axis = scipy.ndimage.gaussian_filter1d(
+        curve[:, 1:].cpu().numpy().astype(np.float64), sigma=float(axis_sigma) / step,
+        axis=0, mode='nearest')
+    axis = torch.from_numpy(axis.astype(np.float32)).to(zs.device)
+    u_bar = interp1d(zs.reshape(-1), curve[:, :1].to(zs.device).contiguous(), axis)
+    return torch.cat([zs, u, u_bar], dim=-1).contiguous()
+
+
+def _check_loaded_umbilicus_fade(module, incompatible_keys):
+    module.check_umbilicus_fade_invertible()
+
+
 class SpiralAndTransform(nn.Module):
 
-    def __init__(self, flow_integration_steps, flow_integration_solver, flow_min_corner_zyx, flow_max_corner_zyx, umbilicus_zyx, config, spiral_outward_sense='CW'):
+    def __init__(self, flow_integration_steps, flow_integration_solver, flow_min_corner_zyx, flow_max_corner_zyx, umbilicus_zyx, config, spiral_outward_sense='CW', umbilicus_curve_zyx=None):
 
         super().__init__()
 
@@ -521,7 +687,23 @@ class SpiralAndTransform(nn.Module):
         self.dr_per_winding_scale = 12.  # larger value increases effective learning rate
         self.linear_logits_scale = 40.  # larger value increases effective learning rate
 
-        self.umbilicus_transform = UmbilicusTransform(umbilicus_zyx)
+        self.shear_umbilicus_transform = UmbilicusTransform(umbilicus_zyx)
+        # The umbilicus placement (see model_umbilicus_transform): the shear,
+        # or the radial fade, whose table (z, u, u_bar) is a persistent
+        # buffer so a checkpoint restores the exact axis it was trained with
+        # whatever umbilicus curve the loader passes.
+        self.umbilicus_fade_radius = None
+        mode = config.get('model_umbilicus_transform', 'shear')
+        if mode == 'radial_fade':
+            radius = float(config['model_flow_bounds_radius'])
+            self.umbilicus_fade_radius = radius * float(config['model_umbilicus_fade_radius_fraction'])
+            self.register_buffer('umbilicus_fade_table', umbilicus_fade_table(
+                umbilicus_zyx, radius * float(config['model_umbilicus_fade_axis_sigma_fraction']),
+                umbilicus_curve_zyx))
+            self.check_umbilicus_fade_invertible()
+            self.register_load_state_dict_post_hook(_check_loaded_umbilicus_fade)
+        elif mode != 'shear':
+            raise ValueError(f'unknown model_umbilicus_transform {mode!r}')
         self.gap_min_gap = float(config.get(
             'model_gap_expander_min_gap', 1.0))
         self.gap_softplus_bias = float(
@@ -560,6 +742,27 @@ class SpiralAndTransform(nn.Module):
             config['model_gap_expander_logit_resolution'],
             config.get('model_gap_expander_coarse_logit_resolution', 0),
             config.get('model_gap_expander_coarse_lr_scale', 1.0))
+
+    @property
+    def umbilicus_fade_enabled(self):
+        return self.umbilicus_fade_radius is not None
+
+    @property
+    def umbilicus_transform(self):
+        """The transform that places the canonical frame on the umbilicus
+        (the outermost step of spiral -> slice)."""
+        if self.umbilicus_fade_radius is None:
+            return self.shear_umbilicus_transform
+        return RadialFadeUmbilicusTransform(self.umbilicus_fade_table, self.umbilicus_fade_radius)
+
+    def check_umbilicus_fade_invertible(self):
+        """check_umbilicus_fade_invertible over the flow domain's z range;
+        the contraction bound (None for the shear)."""
+        if self.umbilicus_fade_radius is None:
+            return None
+        return check_umbilicus_fade_invertible(
+            self.umbilicus_fade_table, self.umbilicus_fade_radius,
+            float(self.flow_min_corner_zyx[0]), float(self.flow_max_corner_zyx[0]))
 
     def make_gap_expander_params(self, resolution, coarse_resolution=0, coarse_lr_scale=1.0):
         """Fresh (identity) gap-expander parameters for this model's flow z
@@ -616,9 +819,10 @@ class SpiralAndTransform(nn.Module):
             maybe_flip = [pyro.distributions.transforms.AffineTransform(loc=0., scale=_acw_flip_scale(self.device))]
         return gap_expander, maybe_flip, diffeomorphism, truncate_frac
 
-    def _get_gap_and_outer_transforms(self, truncate_at_step=None, shared=None):
+    def _get_gap_and_outer_transforms(self, truncate_at_step=None, shared=None, umbilicus_transform=None):
         """The gap expander and, in spiral -> slice order, the transforms
-        applied after it (flip, flow, linear map, umbilicus)."""
+        applied after it (flip, flow, linear map, umbilicus; the model's own
+        umbilicus transform unless ``umbilicus_transform`` is given)."""
         gap_expander, maybe_flip, diffeomorphism, truncate_frac = self._get_transform_parts(truncate_at_step, shared)
         scaled_linear_logits = (
             shared[1] if shared is not None
@@ -627,15 +831,15 @@ class SpiralAndTransform(nn.Module):
             *maybe_flip,
             diffeomorphism,
             VaryingLinearTransform(scaled_linear_logits, self.flow_min_corner_zyx[0], self.flow_max_corner_zyx[0], truncate_frac),
-            self.umbilicus_transform,
+            self.umbilicus_transform if umbilicus_transform is None else umbilicus_transform,
         ]
 
-    def get_slice_to_spiral_transform(self, truncate_at_step=None, shared=None):
+    def get_slice_to_spiral_transform(self, truncate_at_step=None, shared=None, umbilicus_transform=None):
         # `shared` optionally supplies the (dr_per_winding, scaled_linear_logits,
         # pinned_scaled_gap_logits) triple from get_shared_transform_tensors(),
         # typically as detached leaves so many separate loss backwards can run
         # through one transform instance without retain_graph.
-        gap_expander, outer = self._get_gap_and_outer_transforms(truncate_at_step, shared)
+        gap_expander, outer = self._get_gap_and_outer_transforms(truncate_at_step, shared, umbilicus_transform)
         return pyro.distributions.transforms.ComposeTransform([gap_expander, *outer]).inv
 
     def get_slice_to_intermediate_transform(self):
