@@ -150,11 +150,10 @@
          // against 3.5 % for the polylines and 0.9 % for the bucket indices,
          // and 96-100 % through a 47 cm^2 trace held at the default budget), so
          // the RSS cost stays well under the budget there (1.8 GB at a 4 GiB
-         // budget in the sweep above). That is a property of those stores,
-         // not of the accounting: a store keeps about 110 bytes of heap for
-         // every bucket it was asked for, a pass over all buckets of a sparse
-         // slice can hold many times its file, and the charge then follows
-         // the heap. Mappings are file-backed, so concurrent tracers working
+         // budget in the sweep above). v3 stores read bucket indices directly
+         // from mmap with zero heap per bucket; only legacy v1/v2 stores keep
+         // decoded bucket indices on the heap (~110 bytes per visited bucket).
+         // Mappings are file-backed, so concurrent tracers working
          // the same grids share those pages through the page cache.
          //
          // The default of 2 GiB keeps the resident cost near the ~1 GiB the

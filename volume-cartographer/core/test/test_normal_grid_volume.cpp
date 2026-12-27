@@ -657,13 +657,11 @@ static fs::path makeBucketSlices(const std::string& tag, int n, int side)
     return d;
 }
 
-TEST_CASE("Byte budget: the bucket indices a store decodes are charged, "
-          "and not below what they take from the heap")
+TEST_CASE("Byte budget: v3 bucket indices are read directly from mmap with zero heap charge")
 {
-    // A mapped store keeps the index list of every bucket it was ever asked
-    // for, until it is destroyed. With many buckets that is far more than the
-    // file: here a 1 MiB file whose buckets, once all visited, hold about
-    // 27 MB of heap. The charge has to follow.
+    // GridStore v3 stores bucket index ranges and flat path offsets in the
+    // mapping, so querying sparse/empty buckets allocates nothing on the heap
+    // and adds nothing to residentBytes().
     const int kSide = 512;                                  // 262,144 buckets
     auto d = makeBucketSlices("bucket_charge", 1, kSide);
     const size_t file = fs::file_size(d / "xy" / "000000.grid");
@@ -674,6 +672,7 @@ TEST_CASE("Byte budget: the bucket indices a store decodes are charged, "
     const size_t before = g->residentBytes();
     CHECK(before == file);                                  // nothing decoded yet
     CHECK(g->cacheStats().bucketIndexEntries == 0);
+    CHECK(g->cacheStats().bucketIndexBytes == 0);
 
     // Every bucket except the first row, through the query the tracer uses.
     // The only path lies in the first row, so no polyline is decoded.
@@ -692,61 +691,40 @@ TEST_CASE("Byte budget: the bucket indices a store decodes are charged, "
     CHECK(seen == 0);
 
     const auto st = g->cacheStats();
-    const size_t visited = static_cast<size_t>(kSide) * (kSide - 1);
-    CHECK(st.bucketIndexEntries == visited);
+    CHECK(st.bucketIndexEntries == 0);
+    CHECK(st.bucketIndexBytes == 0);
     CHECK(st.decodedPathBytes == 0);
-    const size_t after = g->residentBytes();
-    CHECK(after - before == st.bucketIndexBytes);           // exactly the bucket indices
-    CHECK(st.bucketIndexBytes > 20 * file);                 // and they dwarf the file
+    CHECK(g->residentBytes() == before);
 
 #ifdef VC_TEST_HAVE_MALLINFO2
-    // What the pass really allocated (the scratch vectors stay empty: no
-    // bucket of the query holds an index). The charge must not be below it,
-    // and should not be far above it either. Skipped when glibc's counters do
-    // not see the allocations (a sanitizer or a preloaded allocator).
+    const size_t visited = static_cast<size_t>(kSide) * (kSide - 1);
     const size_t heap = heap_after > heap_before ? heap_after - heap_before : 0;
-    MESSAGE("bucket indices of a " << file << "-byte file: " << visited << " entries, charged "
-            << st.bucketIndexBytes << " bytes, heap grew by " << heap << " bytes ("
-            << static_cast<double>(heap) / visited << " per entry)");
-    if (heap >= visited * 32) {
-        CHECK(st.bucketIndexBytes >= heap);
-        CHECK(st.bucketIndexBytes <= heap + heap / 4);
-    }
+    MESSAGE("v3 bucket scan of a " << file << "-byte file: " << visited
+            << " buckets, charged " << st.bucketIndexBytes
+            << " bytes, heap grew by " << heap << " bytes");
+    CHECK(heap < visited * 16);
 #endif
 
     // A second pass over the same buckets allocates and charges nothing more.
     g->forEach(cv::Rect(0, 8, kSide * 8, (kSide - 1) * 8), scratch,
                [&](const std::shared_ptr<std::vector<cv::Point>>&) { ++seen; });
-    CHECK(g->residentBytes() == after);
+    CHECK(g->residentBytes() == before);
     fs::remove_all(d);
 }
 
-TEST_CASE("Byte budget: growth of the stores' bucket indices is re-counted and evicts")
+TEST_CASE("Byte budget: v3 sparse bucket scans add zero charge and trigger no evictions")
 {
-    // The same drift as the decoded polylines above, from the other cache: the
-    // stores are charged their files at insertion and grow only by bucket
-    // indices afterwards. Before they were counted, this working set stayed
-    // resident at any budget.
+    // With direct mmap reads on v3, visiting empty buckets across many sparse
+    // slices adds zero bytes to residentBytes(), so a budget that fits the
+    // mapped files keeps all slices resident without evicting.
     const int kSlices = 60;
-    const int kSide = 128;                                  // 16,384 buckets: 1.7 MB once visited
+    const int kSide = 128;                                  // 16,384 buckets per slice
     auto d = makeBucketSlices("bucket_drift", kSlices, kSide);
     const cv::Rect away(0, 8, kSide * 8, (kSide - 1) * 8);  // every bucket but the first row
+    const size_t one_file = fs::file_size(d / "xy" / "000000.grid");
 
-    size_t before = 0, after = 0;
-    {
-        NormalGridVolume probe(d.string());
-        auto g = probe.get_grid(0, 0);
-        REQUIRE(g != nullptr);
-        before = g->residentBytes();
-        vc::core::util::GridStore::QueryScratch scratch;
-        g->forEach(away, scratch, [](const std::shared_ptr<std::vector<cv::Point>>&) {});
-        after = g->residentBytes();
-        CHECK(g->cacheStats().decodedPathBytes == 0);       // the growth is bucket indices only
-    }
-    REQUIRE(after > 10 * before);
-
-    // Fits every store as inserted, but not once their buckets were visited.
-    const size_t budget = kSlices * before + (kSlices * (after - before)) / 2;
+    // Fits every store as inserted with modest headroom for metadata/overhead.
+    const size_t budget = kSlices * one_file + (kSlices * one_file) / 2;
     ScopedEnv b("VC_GRID_CACHE_BYTES", std::to_string(budget));
     NormalGridVolume v(d.string());
     std::vector<std::shared_ptr<const vc::core::util::GridStore>> held;
@@ -755,21 +733,99 @@ TEST_CASE("Byte budget: growth of the stores' bucket indices is re-counted and e
         REQUIRE(g != nullptr);
         held.push_back(g);
     }
-    CHECK(v.cacheStats().liveGridEntries == kSlices);       // fits, for now
+    CHECK(v.cacheStats().liveGridEntries == kSlices);
     v.resetCacheStats();
 
     vc::core::util::GridStore::QueryScratch scratch;
     for (auto& g : held) {
         g->forEach(away, scratch, [](const std::shared_ptr<std::vector<cv::Point>>&) {});
+        CHECK(g->residentBytes() == one_file);
     }
     const auto grown = v.cacheStats();
     CHECK(grown.decodedPathBytes == 0);
-    CHECK(grown.bucketIndexBytes == kSlices * (after - before));
-    CHECK(grown.bucketIndexEntries == static_cast<size_t>(kSlices) * kSide * (kSide - 1));
+    CHECK(grown.bucketIndexBytes == 0);
+    CHECK(grown.bucketIndexEntries == 0);
 
-    // Reads only, as in the polyline test: 3 x 65536 hits make the periodic
-    // re-count fire at least twice, and only an eviction can cause a miss.
+    // Periodic re-count fires at least twice; nothing grew, so nothing evicts.
     for (int i = 0; i < 3 * 65536; ++i) REQUIRE(v.get_grid(0, i % kSlices) != nullptr);
-    CHECK(v.cacheStats().gridMisses > 0);
+    CHECK(v.cacheStats().gridMisses == 0);
+    CHECK(v.cacheStats().liveGridEntries == kSlices);
+    fs::remove_all(d);
+}
+
+TEST_CASE("Byte budget: legacy v2 bucket indices are still cached and charged")
+{
+    auto putBE = [](std::vector<uint8_t>& out, uint32_t v) {
+        out.push_back(static_cast<uint8_t>((v >> 24) & 0xFF));
+        out.push_back(static_cast<uint8_t>((v >> 16) & 0xFF));
+        out.push_back(static_cast<uint8_t>((v >> 8) & 0xFF));
+        out.push_back(static_cast<uint8_t>(v & 0xFF));
+    };
+
+    // Build a minimal valid v2 file: 16 buckets (4x4, cell_size=8), one 2-point
+    // path in bucket 0, 15 empty buckets.
+    auto d = makeEmptyNgvDir("legacy_v2_buckets", /*sparseVolume=*/1);
+    const uint32_t kSide = 4;
+    const uint32_t kBuckets = kSide * kSide;
+    const uint32_t header_size = 13 * 4;
+    std::vector<uint8_t> buckets;
+    putBE(buckets, 1u); // bucket 0: 1 path
+    putBE(buckets, 0u); // offset 0
+    for (uint32_t i = 1; i < kBuckets; ++i) {
+        putBE(buckets, 0u); // empty bucket
+    }
+    std::vector<uint8_t> paths;
+    putBE(paths, 0u); // start.x
+    putBE(paths, 0u); // start.y
+    putBE(paths, 2u); // 2 int8 delta bytes (1 segment)
+    paths.push_back(3);
+    paths.push_back(3);
+
+    const uint32_t buckets_off = header_size;
+    const uint32_t paths_off = buckets_off + static_cast<uint32_t>(buckets.size());
+    const uint32_t meta_off = paths_off + static_cast<uint32_t>(paths.size());
+
+    std::vector<uint8_t> file;
+    putBE(file, 0x56434753u); // "VCGS"
+    putBE(file, 2u);          // version 2
+    putBE(file, 0u); putBE(file, 0u);
+    putBE(file, kSide * 8u); putBE(file, kSide * 8u);
+    putBE(file, 8u);          // cell_size
+    putBE(file, kBuckets);
+    putBE(file, 1u);          // num_paths
+    putBE(file, buckets_off);
+    putBE(file, paths_off);
+    putBE(file, meta_off);
+    putBE(file, 0u);          // json_meta_size
+    file.insert(file.end(), buckets.begin(), buckets.end());
+    file.insert(file.end(), paths.begin(), paths.end());
+
+    const auto p = d / "xy" / "000000.grid";
+    {
+        std::ofstream out(p, std::ios::binary | std::ios::trunc);
+        out.write(reinterpret_cast<const char*>(file.data()),
+                  static_cast<std::streamsize>(file.size()));
+    }
+
+    NormalGridVolume v(d.string());
+    auto g = v.get_grid(0, 0);
+    REQUIRE(g != nullptr);
+    const size_t before = g->residentBytes();
+    vc::core::util::GridStore::QueryScratch scratch;
+    size_t seen = 0;
+    g->forEach(cv::Rect(0, 8, kSide * 8, (kSide - 1) * 8), scratch,
+               [&](const std::shared_ptr<std::vector<cv::Point>>&) { ++seen; });
+    CHECK(seen == 0);
+    const auto st = g->cacheStats();
+    CHECK(st.bucketIndexEntries == kSide * (kSide - 1));
+    CHECK(st.bucketIndexBytes > 0);
+    CHECK(g->residentBytes() - before == st.bucketIndexBytes);
+
+    // Path in bucket 0 still decodes accurately.
+    auto hit = g->get(cv::Rect(0, 0, 8, 8));
+    REQUIRE(hit.size() == 1);
+    REQUIRE(hit[0]->size() == 2);
+    CHECK((*hit[0])[0] == cv::Point(0, 0));
+    CHECK((*hit[0])[1] == cv::Point(3, 3));
     fs::remove_all(d);
 }

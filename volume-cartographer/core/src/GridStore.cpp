@@ -158,15 +158,28 @@ public:
                     return;
                 }
             }
-            for (int y = range.startY; y <= range.endY; ++y) {
-                for (int x = range.startX; x <= range.endX; ++x) {
-                    int index = y * grid_size_.width + x;
-                    auto bucket_ptr = get_bucket_offsets(index);
-                    if (bucket_ptr && !bucket_ptr->empty()) {
-                        scratch.ids.insert(
-                            scratch.ids.end(),
-                            bucket_ptr->begin(),
-                            bucket_ptr->end());
+            if (file_version_ >= 3) {
+                for (int y = range.startY; y <= range.endY; ++y) {
+                    const size_t row_base = static_cast<size_t>(y) * static_cast<size_t>(grid_size_.width);
+                    for (int x = range.startX; x <= range.endX; ++x) {
+                        const auto span = bucket_offsets_v3(row_base + static_cast<size_t>(x));
+                        for (uint32_t i = 0; i < span.count; ++i) {
+                            scratch.ids.push_back(
+                                read_be_u32_at(span.data, static_cast<size_t>(i) * sizeof(uint32_t)));
+                        }
+                    }
+                }
+            } else {
+                for (int y = range.startY; y <= range.endY; ++y) {
+                    for (int x = range.startX; x <= range.endX; ++x) {
+                        int index = y * grid_size_.width + x;
+                        auto bucket_ptr = get_bucket_offsets(index);
+                        if (bucket_ptr && !bucket_ptr->empty()) {
+                            scratch.ids.insert(
+                                scratch.ids.end(),
+                                bucket_ptr->begin(),
+                                bucket_ptr->end());
+                        }
                     }
                 }
             }
@@ -229,11 +242,21 @@ public:
                 if (failed) return result;
             }
             std::unordered_set<size_t> all_offsets;
-            size_t num_buckets = grid_size_.width * grid_size_.height;
-            for(size_t i = 0; i < num_buckets; ++i) {
-                auto bucket_ptr = get_bucket_offsets(i);
-                if (bucket_ptr) {
-                    all_offsets.insert(bucket_ptr->begin(), bucket_ptr->end());
+            const size_t num_buckets = static_cast<size_t>(grid_size_.width) * static_cast<size_t>(grid_size_.height);
+            if (file_version_ >= 3) {
+                for (size_t i = 0; i < num_buckets; ++i) {
+                    const auto span = bucket_offsets_v3(i);
+                    for (uint32_t j = 0; j < span.count; ++j) {
+                        all_offsets.insert(
+                            read_be_u32_at(span.data, static_cast<size_t>(j) * sizeof(uint32_t)));
+                    }
+                }
+            } else {
+                for (size_t i = 0; i < num_buckets; ++i) {
+                    auto bucket_ptr = get_bucket_offsets(static_cast<int>(i));
+                    if (bucket_ptr) {
+                        all_offsets.insert(bucket_ptr->begin(), bucket_ptr->end());
+                    }
                 }
             }
             result.reserve(all_offsets.size());
@@ -277,8 +300,9 @@ public:
         size_t storage_memory = 0;
         if (read_only_) {
             // Everything a mapped store keeps on the heap: decoded polylines
-            // (bounded per store), decoded bucket indices (kept for the
-            // store's lifetime) and the v1/v2 bucket descriptors read at load.
+            // (bounded per store), and for legacy v1/v2 files only, decoded
+            // bucket indices (kept for the store's lifetime) and the bucket
+            // descriptors read at load. v3 reads bucket indices from mmap.
             storage_memory = seglist_cache_bytes_.load(std::memory_order_relaxed)
                            + bucket_cache_bytes_.load(std::memory_order_relaxed)
                            + grid_bucket_descriptors_.capacity()
@@ -300,11 +324,21 @@ public:
                 if (failed) return 0;
             }
             std::unordered_set<size_t> all_offsets;
-            size_t num_buckets = grid_size_.width * grid_size_.height;
-            for(size_t i = 0; i < num_buckets; ++i) {
-                auto bucket_ptr = get_bucket_offsets(i);
-                if (bucket_ptr) {
-                    all_offsets.insert(bucket_ptr->begin(), bucket_ptr->end());
+            const size_t num_buckets = static_cast<size_t>(grid_size_.width) * static_cast<size_t>(grid_size_.height);
+            if (file_version_ >= 3) {
+                for (size_t i = 0; i < num_buckets; ++i) {
+                    const auto span = bucket_offsets_v3(i);
+                    for (uint32_t j = 0; j < span.count; ++j) {
+                        all_offsets.insert(
+                            read_be_u32_at(span.data, static_cast<size_t>(j) * sizeof(uint32_t)));
+                    }
+                }
+            } else {
+                for (size_t i = 0; i < num_buckets; ++i) {
+                    auto bucket_ptr = get_bucket_offsets(static_cast<int>(i));
+                    if (bucket_ptr) {
+                        all_offsets.insert(bucket_ptr->begin(), bucket_ptr->end());
+                    }
                 }
             }
             size_t count = 0;
@@ -343,7 +377,7 @@ public:
         stats.decodedPathEvictions = decoded_path_evictions_.load(std::memory_order_relaxed);
         stats.decodedPathBytes = seglist_cache_bytes_.load(std::memory_order_relaxed);
         stats.bucketIndexBytes = bucket_cache_bytes_.load(std::memory_order_relaxed);
-        {
+        if (file_version_ <= 2) {
             std::lock_guard<std::mutex> lock(bucket_mutex_);
             stats.bucketIndexEntries = grid_offsets_.size();
         }
@@ -595,6 +629,7 @@ public:
 
         paths_offset_in_file_ = paths_offset;
         buckets_offset_in_file_ = buckets_offset;
+        num_buckets_ = num_buckets;
         file_version_ = version;
 
         // v3 reads the bucket-index array (num_buckets+1 u32 entries at
@@ -802,7 +837,66 @@ private:
         }
     }
 
+    struct BucketOffsetSpanV3 {
+        const char* data = nullptr;
+        uint32_t count = 0;
+    };
+
+    // Zero-copy view over a v3 bucket's big-endian u32 path offsets in the
+    // mmap: no heap allocation and no mutex acquisition. Safe for local mmaps
+    // and for RemoteGridFile once ensureBuckets/ensureAll has completed.
+    BucketOffsetSpanV3 bucket_offsets_v3(size_t index) const {
+        if (!mmapped_data_ || !mmapped_data_->data) {
+            throw std::runtime_error("Invalid GridStore file: no mapped data.");
+        }
+        if (index >= num_buckets_) {
+            throw std::runtime_error("Invalid GridStore file: bucket index out of range.");
+        }
+
+        const char* data_start = static_cast<const char*>(mmapped_data_->data);
+        const uint64_t bi_off = buckets_offset_in_file_;
+        const uint64_t idx = static_cast<uint64_t>(index);
+
+        // parse_header validated bi_off + (num_buckets_ + 1) * sizeof(uint32_t)
+        // <= mmapped_data_->size, so reads at index, index+1, and num_buckets_
+        // are in-bounds as long as index < num_buckets_.
+        const uint32_t start_idx = read_be_u32_at(data_start, static_cast<size_t>(bi_off + idx * sizeof(uint32_t)));
+        const uint32_t end_idx   = read_be_u32_at(data_start, static_cast<size_t>(bi_off + (idx + 1) * sizeof(uint32_t)));
+        // On a corrupt file end_idx may be < start_idx; the unsigned
+        // subtraction would otherwise underflow to a huge count and drive an
+        // out-of-bounds read loop.
+        if (end_idx < start_idx) {
+            throw std::runtime_error("Invalid GridStore file: inverted bucket index range.");
+        }
+        const uint32_t count = end_idx - start_idx;
+        if (count == 0) {
+            return {};
+        }
+
+        // The last element of the bucket-index array is the total number of
+        // path offsets in the flat list.
+        const uint32_t total_path_indices =
+            read_be_u32_at(data_start, static_cast<size_t>(bi_off + static_cast<uint64_t>(num_buckets_) * sizeof(uint32_t)));
+        if (end_idx > total_path_indices) {  // == start_idx + count, without overflow
+            throw std::runtime_error("Bucket data is out of bounds of the flat path offset list.");
+        }
+
+        const uint64_t bucket_indices_size = (static_cast<uint64_t>(num_buckets_) + 1) * sizeof(uint32_t);
+        const uint64_t path_offsets_off = bi_off + bucket_indices_size;
+        if (path_offsets_off + static_cast<uint64_t>(total_path_indices) * sizeof(uint32_t)
+                > mmapped_data_->size) {
+            throw std::runtime_error("Invalid GridStore file: path offset list out of bounds.");
+        }
+
+        const size_t start_byte = static_cast<size_t>(path_offsets_off + static_cast<uint64_t>(start_idx) * sizeof(uint32_t));
+        return {data_start + start_byte, count};
+    }
+
+    // Legacy v1/v2 bucket cache (v3 reads directly from mmap via bucket_offsets_v3).
     std::shared_ptr<std::vector<size_t>> get_bucket_offsets(int index) const {
+        if (file_version_ >= 3) {
+            throw std::logic_error("get_bucket_offsets is only used for legacy v1/v2 GridStore files.");
+        }
         // Acquire lock to check for existence
         bucket_mutex_.lock();
         auto it = grid_offsets_.find(index);
@@ -814,74 +908,25 @@ private:
         // If not found, release the lock before loading
         bucket_mutex_.unlock();
 
-        // Perform expensive I/O without holding the lock
+        // Perform loading without holding the lock
         auto bucket_ptr = std::make_shared<std::vector<size_t>>();
-        if (file_version_ <= 2) {
-            if (index >= 0 && index < grid_bucket_descriptors_.size()) {
-                const auto& descriptor = grid_bucket_descriptors_[index];
-                if (descriptor.second > 0) {
-                    const char* buckets_start = static_cast<const char*>(mmapped_data_->data) + buckets_offset_in_file_;
-                    const char* current_bucket_ptr = buckets_start + descriptor.first;
-                    
-                    current_bucket_ptr += sizeof(uint32_t); // Skip num_indices
-                    
-                    bucket_ptr->reserve(descriptor.second);
-                    for (uint32_t j = 0; j < descriptor.second; ++j) {
-                        uint32_t path_offset = read_be_u32(current_bucket_ptr); current_bucket_ptr += sizeof(uint32_t);
-                        bucket_ptr->push_back(path_offset);
-                    }
-                }
-            }
-        } else { // Version 3
-            const char* data_start = static_cast<const char*>(mmapped_data_->data);
-            const size_t bi_off = buckets_offset_in_file_;
+        if (index >= 0 && static_cast<size_t>(index) < grid_bucket_descriptors_.size()) {
+            const auto& descriptor = grid_bucket_descriptors_[index];
+            if (descriptor.second > 0) {
+                const char* buckets_start = static_cast<const char*>(mmapped_data_->data) + buckets_offset_in_file_;
+                const char* current_bucket_ptr = buckets_start + descriptor.first;
 
-            // header[7] = num_buckets. The bucket-index array (num_buckets+1
-            // entries at bi_off) was bounds-validated against the file in
-            // load_mmap, so reads at index and index+1 are in-bounds as long as
-            // index < num_buckets.
-            const uint32_t num_buckets = read_be_u32_at(data_start, 7 * sizeof(uint32_t));
-            if (index >= num_buckets) {
-                throw std::runtime_error("Invalid GridStore file: bucket index out of range.");
-            }
+                current_bucket_ptr += sizeof(uint32_t); // Skip num_indices
 
-            uint32_t start_idx = read_be_u32_at(data_start, bi_off + index * sizeof(uint32_t));
-            uint32_t end_idx   = read_be_u32_at(data_start, bi_off + (index + 1) * sizeof(uint32_t));
-            // On a corrupt file end_idx may be < start_idx; the unsigned
-            // subtraction would then underflow to a huge count and drive an
-            // out-of-bounds read loop below.
-            if (end_idx < start_idx) {
-                throw std::runtime_error("Invalid GridStore file: inverted bucket index range.");
-            }
-            uint32_t count = end_idx - start_idx;
-
-            if (count > 0) {
-                // The last element of the bucket-index array is the total number
-                // of path offsets in the flat list.
-                uint32_t total_path_indices = read_be_u32_at(data_start, bi_off + num_buckets * sizeof(uint32_t));
-
-                if (end_idx > total_path_indices) {  // == start_idx + count, without overflow
-                    throw std::runtime_error("Bucket data is out of bounds of the flat path offset list.");
-                }
-
-                const size_t bucket_indices_size = (static_cast<size_t>(num_buckets) + 1) * sizeof(uint32_t);
-                const size_t path_offsets_off = bi_off + bucket_indices_size;
-
-                // The path-offset array itself is read straight from the mapping;
-                // make sure the region we are about to touch lies within the file.
-                if (path_offsets_off + static_cast<uint64_t>(total_path_indices) * sizeof(uint32_t)
-                        > mmapped_data_->size) {
-                    throw std::runtime_error("Invalid GridStore file: path offset list out of bounds.");
-                }
-
-                bucket_ptr->reserve(count);
-                for (uint32_t i = 0; i < count; ++i) {
-                    bucket_ptr->push_back(
-                        read_be_u32_at(data_start, path_offsets_off + (start_idx + i) * sizeof(uint32_t)));
+                bucket_ptr->reserve(descriptor.second);
+                for (uint32_t j = 0; j < descriptor.second; ++j) {
+                    uint32_t path_offset = read_be_u32(current_bucket_ptr);
+                    current_bucket_ptr += sizeof(uint32_t);
+                    bucket_ptr->push_back(path_offset);
                 }
             }
         }
-        
+
         // Re-acquire lock to safely insert the new bucket
         std::lock_guard<std::mutex> lock(bucket_mutex_);
         it = grid_offsets_.find(index);
@@ -927,8 +972,9 @@ private:
     std::vector<std::shared_ptr<LineSegList>> storage_;
     bool read_only_;
     uint32_t file_version_ = 0;
-    uint32_t paths_offset_in_file_;
-    uint32_t buckets_offset_in_file_;
+    uint32_t num_buckets_ = 0;
+    uint32_t paths_offset_in_file_ = 0;
+    uint32_t buckets_offset_in_file_ = 0;
     std::unique_ptr<MmappedData> mmapped_data_;
     std::shared_ptr<RemoteGridFile> remote_;
     GridStore::RemoteEvents events_;
@@ -964,14 +1010,16 @@ private:
     mutable std::mutex seglist_mutex_;
     mutable std::unordered_map<size_t, SegCacheEntry> seglist_cache_;
     mutable std::atomic<size_t> seglist_cache_bytes_{0};
-    // Running heap charge of grid_offsets_, so residentBytes() can include it
-    // without walking the map. A cached bucket costs a fixed part -- the map
-    // node, the block make_shared allocates for the vector, and its share of
-    // the hash table -- plus, if it holds any, its offsets (8 bytes each: the
-    // file stores them as u32, the vector as size_t) in one more heap block.
-    // Measured with glibc malloc on x86-64: 106.7 bytes per empty bucket over
-    // 261,632 of them (48 for the node, 48 for the make_shared block, the
-    // rest the table); 112 also covers a table that has just doubled.
+    // Running heap charge of grid_offsets_ (legacy v1/v2 only; v3 reads
+    // bucket indices directly from mmap with zero heap and zero locking), so
+    // residentBytes() can include it without walking the map. A cached bucket
+    // costs a fixed part -- the map node, the block make_shared allocates for
+    // the vector, and its share of the hash table -- plus, if it holds any,
+    // its offsets (8 bytes each: the file stores them as u32, the vector as
+    // size_t) in one more heap block. Measured with glibc malloc on x86-64:
+    // 106.7 bytes per empty bucket over 261,632 of them (48 for the node, 48
+    // for the make_shared block, the rest the table); 112 also covers a table
+    // that has just doubled.
     static constexpr size_t kBucketCacheEntryOverhead = 112;
     static constexpr size_t kHeapBlockOverhead = 16;
     static size_t bucket_cache_entry_bytes(const std::vector<size_t>& offsets) {

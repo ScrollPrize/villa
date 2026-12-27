@@ -23,8 +23,9 @@ public:
         uint64_t decodedPathEvictions = 0;
         size_t decodedPathEntries = 0;
         size_t decodedPathBytes = 0;
-        // Bucket indices a mapped store has decoded so far. They are kept for
-        // the store's lifetime, so both numbers only grow.
+        // Bucket indices a legacy v1/v2 mapped store has decoded so far. They
+        // are kept for the store's lifetime, so both numbers only grow. v3
+        // stores read bucket indices directly from mmap and keep both at 0.
         size_t bucketIndexEntries = 0;
         size_t bucketIndexBytes = 0;
     };
@@ -64,10 +65,10 @@ public:
     size_t get_memory_usage() const;
     // Bytes this store is charged by the byte-budgeted cache in
     // NormalGridVolume: the size of the .grid file it maps, plus what it has
-    // put on the heap -- the polylines it has decoded, the bucket indices it
-    // has decoded and, for v1/v2 files, its bucket descriptors. Both caches
-    // grow as the store is used; each keeps a running byte count, so for a
-    // mapped store this is O(1).
+    // put on the heap -- the polylines it has decoded and, for legacy v1/v2
+    // files, the bucket indices it has decoded and its bucket descriptors.
+    // v3 stores read bucket indices directly from mmap. Both caches keep a
+    // running byte count, so for a mapped store this is O(1).
     size_t residentBytes() const;
     // Bytes held in memory for a store read a part at a time (0 for others).
     size_t remoteResidentBytes() const;

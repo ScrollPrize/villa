@@ -184,3 +184,64 @@ TEST_CASE("GridStore: width near INT_MAX loads without signed-overflow UB")
 
     std::filesystem::remove(path);
 }
+
+TEST_CASE("GridStore: v3 inverted bucket index range throws instead of OOB read")
+{
+    const auto src = tmpPath("inv_src.bin");
+    auto bytes = makeValidFileBytes(src);
+    // buckets_offset is word 9 (52 bytes); bucket 0 has [start, end] at word 0, 1.
+    patchHeaderWordBE(bytes, 13 + 0, 2u);
+    patchHeaderWordBE(bytes, 13 + 1, 1u);
+    const auto path = tmpPath("inv.bin");
+    writeBytes(path, bytes);
+
+    GridStore loaded(path);
+    CHECK_THROWS_AS(loaded.get(cv::Rect(0, 0, 10, 10)), std::runtime_error);
+    CHECK_THROWS_AS(loaded.get_all(), std::runtime_error);
+    CHECK_THROWS_AS(loaded.numSegments(), std::runtime_error);
+
+    std::filesystem::remove(path);
+}
+
+TEST_CASE("GridStore: v3 bucket end index past total_path_indices throws")
+{
+    const auto src = tmpPath("oob_idx_src.bin");
+    auto bytes = makeValidFileBytes(src);
+    // Word 7 is num_buckets. Set bucket 0 end_idx above total_path_indices.
+    const uint32_t num_buckets =
+        (uint32_t(bytes[28]) << 24) | (uint32_t(bytes[29]) << 16) |
+        (uint32_t(bytes[30]) << 8) | uint32_t(bytes[31]);
+    patchHeaderWordBE(bytes, 13 + 0, 0u);
+    patchHeaderWordBE(bytes, 13 + 1, 100u);
+    patchHeaderWordBE(bytes, 13 + num_buckets, 2u);
+    const auto path = tmpPath("oob_idx.bin");
+    writeBytes(path, bytes);
+
+    GridStore loaded(path);
+    CHECK_THROWS_AS(loaded.get(cv::Rect(0, 0, 10, 10)), std::runtime_error);
+    CHECK_THROWS_AS(loaded.get_all(), std::runtime_error);
+    CHECK_THROWS_AS(loaded.numSegments(), std::runtime_error);
+
+    std::filesystem::remove(path);
+}
+
+TEST_CASE("GridStore: v3 total_path_indices past EOF throws")
+{
+    const auto src = tmpPath("oob_flat_src.bin");
+    auto bytes = makeValidFileBytes(src);
+    const uint32_t num_buckets =
+        (uint32_t(bytes[28]) << 24) | (uint32_t(bytes[29]) << 16) |
+        (uint32_t(bytes[30]) << 8) | uint32_t(bytes[31]);
+    patchHeaderWordBE(bytes, 13 + 0, 0u);
+    patchHeaderWordBE(bytes, 13 + 1, 1u);
+    patchHeaderWordBE(bytes, 13 + num_buckets, 0x1000000u);
+    const auto path = tmpPath("oob_flat.bin");
+    writeBytes(path, bytes);
+
+    GridStore loaded(path);
+    CHECK_THROWS_AS(loaded.get(cv::Rect(0, 0, 10, 10)), std::runtime_error);
+    CHECK_THROWS_AS(loaded.get_all(), std::runtime_error);
+    CHECK_THROWS_AS(loaded.numSegments(), std::runtime_error);
+
+    std::filesystem::remove(path);
+}
