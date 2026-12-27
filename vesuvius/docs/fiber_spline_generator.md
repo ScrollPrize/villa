@@ -84,10 +84,11 @@ whose file system supports hard links.
 5. **Extension**, with `--extend`. Each chain, longest first, is grown from
    both ends across gaps of up to 40 voxels, between fibers already found in
    the zone and its margin. Every candidate join is scored by the gap
-   model below; it is kept only when its score is at least 0.9, it beats the
-   next candidate by at least 0.15, the other end picks it back, it neither
-   crosses another fiber of the same family nor runs back into the fiber, and
-   the CT around it is inside the volume and not empty.
+   model below; it is kept only when both pieces are at least 8 voxels long,
+   its score is at least 0.99, it beats the next candidate by at least 0.15,
+   the other end picks it back, it neither crosses another fiber of the same
+   family nor runs back into the fiber, and the CT around it is inside the
+   volume and not empty.
    Chains absorbed into a longer fiber are not grown again.
 6. **Cleanup.** At every inferred join, the directions entering and leaving
    it are measured over 8 voxels on each side; a join turning more than
@@ -123,6 +124,10 @@ the two ends (gap length, alignment and lateral offset at three scales,
 curvature, and the fibers around the gap),
 without CT. Its distances are converted to micrometres with the voxel size
 given by `--voxel-size` and `--native-scale`, 8.64 µm when it is not given.
+It was trained on 2,029 candidate joins between fibers this tool found in eight
+256³ cubes of Scrolls 1 and 5, labelled right or wrong with the human tracings of
+[fiber-skeletons](https://dl.ash2txt.org/datasets/fiber-skeletons/), and on 2,751
+joins those tracings do not cover, scored by a tree model fitted to the labelled ones.
 
 On one RTX 3090, the 512³ zone above gives 1,055 fibers in 1 min 21 s with
 a preview, as VC3D runs it, reading over HTTPS included: 32 s of prediction,
