@@ -88,7 +88,8 @@ whose file system supports hard links.
    its score is at least 0.99, it beats the next candidate by at least 0.15,
    the other end picks it back, it neither crosses another fiber of the same
    family nor runs back into the fiber, and the CT around it is inside the
-   volume and not empty.
+   volume and not empty. Separate pieces of 16 voxels or less are set aside
+   before joining.
    Chains absorbed into a longer fiber are not grown again.
 6. **Cleanup.** At every inferred join, the directions entering and leaving
    it are measured over 8 voxels on each side; a join turning more than
