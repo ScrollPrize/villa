@@ -1,6 +1,7 @@
 """Bicubic tifxyz voxelization, including the existing output formats."""
 import json
 import sys
+import weakref
 
 import numpy as np
 import pytest
@@ -334,6 +335,56 @@ def test_painted_labels_match_the_sampled_surfaces(tmp_path, monkeypatch, axes, 
                         for path in (tmp_path / name).rglob('*') if path.is_file()})
     assert len(results[0]) > 20
     assert results[0] == results[1]
+
+
+def test_patches_of_a_surface_go_with_its_last_block(tmp_path, monkeypatch):
+    row, col = np.mgrid[:40, :40].astype(np.float32)
+    for index in range(4):
+        xyz = np.stack((col + 5, 10 * index + 5 + np.sin(col), row + 2), axis=-1)
+        tifxyz.write(tmp_path / 'in' / str(index), tifxyz.Surface(xyz), tile=16)
+    alive, most, patches, load = [], [], voxelizer._patches, voxelizer._load_surface
+
+    def counted(*args):
+        window = patches(*args)
+        alive.append(weakref.ref(window))
+        most.append(sum(ref() is not None for ref in alive))
+        return window
+
+    def loaded(*args):
+        result = load(*args)
+        alive.clear()
+        most.clear()
+        return result
+
+    monkeypatch.setattr(voxelizer, '_patches', counted)
+    monkeypatch.setattr(voxelizer, '_load_surface', loaded)
+    for chunk_size, limit in ((0, 1), (16, 4)):  # one chunk per slice, then chunks that share blocks
+        monkeypatch.setattr(sys, 'argv', ['voxelize', str(tmp_path / 'in'), '--spatial-shape', '45', '50', '50', '--num_workers', '1',
+                                          '--chunk_size', str(chunk_size), '--output_path', str(tmp_path / f'out{chunk_size}')])
+        voxelizer.main()
+        assert 0 < max(most) <= limit
+    one, many = (np.asarray(open_zarr(tmp_path / name / '0')[:]) for name in ('out0', 'out16'))
+    assert sorted(np.unique(one)) == [0, 1, 2, 3, 4]
+    np.testing.assert_array_equal(one, many)
+
+
+def test_a_single_surface_keeps_its_patches_and_read_buffers(tmp_path, monkeypatch):
+    row, col = np.mgrid[:40, :40].astype(np.float32)
+    tifxyz.write(tmp_path / 'in', tifxyz.Surface(np.stack((col + 5, 15 + np.sin(col), row + 2), axis=-1)), tile=16)
+    calls, patches, load = [], voxelizer._patches, voxelizer._load_surface
+
+    def loaded(*args):
+        result = load(*args)
+        calls.clear()
+        return result
+
+    monkeypatch.setattr(voxelizer, '_patches', lambda *args: calls.append(args[1].start) or patches(*args))
+    monkeypatch.setattr(voxelizer, '_load_surface', loaded)
+    monkeypatch.setattr(voxelizer, 'set_output_pool_bytes', lambda size: pytest.fail('one surface leaves the pool alone'))
+    monkeypatch.setattr(sys, 'argv', ['voxelize', str(tmp_path / 'in'), '--spatial-shape', '45', '50', '50', '--num_workers', '1',
+                                      '--chunk_size', '16', '--output_path', str(tmp_path / 'out')])
+    voxelizer.main()
+    assert len(calls) == 2  # once for each slab of 32 slices
 
 
 def whole_surface(path):

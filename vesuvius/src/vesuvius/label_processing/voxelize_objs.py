@@ -18,6 +18,7 @@ from tqdm import tqdm  # Progress bar
 from vc_reader.affine import Affine
 from vc_reader.geometry import transform_points
 from vc_reader.resident import GridField
+from vc_reader.reader import set_output_pool_bytes
 from vc_reader import tifxyz
 
 # Determine default number of workers: half of CPU count (at least 1)
@@ -889,7 +890,8 @@ def _paint_labels(surfaces, spatial_shape, levels, workers, fast):
     class Windows(dict):
         """The patches that one slab needs of each surface, made when a chunk first asks for them."""
         def __init__(self, near):
-            self.near = near
+            self.near, self.waiting = near, np.ones(len(near), np.bool_)
+            self.left = np.bincount(labels[near], minlength=len(surfaces) + 1)
 
         def __missing__(self, label):
             vertices = surfaces[label - 1][0]
@@ -898,6 +900,14 @@ def _paint_labels(surfaces, spatial_shape, levels, workers, fast):
             window = _patches(vertices, slice(low[0], high[0]), slice(low[1], high[1]))
             self[label] = window, (int(low[0]), int(low[1]))
             return self[label]
+
+        def painted(self, label, some):
+            """Drop the patches of a surface with its last block: they take four times its vertices."""
+            places = np.searchsorted(self.near, some)
+            self.left[label] -= np.count_nonzero(self.waiting[places])
+            self.waiting[places] = False
+            if not self.left[label]:
+                del self[label]  # a chunk that only shares a block with an earlier one makes them again
 
     def paint(level, z, row, col, near, windows):
         """One chunk of a level through the slab at ``z``, made of up to four of the level below."""
@@ -911,8 +921,10 @@ def _paint_labels(surfaces, spatial_shape, levels, workers, fast):
         if level == 0:
             inside = brick[:, :height - low[1], :width - low[2]]
             for label in np.unique(labels[near])[::-1]:  # later surfaces win: they go first
-                _paint(inside, low, label, *windows[label], blocks[near[labels[near] == label]], fast,
-                       *surfaces[label - 1][1:])
+                some = near[labels[near] == label]
+                _paint(inside, low, label, *windows[label], blocks[some], fast, *surfaces[label - 1][1:])
+                if len(surfaces) > 1:  # the slab drops the patches of a single surface anyway
+                    windows.painted(label, some)
         else:
             for r, c in product(range(2), repeat=2):
                 finer = paint(level - 1, z, 2 * row + r, 2 * col + c, near, windows)
@@ -1157,6 +1169,8 @@ def main():
               "some voxels are missing or get the label of another surface, "
               "and TIFFs, normals and frames can gain a few.")
     if painted:  # read before an existing output is replaced
+        if len(surface_paths) > 1:
+            set_output_pool_bytes(0)  # it would keep the read buffers of every surface, up to 1 GiB, and nothing reads later
         with ThreadPoolExecutor(max_workers=N_PROCESSES) as executor:
             surfaces = list(executor.map(_load_surface, surface_paths, repeat(transform_info)))
         _warn_outside([boxes for _, _, boxes in surfaces], args.spatial_shape)
