@@ -3,9 +3,12 @@
 // medians refuse more than 256 layers, and with CUDA the device reduction equals
 // the CPU one (exactly, except for Beer-Lambert's expf in its last bits).
 #include "vc_reader/composite.hpp"
+#include "../../src/cpp/composite/reducer.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
+#include <cstdint>
 #include <iostream>
 #include <random>
 #include <stdexcept>
@@ -99,6 +102,155 @@ void knownStacks()
     require(threw, "median of more than 256 layers is refused");
 }
 
+bool bitwiseEqual(float a, float b)
+{
+    if (std::isnan(a) && std::isnan(b))
+        return true;
+    return std::bit_cast<std::uint32_t>(a) == std::bit_cast<std::uint32_t>(b);
+}
+
+void referenceReduce(const float* values, std::size_t layers, std::size_t n, const composite::Options& options,
+                     float* out)
+{
+    for (std::size_t p = 0; p < n; ++p) {
+        composite::detail::Reducer r(options);
+        for (std::size_t k = 0; k < layers && !r.done; ++k)
+            r.add(values[k * n + p]);
+        out[p] = r.result();
+    }
+}
+
+std::vector<float> makeMixedStack(std::size_t layers, std::size_t n, std::uint32_t seed)
+{
+    std::mt19937 rng(seed);
+    std::uniform_real_distribution<float> dist(-10.0f, 260.0f);
+    std::vector<float> values(layers * n);
+    for (std::size_t k = 0; k < layers; ++k) {
+        for (std::size_t p = 0; p < n; ++p) {
+            const std::size_t idx = k * n + p;
+            if (p % 29 == 0) {
+                values[idx] = NAN;  // all-NaN pixel
+            } else if (p % 31 == 0) {
+                values[idx] = (k % 2 == 0) ? -0.0f : 0.0f;  // signed-zero tie pixel
+            } else if (p % 37 == 0) {
+                values[idx] = 0.1f;  // below Beer-Lambert 0.255f threshold
+            } else if (idx % 13 == 0) {
+                values[idx] = NAN;
+            } else if (idx % 19 == 0) {
+                values[idx] = 127.5f;
+            } else {
+                values[idx] = dist(rng);
+            }
+        }
+    }
+    return values;
+}
+
+void verifyAgainstReference(const std::vector<float>& values, std::size_t layers, std::size_t n,
+                            const composite::Options& options, const std::string& label)
+{
+    std::vector<float> actual(n, -999.0f);
+    std::vector<float> expected(n, -999.0f);
+    composite::reduce(values.data(), layers, n, options, actual.data());
+    referenceReduce(values.data(), layers, n, options, expected.data());
+    for (std::size_t p = 0; p < n; ++p) {
+        if (!bitwiseEqual(actual[p], expected[p])) {
+            throw std::runtime_error(label + " mismatch at pixel " + std::to_string(p) + ": got " +
+                                     std::to_string(actual[p]) + " (0x" +
+                                     std::to_string(std::bit_cast<std::uint32_t>(actual[p])) + ") expected " +
+                                     std::to_string(expected[p]) + " (0x" +
+                                     std::to_string(std::bit_cast<std::uint32_t>(expected[p])) + ")");
+        }
+    }
+}
+
+void bitExactAllMethods()
+{
+    const M allMethods[] = {M::Mean, M::Max, M::Min, M::MinAbs, M::Median, M::Alpha, M::BeerLambert};
+
+    // Edge sizes across single-threaded and tile boundaries (including n=0, 1, 511, 512, 513 and layers=0, 1, 65, 256).
+    const std::pair<std::size_t, std::size_t> shapes[] = {
+        {0, 0},     {0, 1},     {0, 513},  {1, 0},     {1, 1},      {1, 511},    {1, 512},
+        {1, 513},   {17, 31},   {17, 32},  {17, 33},   {65, 1},     {65, 511},   {65, 512},
+        {65, 513},  {256, 1},   {256, 33}, {256, 513},
+    };
+    for (const auto [layers, n] : shapes) {
+        const auto values = makeMixedStack(layers, n, static_cast<std::uint32_t>(layers * 1009 + n));
+        for (const M method : allMethods) {
+            composite::Options o;
+            o.method = method;
+            o.isoCutoff = 10.0f;
+            o.alphaMin = 0.1f;
+            o.alphaMax = 0.9f;
+            o.alphaOpacity = 0.4f;
+            o.alphaCutoff = 0.85f;
+            verifyAgainstReference(values, layers, n, o,
+                                   "shape(" + std::to_string(layers) + "x" + std::to_string(n) + ") method " +
+                                       std::to_string(int(method)));
+        }
+    }
+
+    // Special option edge cases: signed zeros, range==0, normalized<=0, early cutoffs, NaN isoCutoff.
+    const auto specialValues = makeMixedStack(33, 515, 77);
+    {
+        composite::Options o;
+        o.isoCutoff = -1.0f;  // admits -0.0f and +0.0f and 0.1f
+        for (const M method : allMethods) {
+            o.method = method;
+            verifyAgainstReference(specialValues, 33, 515, o, "negCutoff method " + std::to_string(int(method)));
+        }
+    }
+    {
+        composite::Options o;
+        o.method = M::Alpha;
+        o.isoCutoff = 0.0f;
+        o.alphaMin = 0.5f;
+        o.alphaMax = 0.5f;  // range == 0.0f
+        verifyAgainstReference(specialValues, 33, 515, o, "alpha range==0");
+
+        o.alphaMin = 0.95f;
+        o.alphaMax = 1.0f;  // most values have normalized <= 0.0f
+        o.alphaCutoff = 0.0f;  // immediate cutoff
+        verifyAgainstReference(specialValues, 33, 515, o, "alpha cutoff==0");
+    }
+    {
+        composite::Options o;
+        o.method = M::BeerLambert;
+        o.isoCutoff = 0.0f;
+        o.extinction = 40.0f;  // triggers transmittance < 0.001f early exit
+        verifyAgainstReference(specialValues, 33, 515, o, "beerLambert early exit");
+    }
+    {
+        composite::Options o;
+        o.isoCutoff = NAN;
+        for (const M method : allMethods) {
+            o.method = method;
+            verifyAgainstReference(specialValues, 33, 515, o, "nanCutoff method " + std::to_string(int(method)));
+        }
+    }
+
+    // Large shapes exercising the multithreaded path (layers * n >= 65536) with non-tile-multiple n.
+    const std::pair<std::size_t, std::size_t> largeShapes[] = {
+        {17, 10003},
+        {65, 2051},
+    };
+    for (const auto [layers, n] : largeShapes) {
+        const auto values = makeMixedStack(layers, n, static_cast<std::uint32_t>(layers * 31 + n));
+        for (const M method : allMethods) {
+            composite::Options o;
+            o.method = method;
+            o.isoCutoff = 5.0f;
+            o.alphaMin = 0.1f;
+            o.alphaMax = 0.9f;
+            o.alphaOpacity = 0.35f;
+            o.alphaCutoff = 0.9f;
+            verifyAgainstReference(values, layers, n, o,
+                                   "mt(" + std::to_string(layers) + "x" + std::to_string(n) + ") method " +
+                                       std::to_string(int(method)));
+        }
+    }
+}
+
 #ifdef VC_READER_CUDA
 void cudaMatches()
 {
@@ -148,6 +300,7 @@ int main()
 {
     try {
         knownStacks();
+        bitExactAllMethods();
 #ifdef VC_READER_CUDA
         cudaMatches();
 #endif

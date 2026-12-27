@@ -295,6 +295,8 @@ if(VC_READER_BUILD_NATIVE_TESTS)
             add_test(NAME test_c_api COMMAND test_c_api)
         endif()
         add_executable(test_native_composite tests/cpp/test_native_composite.cpp)
+        set_source_files_properties(tests/cpp/test_native_composite.cpp PROPERTIES
+            COMPILE_OPTIONS "$<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-ffp-contract=off>")
         target_link_libraries(test_native_composite PRIVATE vc_reader::reader)
         add_test(NAME test_native_composite COMMAND test_native_composite)
     endif()
