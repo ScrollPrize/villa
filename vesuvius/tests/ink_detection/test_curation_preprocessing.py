@@ -813,3 +813,51 @@ def test_downloader_progress_journal_checkpoints_resumes_and_stays_backcompat(
     )
     with pytest.raises(ValueError, match="unplanned chunks"):
         download_required_zarr_chunks.copy_chunks_to_output(**kwargs)
+
+
+def test_downloader_progress_journal_truncates_torn_utf8_tail_before_append(
+    tmp_path: Path,
+) -> None:
+    journal_path = tmp_path / download_required_zarr_chunks.DOWNLOAD_PROGRESS_JOURNAL_FILENAME
+    planned = {0: {(0, 0, 0), (1, 0, 0), (2, 0, 0)}}
+    valid_prefix = (
+        json.dumps(
+            {
+                "format": download_required_zarr_chunks.DOWNLOAD_PLAN_FORMAT,
+                "scale": 0,
+                "chunks": [[0, 0, 0]],
+            },
+            separators=(",", ":"),
+        )
+        + "\n"
+    ).encode("utf-8")
+    # Simulate a torn write leaving an unterminated fragment with invalid UTF-8 bytes.
+    torn_tail = b'{"format":"vesuvius-ink-sparse-download-v1","scale":0,"chunks":[[1,0,0]\xff\xfe'
+    journal_path.write_bytes(valid_prefix + torn_tail)
+
+    completed = {0: set()}
+    download_required_zarr_chunks._replay_progress_journal(
+        journal_path,
+        planned=planned,
+        completed=completed,
+    )
+    assert completed == {0: {(0, 0, 0)}}
+    assert journal_path.read_bytes() == valid_prefix
+
+    # Appending after replay must produce clean JSONL that replays across a second crash.
+    download_required_zarr_chunks._append_progress_journal(
+        journal_path,
+        0,
+        [(1, 0, 0), (2, 0, 0)],
+    )
+    lines = journal_path.read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 2
+    assert [json.loads(line)["chunks"] for line in lines] == [[[0, 0, 0]], [[1, 0, 0], [2, 0, 0]]]
+
+    completed_second = {0: set()}
+    download_required_zarr_chunks._replay_progress_journal(
+        journal_path,
+        planned=planned,
+        completed=completed_second,
+    )
+    assert completed_second == planned

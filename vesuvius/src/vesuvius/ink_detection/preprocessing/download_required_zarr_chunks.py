@@ -409,13 +409,18 @@ def _replay_progress_journal(
 ) -> None:
     if not journal_path.is_file():
         return
-    raw_text = journal_path.read_text(encoding="utf-8")
-    for raw_line in raw_text.splitlines(keepends=True):
-        # A hard crash mid-append leaves an unterminated trailing line; those
-        # chunks are re-copied idempotently on resume.
-        if not raw_line.endswith("\n"):
+    raw_bytes = journal_path.read_bytes()
+    valid_bytes = 0
+    while True:
+        newline_idx = raw_bytes.find(b"\n", valid_bytes)
+        # A hard crash mid-append leaves an unterminated trailing line (possibly
+        # with torn/invalid UTF-8 bytes); stop before decoding it and truncate
+        # on disk so the next append cannot weld onto the fragment.
+        if newline_idx == -1:
             break
-        line = raw_line.strip()
+        raw_line = raw_bytes[valid_bytes : newline_idx + 1]
+        valid_bytes = newline_idx + 1
+        line = raw_line.decode("utf-8").strip()
         if not line:
             continue
         entry = json.loads(line)
@@ -439,6 +444,9 @@ def _replay_progress_journal(
                 f"Existing sparse output progress journal contains unplanned chunks at scale {scale}"
             )
         completed[scale].update(batch)
+    if valid_bytes < len(raw_bytes):
+        with open(journal_path, "r+b") as handle:
+            handle.truncate(valid_bytes)
 
 
 def _write_progress(
@@ -681,6 +689,9 @@ def copy_chunks_to_output(
             finally:
                 _write_progress(output_path, completed_chunk_ids_by_scale)
             copied_counts_by_scale[int(scale)] = copied_count
+
+    if journal_path.is_file():
+        _write_progress(output_path, completed_chunk_ids_by_scale)
 
     return {
         "copied_counts_by_scale": copied_counts_by_scale,
