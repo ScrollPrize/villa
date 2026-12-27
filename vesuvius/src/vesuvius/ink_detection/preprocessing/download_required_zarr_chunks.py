@@ -39,6 +39,8 @@ DEFAULT_PATCH_FILTER = "supervision"
 DOWNLOAD_PLAN_ATTR = "vesuvius_ink_download_plan"
 DOWNLOAD_PROGRESS_ATTR = "vesuvius_ink_download_progress"
 DOWNLOAD_PLAN_FORMAT = "vesuvius-ink-sparse-download-v1"
+DOWNLOAD_PROGRESS_JOURNAL_FILENAME = ".vesuvius_ink_download_progress.jsonl"
+PROGRESS_CHECKPOINT_INTERVAL = 64
 
 _WORKER_SOURCE = None
 _WORKER_DEST = None
@@ -374,6 +376,71 @@ def _progress_payload(
     }
 
 
+def _progress_journal_path(output_path: Path) -> Path:
+    return output_path / DOWNLOAD_PROGRESS_JOURNAL_FILENAME
+
+
+def _append_progress_journal(
+    journal_path: Path,
+    scale: int,
+    chunk_ids: Iterable[tuple[int, int, int]],
+) -> None:
+    batch = [list(chunk_id) for chunk_id in chunk_ids]
+    if not batch:
+        return
+    line = json.dumps(
+        {
+            "format": DOWNLOAD_PLAN_FORMAT,
+            "scale": int(scale),
+            "chunks": batch,
+        },
+        separators=(",", ":"),
+    ) + "\n"
+    with open(journal_path, "a", encoding="utf-8") as f:
+        f.write(line)
+        f.flush()
+
+
+def _replay_progress_journal(
+    journal_path: Path,
+    *,
+    planned: dict[int, set[tuple[int, int, int]]],
+    completed: dict[int, set[tuple[int, int, int]]],
+) -> None:
+    if not journal_path.is_file():
+        return
+    raw_text = journal_path.read_text(encoding="utf-8")
+    for raw_line in raw_text.splitlines(keepends=True):
+        # A hard crash mid-append leaves an unterminated trailing line; those
+        # chunks are re-copied idempotently on resume.
+        if not raw_line.endswith("\n"):
+            break
+        line = raw_line.strip()
+        if not line:
+            continue
+        entry = json.loads(line)
+        if not isinstance(entry, dict) or entry.get("format") != DOWNLOAD_PLAN_FORMAT:
+            raise ValueError(
+                f"Existing sparse output progress journal has an unknown format: {journal_path}"
+            )
+        scale = int(entry["scale"])
+        if scale not in planned:
+            raise ValueError(
+                f"Existing sparse output progress journal references unknown scale {scale}: {journal_path}"
+            )
+        raw_chunks = entry.get("chunks")
+        if not isinstance(raw_chunks, list):
+            raise ValueError(
+                f"Existing sparse output progress journal is malformed: {journal_path}"
+            )
+        batch = {tuple(int(value) for value in chunk_id) for chunk_id in raw_chunks}
+        if not batch.issubset(planned[scale]):
+            raise ValueError(
+                f"Existing sparse output progress journal contains unplanned chunks at scale {scale}"
+            )
+        completed[scale].update(batch)
+
+
 def _write_progress(
     output_path: Path,
     completed_chunk_ids_by_scale: dict[int, set[tuple[int, int, int]]],
@@ -382,6 +449,7 @@ def _write_progress(
     root.attrs[DOWNLOAD_PROGRESS_ATTR] = _progress_payload(
         completed_chunk_ids_by_scale
     )
+    _progress_journal_path(output_path).unlink(missing_ok=True)
 
 
 def _create_output_arrays(source_group, output_path: Path, recompress: str):
@@ -466,6 +534,11 @@ def _load_resume_progress(
             raise ValueError(
                 f"Existing sparse output progress contains unplanned chunks at scale {scale}"
             )
+    _replay_progress_journal(
+        _progress_journal_path(output_path),
+        planned=planned,
+        completed=completed,
+    )
     return completed
 
 
@@ -550,6 +623,7 @@ def copy_chunks_to_output(
             completed_chunk_ids_by_scale
         )
 
+    journal_path = _progress_journal_path(output_path)
     copied_counts_by_scale = {}
     existing_counts_by_scale = {}
     for scale in sorted(chunk_ids_by_scale):
@@ -572,12 +646,16 @@ def copy_chunks_to_output(
                 output_path=str(output_path),
             )
             copied_count = 0
+            pending_chunk_ids: list[tuple[int, int, int]] = []
             try:
                 for chunk_id in tqdm(chunk_ids, total=len(chunk_ids), desc=scale_desc, unit="chunk"):
-                    completed_chunk_ids.add(_copy_one_chunk(chunk_id))
+                    copied_chunk_id = _copy_one_chunk(chunk_id)
+                    completed_chunk_ids.add(copied_chunk_id)
+                    pending_chunk_ids.append(copied_chunk_id)
                     copied_count += 1
-                    if copied_count % 64 == 0:
-                        _write_progress(output_path, completed_chunk_ids_by_scale)
+                    if len(pending_chunk_ids) >= PROGRESS_CHECKPOINT_INTERVAL:
+                        _append_progress_journal(journal_path, scale, pending_chunk_ids)
+                        pending_chunk_ids.clear()
             finally:
                 _write_progress(output_path, completed_chunk_ids_by_scale)
             copied_counts_by_scale[int(scale)] = copied_count
@@ -591,12 +669,15 @@ def copy_chunks_to_output(
         ) as pool:
             iterator = pool.imap_unordered(_copy_one_chunk, chunk_ids, chunksize=8)
             copied_count = 0
+            pending_chunk_ids = []
             try:
                 for copied_chunk_id in tqdm(iterator, total=len(chunk_ids), desc=scale_desc, unit="chunk"):
                     completed_chunk_ids.add(copied_chunk_id)
+                    pending_chunk_ids.append(copied_chunk_id)
                     copied_count += 1
-                    if copied_count % 64 == 0:
-                        _write_progress(output_path, completed_chunk_ids_by_scale)
+                    if len(pending_chunk_ids) >= PROGRESS_CHECKPOINT_INTERVAL:
+                        _append_progress_journal(journal_path, scale, pending_chunk_ids)
+                        pending_chunk_ids.clear()
             finally:
                 _write_progress(output_path, completed_chunk_ids_by_scale)
             copied_counts_by_scale[int(scale)] = copied_count
@@ -616,34 +697,25 @@ def _iter_segment_dirs(dataset_dir: Path) -> Iterable[Path]:
         yield segment_dir
 
 
-def _segment_patch_candidates(
+def _read_mid_plane(volume) -> tuple[int, np.ndarray]:
+    # Each label store is read at its own mid-plane (depths may differ across masks).
+    surface = int(volume.shape[0] // 2)
+    return surface, np.asarray(volume[surface])
+
+
+def _segment_patch_candidates_from_slices(
     segment: Segment,
     *,
     patch_filter: str,
+    supervision_slice: np.ndarray,
+    inklabels_slice: np.ndarray | None,
 ) -> tuple[list[tuple[int, int]], int]:
-    patch_filter = str(patch_filter).strip().lower()
-    if patch_filter not in {"positive", "supervision"}:
-        raise ValueError(f"Unsupported patch filter: {patch_filter!r}")
-
-    volume_auth = segment.data_config.volume_auth_json
-    supervision_mask = open_volume(
-        segment.supervision_mask,
-        resolution=segment.scale,
-        auth_json_path=volume_auth,
-    )
-    inklabels = open_volume(
-        segment.inklabels,
-        resolution=segment.scale,
-        auth_json_path=volume_auth,
-    )
-
-    surface = int(supervision_mask.shape[0] // 2)
     patch_size = tuple(int(v) for v in segment.patch_size)
     patch_finding = segment.data_config.patch_finding
     patch_finding_type = patch_finding.kind
 
     if patch_finding_type == "default":
-        ys, xs = np.nonzero(np.asarray(supervision_mask[surface]))
+        ys, xs = np.nonzero(supervision_slice)
         if int(ys.size) == 0:
             raise ValueError(f"{segment.supervision_mask} contains no nonzero voxels")
 
@@ -663,10 +735,15 @@ def _segment_patch_candidates(
     tile_size = patch_size_yx if patch_finding.tile_size is None else patch_finding.tile_size
     stride = default_stride if patch_finding.stride is None else patch_finding.stride
     filter_empty_tile = patch_finding.filter_empty_tile
-    tile_mask = inklabels[surface] if patch_filter == "positive" else supervision_mask[surface]
+    if patch_filter == "positive":
+        if inklabels_slice is None:
+            raise ValueError("inklabels_slice is required when patch_filter='positive'")
+        tile_mask = inklabels_slice
+    else:
+        tile_mask = supervision_slice
     _, xyxys, _ = build_patch_index(
         mask=tile_mask,
-        fragment_mask=supervision_mask[surface],
+        fragment_mask=supervision_slice,
         size=patch_size_yx,
         tile_size=tile_size,
         stride=stride,
@@ -676,13 +753,14 @@ def _segment_patch_candidates(
     return candidates, int(len(candidates))
 
 
-def _build_segment_download_patches(
+def _segment_patch_candidates(
     segment: Segment,
     *,
     patch_filter: str,
-) -> tuple[list[dict], int]:
+) -> tuple[list[tuple[int, int]], int]:
     patch_filter = str(patch_filter).strip().lower()
-    candidates, candidate_count = _segment_patch_candidates(segment, patch_filter=patch_filter)
+    if patch_filter not in {"positive", "supervision"}:
+        raise ValueError(f"Unsupported patch filter: {patch_filter!r}")
 
     volume_auth = segment.data_config.volume_auth_json
     supervision_mask = open_volume(
@@ -690,20 +768,67 @@ def _build_segment_download_patches(
         resolution=segment.scale,
         auth_json_path=volume_auth,
     )
-    inklabels = open_volume(
-        segment.inklabels,
+    _, supervision_slice = _read_mid_plane(supervision_mask)
+
+    inklabels_slice = None
+    if segment.data_config.patch_finding.kind != "default" and patch_filter == "positive":
+        inklabels = open_volume(
+            segment.inklabels,
+            resolution=segment.scale,
+            auth_json_path=volume_auth,
+        )
+        _, inklabels_slice = _read_mid_plane(inklabels)
+
+    return _segment_patch_candidates_from_slices(
+        segment,
+        patch_filter=patch_filter,
+        supervision_slice=supervision_slice,
+        inklabels_slice=inklabels_slice,
+    )
+
+
+def _build_segment_download_patches(
+    segment: Segment,
+    *,
+    patch_filter: str,
+) -> tuple[list[dict], int]:
+    patch_filter = str(patch_filter).strip().lower()
+    if patch_filter not in {"positive", "supervision"}:
+        raise ValueError(f"Unsupported patch filter: {patch_filter!r}")
+
+    volume_auth = segment.data_config.volume_auth_json
+    supervision_mask = open_volume(
+        segment.supervision_mask,
         resolution=segment.scale,
         auth_json_path=volume_auth,
     )
-    validation_mask = None
-    if segment.validation_mask is not None:
+    surface, supervision_slice = _read_mid_plane(supervision_mask)
+
+    inklabels_slice = None
+    if patch_filter == "positive" and segment.data_config.patch_finding.kind != "default":
+        inklabels = open_volume(
+            segment.inklabels,
+            resolution=segment.scale,
+            auth_json_path=volume_auth,
+        )
+        _, inklabels_slice = _read_mid_plane(inklabels)
+
+    candidates, candidate_count = _segment_patch_candidates_from_slices(
+        segment,
+        patch_filter=patch_filter,
+        supervision_slice=supervision_slice,
+        inklabels_slice=inklabels_slice,
+    )
+
+    validation_slice = None
+    if candidates and segment.validation_mask is not None:
         validation_mask = open_volume(
             segment.validation_mask,
             resolution=segment.scale,
             auth_json_path=volume_auth,
         )
+        _, validation_slice = _read_mid_plane(validation_mask)
 
-    surface = int(supervision_mask.shape[0] // 2)
     patch_size = tuple(int(v) for v in segment.patch_size)
     min_labeled_coverage = segment.data_config.patch_finding.min_labeled_coverage
     patch_tifxyz = tifxyz.read(segment.segment_dir)
@@ -734,9 +859,8 @@ def _build_segment_download_patches(
             z0, crop_y0 - pad, crop_x0 - pad, z1, crop_y1 + pad, crop_x1 + pad
         )
 
-        if validation_mask is not None:
-            validation_patch = validation_mask[
-                surface,
+        if validation_slice is not None:
+            validation_patch = validation_slice[
                 int(y0):int(y0) + patch_size[1],
                 int(x0):int(x0) + patch_size[2],
             ]
@@ -752,8 +876,7 @@ def _build_segment_download_patches(
                 continue
 
         if patch_filter == "supervision":
-            supervision_patch = supervision_mask[
-                surface,
+            supervision_patch = supervision_slice[
                 int(y0):int(y0) + patch_size[1],
                 int(x0):int(x0) + patch_size[2],
             ]
@@ -768,8 +891,14 @@ def _build_segment_download_patches(
                 )
             continue
 
-        label_patch = inklabels[
-            surface,
+        if inklabels_slice is None:
+            inklabels = open_volume(
+                segment.inklabels,
+                resolution=segment.scale,
+                auth_json_path=volume_auth,
+            )
+            _, inklabels_slice = _read_mid_plane(inklabels)
+        label_patch = inklabels_slice[
             int(y0):int(y0) + patch_size[1],
             int(x0):int(x0) + patch_size[2],
         ]

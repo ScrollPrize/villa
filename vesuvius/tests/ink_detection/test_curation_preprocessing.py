@@ -14,6 +14,8 @@ import pytest
 import tifffile
 from vc_reader.reader import create_group, open_group
 
+from vesuvius.ink_detection.config import InkDataConfig
+from vesuvius.ink_detection.data.segment import discover_segment_labels
 from vesuvius.ink_detection.preprocessing import clean_labels
 from vesuvius.ink_detection.preprocessing import composite_from_zarr
 from vesuvius.ink_detection.preprocessing import download_required_zarr_chunks
@@ -532,3 +534,282 @@ def test_downloader_records_only_completed_writes_and_resumes_after_failure(
         open_group(output_path)["0"][2:4, 2:4, 2:4],
         source[2:4, 2:4, 2:4],
     )
+
+
+def _make_label_segment(
+    tmp_path: Path,
+    *,
+    sup_vol: np.ndarray,
+    ink_vol: np.ndarray,
+    val_vol: np.ndarray | None = None,
+    patch_size: int = 4,
+    overlap: float = 0.5,
+    finding_type: str = "default",
+    tile_size: int | None = None,
+    stride: int | None = None,
+    filter_empty_tile: bool = False,
+    min_labeled_coverage: float = 0.0,
+) -> Segment:
+    segment_dir = tmp_path / "dataset" / "segment"
+    segment_dir.mkdir(parents=True, exist_ok=True)
+    h, w = sup_vol.shape[1:]
+    grid_y, grid_x = np.mgrid[0:h, 0:w].astype(np.float32)
+    surface = tifxyz.Surface(
+        np.stack([grid_x, grid_y, np.full_like(grid_x, 4.0)], axis=-1),
+        uuid="segment",
+    )
+    tifxyz.write(segment_dir, surface, overwrite=True)
+    _write_group(segment_dir / "segment_supervision_mask.zarr", {"0": sup_vol}, chunks=(1, 4, 4))
+    _write_group(segment_dir / "segment_inklabels.zarr", {"0": ink_vol}, chunks=(1, 4, 4))
+    if val_vol is not None:
+        _write_group(segment_dir / "segment_validation_mask.zarr", {"0": val_vol}, chunks=(1, 4, 4))
+    cfg = {
+        "patch_size": [patch_size, patch_size, patch_size],
+        "patch_overlap": overlap,
+        "patch_finding_type": finding_type,
+        "patch_min_labeled_coverage": min_labeled_coverage,
+        "datasets": [
+            {
+                "segments_path": str(segment_dir.parent),
+                "volume_scale": 0,
+                "volume_path": "unused.zarr",
+            }
+        ],
+    }
+    if tile_size is not None:
+        cfg["patch_finding_tile_size"] = tile_size
+    if stride is not None:
+        cfg["patch_finding_stride"] = stride
+    if filter_empty_tile:
+        cfg["patch_finding_filter_empty_tile"] = True
+    data_config = InkDataConfig.from_mapping(cfg)
+    segment = Segment(
+        data_config=data_config,
+        source=data_config.datasets[0],
+        dataset_idx=0,
+        segment_relpath="segment",
+        segment_dir=segment_dir,
+        segment_name="segment",
+        image_volume="unused.zarr",
+    )
+    return discover_segment_labels(segment, extension=".zarr", required=True)
+
+
+@pytest.mark.parametrize(
+    ("sup_depth", "ink_depth", "val_depth"),
+    [
+        (3, 5, 7),
+        (9, 3, 5),
+    ],
+)
+@pytest.mark.parametrize("finding_type", ["default", "subtiling"])
+def test_downloader_reads_each_label_mask_at_its_own_mid_plane(
+    tmp_path: Path,
+    sup_depth: int,
+    ink_depth: int,
+    val_depth: int,
+    finding_type: str,
+) -> None:
+    sup = np.zeros((sup_depth, 8, 8), dtype=np.uint8)
+    ink = np.zeros((ink_depth, 8, 8), dtype=np.uint8)
+    val = np.zeros((val_depth, 8, 8), dtype=np.uint8)
+    # Nonzero strictly at each store's own mid-plane (shape[0] // 2).
+    sup[sup_depth // 2, :, :] = 255
+    ink[ink_depth // 2, 0:4, 0:4] = 255
+    val[val_depth // 2, 0:4, 4:8] = 255
+
+    segment = _make_label_segment(
+        tmp_path,
+        sup_vol=sup,
+        ink_vol=ink,
+        val_vol=val,
+        patch_size=4,
+        overlap=1.0,
+        finding_type=finding_type,
+        tile_size=4 if finding_type == "subtiling" else None,
+        stride=4 if finding_type == "subtiling" else None,
+        filter_empty_tile=(finding_type == "subtiling"),
+        min_labeled_coverage=0.1,
+    )
+    patches, candidate_count = download_required_zarr_chunks._build_segment_download_patches(
+        segment,
+        patch_filter="positive",
+    )
+    if finding_type == "default":
+        assert candidate_count == 4
+        # (0, 0) is positive ink (non-validation); (0, 4) is validation.
+        by_origin = {(p["flat_bbox"][1], p["flat_bbox"][2]): p["is_validation"] for p in patches}
+        assert by_origin == {(0, 0): False, (0, 4): True}
+    else:
+        assert candidate_count == 1
+        assert len(patches) == 1
+        assert (patches[0]["flat_bbox"][1], patches[0]["flat_bbox"][2]) == (0, 0)
+        assert patches[0]["is_validation"] is False
+
+
+@pytest.mark.parametrize(
+    ("finding_type", "patch_filter", "expected_kinds"),
+    [
+        ("default", "supervision", {"supervision_mask": 1, "validation_mask": 1}),
+        ("default", "positive", {"supervision_mask": 1, "inklabels": 1, "validation_mask": 1}),
+        ("subtiling", "supervision", {"supervision_mask": 1, "validation_mask": 1}),
+        ("subtiling", "positive", {"supervision_mask": 1, "inklabels": 1, "validation_mask": 1}),
+    ],
+)
+def test_downloader_opens_and_reads_each_required_mask_plane_once(
+    tmp_path: Path,
+    finding_type: str,
+    patch_filter: str,
+    expected_kinds: dict[str, int],
+) -> None:
+    sup = np.zeros((5, 16, 16), dtype=np.uint8)
+    ink = np.zeros((5, 16, 16), dtype=np.uint8)
+    val = np.zeros((5, 16, 16), dtype=np.uint8)
+    sup[2, :, :] = 255
+    ink[2, :, :] = 255
+    val[2, 0:4, 0:4] = 255
+
+    segment = _make_label_segment(
+        tmp_path,
+        sup_vol=sup,
+        ink_vol=ink,
+        val_vol=val,
+        patch_size=4,
+        overlap=1.0,
+        finding_type=finding_type,
+        tile_size=4 if finding_type == "subtiling" else None,
+        stride=4 if finding_type == "subtiling" else None,
+        filter_empty_tile=(finding_type == "subtiling"),
+    )
+
+    open_counts: dict[str, int] = {}
+    getitem_counts: dict[str, int] = {}
+    real_open = download_required_zarr_chunks.open_volume
+
+    class CountingArray:
+        def __init__(self, kind: str, inner):
+            self._kind = kind
+            self._inner = inner
+            self.shape = inner.shape
+            self.chunks = inner.chunks
+            self.dtype = inner.dtype
+
+        def __getitem__(self, key):
+            getitem_counts[self._kind] = getitem_counts.get(self._kind, 0) + 1
+            return self._inner[key]
+
+    def counting_open(path, resolution=0, auth_json_path=None, **kwargs):
+        text = str(path)
+        for kind in ("supervision_mask", "inklabels", "validation_mask"):
+            if kind in text:
+                open_counts[kind] = open_counts.get(kind, 0) + 1
+                return CountingArray(
+                    kind,
+                    real_open(path, resolution=resolution, auth_json_path=auth_json_path, **kwargs),
+                )
+        raise AssertionError(f"unexpected volume open: {path}")
+
+    with patch.object(download_required_zarr_chunks, "open_volume", side_effect=counting_open):
+        patches, candidate_count = download_required_zarr_chunks._build_segment_download_patches(
+            segment,
+            patch_filter=patch_filter,
+        )
+
+    assert candidate_count == 16
+    assert len(patches) == 16
+    assert open_counts == expected_kinds
+    assert getitem_counts == expected_kinds
+
+
+def test_downloader_progress_journal_checkpoints_resumes_and_stays_backcompat(
+    tmp_path: Path,
+) -> None:
+    source_path = tmp_path / "source.zarr"
+    output_path = tmp_path / "output.zarr"
+    chunk_ids = tuple((z, 0, 0) for z in range(130))
+    source = np.arange(130, dtype=np.uint8).reshape(130, 1, 1)
+    _write_group(source_path, {"0": source}, chunks=(1, 1, 1))
+    kwargs = {
+        "volume_path": str(source_path),
+        "volume_scale": 0,
+        "volume_auth_json": None,
+        "output_path": output_path,
+        "chunk_ids_by_scale": {0: chunk_ids},
+        "worker_count": 1,
+        "tqdm_desc": "journal-test",
+        "overwrite": False,
+        "recompress": "fast",
+    }
+
+    zattrs_writes = 0
+    orig_write_progress = download_required_zarr_chunks._write_progress
+
+    def count_write_progress(path, completed):
+        nonlocal zattrs_writes
+        zattrs_writes += 1
+        return orig_write_progress(path, completed)
+
+    with patch.object(
+        download_required_zarr_chunks,
+        "_write_progress",
+        side_effect=count_write_progress,
+    ):
+        stats = download_required_zarr_chunks.copy_chunks_to_output(**kwargs)
+
+    assert stats == {
+        "copied_counts_by_scale": {0: 130},
+        "existing_counts_by_scale": {0: 0},
+    }
+    # Checkpoints go to the append-only journal; .zattrs is rewritten only once on exit.
+    assert zattrs_writes == 1
+    journal_path = download_required_zarr_chunks._progress_journal_path(output_path)
+    assert not journal_path.exists()
+    progress = open_group(output_path).attrs[download_required_zarr_chunks.DOWNLOAD_PROGRESS_ATTR]
+    assert progress == {
+        "format": download_required_zarr_chunks.DOWNLOAD_PLAN_FORMAT,
+        "completed_chunk_ids_by_scale": {"0": [list(cid) for cid in chunk_ids]},
+    }
+
+    # Simulate a legacy .zattrs-only interrupted state (no journal file) resuming cleanly.
+    root = create_group(output_path, auth=None)
+    root.attrs[download_required_zarr_chunks.DOWNLOAD_PROGRESS_ATTR] = {
+        "format": download_required_zarr_chunks.DOWNLOAD_PLAN_FORMAT,
+        "completed_chunk_ids_by_scale": {"0": [[0, 0, 0], [1, 0, 0]]},
+    }
+    # Simulate a mid-run SIGKILL after flushing one journal batch + an unterminated trailing line.
+    journal_path.write_text(
+        json.dumps(
+            {
+                "format": download_required_zarr_chunks.DOWNLOAD_PLAN_FORMAT,
+                "scale": 0,
+                "chunks": [[2, 0, 0], [3, 0, 0]],
+            }
+        )
+        + '\n{"format":"vesuvius-ink-sparse-download-v1","scale":0,"chunks":[[4,0,0]',
+        encoding="utf-8",
+    )
+    resumed = download_required_zarr_chunks.copy_chunks_to_output(**kwargs)
+    assert resumed == {
+        "copied_counts_by_scale": {0: 126},
+        "existing_counts_by_scale": {0: 4},
+    }
+    assert not journal_path.exists()
+    final_progress = open_group(output_path).attrs[
+        download_required_zarr_chunks.DOWNLOAD_PROGRESS_ATTR
+    ]
+    assert final_progress["completed_chunk_ids_by_scale"]["0"] == [list(cid) for cid in chunk_ids]
+
+    # Unplanned chunk IDs in the journal must be rejected.
+    journal_path.write_text(
+        json.dumps(
+            {
+                "format": download_required_zarr_chunks.DOWNLOAD_PLAN_FORMAT,
+                "scale": 0,
+                "chunks": [[999, 0, 0]],
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="unplanned chunks"):
+        download_required_zarr_chunks.copy_chunks_to_output(**kwargs)
