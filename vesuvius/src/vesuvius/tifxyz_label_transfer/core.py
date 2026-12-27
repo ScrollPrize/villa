@@ -653,70 +653,313 @@ def _closest_points_on_triangles(
     count = p.shape[0]
     best_distance = np.full(count, np.inf, dtype=np.float64)
     best_bary = np.zeros((count, 3), dtype=np.float64)
+    if count == 0:
+        return best_distance, best_bary
+
+    px = np.ascontiguousarray(p[:, 0])
+    py = np.ascontiguousarray(p[:, 1])
+    pz = np.ascontiguousarray(p[:, 2])
+    ax = np.ascontiguousarray(a64[:, 0])
+    ay = np.ascontiguousarray(a64[:, 1])
+    az = np.ascontiguousarray(a64[:, 2])
+    bx = np.ascontiguousarray(b64[:, 0])
+    by = np.ascontiguousarray(b64[:, 1])
+    bz = np.ascontiguousarray(b64[:, 2])
+    cx = np.ascontiguousarray(c64[:, 0])
+    cy = np.ascontiguousarray(c64[:, 1])
+    cz = np.ascontiguousarray(c64[:, 2])
 
     def consider_segment(
-        start: NDArray[np.float64],
-        end: NDArray[np.float64],
+        sx: NDArray[np.float64],
+        sy: NDArray[np.float64],
+        sz: NDArray[np.float64],
+        dx: NDArray[np.float64],
+        dy: NDArray[np.float64],
+        dz: NDArray[np.float64],
+        length_sq: NDArray[np.float64],
+        dot_ps: NDArray[np.float64],
         start_weights: Tuple[float, float, float],
         end_weights: Tuple[float, float, float],
     ) -> None:
-        edge = end - start
-        length_sq = np.einsum("ij,ij->i", edge, edge)
         safe = length_sq > 1e-20
-        t = np.zeros(count, dtype=np.float64)
-        t[safe] = np.einsum(
-            "ij,ij->i", p[safe] - start[safe], edge[safe]
-        ) / length_sq[safe]
+        safe_len_sq = np.where(safe, length_sq, 1.0)
+        t = np.where(safe, dot_ps / safe_len_sq, 0.0)
         np.clip(t, 0.0, 1.0, out=t)
-        closest = start + t[:, None] * edge
-        distance = np.einsum("ij,ij->i", p - closest, p - closest)
+        rx = px - (sx + t * dx)
+        ry = py - (sy + t * dy)
+        rz = pz - (sz + t * dz)
+        distance = rx * rx + ry * ry + rz * rz
         update = distance < best_distance
         if not np.any(update):
             return
-        weights_start = np.asarray(start_weights, dtype=np.float64)
-        weights_end = np.asarray(end_weights, dtype=np.float64)
-        weights = (
-            (1.0 - t[:, None]) * weights_start[None, :]
-            + t[:, None] * weights_end[None, :]
-        )
+        tu = t[update]
+        one_minus_t = 1.0 - tu
         best_distance[update] = distance[update]
-        best_bary[update] = weights[update]
+        best_bary[update, 0] = (
+            one_minus_t * start_weights[0] + tu * end_weights[0]
+        )
+        best_bary[update, 1] = (
+            one_minus_t * start_weights[1] + tu * end_weights[1]
+        )
+        best_bary[update, 2] = (
+            one_minus_t * start_weights[2] + tu * end_weights[2]
+        )
 
-    consider_segment(a64, b64, (1.0, 0.0, 0.0), (0.0, 1.0, 0.0))
-    consider_segment(b64, c64, (0.0, 1.0, 0.0), (0.0, 0.0, 1.0))
-    consider_segment(c64, a64, (0.0, 0.0, 1.0), (1.0, 0.0, 0.0))
+    abx = bx - ax
+    aby = by - ay
+    abz = bz - az
+    d00 = abx * abx + aby * aby + abz * abz
+    apx = px - ax
+    apy = py - ay
+    apz = pz - az
+    d20 = apx * abx + apy * aby + apz * abz
+    consider_segment(
+        ax, ay, az, abx, aby, abz, d00, d20,
+        (1.0, 0.0, 0.0), (0.0, 1.0, 0.0),
+    )
 
-    ab = b64 - a64
-    ac = c64 - a64
-    ap = p - a64
-    d00 = np.einsum("ij,ij->i", ab, ab)
-    d01 = np.einsum("ij,ij->i", ab, ac)
-    d11 = np.einsum("ij,ij->i", ac, ac)
-    d20 = np.einsum("ij,ij->i", ap, ab)
-    d21 = np.einsum("ij,ij->i", ap, ac)
+    bcx = cx - bx
+    bcy = cy - by
+    bcz = cz - bz
+    bc_len_sq = bcx * bcx + bcy * bcy + bcz * bcz
+    bc_dot = (px - bx) * bcx + (py - by) * bcy + (pz - bz) * bcz
+    consider_segment(
+        bx, by, bz, bcx, bcy, bcz, bc_len_sq, bc_dot,
+        (0.0, 1.0, 0.0), (0.0, 0.0, 1.0),
+    )
+
+    cax = ax - cx
+    cay = ay - cy
+    caz = az - cz
+    d11 = cax * cax + cay * cay + caz * caz
+    ca_dot = (px - cx) * cax + (py - cy) * cay + (pz - cz) * caz
+    consider_segment(
+        cx, cy, cz, cax, cay, caz, d11, ca_dot,
+        (0.0, 0.0, 1.0), (1.0, 0.0, 0.0),
+    )
+
+    acx = cx - ax
+    acy = cy - ay
+    acz = cz - az
+    d01 = abx * acx + aby * acy + abz * acz
+    d21 = apx * acx + apy * acy + apz * acz
     denominator = d00 * d11 - d01 * d01
     nondegenerate = np.abs(denominator) > 1e-20
-    v = np.zeros(count, dtype=np.float64)
-    w = np.zeros(count, dtype=np.float64)
-    v[nondegenerate] = (
-        d11[nondegenerate] * d20[nondegenerate]
-        - d01[nondegenerate] * d21[nondegenerate]
-    ) / denominator[nondegenerate]
-    w[nondegenerate] = (
-        d00[nondegenerate] * d21[nondegenerate]
-        - d01[nondegenerate] * d20[nondegenerate]
-    ) / denominator[nondegenerate]
+    safe_denom = np.where(nondegenerate, denominator, 1.0)
+    v = np.where(nondegenerate, (d11 * d20 - d01 * d21) / safe_denom, 0.0)
+    w = np.where(nondegenerate, (d00 * d21 - d01 * d20) / safe_denom, 0.0)
     u = 1.0 - v - w
     inside = nondegenerate & (u >= 0.0) & (v >= 0.0) & (w >= 0.0)
     if np.any(inside):
-        projection = a64 + v[:, None] * ab + w[:, None] * ac
-        distance = np.einsum("ij,ij->i", p - projection, p - projection)
-        update = inside & (distance < best_distance)
-        best_distance[update] = distance[update]
-        best_bary[update, 0] = u[update]
-        best_bary[update, 1] = v[update]
-        best_bary[update, 2] = w[update]
+        idx = np.flatnonzero(inside)
+        vi = v[idx]
+        wi = w[idx]
+        rx = px[idx] - (ax[idx] + vi * abx[idx] + wi * acx[idx])
+        ry = py[idx] - (ay[idx] + vi * aby[idx] + wi * acy[idx])
+        rz = pz[idx] - (az[idx] + vi * abz[idx] + wi * acz[idx])
+        distance = rx * rx + ry * ry + rz * rz
+        update = distance < best_distance[idx]
+        if np.any(update):
+            ui = idx[update]
+            best_distance[ui] = distance[update]
+            best_bary[ui, 0] = u[ui]
+            best_bary[ui, 1] = v[ui]
+            best_bary[ui, 2] = w[ui]
     return best_distance, best_bary
+
+
+def _closest_points_on_quads(
+    px: NDArray[np.float64],
+    py: NDArray[np.float64],
+    pz: NDArray[np.float64],
+    x00: NDArray[np.float64],
+    y00: NDArray[np.float64],
+    z00: NDArray[np.float64],
+    x10: NDArray[np.float64],
+    y10: NDArray[np.float64],
+    z10: NDArray[np.float64],
+    x01: NDArray[np.float64],
+    y01: NDArray[np.float64],
+    z01: NDArray[np.float64],
+    x11: NDArray[np.float64],
+    y11: NDArray[np.float64],
+    z11: NDArray[np.float64],
+) -> Tuple[NDArray[np.float64], NDArray[np.float64], NDArray[np.float64]]:
+    """Return squared distance and quad-local ``(row_offset, col_offset)``.
+
+    Evaluates both triangles ``(p00, p10, p01)`` and ``(p10, p11, p01)`` in
+    structure-of-arrays form without recomputing the shared diagonal
+    ``(p10, p01)`` twice, preserving strict ``<`` tie-breaking between edges,
+    interiors, and the two triangles.
+    """
+
+    count = px.shape[0]
+    best_distance = np.full(count, np.inf, dtype=np.float64)
+    best_u = np.zeros(count, dtype=np.float64)
+    best_v = np.zeros(count, dtype=np.float64)
+    if count == 0:
+        return best_distance, best_u, best_v
+
+    def consider_segment(
+        sx: NDArray[np.float64],
+        sy: NDArray[np.float64],
+        sz: NDArray[np.float64],
+        dx: NDArray[np.float64],
+        dy: NDArray[np.float64],
+        dz: NDArray[np.float64],
+        length_sq: NDArray[np.float64],
+        dot_ps: NDArray[np.float64],
+        su: float,
+        sv: float,
+        eu: float,
+        ev: float,
+    ) -> None:
+        safe = length_sq > 1e-20
+        safe_len_sq = np.where(safe, length_sq, 1.0)
+        t = np.where(safe, dot_ps / safe_len_sq, 0.0)
+        np.clip(t, 0.0, 1.0, out=t)
+        rx = px - (sx + t * dx)
+        ry = py - (sy + t * dy)
+        rz = pz - (sz + t * dz)
+        distance = rx * rx + ry * ry + rz * rz
+        update = distance < best_distance
+        if not np.any(update):
+            return
+        tu = t[update]
+        best_distance[update] = distance[update]
+        if su == eu:
+            best_u[update] = su
+        elif su == 0.0 and eu == 1.0:
+            best_u[update] = tu
+        else:
+            best_u[update] = 1.0 - tu
+        if sv == ev:
+            best_v[update] = sv
+        elif sv == 0.0 and ev == 1.0:
+            best_v[update] = tu
+        else:
+            best_v[update] = 1.0 - tu
+
+    # Triangle 1: (p00, p10, p01) -> UV corners (0,0), (0,1), (1,0)
+    ab1x = x10 - x00
+    ab1y = y10 - y00
+    ab1z = z10 - z00
+    d00_1 = ab1x * ab1x + ab1y * ab1y + ab1z * ab1z
+    ap1x = px - x00
+    ap1y = py - y00
+    ap1z = pz - z00
+    d20_1 = ap1x * ab1x + ap1y * ab1y + ap1z * ab1z
+    consider_segment(
+        x00, y00, z00, ab1x, ab1y, ab1z, d00_1, d20_1,
+        0.0, 0.0, 0.0, 1.0,
+    )
+
+    # Shared diagonal (p10, p01) -> UV (0,1) to (1,0); reused as ac2 in Tri 2.
+    diag_x = x01 - x10
+    diag_y = y01 - y10
+    diag_z = z01 - z10
+    d11_2 = diag_x * diag_x + diag_y * diag_y + diag_z * diag_z
+    ap2x = px - x10
+    ap2y = py - y10
+    ap2z = pz - z10
+    d21_2 = ap2x * diag_x + ap2y * diag_y + ap2z * diag_z
+    consider_segment(
+        x10, y10, z10, diag_x, diag_y, diag_z, d11_2, d21_2,
+        0.0, 1.0, 1.0, 0.0,
+    )
+
+    ca1x = x00 - x01
+    ca1y = y00 - y01
+    ca1z = z00 - z01
+    d11_1 = ca1x * ca1x + ca1y * ca1y + ca1z * ca1z
+    ca1_dot = (px - x01) * ca1x + (py - y01) * ca1y + (pz - z01) * ca1z
+    consider_segment(
+        x01, y01, z01, ca1x, ca1y, ca1z, d11_1, ca1_dot,
+        1.0, 0.0, 0.0, 0.0,
+    )
+
+    # Interior of Triangle 1
+    ac1x = x01 - x00
+    ac1y = y01 - y00
+    ac1z = z01 - z00
+    d01_1 = ab1x * ac1x + ab1y * ac1y + ab1z * ac1z
+    d21_1 = ap1x * ac1x + ap1y * ac1y + ap1z * ac1z
+    denom1 = d00_1 * d11_1 - d01_1 * d01_1
+    nondeg1 = np.abs(denom1) > 1e-20
+    safe_denom1 = np.where(nondeg1, denom1, 1.0)
+    v1 = np.where(nondeg1, (d11_1 * d20_1 - d01_1 * d21_1) / safe_denom1, 0.0)
+    w1 = np.where(nondeg1, (d00_1 * d21_1 - d01_1 * d20_1) / safe_denom1, 0.0)
+    u1 = 1.0 - v1 - w1
+    inside1 = nondeg1 & (u1 >= 0.0) & (v1 >= 0.0) & (w1 >= 0.0)
+    if np.any(inside1):
+        idx = np.flatnonzero(inside1)
+        vi = v1[idx]
+        wi = w1[idx]
+        rx = px[idx] - (x00[idx] + vi * ab1x[idx] + wi * ac1x[idx])
+        ry = py[idx] - (y00[idx] + vi * ab1y[idx] + wi * ac1y[idx])
+        rz = pz[idx] - (z00[idx] + vi * ab1z[idx] + wi * ac1z[idx])
+        distance = rx * rx + ry * ry + rz * rz
+        update = distance < best_distance[idx]
+        if np.any(update):
+            ui = idx[update]
+            best_distance[ui] = distance[update]
+            best_u[ui] = w1[ui]
+            best_v[ui] = v1[ui]
+
+    # Triangle 2: (p10, p11, p01) -> UV corners (0,1), (1,1), (1,0)
+    # Shared diagonal (p01, p10) was already evaluated above.
+    ab2x = x11 - x10
+    ab2y = y11 - y10
+    ab2z = z11 - z10
+    d00_2 = ab2x * ab2x + ab2y * ab2y + ab2z * ab2z
+    d20_2 = ap2x * ab2x + ap2y * ab2y + ap2z * ab2z
+    consider_segment(
+        x10, y10, z10, ab2x, ab2y, ab2z, d00_2, d20_2,
+        0.0, 1.0, 1.0, 1.0,
+    )
+
+    bc2x = x01 - x11
+    bc2y = y01 - y11
+    bc2z = z01 - z11
+    bc2_len_sq = bc2x * bc2x + bc2y * bc2y + bc2z * bc2z
+    bc2_dot = (px - x11) * bc2x + (py - y11) * bc2y + (pz - z11) * bc2z
+    consider_segment(
+        x11, y11, z11, bc2x, bc2y, bc2z, bc2_len_sq, bc2_dot,
+        1.0, 1.0, 1.0, 0.0,
+    )
+
+    # Interior of Triangle 2 (reusing diag as ac2, d11_2, d21_2, ab2, d00_2, d20_2)
+    d01_2 = ab2x * diag_x + ab2y * diag_y + ab2z * diag_z
+    denom2 = d00_2 * d11_2 - d01_2 * d01_2
+    nondeg2 = np.abs(denom2) > 1e-20
+    safe_denom2 = np.where(nondeg2, denom2, 1.0)
+    v2 = np.where(nondeg2, (d11_2 * d20_2 - d01_2 * d21_2) / safe_denom2, 0.0)
+    w2 = np.where(nondeg2, (d00_2 * d21_2 - d01_2 * d20_2) / safe_denom2, 0.0)
+    u2 = 1.0 - v2 - w2
+    inside2 = nondeg2 & (u2 >= 0.0) & (v2 >= 0.0) & (w2 >= 0.0)
+    if np.any(inside2):
+        idx = np.flatnonzero(inside2)
+        vi = v2[idx]
+        wi = w2[idx]
+        rx = px[idx] - (x10[idx] + vi * ab2x[idx] + wi * diag_x[idx])
+        ry = py[idx] - (y10[idx] + vi * ab2y[idx] + wi * diag_y[idx])
+        rz = pz[idx] - (z10[idx] + vi * ab2z[idx] + wi * diag_z[idx])
+        distance = rx * rx + ry * ry + rz * rz
+        update = distance < best_distance[idx]
+        if np.any(update):
+            ui = idx[update]
+            best_distance[ui] = distance[update]
+            best_u[ui] = v2[ui] + w2[ui]
+            best_v[ui] = u2[ui] + v2[ui]
+
+    return best_distance, best_u, best_v
+
+
+_GRID_QUERY_BUCKET_EDGES = np.array(
+    [16, 32, 64, 128, 256, 512, 1024, 2048, 4096], dtype=np.int64
+)
+_GRID_QUERY_MAX_SLOTS = 262_144
+_QUAD_PROJECTION_CHUNK_SIZE = 65_536
 
 
 _CELL_NEIGHBOR_OFFSETS = np.array(
@@ -765,12 +1008,23 @@ class GridVertexIndex:
         self.order = np.argsort(cell_ids, kind="stable")
         self.sorted_cell_ids = cell_ids[self.order]
         self.sorted_points = candidate_points[self.order]
+        self.sorted_x = np.ascontiguousarray(self.sorted_points[:, 0])
+        self.sorted_y = np.ascontiguousarray(self.sorted_points[:, 1])
+        self.sorted_z = np.ascontiguousarray(self.sorted_points[:, 2])
+        (
+            self.unique_cell_ids,
+            self.cell_starts,
+            self.cell_counts,
+        ) = np.unique(
+            self.sorted_cell_ids, return_index=True, return_counts=True
+        )
 
     def query(
         self,
         points: FloatArray,
         k: int,
         chunk_size: int = 16_384,
+        workers: int = -1,
     ) -> Tuple[NDArray[np.float64], NDArray[np.int64]]:
         """Return ``(distances, indices)`` of up to ``k`` nearest candidates.
 
@@ -791,7 +1045,12 @@ class GridVertexIndex:
             (start, min(total, start + max(1, chunk_size)))
             for start in range(0, total, max(1, chunk_size))
         ]
-        if len(spans) <= 1:
+        max_workers = (
+            os.cpu_count() or 1
+            if workers < 0
+            else max(1, int(workers))
+        )
+        if len(spans) <= 1 or max_workers <= 1:
             for start, end in spans:
                 self._query_chunk(
                     query[start:end],
@@ -802,7 +1061,7 @@ class GridVertexIndex:
             return distances, indices
         # Chunks write to disjoint output slices; the large NumPy kernels
         # release the GIL, so threads parallelise like cKDTree's workers=-1.
-        with ThreadPoolExecutor(max_workers=min(len(spans), os.cpu_count() or 1)) as pool:
+        with ThreadPoolExecutor(max_workers=min(len(spans), max_workers)) as pool:
             futures = [
                 pool.submit(
                     self._query_chunk,
@@ -816,6 +1075,85 @@ class GridVertexIndex:
             for future in futures:
                 future.result()
         return distances, indices
+
+    def _query_subbatch(
+        self,
+        chunk_x: NDArray[np.float64],
+        chunk_y: NDArray[np.float64],
+        chunk_z: NDArray[np.float64],
+        sub_q: NDArray[np.int64],
+        sub_starts: NDArray[np.int64],
+        sub_counts: NDArray[np.int64],
+        sub_per_query: NDArray[np.int64],
+        k: int,
+        distances_out: NDArray[np.float64],
+        indices_out: NDArray[np.int64],
+    ) -> None:
+        sub_count = sub_q.size
+        sub_width = int(sub_per_query.max(initial=0))
+        if sub_width == 0:
+            return
+
+        range_ends = np.cumsum(sub_counts)
+        candidate_total = int(range_ends[-1])
+        flat = np.arange(candidate_total, dtype=np.int64)
+        within_range = flat - np.repeat(range_ends - sub_counts, sub_counts)
+        candidate_sorted = np.repeat(sub_starts, sub_counts) + within_range
+
+        if sub_count == 1:
+            q_idx = int(sub_q[0])
+            dx = self.sorted_x[candidate_sorted] - chunk_x[q_idx]
+            dy = self.sorted_y[candidate_sorted] - chunk_y[q_idx]
+            dz = self.sorted_z[candidate_sorted] - chunk_z[q_idx]
+            distance_sq = dx * dx + dy * dy + dz * dz
+            if sub_width > k:
+                keep = np.argpartition(distance_sq, k - 1)[:k]
+                selected_distance = distance_sq[keep]
+                selected_index = self.order[candidate_sorted[keep]]
+            else:
+                selected_distance = distance_sq
+                selected_index = self.order[candidate_sorted]
+            cols = selected_distance.size
+            distances_out[q_idx, :cols] = np.sqrt(selected_distance)
+            indices_out[q_idx, :cols] = selected_index
+            return
+
+        query_ends = np.cumsum(sub_per_query)
+        local_query = np.repeat(
+            np.arange(sub_count, dtype=np.int64), sub_per_query
+        )
+        column = flat - np.repeat(query_ends - sub_per_query, sub_per_query)
+        orig_query = sub_q[local_query]
+
+        dx = self.sorted_x[candidate_sorted] - chunk_x[orig_query]
+        dy = self.sorted_y[candidate_sorted] - chunk_y[orig_query]
+        dz = self.sorted_z[candidate_sorted] - chunk_z[orig_query]
+        distance_sq = dx * dx + dy * dy + dz * dz
+
+        padded_distance = np.full(
+            (sub_count, sub_width), np.inf, dtype=np.float64
+        )
+        padded_index = np.full(
+            (sub_count, sub_width), self.count, dtype=np.int64
+        )
+        padded_distance[local_query, column] = distance_sq
+        padded_index[local_query, column] = self.order[candidate_sorted]
+
+        if sub_width > k:
+            keep = np.argpartition(padded_distance, k - 1, axis=1)[:, :k]
+            selected_distance = np.take_along_axis(padded_distance, keep, 1)
+            selected_index = np.take_along_axis(padded_index, keep, 1)
+        else:
+            selected_distance = padded_distance
+            selected_index = padded_index
+        found = np.isfinite(selected_distance)
+        columns = selected_distance.shape[1]
+        sub_dist = np.full((sub_count, columns), np.inf, dtype=np.float64)
+        sub_idx = np.full((sub_count, columns), self.count, dtype=np.int64)
+        sub_dist[found] = np.sqrt(selected_distance[found])
+        sub_idx[found] = selected_index[found]
+        distances_out[sub_q, :columns] = sub_dist
+        indices_out[sub_q, :columns] = sub_idx
 
     def _query_chunk(
         self,
@@ -842,47 +1180,72 @@ class GridVertexIndex:
         ids = np.ravel_multi_index(
             (safe[..., 0], safe[..., 1], safe[..., 2]), self.grid_shape
         ).ravel()
-        starts = np.searchsorted(self.sorted_cell_ids, ids, side="left")
-        ends = np.searchsorted(self.sorted_cell_ids, ids, side="right")
-        counts = np.where(in_grid.ravel(), ends - starts, 0)
-        per_query = counts.reshape(count, -1).sum(axis=1)
-        width = int(per_query.max(initial=0))
-        if width == 0:
+
+        unique_ids = self.unique_cell_ids
+        pos = np.searchsorted(unique_ids, ids, side="left")
+        matched = in_grid.ravel() & (pos < unique_ids.size)
+        if np.any(matched):
+            matched_idx = np.flatnonzero(matched)
+            matched[matched_idx] = (
+                unique_ids[pos[matched_idx]] == ids[matched_idx]
+            )
+        safe_pos = np.where(matched, pos, 0)
+        starts_2d = np.where(
+            matched, self.cell_starts[safe_pos], 0
+        ).reshape(count, 27)
+        counts_2d = np.where(
+            matched, self.cell_counts[safe_pos], 0
+        ).reshape(count, 27)
+        per_query = counts_2d.sum(axis=1)
+        max_width = int(per_query.max(initial=0))
+        if max_width == 0:
             return
 
-        # Flatten every (query, neighbour-cell) candidate range. Candidates
-        # stay grouped by query because counts iterates query-major.
-        range_ends = np.cumsum(counts)
-        candidate_total = int(range_ends[-1])
-        flat = np.arange(candidate_total, dtype=np.int64)
-        within_range = flat - np.repeat(range_ends - counts, counts)
-        candidate_sorted = np.repeat(starts, counts) + within_range
-        query_ends = np.cumsum(per_query)
-        query_of_candidate = np.repeat(
-            np.arange(count, dtype=np.int64), per_query
-        )
-        column = flat - np.repeat(query_ends - per_query, per_query)
+        chunk_x = np.ascontiguousarray(chunk[:, 0])
+        chunk_y = np.ascontiguousarray(chunk[:, 1])
+        chunk_z = np.ascontiguousarray(chunk[:, 2])
 
-        difference = (
-            self.sorted_points[candidate_sorted] - chunk[query_of_candidate]
-        )
-        distance_sq = np.einsum("ij,ij->i", difference, difference)
-        padded_distance = np.full((count, width), np.inf, dtype=np.float64)
-        padded_index = np.full((count, width), self.count, dtype=np.int64)
-        padded_distance[query_of_candidate, column] = distance_sq
-        padded_index[query_of_candidate, column] = self.order[candidate_sorted]
+        active = np.flatnonzero(per_query > 0)
+        active_counts = per_query[active]
+        if active.size * max_width <= _GRID_QUERY_MAX_SLOTS and max_width <= 64:
+            self._query_subbatch(
+                chunk_x,
+                chunk_y,
+                chunk_z,
+                active,
+                starts_2d[active].ravel(),
+                counts_2d[active].ravel(),
+                active_counts,
+                k,
+                distances_out,
+                indices_out,
+            )
+            return
 
-        if width > k:
-            keep = np.argpartition(padded_distance, k - 1, axis=1)[:, :k]
-            selected_distance = np.take_along_axis(padded_distance, keep, 1)
-            selected_index = np.take_along_axis(padded_index, keep, 1)
-        else:
-            selected_distance = padded_distance
-            selected_index = padded_index
-        found = np.isfinite(selected_distance)
-        columns = selected_distance.shape[1]
-        distances_out[:, :columns][found] = np.sqrt(selected_distance[found])
-        indices_out[:, :columns][found] = selected_index[found]
+        # Bucket queries by candidate count so rare dense outliers cannot
+        # inflate the padded (sub_count, sub_width) matrix for normal queries,
+        # and sub-batch each bucket to bound working memory.
+        bucket_ids = np.searchsorted(
+            _GRID_QUERY_BUCKET_EDGES, active_counts, side="left"
+        )
+        for bucket in np.unique(bucket_ids):
+            in_bucket = active[bucket_ids == bucket]
+            bucket_width = int(per_query[in_bucket].max())
+            step = max(1, _GRID_QUERY_MAX_SLOTS // bucket_width)
+            for start in range(0, in_bucket.size, step):
+                sub_q = in_bucket[start : start + step]
+                self._query_subbatch(
+                    chunk_x,
+                    chunk_y,
+                    chunk_z,
+                    sub_q,
+                    starts_2d[sub_q].ravel(),
+                    counts_2d[sub_q].ravel(),
+                    per_query[sub_q],
+                    k,
+                    distances_out,
+                    indices_out,
+                )
 
 
 class SurfaceMapper:
@@ -1010,7 +1373,9 @@ class SurfaceMapper:
                     "SurfaceMapper with index_max_distance=max_distance or "
                     "vertex_index='kdtree'"
                 )
-            _, neighbor_indices = self.grid_index.query(query, k=k)
+            _, neighbor_indices = self.grid_index.query(
+                query, k=k, workers=query_workers
+            )
         else:
             assert self.tree is not None
             _, neighbor_indices = self.tree.query(
@@ -1063,41 +1428,65 @@ class SurfaceMapper:
             cell_row = cell_row[quad_valid]
             cell_col = cell_col[quad_valid]
         if pair_query.size:
-            pair_points = query[pair_query]
-            p00 = self._points_at(cell_row, cell_col)
-            p10 = self._points_at(cell_row, cell_col + 1)
-            p01 = self._points_at(cell_row + 1, cell_col)
-            p11 = self._points_at(cell_row + 1, cell_col + 1)
+            query_x = np.ascontiguousarray(query[:, 0])
+            query_y = np.ascontiguousarray(query[:, 1])
+            query_z = np.ascontiguousarray(query[:, 2])
+            tx = self.tx
+            ty = self.ty
+            tz = self.tz
+            total_pairs = pair_query.size
+            for start in range(0, total_pairs, _QUAD_PROJECTION_CHUNK_SIZE):
+                end = min(total_pairs, start + _QUAD_PROJECTION_CHUNK_SIZE)
+                cq = pair_query[start:end]
+                cr = cell_row[start:end]
+                cc = cell_col[start:end]
+                cr1 = cr + 1
+                cc1 = cc + 1
 
-            first_distance, first_bary = _closest_points_on_triangles(
-                pair_points, p00, p10, p01
-            )
-            second_distance, second_bary = _closest_points_on_triangles(
-                pair_points, p10, p11, p01
-            )
-            use_second = second_distance < first_distance
-            pair_distance = np.where(use_second, second_distance, first_distance)
-            pair_row = cell_row + np.where(
-                use_second,
-                second_bary[:, 1] + second_bary[:, 2],
-                first_bary[:, 2],
-            )
-            pair_col = cell_col + np.where(
-                use_second,
-                second_bary[:, 0] + second_bary[:, 1],
-                first_bary[:, 1],
-            )
+                chunk_dist, chunk_u, chunk_v = _closest_points_on_quads(
+                    query_x[cq],
+                    query_y[cq],
+                    query_z[cq],
+                    tx[cr, cc],
+                    ty[cr, cc],
+                    tz[cr, cc],
+                    tx[cr, cc1],
+                    ty[cr, cc1],
+                    tz[cr, cc1],
+                    tx[cr1, cc],
+                    ty[cr1, cc],
+                    tz[cr1, cc],
+                    tx[cr1, cc1],
+                    ty[cr1, cc1],
+                    tz[cr1, cc1],
+                )
 
-            order = np.lexsort((pair_distance, pair_query))
-            sorted_queries = pair_query[order]
-            first_of_query = np.flatnonzero(
-                np.r_[True, sorted_queries[1:] != sorted_queries[:-1]]
-            )
-            selected = order[first_of_query]
-            chosen = pair_query[selected]
-            best_distance_sq[chosen] = pair_distance[selected]
-            best_row[chosen] = pair_row[selected]
-            best_col[chosen] = pair_col[selected]
+                # pair_query is non-decreasing, so each query forms a contiguous
+                # run within the chunk; reduceat finds the exact per-query min,
+                # and strict '<' across chunks preserves first-occurrence order.
+                group_starts = np.flatnonzero(
+                    np.r_[True, cq[1:] != cq[:-1]]
+                )
+                min_dist = np.minimum.reduceat(chunk_dist, group_starts)
+                group_counts = np.diff(np.r_[group_starts, cq.size])
+                min_indices = np.flatnonzero(
+                    chunk_dist == np.repeat(min_dist, group_counts)
+                )
+                if min_indices.size:
+                    min_queries = cq[min_indices]
+                    first_min = np.r_[
+                        True, min_queries[1:] != min_queries[:-1]
+                    ]
+                    selected = min_indices[first_min]
+                    chosen = cq[selected]
+                    sel_dist = chunk_dist[selected]
+                    better = sel_dist < best_distance_sq[chosen]
+                    if np.any(better):
+                        b_sel = selected[better]
+                        b_chosen = chosen[better]
+                        best_distance_sq[b_chosen] = sel_dist[better]
+                        best_row[b_chosen] = cr[b_sel] + chunk_u[b_sel]
+                        best_col[b_chosen] = cc[b_sel] + chunk_v[b_sel]
 
         accepted = best_distance_sq <= max_distance * max_distance
         distances = np.sqrt(best_distance_sq)

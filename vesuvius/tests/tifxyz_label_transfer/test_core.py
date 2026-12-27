@@ -12,6 +12,8 @@ from vesuvius.tifxyz_label_transfer.core import (
     GridVertexIndex,
     Surface,
     SurfaceMapper,
+    _closest_points_on_quads,
+    _closest_points_on_triangles,
     automatic_max_distance,
     choose_affine_direction,
     infer_output_shape,
@@ -869,6 +871,195 @@ class ParallelAndCacheTests(unittest.TestCase):
             with np.load(cache, allow_pickle=False) as data:
                 self.assertNotEqual(str(data["meta"]), cached_meta)
                 self.assertIn('"max_distance": 0.4', str(data["meta"]))
+
+
+class QueryAndLocateRegressionTests(unittest.TestCase):
+    def test_dense_outlier_chunk_bounds_memory_and_preserves_exact_parity(
+        self,
+    ) -> None:
+        import tracemalloc
+        from scipy.spatial import cKDTree
+
+        rng = np.random.default_rng(101)
+        gx, gy = np.meshgrid(
+            np.arange(64, dtype=np.float64),
+            np.arange(64, dtype=np.float64),
+            indexing="ij",
+        )
+        normal_pts = np.column_stack(
+            (gx.ravel(), gy.ravel(), np.zeros(64 * 64, dtype=np.float64))
+        )
+        dense_cluster = np.column_stack(
+            (
+                32.0 + rng.uniform(-0.15, 0.15, size=1500),
+                32.0 + rng.uniform(-0.15, 0.15, size=1500),
+                rng.uniform(-0.15, 0.15, size=1500),
+            )
+        )
+        all_pts = np.vstack((normal_pts, dense_cluster))
+
+        queries = normal_pts + rng.uniform(-0.25, 0.25, size=normal_pts.shape)
+        near = (np.abs(queries[:, 0] - 32.0) < 3.0) & (
+            np.abs(queries[:, 1] - 32.0) < 3.0
+        )
+        queries[near, 0] += 10.0
+        queries[:4] = np.array(
+            [
+                [32.0, 32.0, 0.0],
+                [32.03, 31.97, 0.02],
+                [31.98, 32.01, -0.01],
+                [32.05, 32.05, 0.03],
+            ],
+            dtype=np.float64,
+        )
+
+        index = GridVertexIndex(all_pts, cell_size=2.5)
+        tracemalloc.start()
+        grid_dist, grid_idx = index.query(
+            queries, k=8, chunk_size=queries.shape[0], workers=1
+        )
+        _, peak_bytes = tracemalloc.get_traced_memory()
+        tracemalloc.stop()
+
+        # A dense (4096, ~1500) padded allocation + argpartition would exceed
+        # 140 MiB; bucketing/sub-batching must keep peak memory far lower.
+        self.assertLess(peak_bytes, 40 * 1024 * 1024)
+
+        tree_dist, tree_idx = cKDTree(all_pts).query(queries, k=8)
+        order = np.lexsort((grid_idx, grid_dist), axis=1)
+        sorted_grid_dist = np.take_along_axis(grid_dist, order, axis=1)
+        sorted_grid_idx = np.take_along_axis(grid_idx, order, axis=1)
+        np.testing.assert_allclose(sorted_grid_dist, tree_dist, atol=1e-12)
+        np.testing.assert_array_equal(sorted_grid_idx, tree_idx)
+
+        # Also verify full SurfaceMapper.build_target_uv_map exact parity on a
+        # folded surface where one region is densely stacked.
+        rows, cols = np.meshgrid(
+            np.arange(32, dtype=np.float64),
+            np.arange(32, dtype=np.float64),
+            indexing="ij",
+        )
+        x = cols.copy()
+        y = rows.copy()
+        z = np.zeros_like(x)
+        # Fold columns 20..31 tightly back over column 10 to create a dense cell.
+        x[:, 20:] = 10.0 + 0.02 * (cols[:, 20:] - 20.0)
+        z[:, 20:] = 0.05 * (cols[:, 20:] - 20.0)
+        source = Surface(x=x, y=y, z=z)
+        target = Surface(
+            x=x + 0.05, y=y + 0.05, z=z + 0.02
+        )
+        max_dist = 0.5
+        grid_mapper = SurfaceMapper(
+            source, vertex_index="grid", index_max_distance=max_dist
+        )
+        kd_mapper = SurfaceMapper(source, vertex_index="kdtree")
+        g_out = grid_mapper.build_target_uv_map(
+            target, max_distance=max_dist, workers=1
+        )
+        k_out = kd_mapper.build_target_uv_map(
+            target, max_distance=max_dist, workers=1
+        )
+        for g_arr, k_arr in zip(g_out, k_out):
+            np.testing.assert_array_equal(g_arr, k_arr)
+
+    def test_quad_projection_bit_identical_to_two_triangles(self) -> None:
+        rng = np.random.default_rng(2025)
+        n_rand = 500
+        p00_r = rng.normal(size=(n_rand, 3))
+        p10_r = p00_r + np.array([1.0, 0.0, 0.0]) + 0.25 * rng.normal(size=(n_rand, 3))
+        p01_r = p00_r + np.array([0.0, 1.0, 0.0]) + 0.25 * rng.normal(size=(n_rand, 3))
+        p11_r = p10_r + (p01_r - p00_r) + 0.25 * rng.normal(size=(n_rand, 3))
+        pts_r = p00_r + rng.uniform(-0.5, 1.5, size=(n_rand, 3))
+
+        # Structured edge/corner/shared-diagonal/degenerate cases on a unit quad.
+        q00 = np.array([0.0, 0.0, 0.0])
+        q10 = np.array([1.0, 0.0, 0.0])
+        q01 = np.array([0.0, 1.0, 0.0])
+        q11 = np.array([1.0, 1.0, 0.0])
+        special_cases = [
+            # Exact corners
+            (q00, q00, q10, q01, q11),
+            (q10, q00, q10, q01, q11),
+            (q01, q00, q10, q01, q11),
+            (q11, q00, q10, q01, q11),
+            # Exact midpoints of all 4 boundary edges
+            (np.array([0.5, 0.0, 0.0]), q00, q10, q01, q11),
+            (np.array([0.0, 0.5, 0.0]), q00, q10, q01, q11),
+            (np.array([1.0, 0.5, 0.0]), q00, q10, q01, q11),
+            (np.array([0.5, 1.0, 0.0]), q00, q10, q01, q11),
+            # On and directly above the shared diagonal (p10, p01)
+            (np.array([0.5, 0.5, 0.0]), q00, q10, q01, q11),
+            (np.array([0.25, 0.75, 0.3]), q00, q10, q01, q11),
+            (np.array([0.75, 0.25, -0.4]), q00, q10, q01, q11),
+            # Strictly inside Tri 1 and Tri 2
+            (np.array([0.2, 0.2, 0.5]), q00, q10, q01, q11),
+            (np.array([0.8, 0.8, -0.5]), q00, q10, q01, q11),
+            # Degenerate: collapsed edge p00 == p10
+            (np.array([0.3, 0.4, 0.2]), q00, q00, q01, q11),
+            # Degenerate: collapsed shared diagonal p10 == p01
+            (np.array([0.5, 0.5, 0.2]), q00, q10, q10, q11),
+            # Degenerate: collinear vertices
+            (
+                np.array([0.5, 0.5, 0.1]),
+                q00,
+                np.array([1.0, 0.0, 0.0]),
+                np.array([2.0, 0.0, 0.0]),
+                np.array([3.0, 0.0, 0.0]),
+            ),
+            # Degenerate: all four vertices identical
+            (np.array([1.0, 2.0, 3.0]), q00, q00, q00, q00),
+        ]
+        pts_s = np.array([c[0] for c in special_cases], dtype=np.float64)
+        p00_s = np.array([c[1] for c in special_cases], dtype=np.float64)
+        p10_s = np.array([c[2] for c in special_cases], dtype=np.float64)
+        p01_s = np.array([c[3] for c in special_cases], dtype=np.float64)
+        p11_s = np.array([c[4] for c in special_cases], dtype=np.float64)
+
+        pts = np.vstack((pts_r, pts_s))
+        p00 = np.vstack((p00_r, p00_s))
+        p10 = np.vstack((p10_r, p10_s))
+        p01 = np.vstack((p01_r, p01_s))
+        p11 = np.vstack((p11_r, p11_s))
+
+        # Reference: two triangle calls with strict '<' tie-breaking.
+        d1, b1 = _closest_points_on_triangles(pts, p00, p10, p01)
+        d2, b2 = _closest_points_on_triangles(pts, p10, p11, p01)
+        use_second = d2 < d1
+        ref_dist = np.where(use_second, d2, d1)
+        ref_u = np.where(use_second, b2[:, 1] + b2[:, 2], b1[:, 2])
+        ref_v = np.where(use_second, b2[:, 0] + b2[:, 1], b1[:, 1])
+
+        quad_dist, quad_u, quad_v = _closest_points_on_quads(
+            np.ascontiguousarray(pts[:, 0]),
+            np.ascontiguousarray(pts[:, 1]),
+            np.ascontiguousarray(pts[:, 2]),
+            np.ascontiguousarray(p00[:, 0]),
+            np.ascontiguousarray(p00[:, 1]),
+            np.ascontiguousarray(p00[:, 2]),
+            np.ascontiguousarray(p10[:, 0]),
+            np.ascontiguousarray(p10[:, 1]),
+            np.ascontiguousarray(p10[:, 2]),
+            np.ascontiguousarray(p01[:, 0]),
+            np.ascontiguousarray(p01[:, 1]),
+            np.ascontiguousarray(p01[:, 2]),
+            np.ascontiguousarray(p11[:, 0]),
+            np.ascontiguousarray(p11[:, 1]),
+            np.ascontiguousarray(p11[:, 2]),
+        )
+
+        # On the structured special cases (including shared diagonal & degenerate
+        # quads), distances and UVs must be bit-identical.
+        n_s = pts_s.shape[0]
+        np.testing.assert_array_equal(quad_dist[-n_s:], ref_dist[-n_s:])
+        np.testing.assert_array_equal(quad_u[-n_s:], ref_u[-n_s:])
+        np.testing.assert_array_equal(quad_v[-n_s:], ref_v[-n_s:])
+        # On random warped 3D quads, distances and UVs match to machine epsilon
+        # (and are exact whenever the closest point is not flipped by a 1-ULP
+        # reverse-direction rounding on the shared diagonal).
+        np.testing.assert_allclose(quad_dist, ref_dist, rtol=1e-14, atol=1e-14)
+        np.testing.assert_allclose(quad_u, ref_u, rtol=1e-14, atol=1e-14)
+        np.testing.assert_allclose(quad_v, ref_v, rtol=1e-14, atol=1e-14)
 
 
 if __name__ == "__main__":
