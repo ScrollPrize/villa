@@ -226,6 +226,33 @@ def test_compile_keeps_using_a_backend_that_works(monkeypatch, caplog):
     assert caplog.text == ""
 
 
+@pytest.mark.parametrize("missing", [None, "triton.autotune_pointwise"])
+def test_cuda_compile_does_not_pick_kernels_by_timing(monkeypatch, missing):
+    from torch import _inductor
+
+    from vesuvius.ink_detection.inference import inference_runtime
+
+    real_compile, calls = torch.compile, []
+
+    def compile_fn(model, **kwargs):
+        calls.append(kwargs)
+        return real_compile(model, **kwargs)
+
+    known = [name for name in _inductor.list_options() if name != missing]
+    monkeypatch.setattr(_inductor, "list_options", lambda: known)
+    monkeypatch.setattr(inference_runtime, "_uses_cuda", lambda model: True)
+    monkeypatch.setattr(inference_runtime, "has_triton", lambda: True)
+    monkeypatch.setattr(torch, "compile", compile_fn)
+
+    _, enabled = maybe_compile_model(nn.Linear(3, 2), enabled=True, mode="reduce-overhead")
+
+    expected = {**_inductor.list_mode_options("reduce-overhead"),
+                "triton.autotune_pointwise": False, "deterministic": True}
+    expected.pop(missing, None)
+    assert enabled, "torch.compile must accept the options"
+    assert calls == [{"options": expected, "fullgraph": False, "dynamic": False}]
+
+
 def test_compile_wrapper_keeps_module_behaviour(monkeypatch):
     """The eager module is the registered child, so .eval() and .to() still reach it."""
 

@@ -580,3 +580,6 @@ uv run --no-sync pytest tests -m "not slow and not network"
   derived pyramid means.
 - `torch.compile` is best effort. If compilation fails, inference logs a
   warning and continues eagerly.
+- On CUDA, inference turns off PyTorch's timed choice of pointwise kernels, which
+  made the output change slightly each time the model was recompiled. The output
+  can still differ slightly from `--no-compile`.

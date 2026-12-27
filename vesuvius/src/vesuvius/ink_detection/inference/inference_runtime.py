@@ -271,6 +271,23 @@ def _uses_cuda(model: nn.Module) -> bool:
     return any(parameter.is_cuda for parameter in model.parameters())
 
 
+def _cuda_compile_settings(mode: str) -> dict:
+    """``mode`` plus the options that make every compilation compute the same values.
+
+    By default Inductor times several block sizes of each pointwise kernel at its
+    first use and keeps the fastest. The timing is noisy and the block size changes
+    the rounding, so two compilations of one model differed in some output pixels.
+    """
+
+    from torch import _inductor
+
+    fixed = {"triton.autotune_pointwise": False, "deterministic": True}
+    known = _inductor.list_options()
+    # torch.compile takes a mode or options, not both.
+    return {"options": {**_inductor.list_mode_options(mode),
+                        **{name: value for name, value in fixed.items() if name in known}}}
+
+
 def maybe_compile_model(
     model: nn.Module,
     *,
@@ -296,7 +313,8 @@ def maybe_compile_model(
         LOGGER.info("Triton is not installed; skipping torch.compile for the CUDA model")
         return model, False
     try:
-        compiled_model = compile_fn(model, mode=str(mode), fullgraph=False, dynamic=False)
+        settings = _cuda_compile_settings(str(mode)) if _uses_cuda(model) else {"mode": str(mode)}
+        compiled_model = compile_fn(model, fullgraph=False, dynamic=False, **settings)
     except Exception as exc:
         LOGGER.warning("torch.compile failed (%s); continuing eagerly", exc)
         return model, False
