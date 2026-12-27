@@ -374,8 +374,34 @@ struct NormalConstraintPlane {
          }
      };
 
-     // Caching for nearby paths
-     using PathCachePayload = std::vector<std::vector<cv::Point>>;
+     // Caching for nearby paths with precomputed segment geometry.
+     // Hot normal-loss fields are stored in a compact 16-byte array (4 segments
+     // per 64-byte cache line) separate from snapping-only geometry.
+     struct CachedNormalSegment {
+         float mid_x;
+         float mid_y;
+         float normal_x;
+         float normal_y;
+     };
+     struct CachedSnapSegment {
+         cv::Point2f p_a;
+         cv::Point2f p_b;
+         cv::Point2f ab;
+         float ab_len_sq;
+         float mid_x;
+         float mid_y;
+         float t2_x;
+         float t2_y;
+         float n2_x;
+         float n2_y;
+         float seg2_len;
+     };
+     struct PathCachePayload {
+         std::vector<CachedNormalSegment> normal_segments;
+         std::vector<CachedSnapSegment> snap_segments;
+         std::vector<size_t> path_offsets;
+         bool empty() const { return normal_segments.empty(); }
+     };
      mutable std::array<PointPairCache<PathCachePayload>, 2> path_caches_;
  
      // Caching for snapping loss results
@@ -488,10 +514,10 @@ struct NormalConstraintPlane {
         }
         const double grid_coordinate_scale = normal_grid_volume.coordinateScale();
         if (grid_coordinate_scale != 1.0) {
-            pA_2d[0] *= T(grid_coordinate_scale);
-            pA_2d[1] *= T(grid_coordinate_scale);
-            pE_2d[0] *= T(grid_coordinate_scale);
-            pE_2d[1] *= T(grid_coordinate_scale);
+            pA_2d[0] *= grid_coordinate_scale;
+            pA_2d[1] *= grid_coordinate_scale;
+            pE_2d[0] *= grid_coordinate_scale;
+            pE_2d[1] *= grid_coordinate_scale;
         }
 
         // Query the normal grids.
@@ -557,7 +583,7 @@ struct NormalConstraintPlane {
         else if (plane_idx == 1) angle_weight = 0.5 * w_y; // XZ plane
         else angle_weight = 0.5 * w_x; // YZ plane
 
-        residual[0] = interpolated_loss * T(angle_weight);
+        residual[0] = interpolated_loss * angle_weight;
 
         return true;
     }
@@ -577,13 +603,15 @@ struct NormalConstraintPlane {
 
     template <typename T>
     static T point_line_dist_sq_differentiable(const T* p, const cv::Point2f& a, const cv::Point2f& b) {
-        T ab_x = T(b.x - a.x);
-        T ab_y = T(b.y - a.y);
-        T ap_x = p[0] - T(a.x);
-        T ap_y = p[1] - T(a.y);
+        const double ab_x = static_cast<double>(b.x - a.x);
+        const double ab_y = static_cast<double>(b.y - a.y);
+        const double ax = static_cast<double>(a.x);
+        const double ay = static_cast<double>(a.y);
+        const T ap_x = p[0] - ax;
+        const T ap_y = p[1] - ay;
 
-        T ab_len_sq = ab_x * ab_x + ab_y * ab_y;
-        if (ab_len_sq < T(1e-9)) {
+        const double ab_len_sq = ab_x * ab_x + ab_y * ab_y;
+        if (ab_len_sq < 1e-9) {
             return ap_x * ap_x + ap_y * ap_y;
         }
         T t = (ap_x * ab_x + ap_y * ab_y) / ab_len_sq;
@@ -592,39 +620,78 @@ struct NormalConstraintPlane {
         if (t < T(0.0)) t = T(0.0);
         if (t > T(1.0)) t = T(1.0);
 
-        T proj_x = T(a.x) + t * ab_x;
-        T proj_y = T(a.y) + t * ab_y;
+        const T proj_x = ax + t * ab_x;
+        const T proj_y = ay + t * ab_y;
 
-        T dx = p[0] - proj_x;
-        T dy = p[1] - proj_y;
+        const T dx = p[0] - proj_x;
+        const T dy = p[1] - proj_y;
         return dx * dx + dy * dy;
+    }
+
+    static float point_line_dist_sq_cached(const cv::Point2f& p, const CachedSnapSegment& seg) {
+        const cv::Point2f ap = p - seg.p_a;
+        if (seg.ab_len_sq < 1e-9) {
+            return ap.dot(ap);
+        }
+        float t = ap.dot(seg.ab) / seg.ab_len_sq;
+        t = std::max(0.0f, std::min(1.0f, t));
+        const cv::Point2f projection = seg.p_a + t * seg.ab;
+        return (p - projection).dot(p - projection);
+    }
+
+    static void append_cached_segment(PathCachePayload& payload, const cv::Point2f& p_a, const cv::Point2f& p_b, const cv::Point2f& mid) {
+        const cv::Point2f seg_vec = p_b - p_a;
+        const float length = static_cast<float>(cv::norm(seg_vec));
+
+        cv::Point2f tangent = seg_vec;
+        if (length > 0) {
+            tangent /= length;
+        }
+        const cv::Point2f normal(-tangent.y, tangent.x);
+
+        const cv::Point2f t2 = (length > 1e-6f) ? (seg_vec / length) : cv::Point2f(1.0f, 0.0f);
+        const cv::Point2f n2(-t2.y, t2.x);
+
+        payload.normal_segments.push_back(CachedNormalSegment{
+            mid.x, mid.y, normal.x, normal.y
+        });
+        payload.snap_segments.push_back(CachedSnapSegment{
+            p_a, p_b,
+            seg_vec, seg_vec.dot(seg_vec),
+            mid.x, mid.y,
+            t2.x, t2.y,
+            n2.x, n2.y,
+            length
+        });
     }
 
     PathCachePayload filter_and_split_paths(const std::vector<std::shared_ptr<std::vector<cv::Point>>>& raw_paths, const cv::Point2f& p1, const cv::Point2f& p2) const {
         PathCachePayload filtered_paths;
+        filtered_paths.path_offsets.push_back(0);
+        const cv::Point2f p_mid = 0.5f * (p1 + p2);
+        const float query_radius_sq = query_radius_ * query_radius_;
+
         for (const std::shared_ptr<std::vector<cv::Point>>& path_ptr : raw_paths) {
             const std::vector<cv::Point>& path = *path_ptr;
             if (path.size() < 2) continue;
 
-            std::vector<cv::Point> current_sub_path;
+            size_t sub_start = filtered_paths.normal_segments.size();
             for (size_t i = 0; i < path.size() - 1; ++i) {
-                const cv::Point2f& p_a = path[i];
-                const cv::Point2f& p_b = path[i+1];
+                const cv::Point2f p_a(path[i]);
+                const cv::Point2f p_b(path[i+1]);
+                const cv::Point2f s_mid = 0.5f * (p_a + p_b);
+                const float dx = p_mid.x - s_mid.x;
+                const float dy = p_mid.y - s_mid.y;
 
-                if (seg_dist_sq_appx(p1, p2, p_a, p_b) <= query_radius_ * query_radius_) {
-                    if (current_sub_path.empty()) {
-                        current_sub_path.push_back(p_a);
-                    }
-                    current_sub_path.push_back(p_b);
-                } else {
-                    if (current_sub_path.size() > 1) {
-                        filtered_paths.push_back(current_sub_path);
-                    }
-                    current_sub_path.clear();
+                if (dx * dx + dy * dy <= query_radius_sq) {
+                    append_cached_segment(filtered_paths, p_a, p_b, s_mid);
+                } else if (filtered_paths.normal_segments.size() > sub_start) {
+                    filtered_paths.path_offsets.push_back(filtered_paths.normal_segments.size());
+                    sub_start = filtered_paths.normal_segments.size();
                 }
             }
-            if (current_sub_path.size() > 1) {
-                filtered_paths.push_back(current_sub_path);
+            if (filtered_paths.normal_segments.size() > sub_start) {
+                filtered_paths.path_offsets.push_back(filtered_paths.normal_segments.size());
             }
         }
         return filtered_paths;
@@ -663,126 +730,122 @@ struct NormalConstraintPlane {
             return T(0.0);
         }
 
+        const cv::Point2f p_mid = 0.5f * (p1_cv + p2_cv);
+        const float roi_radius_sq = roi_radius_ * roi_radius_;
+        const bool filter_turn = (max_snap_seg_turn_cos_ > -0.99);
+        const double edge_nx_val = val(edge_normal_x);
+        const double edge_ny_val = val(edge_normal_y);
+
         T total_weighted_dot_loss = T(0.0);
-        T total_weight = T(0.0);
+        double total_weight = 0.0;
 
-        for (const std::vector<cv::Point>& path : nearby_paths) {
-            if (path.size() < 2) continue;
+        for (const CachedNormalSegment& seg : nearby_paths.normal_segments) {
+            const float dx = p_mid.x - seg.mid_x;
+            const float dy = p_mid.y - seg.mid_y;
+            float dist_sq = dx * dx + dy * dy;
+            if (dist_sq > roi_radius_sq)
+                continue;
 
-            for (size_t i = 0; i < path.size() - 1; ++i) {
-                cv::Point2f p_a = path[i];
-                cv::Point2f p_b = path[i+1];
+            dist_sq = std::max(10.0f, dist_sq);
 
-                float dist_sq = seg_dist_sq_appx(p1_cv, p2_cv, p_a, p_b);
-                if (dist_sq > roi_radius_*roi_radius_)
+            const double weight_n = 1.0 / dist_sq;
+
+            // Under merger lock, reject outlier bridge segments tilted beyond max_seg_turn_deg
+            // relative to the current quad's slice normal so Y-junction bridges cannot hijack normal_loss.
+            if (filter_turn) {
+                const double cur_dot = std::abs(edge_nx_val * double(seg.normal_x) + edge_ny_val * double(seg.normal_y));
+                if (cur_dot < max_snap_seg_turn_cos_) {
                     continue;
-
-                dist_sq = std::max(10.0f, dist_sq);
-
-                T weight_n = T(1.0 / dist_sq);
-
-                cv::Point2f tangent = p_b - p_a;
-                float length = cv::norm(tangent);
-                if (length > 0) {
-                    tangent /= length;
                 }
-                cv::Point2f normal(-tangent.y, tangent.x);
-
-                // Under merger lock, reject outlier bridge segments tilted beyond max_seg_turn_deg
-                // relative to the current quad's slice normal so Y-junction bridges cannot hijack normal_loss.
-                if (max_snap_seg_turn_cos_ > -0.99) {
-                    double cur_dot = std::abs(val(edge_normal_x) * double(normal.x) + val(edge_normal_y) * double(normal.y));
-                    if (cur_dot < max_snap_seg_turn_cos_) {
-                        continue;
-                    }
-                }
-
-                T dot_product = edge_normal_x * T(normal.x) + edge_normal_y * T(normal.y);
-                if (!direction_aware_) {
-                    dot_product = ceres::abs(dot_product);
-                }
-
-                total_weighted_dot_loss += weight_n*(T(1.0) - dot_product);
-                total_weight += weight_n;
             }
+
+            T dot_product = edge_normal_x * double(seg.normal_x) + edge_normal_y * double(seg.normal_y);
+            if (!direction_aware_) {
+                dot_product = ceres::abs(dot_product);
+            }
+
+            total_weighted_dot_loss += weight_n * (1.0 - dot_product);
+            total_weight += weight_n;
         }
 
         T normal_loss = T(0.0);
-        if (total_weight > T(1e-9)) {
-            normal_loss = total_weighted_dot_loss/total_weight;
+        if (total_weight > 1e-9) {
+            normal_loss = total_weighted_dot_loss / total_weight;
         }
 
         // Snapping logic
 
         if (w_snap == 0.0)
-            return T(w_normal)*normal_loss;
+            return w_normal * normal_loss;
 
         // Bypass snap-selection cache when turn-angle filtering is active so neither
         // cached hits nor cached misses can reuse stale edge-angle eligibility.
-        const bool bypass_snap_cache = (max_snap_seg_turn_cos_ > -0.99);
+        const bool bypass_snap_cache = filter_turn;
         auto& snap_cache = snap_loss_caches_[grid_idx];
         if (bypass_snap_cache || !snap_cache.valid(p1_cv, p2_cv, cache_radius_snap_, &normal_grid_volume, current_slice, path_caches_[grid_idx].grid_generation)) {
             SnapLossPayload payload;
             float closest_dist_norm = std::numeric_limits<float>::max();
- 
-             for (int path_idx = 0; path_idx < nearby_paths.size(); ++path_idx) {
-                 const auto& path = nearby_paths[path_idx];
-                 if (path.size() < 2) continue;
- 
-                 for (int i = 0; i < path.size() - 1; ++i) {
-                     float d2_sq = point_line_dist_sq(p2_cv, path[i], path[i+1]);
-                     if (d2_sq >= snap_trig_th_ * snap_trig_th_) continue;
+            const float snap_trig_th_sq = static_cast<float>(snap_trig_th_ * snap_trig_th_);
+            const float snap_search_range_sq = static_cast<float>(snap_search_range_ * snap_search_range_);
+            const int num_paths = static_cast<int>(nearby_paths.path_offsets.size()) - 1;
 
-                     cv::Point2f seg2_vec = cv::Point2f(path[i+1]) - cv::Point2f(path[i]);
-                     float seg2_len = cv::norm(seg2_vec);
-                     cv::Point2f t2 = (seg2_len > 1e-6f) ? (seg2_vec / seg2_len) : cv::Point2f(1.0f, 0.0f);
-                     cv::Point2f n2(-t2.y, t2.x);
-                     if (max_snap_seg_turn_cos_ > -0.99) {
-                         double seg2_align = std::abs(val(edge_normal_x) * double(n2.x) + val(edge_normal_y) * double(n2.y));
-                         if (seg2_align < max_snap_seg_turn_cos_) continue;
-                     }
-                     auto seg_merger_ok = [&](const cv::Point& s1a, const cv::Point& s1b) -> bool {
-                         if (max_snap_seg_turn_cos_ <= -0.99) return true;
-                         cv::Point2f v1 = cv::Point2f(s1b) - cv::Point2f(s1a);
-                         float l1 = cv::norm(v1);
-                         if (l1 < 1e-6f) return false;
-                         cv::Point2f t1 = v1 / l1;
-                         if (std::abs(t1.dot(t2)) < max_snap_seg_turn_cos_) return false;
-                         cv::Point2f mid1 = 0.5f * (cv::Point2f(s1a) + cv::Point2f(s1b));
-                         if (std::abs((mid1 - p2_cv).dot(n2)) > snap_search_range_) return false;
-                         return true;
-                     };
+            for (int path_idx = 0; path_idx < num_paths; ++path_idx) {
+                const size_t seg_begin = nearby_paths.path_offsets[path_idx];
+                const size_t seg_end = nearby_paths.path_offsets[path_idx + 1];
+                const int num_segs = static_cast<int>(seg_end - seg_begin);
 
-                     if (i < path.size() - 2) { // Check next segment
-                         if (seg_merger_ok(path[i+1], path[i+2])) {
-                             float d1_sq = point_line_dist_sq(p1_cv, path[i+1], path[i+2]);
-                             if (d1_sq < snap_search_range_ * snap_search_range_) {
-                                 float dist_norm = 0.5f * (sqrt(d1_sq)/snap_search_range_ + sqrt(d2_sq)/snap_trig_th_);
-                                 if (dist_norm < closest_dist_norm) {
-                                     closest_dist_norm = dist_norm;
-                                     payload.best_path_idx = path_idx;
-                                     payload.best_seg_idx = i;
-                                     payload.best_is_next = true;
-                                 }
-                             }
-                         }
-                     }
-                     if (i > 0) { // Check prev segment
-                         if (seg_merger_ok(path[i-1], path[i])) {
-                             float d1_sq = point_line_dist_sq(p1_cv, path[i-1], path[i]);
-                             if (d1_sq < snap_search_range_ * snap_search_range_) {
-                                 float dist_norm = 0.5f * (sqrt(d1_sq)/snap_search_range_ + sqrt(d2_sq)/snap_trig_th_);
-                                 if (dist_norm < closest_dist_norm) {
-                                     closest_dist_norm = dist_norm;
-                                     payload.best_path_idx = path_idx;
-                                     payload.best_seg_idx = i;
-                                     payload.best_is_next = false;
-                                 }
-                             }
-                         }
-                     }
-                 }
-             }
+                for (int i = 0; i < num_segs; ++i) {
+                    const CachedSnapSegment& seg2 = nearby_paths.snap_segments[seg_begin + i];
+                    float d2_sq = point_line_dist_sq_cached(p2_cv, seg2);
+                    if (d2_sq >= snap_trig_th_sq) continue;
+
+                    if (filter_turn) {
+                        const double seg2_align = std::abs(edge_nx_val * double(seg2.n2_x) + edge_ny_val * double(seg2.n2_y));
+                        if (seg2_align < max_snap_seg_turn_cos_) continue;
+                    }
+                    auto seg_merger_ok = [&](const CachedSnapSegment& s1) -> bool {
+                        if (!filter_turn) return true;
+                        if (s1.seg2_len < 1e-6f) return false;
+                        const cv::Point2f t1 = (s1.seg2_len > 1e-6f)
+                            ? cv::Point2f(s1.t2_x, s1.t2_y)
+                            : ((s1.p_b - s1.p_a) / s1.seg2_len);
+                        if (std::abs(t1.dot(cv::Point2f(seg2.t2_x, seg2.t2_y))) < max_snap_seg_turn_cos_) return false;
+                        if (std::abs((cv::Point2f(s1.mid_x, s1.mid_y) - p2_cv).dot(cv::Point2f(seg2.n2_x, seg2.n2_y))) > snap_search_range_) return false;
+                        return true;
+                    };
+
+                    if (i + 1 < num_segs) { // Check next segment
+                        const CachedSnapSegment& next_seg = nearby_paths.snap_segments[seg_begin + i + 1];
+                        if (seg_merger_ok(next_seg)) {
+                            float d1_sq = point_line_dist_sq_cached(p1_cv, next_seg);
+                            if (d1_sq < snap_search_range_sq) {
+                                float dist_norm = 0.5f * (sqrt(d1_sq)/snap_search_range_ + sqrt(d2_sq)/snap_trig_th_);
+                                if (dist_norm < closest_dist_norm) {
+                                    closest_dist_norm = dist_norm;
+                                    payload.best_path_idx = path_idx;
+                                    payload.best_seg_idx = i;
+                                    payload.best_is_next = true;
+                                }
+                            }
+                        }
+                    }
+                    if (i > 0) { // Check prev segment
+                        const CachedSnapSegment& prev_seg = nearby_paths.snap_segments[seg_begin + i - 1];
+                        if (seg_merger_ok(prev_seg)) {
+                            float d1_sq = point_line_dist_sq_cached(p1_cv, prev_seg);
+                            if (d1_sq < snap_search_range_sq) {
+                                float dist_norm = 0.5f * (sqrt(d1_sq)/snap_search_range_ + sqrt(d2_sq)/snap_trig_th_);
+                                if (dist_norm < closest_dist_norm) {
+                                    closest_dist_norm = dist_norm;
+                                    payload.best_path_idx = path_idx;
+                                    payload.best_seg_idx = i;
+                                    payload.best_is_next = false;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             snap_cache.put(p1_cv, p2_cv, payload, &normal_grid_volume, current_slice, path_caches_[grid_idx].grid_generation);
         }
 
@@ -790,39 +853,30 @@ struct NormalConstraintPlane {
         T snapping_loss = T(0.0);
 
         if (snap_payload.best_path_idx != -1) {
-            const auto& best_path = nearby_paths[snap_payload.best_path_idx];
-            const auto& seg2_p1 = best_path[snap_payload.best_seg_idx];
-            const auto& seg2_p2 = best_path[snap_payload.best_seg_idx + 1];
+            const size_t base = nearby_paths.path_offsets[snap_payload.best_path_idx];
+            const CachedSnapSegment& seg2 = nearby_paths.snap_segments[base + snap_payload.best_seg_idx];
+            const CachedSnapSegment& seg1 = nearby_paths.snap_segments[base + snap_payload.best_seg_idx + (snap_payload.best_is_next ? 1 : -1)];
 
-            cv::Point2f seg1_p1, seg1_p2;
-            if (snap_payload.best_is_next) {
-                seg1_p1 = best_path[snap_payload.best_seg_idx + 1];
-                seg1_p2 = best_path[snap_payload.best_seg_idx + 2];
-            } else {
-                seg1_p1 = best_path[snap_payload.best_seg_idx - 1];
-                seg1_p2 = best_path[snap_payload.best_seg_idx];
-            }
-
-            T d1_sq = point_line_dist_sq_differentiable(p1, seg1_p1, seg1_p2);
-            T d2_sq = point_line_dist_sq_differentiable(p2, seg2_p1, seg2_p2);
+            T d1_sq = point_line_dist_sq_differentiable(p1, seg1.p_a, seg1.p_b);
+            T d2_sq = point_line_dist_sq_differentiable(p2, seg2.p_a, seg2.p_b);
 
             T d1_norm, d2_norm;
             if (d1_sq < T(1e-9))
-                d1_norm = d1_sq / T(snap_search_range_);
+                d1_norm = d1_sq / snap_search_range_;
             else
-                d1_norm = ceres::sqrt(d1_sq) / T(snap_search_range_);
+                d1_norm = ceres::sqrt(d1_sq) / snap_search_range_;
 
             if (d2_sq < T(1e-9))
-                d2_norm = d2_sq / T(snap_trig_th_);
+                d2_norm = d2_sq / snap_trig_th_;
             else
-                d2_norm = ceres::sqrt(d2_sq) / T(snap_trig_th_);
+                d2_norm = ceres::sqrt(d2_sq) / snap_trig_th_;
 
             snapping_loss = (d1_norm * (T(1.0) - d2_norm) + d2_norm);
         } else {
             snapping_loss = coast_on_no_snap_ ? T(0.0) : T(1.0); // Coast on smooth geometry when merger lock rejects fork
         }
 
-        return T(w_normal)*normal_loss + T(w_snap)*snapping_loss;
+        return w_normal * normal_loss + w_snap * snapping_loss;
     }
 
     static float seg_dist_sq_appx(cv::Point2f p1, cv::Point2f p2, cv::Point2f p3, cv::Point2f p4)
