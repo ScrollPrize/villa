@@ -289,6 +289,13 @@ PY_CT=/path/to/python ct/run_fragment.sh 1592 MSI OUT from-r1   # keep the hull 
 - **`check_mesh_relief.py`** is a check that uses no image: relief of the mesh from the multispectral
   camera against relief of the CT render, by signed correlation of depth. Lighting cannot bias it;
   single patches scatter 3 to 5 px, so read the medians.
+- **Labels drawn on a frame** (`register_labels.py ID... --labels LABELS --out OUT`): a label file is a
+  crop of a frame at the frame's scale, sometimes turned 180 degrees, with the letters painted white or
+  on a second TIFF page. It is matched to the 1050 nm frame by features and written on the grid of
+  `ct/aligned/<id>/` as `ct/labels/<id>_label_box.png`, where `<id>_xyz_voxels.npy` gives each labelled
+  pixel's voxel. To go the other way, project a voxel with the camera of `<id>_alignment.json`
+  (`pixel = K (R X_ct_mm + t) / z`, minus the box corner); it is the labelled surface only if it agrees
+  with `<id>_xyz_voxels.npy` at that pixel.
 - **Accuracy** on the 2026-12 session (one multispectral pixel is 0.070 mm): about 1 px where the face
   has relief or the fit has many clear patches (four fragments), 1 to 1.5 px with quarters that
   disagree (two), and about 3 px across the fibre lines on one flat written face with few clear
