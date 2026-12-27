@@ -247,6 +247,22 @@ def _to_written_voxels(zyxs, step_size, voxel_size_um, coordinate_scale):
     return zyxs, step_size * coordinate_scale, voxel_size_um / coordinate_scale
 
 
+# Classic TIFF addresses its data with 32-bit offsets; a grid at or above this size is written as BigTIFF.
+CLASSIC_TIFF_MAX_BYTES = 2**32 - 2**20
+
+
+def save_float_tif(path, grid, classic_max_bytes=CLASSIC_TIFF_MAX_BYTES):
+    """Write a 2D grid as a float32 TIFF: a classic TIFF as before while it fits one, BigTIFF above
+    (a full-scroll concat of a long scroll exceeds 4 GiB per channel)."""
+    grid = np.asarray(grid, dtype=np.float32)
+    if grid.nbytes < classic_max_bytes:
+        Image.fromarray(grid).save(path)
+    else:
+        import tifffile
+        tifffile.imwrite(path, grid, bigtiff=True)
+
+
+
 def save_tifxyz(zyxs, path, uuid, step_size, voxel_size_um, source, *, layout_metadata=None,
                 coordinate_scale=1, channels=None):
     """Write a NEW tifxyz surface to ``path/uuid``.
@@ -264,14 +280,14 @@ def save_tifxyz(zyxs, path, uuid, step_size, voxel_size_um, source, *, layout_me
         zyxs, step_size, voxel_size_um, coordinate_scale)
     path = f'{path}/{uuid}'
     os.makedirs(path, exist_ok=True)
-    Image.fromarray(np.asarray(zyxs[..., 2], dtype=np.float32)).save(f'{path}/x.tif')
-    Image.fromarray(np.asarray(zyxs[..., 1], dtype=np.float32)).save(f'{path}/y.tif')
-    Image.fromarray(np.asarray(zyxs[..., 0], dtype=np.float32)).save(f'{path}/z.tif')
+    save_float_tif(f'{path}/x.tif', zyxs[..., 2])
+    save_float_tif(f'{path}/y.tif', zyxs[..., 1])
+    save_float_tif(f'{path}/z.tif', zyxs[..., 0])
     for name, grid in (channels or {}).items():
         grid = np.asarray(grid, dtype=np.float32)
         if grid.shape != zyxs.shape[:2] or name in ('x', 'y', 'z', 'mask'):
             raise ValueError(f'channel {name!r} {grid.shape} does not fit the {zyxs.shape[:2]} grid')
-        Image.fromarray(grid).save(f'{path}/{name}.tif')
+        save_float_tif(f'{path}/{name}.tif', grid)
     valid_vertex = np.any(zyxs != -1, axis=-1)
     valid_quad = valid_vertex[:-1, :-1] & valid_vertex[1:, :-1] & valid_vertex[:-1, 1:] & valid_vertex[1:, 1:]
     area_vx2 = int(valid_quad.sum()) * step_size ** 2
