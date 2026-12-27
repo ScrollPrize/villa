@@ -454,18 +454,17 @@ void skeleton(const std::uint8_t* input, std::uint8_t* output, std::size_t rows,
     detail::validateAlgorithm(algorithm);
     if (n && !output) throw std::invalid_argument("null skeleton output");
     if (!n) return;
+    const std::less<const void*> less;
+    if (input != output && less(input, output + n) && less(output, input + n)) {
+        std::memmove(output, input, n);
+        input = output;
+    }
     if (preserveBorder && (rows <= 2 || cols <= 2)) {
         for (std::size_t i = 0; i < n; ++i) output[i] = input[i] ? 255 : 0;
         return;
     }
 
-    // Parallelize across independent YX slices only when buffers are either identical
-    // (in-place per-slice aliasing) or completely disjoint, avoiding thread-pool startup
-    // on single-slice or small volumes.
-    const bool safe_parallel_buffers = (input == output) ||
-        std::less_equal<const void*>{}(output + n, input) ||
-        std::less_equal<const void*>{}(input + n, output);
-    if (safe_parallel_buffers && slices >= 2 && n >= 262144) {
+    if (slices >= 2 && n >= 262144) {
         const std::size_t threads = pool().size() + 1;
         if (threads > 1) {
             const std::size_t chunks = std::min(threads, slices);
