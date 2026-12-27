@@ -30,7 +30,7 @@ def measure_with(ct):
 
 
 def confident(proposals, row):
-    return np.full(len(proposals), 0.95)
+    return np.full(len(proposals), 0.995)
 
 
 def whole(tmp_path, traces, ct, score=None):
@@ -105,6 +105,22 @@ def test_a_longer_gap_is_joined_only_with_ct_at_the_join(tmp_path):
     unmeasured = whole(tmp_path / "empty", traces, np.zeros(SHAPE_XYZ[::-1], np.uint8), confident)
     assert len(unmeasured) == 2
     assert {f["stops"]["0"]["code"] for f in unmeasured} | {f["stops"]["1"]["code"] for f in unmeasured} >= {"ct_unavailable"}
+
+
+def test_a_short_piece_can_be_joined_across_a_longer_gap(tmp_path):
+    # 24 voxels long, 36 voxels away: the Expander decides.
+    ct = np.full(SHAPE_XYZ[::-1], 100, np.uint8)
+    fibers = whole(tmp_path, [("V", line(10, 130)), ("V", line(166, 190))], ct, confident)
+    assert len(fibers) == 1 and len(fibers[0]["chains"]) == 2
+    points = fibers[0]["points"]
+    assert np.isclose(points[:, 0].min(), 10) and np.isclose(points[:, 0].max(), 190)
+
+
+def test_a_join_below_the_score_cutoff_is_refused(tmp_path):
+    ct = np.full(SHAPE_XYZ[::-1], 100, np.uint8)
+    fibers = whole(tmp_path, [("V", line(10, 130)), ("V", line(166, 290))], ct, lambda proposals, row: np.full(len(proposals), 0.98))
+    assert len(fibers) == 2
+    assert {stop["code"] for f in fibers for stop in f["stops"].values()} >= {"low_score"}
 
 
 def test_diverging_splines_are_not_joined(tmp_path):
