@@ -116,3 +116,47 @@ TEST_CASE("inpaintSurfaceHoles: outer padding next to a hole stays invalid")
         for (int c = 0; c < kN; ++c)
             if (padding(r, c)) CHECK(pts(r, c)[0] == -1.f);
 }
+
+TEST_CASE("inpaintSurfaceHoles: wide hole radius > 64 has no origin singularity")
+{
+    constexpr int kWide = 160;
+    cv::Mat_<cv::Vec3f> pts(kWide, kWide);
+    int holeCells = 0;
+    for (int r = 0; r < kWide; ++r) {
+        for (int c = 0; c < kWide; ++c) {
+            const bool inHole = (r >= 8 && r < kWide - 8 && c >= 8 && c < kWide - 8);
+            if (inHole) { pts(r, c) = cv::Vec3f(-1, -1, -1); ++holeCells; }
+            else pts(r, c) = cv::Vec3f(planePoint(r, c, 4.0));
+        }
+    }
+    CHECK(vc::core::util::inpaintSurfaceHoles(pts, 4.0, 50) == holeCells);
+    double maxErr = 0.0;
+    for (int r = 8; r < kWide - 8; ++r)
+        for (int c = 8; c < kWide - 8; ++c)
+            maxErr = std::max(maxErr, cv::norm(cv::Vec3d(pts(r, c)) - planePoint(r, c, 4.0)));
+    CHECK(maxErr <= 0.25);
+}
+
+TEST_CASE("inpaintSurfaceHoles: anisotropic grid preserves separate row/col spacing")
+{
+    const cv::Vec3d n = cv::normalize(cv::Vec3d(1, 2, 3));
+    const cv::Vec3d u = cv::normalize(n.cross(cv::Vec3d(0, 0, 1)));
+    const cv::Vec3d v = n.cross(u);
+    auto anisoPt = [&](int r, int c) {
+        return cv::Vec3d(3000, 3000, 3000) + r * 2.0 * u + c * 10.0 * v;
+    };
+    cv::Mat_<cv::Vec3f> pts(kN, kN);
+    int holeCells = 0;
+    for (int r = 0; r < kN; ++r) {
+        for (int c = 0; c < kN; ++c) {
+            if (square8(r, c)) { pts(r, c) = cv::Vec3f(-1, -1, -1); ++holeCells; }
+            else pts(r, c) = cv::Vec3f(anisoPt(r, c));
+        }
+    }
+    CHECK(vc::core::util::inpaintSurfaceHoles(pts) == holeCells);
+    double maxErr = 0.0;
+    for (int r = 26; r < 34; ++r)
+        for (int c = 26; c < 34; ++c)
+            maxErr = std::max(maxErr, cv::norm(cv::Vec3d(pts(r, c)) - anisoPt(r, c)));
+    CHECK(maxErr <= 0.1);
+}
