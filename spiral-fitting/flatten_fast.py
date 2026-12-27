@@ -25,6 +25,23 @@ output geometry is never taken from a decimated mesh. A level of 1 solves at ful
     long row intervals at tears do not dominate the solve on tall meshes. flatten_fast_nofilter_nosnap.json is
     the former default (absolute edge error, renorm every 500 steps).
 
+  * tall meshes: with the default levels the solve cannot move the map far from its first-level start at long
+    range (Adam moves every pyramid scale of the map by about lr output pixels per step), so where the surface's
+    row lengths drift with z (whole-height scroll exports) rows keep the start's column spacing and the flat is
+    distorted band by band. Coarser levels first (--levels 32,16,8,4,2; each coarse grid is small, so they are
+    cheap) let the long-range layout settle before the fine levels. With --handoff residual each level starts
+    from its own --init start plus the previous level's correction to that level's start, instead of from the
+    previous map itself: a coarse grid's edges are chords that shorten as it coarsens, and handing over the
+    absolute map would carry that shortening (a few % at f=32 on a tightly wound scroll) into the flat for
+    good. lasagna/configs/flatten_fast_nofilter_nosnap_reledge_stretchconf.json also weights each source edge and
+    cell by its stretch confidence (lasagna stage arg flatten_stretch_confidence_power; a source edge s times its
+    class median counts 1 / (1 + max(0, s-1)^4)), so torn strips can open or shear instead of spreading their
+    distortion into the intact surface around them. For a whole-height export:
+      --levels 32,16,8,4,2 --steps-scale 1,1,1,0.5,0.3 --handoff residual
+      --config ../lasagna/configs/flatten_fast_nofilter_nosnap_reledge_stretchconf.json
+
+  * --metric also reports the non-tear within10 share per 4000-voxel z band ('non_tear zLO-HI').
+
   * the concat's half_in / half_out channels (half_thickness.py), when it has them, are carried to the output:
     interpolated with the rasteriser's xyz weights over valid (!= -1) source values only, -1 where none.
 
@@ -190,6 +207,16 @@ def init_map(xyz, valid, out_step, profile=True):
     return torch.stack([y[:, None].expand(H, W), x[None, :].expand(H, W)], -1).float() / out_step, info
 
 
+def level_handoff(uv_prev, valid_prev, start_prev, start, r):
+    """--handoff residual: start of a level = its own start map + the previous level's correction to its start
+    (uv_prev - start_prev), bilinearly upsampled by r. The start maps are built from each level's decimated grid,
+    whose edges are chords of the surface and shorten as the grid coarsens; the correction carries the
+    long-range layout a coarse level found without carrying that level's chord shortening into the finer ones."""
+    H, W = start.shape[:2]
+    d, _ = upsample_map(uv_prev - start_prev, valid_prev, r, H, W)
+    return start + d
+
+
 def solve_level(dec_path, cfg_path, device, init_uv=None, steps_scale=1.0, out_cfg=None):
     """Run lasagna fit.main in-process (no --out-dir); returns (uv (h,w,2) CPU, valid (h,w) CPU, info)."""
     import fit
@@ -200,6 +227,9 @@ def solve_level(dec_path, cfg_path, device, init_uv=None, steps_scale=1.0, out_c
     if steps_scale != 1.0:
         for s in cfg['stages']:
             s['steps'] = max(1, int(round(s['steps'] * steps_scale)))
+    # every level has new tensor shapes; start torch.compile afresh so the compiled flatten kernels do not hit
+    # dynamo's recompile limit (which falls back to slower, larger eager code) after a few levels
+    torch._dynamo.reset()
     overlay = {'external_surfaces': [{'path': os.path.abspath(dec_path)}]}
     tmp_cfg = out_cfg
     with open(tmp_cfg, 'w') as fh:
@@ -318,6 +348,9 @@ def main():
     ap.add_argument('--config', default=DEFAULT_CONFIG)
     ap.add_argument('--configs', default=None, help='comma list of per-level configs (overrides --config)')
     ap.add_argument('--init', choices=('grid', 'aniso', 'profile'), default='profile')
+    ap.add_argument('--handoff', choices=('absolute', 'residual'), default='absolute',
+                    help='how a level starts from the previous one: absolute = the upsampled previous map; residual = '
+                         'this level\'s own --init start plus the upsampled (previous map - previous start)')
     ap.add_argument('--device', default='cuda')
     ap.add_argument('--work', default=None, help='scratch dir for decimated copies (default OUT.work)')
     ap.add_argument('--stretch-vox', type=float, default=40.0,
@@ -344,7 +377,7 @@ def main():
     work = a.work or a.out + '.work'
     os.makedirs(work, exist_ok=True)
     rec = {'concat': os.path.abspath(a.concat), 'levels': levels, 'steps_scale': scales, 'configs': cfgs,
-           'init': a.init, 'level_info': []}
+           'init': a.init, 'handoff': a.handoff, 'level_info': []}
     with timed('load_concat'):
         xyz, valid, meta = load_tifxyz(a.concat, device='cpu')
     H, W = valid.shape
@@ -358,7 +391,7 @@ def main():
         uv_prev, valid_prev, f_prev = m['uv'], m['valid'], m['factor']
         rec['reused_map'] = a.reuse_map
     else:
-        uv_prev = valid_prev = f_prev = None
+        uv_prev = valid_prev = f_prev = start_prev = None
         for li, (f, sc, cfg) in enumerate(zip(levels, scales, cfgs)):
             dec = os.path.join(work, f'dec{f}')
             with timed(f'decimate_f{f}'):
@@ -367,21 +400,24 @@ def main():
                 elif not os.path.exists(dec):
                     decimate_tifxyz(a.concat, dec, f)
             hf, wf = (H + f - 1) // f, (W + f - 1) // f
-            init = None
+            init = start = None
             with timed(f'init_f{f}'):
-                if uv_prev is not None:
-                    r = f_prev // f
-                    init, _ = upsample_map(uv_prev, valid_prev, r, hf, wf)
-                elif a.init != 'grid':
-                    init, iinfo = init_map(xyz[::f, ::f].contiguous(), valid[::f, ::f].contiguous(), out_step,
-                                           a.init == 'profile')
-                    rec['init_info'] = iinfo
+                if a.init != 'grid' and (uv_prev is None or a.handoff == 'residual'):
+                    start, iinfo = init_map(xyz[::f, ::f].contiguous(), valid[::f, ::f].contiguous(), out_step,
+                                            a.init == 'profile')
+                    rec.setdefault('init_info', iinfo)
+                if uv_prev is None:
+                    init = start
+                elif start is not None:
+                    init = level_handoff(uv_prev, valid_prev, start_prev, start, f_prev // f)
+                else:
+                    init, _ = upsample_map(uv_prev, valid_prev, f_prev // f, hf, wf)
             with timed(f'solve_f{f}'):
                 uv_prev, valid_prev, info = solve_level(dec, cfg, a.device, init, sc,
                                                         os.path.join(work, f'cfg_f{f}.json'))
             info['factor'] = f
             rec['level_info'].append(info)
-            f_prev = f
+            f_prev, start_prev = f, start
             log(f'level f={f}: {info}')
         torch.save({'uv': uv_prev, 'valid': valid_prev, 'factor': f_prev}, os.path.join(work, 'map.pt'))
 
@@ -423,8 +459,12 @@ def main():
             tc = tp[:-1, :-1] | tp[1:, :-1] | tp[:-1, 1:] | tp[1:, 1:]
             del ys, xs, rr_, cc_, tp
             rec['metric'] = flat_metric.grid_metric(sub[..., 0], sub[..., 1], sub[..., 2], out_step,
-                                                    dev=a.device, groups={'tear': tc, 'non_tear': ~tc})
+                                                    dev=a.device, groups={'tear': tc, 'non_tear': ~tc},
+                                                    band_groups=('non_tear',))
             log(flat_metric.fmt(rec['metric'], ['all', 'tear', 'non_tear']))
+            log('non_tear within10 by z band: ' + ', '.join(
+                f'{k.split()[1]} {v["within10"]}' for k, v in sorted(rec['metric'].items())
+                if k.startswith('non_tear ')))
     rec['times_s'] = TIMES
     rec['total_s'] = round(time.time() - T0, 1)
     rec['peak_gpu_gib'] = round(torch.cuda.max_memory_allocated() / 2**30, 2)

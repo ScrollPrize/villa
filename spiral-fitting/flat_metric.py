@@ -96,9 +96,11 @@ class Acc:
 
 
 @torch.no_grad()
-def grid_metric(x, y, z, step, *, zband=4000.0, z0=14000.0, groups=None, dev='cuda', rows=256, valid=None):
+def grid_metric(x, y, z, step, *, zband=4000.0, z0=14000.0, groups=None, band_groups=(), dev='cuda', rows=256,
+                valid=None):
     """x,y,z numpy (H,W) float32 (-1 invalid). groups: dict name -> numpy bool (H-1, W-1) cell mask
-    (optional). Returns dict group -> stats."""
+    (optional); the groups named in band_groups are also split by z band ('NAME zLO-HI'). Returns dict group ->
+    stats."""
     H, W = x.shape
     acc = Acc(dev)
     within = {}
@@ -130,13 +132,18 @@ def grid_metric(x, y, z, step, *, zband=4000.0, z0=14000.0, groups=None, dev='cu
         zc = 0.25 * (P[:-1, :-1, 2] + P[1:, :-1, 2] + P[:-1, 1:, 2] + P[1:, 1:, 2])
         band = torch.floor((zc - z0) / zband).long()
         gl = {'all': cv}
+        bands = {}
         for k in torch.unique(band[cv]).tolist():
             lo_z = z0 + k * zband
-            gl[f'z{int(lo_z):05d}-{int(lo_z + zband):05d}'] = cv & (band == k)
+            bands[f'z{int(lo_z):05d}-{int(lo_z + zband):05d}'] = cv & (band == k)
+        gl.update(bands)
         if groups:
             for name, m in groups.items():
                 mm = torch.from_numpy(np.ascontiguousarray(m[r0:r1 - 1])).to(dev)
                 gl[name] = cv & mm
+                if name in band_groups:
+                    for bname, bm in bands.items():
+                        gl[f'{name} {bname}'] = bm & mm
         # edges: an edge belongs to a group if a cell touching it does (use cell on its right/below when present)
         for name, m in gl.items():
             if not bool(m.any()):

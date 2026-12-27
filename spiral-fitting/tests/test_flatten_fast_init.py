@@ -46,3 +46,25 @@ def test_default_config_uses_the_relative_edge_error_without_renorm():
     for stage in cfg['stages']:
         assert stage['args']['flatten_edge_step_error'] == 'relative'
         assert 'flatten_renorm_interval' not in stage['args']
+
+
+def test_residual_handoff_carries_correction_not_coarse_chords():
+    """A surface bent in x: the coarse grid's chords are shorter than the fine grid's, so the coarse start is
+    short. The residual handoff gives the fine start plus the coarse level's correction to its own start."""
+    H, W, r = 9, 33, 4
+    t = torch.arange(W, dtype=torch.float64) * 0.2
+    x, z = 10 * torch.sin(t), 10 * torch.cos(t)                               # arc of radius 10, step 2
+    xyz = torch.stack([x[None].expand(H, W), 2.0 * torch.arange(H, dtype=torch.float64)[:, None].expand(H, W),
+                       z[None].expand(H, W)], -1).float()
+    valid = torch.ones(H, W, dtype=torch.bool)
+    fine, _ = flatten_fast.init_map(xyz[::2, ::2].contiguous(), valid[::2, ::2].contiguous(), 1.0)
+    coarse, _ = flatten_fast.init_map(xyz[::2 * r, ::2 * r].contiguous(), valid[::2 * r, ::2 * r].contiguous(), 1.0)
+    assert coarse[0, -1, 1] < fine[0, -1, 1] - 0.1                            # chords shorten with decimation
+    vc = valid[::2 * r, ::2 * r]
+    same = flatten_fast.level_handoff(coarse, vc, coarse, fine, r)            # coarse solve kept its start
+    assert torch.equal(same, fine)
+    shift = coarse + torch.tensor([3.0, -1.0])                                 # coarse solve moved everything
+    moved = flatten_fast.level_handoff(shift, vc, coarse, fine, r)
+    assert torch.allclose(moved, fine + torch.tensor([3.0, -1.0]), atol=1e-5)
+    absolute, _ = flatten_fast.upsample_map(coarse, vc, r, *fine.shape[:2])  # the absolute handoff keeps short chords
+    assert absolute[0, -1, 1] < fine[0, -1, 1] - 0.1

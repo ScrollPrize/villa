@@ -649,6 +649,18 @@ CUDA_VISIBLE_DEVICES=0,1,2,3 runners/run_chain.sh --tag s1 --preset pherc0332 \
   --out-root out --nproc 4 --cpus 0-47 --python .venv/bin/python
 ```
 
+For tall exports (thousands of rows, e.g. a whole-height scroll), pass
+`--flatten-args "--levels 32,16,8,4,2 --steps-scale 1,1,1,0.5,0.3 --handoff
+residual --config
+../lasagna/configs/flatten_fast_nofilter_nosnap_reledge_stretchconf.json"`:
+the coarser first levels let the flat's long-range layout settle (the default
+8,4,2 keeps each row near its starting length), the residual handoff stops
+the coarse grids' chord shortening from carrying into the flat, and the stretch-confidence
+config stops torn strips from distorting the intact surface around them (see
+the `flatten_fast.py` docstring). `--metric` reports the non-tear within10
+share per 4000-voxel z band, which shows whether quality falls off with
+height.
+
 Everything goes to `OUT_ROOT/TAG`: `fits/` (the fit run), `runs/TAG_anneal`,
 `runs/TAG_anneal_pin`, `runs/x_TAG_anneal_pin` (meshes; the flat mesh and its
 chunks under `meshes/fitted_x_TAG_anneal_pin/concat/`), the configuration
