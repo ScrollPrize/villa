@@ -1,0 +1,199 @@
+"""Full, unmasked BF16 attention for the 48-wide DINOvol heads on RTX 5090.
+
+Keep the head in 32 + 16 columns instead of padding the tensor-core products
+to 64. Grid axis 1 flattens batch and head. All volume-sized tensors use
+[B, tokens, heads, 48] storage, with only the per-row scalars in [B, heads, tokens].
+"""
+from __future__ import annotations
+
+from functools import partial
+import math
+from types import MethodType
+
+import torch
+from torch.utils.checkpoint import CheckpointPolicy, create_selective_checkpoint_contexts
+
+from dinovol_2.model.dinov2_eva import EvaAttention, _save_attention_policy
+from vesuvius.neural_tracing.winding_models.triton_kernels import HAS_TRITON
+
+if HAS_TRITON:
+    import triton
+    import triton.language as tl
+
+    @triton.jit
+    def _attn48_forward(
+        Q, K, V, Y, LSE, N: tl.constexpr, H: tl.constexpr,
+        SCALE: tl.constexpr, SCALE2: tl.constexpr, M: tl.constexpr, B: tl.constexpr,
+    ):
+        m = tl.program_id(0) * M + tl.arange(0, M)
+        bh = tl.program_id(1)
+        head = ((bh // H) * N * H + bh % H) * 48
+        c = tl.arange(0, 32)
+        j = tl.arange(0, 16) + 32
+        base = m[:, None] * (H * 48) + head
+        q = tl.load(Q + base + c[None, :], mask=m[:, None] < N, other=0.)
+        q1 = tl.load(Q + base + j[None, :], mask=m[:, None] < N, other=0.)
+        y = tl.full(q.shape, 0., tl.float32)
+        y1 = tl.full(q1.shape, 0., tl.float32)
+        mx = tl.full((M,), -float("inf"), tl.float32)
+        denom = tl.full((M,), 0., tl.float32)
+        # Match FlashAttention's reverse 128-key traversal. The running max
+        # changes where the unnormalized probabilities round to BF16.
+        for i in range(0, tl.cdiv(N, B)):
+            n = (tl.cdiv(N, B) - 1 - i) * B + tl.arange(0, B)
+            a = n[:, None] * (H * 48) + head
+            k = tl.load(K + a + c[None, :], mask=n[:, None] < N, other=0.)
+            v = tl.load(V + a + c[None, :], mask=n[:, None] < N, other=0.)
+            k1 = tl.load(K + a + j[None, :], mask=n[:, None] < N, other=0.)
+            v1 = tl.load(V + a + j[None, :], mask=n[:, None] < N, other=0.)
+            s = tl.dot(q, tl.trans(k))
+            s = tl.dot(q1, tl.trans(k1), s)
+            s = tl.where(n[None, :] < N, s, -float("inf"))
+            new_max = tl.maximum(mx, tl.max(s, 1))
+            p = tl.exp2((s - new_max[:, None]) * SCALE2)
+            alpha = tl.exp2((mx - new_max) * SCALE2)
+            denom = denom * alpha + tl.sum(p, 1)
+            y = tl.dot(p.to(tl.bfloat16), v, y * alpha[:, None])
+            y1 = tl.dot(p.to(tl.bfloat16), v1, y1 * alpha[:, None])
+            mx = new_max
+        tl.store(Y + base + c[None, :], y / denom[:, None], mask=m[:, None] < N)
+        tl.store(Y + base + j[None, :], y1 / denom[:, None], mask=m[:, None] < N)
+        tl.store(LSE + bh * N + m, mx * SCALE + tl.log(denom), mask=m < N)
+
+    @triton.jit
+    def _attn48_backward(
+        Q, K, V, G, Delta, LSE, DQ, DK, DV, N: tl.constexpr, H: tl.constexpr,
+        SCALE: tl.constexpr, SCALE2: tl.constexpr, M: tl.constexpr, B: tl.constexpr,
+    ):
+        # Each program owns a key/value tile and accumulates its gradients
+        # across all query tiles. Only dQ is shared between programs.
+        n = tl.program_id(0) * B + tl.arange(0, B)
+        bh = tl.program_id(1)
+        head = ((bh // H) * N * H + bh % H) * 48
+        c = tl.arange(0, 32)
+        j = tl.arange(0, 16) + 32
+        base = n[:, None] * (H * 48) + head
+        k = tl.load(K + base + c[None, :], mask=n[:, None] < N, other=0.)
+        v = tl.load(V + base + c[None, :], mask=n[:, None] < N, other=0.)
+        k1 = tl.load(K + base + j[None, :], mask=n[:, None] < N, other=0.)
+        v1 = tl.load(V + base + j[None, :], mask=n[:, None] < N, other=0.)
+        dk = tl.full(k.shape, 0., tl.float32)
+        dv = tl.full(v.shape, 0., tl.float32)
+        dk1 = tl.full(k1.shape, 0., tl.float32)
+        dv1 = tl.full(v1.shape, 0., tl.float32)
+        for i in range(0, tl.cdiv(N, M)):
+            m = i * M + tl.arange(0, M)
+            a = m[:, None] * (H * 48) + head
+            q = tl.load(Q + a + c[None, :], mask=m[:, None] < N, other=0.)
+            g = tl.load(G + a + c[None, :], mask=m[:, None] < N, other=0.)
+            lse = tl.load(LSE + bh * N + m, mask=m < N, other=float("inf"))
+            delta = tl.load(Delta + bh * N + m, mask=m < N, other=0.)
+            s = tl.dot(k, tl.trans(q))
+            dp = tl.dot(v, tl.trans(g))
+            q1 = tl.load(Q + a + j[None, :], mask=m[:, None] < N, other=0.)
+            g1 = tl.load(G + a + j[None, :], mask=m[:, None] < N, other=0.)
+            s = tl.dot(k1, tl.trans(q1), s)
+            dp = tl.dot(v1, tl.trans(g1), dp)
+            # Padded keys must contribute zero even if all real logits are very negative.
+            s = tl.where(n[:, None] < N, s, -float("inf"))
+            p = tl.exp2(s * SCALE2 - lse[None, :] * 1.4426950408889634)
+            ds = ((dp - delta[None, :]) * p).to(tl.bfloat16)
+            pb = p.to(tl.bfloat16)
+            dv = tl.dot(pb, g, dv)
+            dk = tl.dot(ds, q, dk)
+            dq = tl.dot(tl.trans(ds), k)
+            dv1 = tl.dot(pb, g1, dv1)
+            dk1 = tl.dot(ds, q1, dk1)
+            dq1 = tl.dot(tl.trans(ds), k1)
+            tl.atomic_add(DQ + a + j[None, :], dq1, mask=m[:, None] < N, sem="relaxed")
+            tl.atomic_add(DQ + a + c[None, :], dq, mask=m[:, None] < N, sem="relaxed")
+        tl.store(DK + base + c[None, :], dk * SCALE, mask=n[:, None] < N)
+        tl.store(DV + base + c[None, :], dv, mask=n[:, None] < N)
+        tl.store(DK + base + j[None, :], dk1 * SCALE, mask=n[:, None] < N)
+        tl.store(DV + base + j[None, :], dv1, mask=n[:, None] < N)
+
+
+_SCALE = 48 ** -0.5
+_SCALE2 = _SCALE * math.log2(math.e)
+
+
+@torch.library.custom_op("winding_atlas::attn48", mutates_args=())
+def _attn48(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    batch, n, h, _ = q.shape
+    y, lse = _attn48_fake(q, k, v)
+    with torch.cuda.device(q.device):
+        _attn48_forward[(triton.cdiv(n, 64), batch * h)](
+            q, k, v, y, lse, n, h, _SCALE, _SCALE2, 64, 128, num_warps=4, num_stages=2,
+        )
+    return y, lse
+
+
+@_attn48.register_fake
+def _attn48_fake(q, k, v):
+    batch, n, h, _ = q.shape
+    return torch.empty_like(q), q.new_empty((batch, h, n), dtype=torch.float32)
+
+
+@torch.library.custom_op("winding_atlas::attn48_bwd", mutates_args=())
+def _attn48_bwd(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, g: torch.Tensor,
+                delta: torch.Tensor, lse: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    batch, n, h, _ = q.shape
+    dq = torch.zeros_like(q, dtype=torch.float32)
+    dk, dv = torch.empty_like(k), torch.empty_like(v)
+    with torch.cuda.device(q.device):
+        _attn48_backward[(triton.cdiv(n, 64), batch * h)](
+            q, k, v, g, delta, lse, dq, dk, dv, n, h, _SCALE, _SCALE2, 64, 64,
+            num_warps=4, num_stages=3,
+        )
+    return dq.mul_(_SCALE).to(q.dtype), dk, dv
+
+
+@_attn48_bwd.register_fake
+def _attn48_bwd_fake(q, k, v, g, delta, lse):
+    return torch.empty_like(q), torch.empty_like(k), torch.empty_like(v)
+
+
+def _setup(ctx, inputs, output):
+    ctx.mark_non_differentiable(output[1])
+    ctx.save_for_backward(*inputs, *output)
+
+
+def _backward(ctx, grad, _grad_lse):
+    q, k, v, y, lse = ctx.saved_tensors
+    delta = (grad.float() * y.float()).sum(-1).transpose(1, 2).contiguous()
+    return _attn48_bwd(q, k, v, grad.contiguous(), delta, lse)
+
+
+_attn48.register_autograd(_backward, setup_context=_setup)
+
+
+def _attention(self, q, k, v, *, attn_mask=None, spatial_shape=None):
+    if (HAS_TRITON and torch.is_grad_enabled() and q.is_cuda and not torch.version.hip
+            and q.ndim == 4 and q.shape[0] * q.shape[1] <= 65535
+            and q.shape == k.shape == v.shape and q.shape[-1] == 48 and 0 < q.numel() < 2**30
+            and q.dtype == k.dtype == v.dtype == torch.bfloat16 and attn_mask is None
+            and not (self.training and self.attn_drop.p) and not torch.are_deterministic_algorithms_enabled()
+            and torch.cuda.get_device_capability(q.device) == (12, 0)):
+        y, _ = _attn48(*(t.transpose(1, 2).contiguous() for t in (q, k, v)))
+        return y.transpose(1, 2)
+    return EvaAttention._attention(self, q, k, v, attn_mask=attn_mask, spatial_shape=spatial_shape)
+
+
+def _policy(ctx, op, *args, **kwargs):
+    if op is torch.ops.winding_atlas.attn48.default:
+        return CheckpointPolicy.MUST_SAVE
+    return _save_attention_policy(ctx, op, *args, **kwargs)
+
+
+_context = partial(create_selective_checkpoint_contexts, _policy)
+
+
+def _checkpoint_kwargs(self):
+    return {"context_fn": _context} if self.checkpoint_save_attention else {}
+
+
+def patch_attention48(backbone):
+    """Retain DINOvol's attention checkpoint policy for the new fused op too."""
+    backbone._attention_checkpoint_kwargs = MethodType(_checkpoint_kwargs, backbone)
+    for block in backbone.blocks:
+        block.attn._attention = MethodType(_attention, block.attn)

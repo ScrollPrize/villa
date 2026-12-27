@@ -668,7 +668,8 @@ def phase_gt_loss(
         fine = _fine_localization(final, fine_residual, sheet_pts_zyx, sheet_normals, sheet_cube_idx, coord_shape)
 
     p_final = sample_grouped_3d(final, sheet_cube_idx, sheet_pts_zyx, coord_shape=coord_shape)[..., 0]
-    p24_all = sample_grouped_3d(phi_24_c, sheet_cube_idx, sheet_pts_zyx, coord_shape=coord_shape)[..., 0]
+    if deep_sup_weight:
+        p24_all = sample_grouped_3d(phi_24_c, sheet_cube_idx, sheet_pts_zyx, coord_shape=coord_shape)[..., 0]
 
     b = int(phi_96.shape[0])
     case_a_losses, case_a_w = [], []
@@ -762,7 +763,6 @@ def phase_gt_loss(
         if has_case_a:
             c_idx_t = _h2d_async(cert_ids, p_final.device, torch.long)
             c_p_final = p_final.index_select(0, c_idx_t)
-            c_p24 = p24_all.index_select(0, c_idx_t)
             c_mask = sheet_valid.index_select(0, c_idx_t)
             c_ks = _h2d_async([float(wid_list[si]) for si in cert_ids], p_final.device, torch.float32)
             if cert_ws is not None:
@@ -789,7 +789,7 @@ def phase_gt_loss(
                 case_a_mae_w.append(c_weight_a)
             if deep_sup_weight:
                 l_24, _ = _eval_case_a_masked(
-                    c_p24, c_mask, c_ks, sigma, beta=beta, sheet_weights=use_ws_t
+                    p24_all.index_select(0, c_idx_t), c_mask, c_ks, sigma, beta=beta, sheet_weights=use_ws_t
                 )
                 p24_losses.append(c_weight_a * l_24)
                 p24_w.append(1.0)
@@ -1618,6 +1618,32 @@ def _sheet_balanced_sums(values, mask, membership, sheet_weights=None, *, unweig
     return (cube_mean * crop_w).sum(), (active_crops.sum() if unweighted_denom else crop_w.sum())
 
 
+def _normal_probes(aligned, coarse, pts, normals, cube_idx, step=1.):
+    """Sample the center and pairs at one and two steps. The coarse field fixes the normal sign."""
+    shape = aligned.shape[-3:]
+    unit = F.normalize(normals.float(), dim=-1)
+    offsets = torch.arange(-2, 3, device=pts.device, dtype=pts.dtype) * step
+    probes = pts[:, :, None] + offsets[:, None] * unit[:, :, None]
+    inside = _points_inside(probes, shape)
+    values = sample_grouped_3d(aligned, cube_idx, probes.flatten(1, 2))[..., 0].reshape(inside.shape)
+    with torch.no_grad():
+        ends = torch.cat((pts - 2 * step * unit, pts, pts + 2 * step * unit), dim=1)
+        lo, mid, hi = sample_grouped_3d(coarse, cube_idx, ends, coord_shape=shape)[..., 0].chunk(3, dim=1)
+        slope = (hi - lo) / (4 * step)
+        # Avoid assigning a side at a tangent or from a border-replicated probe.
+        oriented = inside.all(-1) & (slope.abs() >= 1.e-3) & ((mid - lo) * (hi - mid) > 0)
+    return offsets, probes, inside, values, slope, oriented
+
+
+def _crossing_hinge(error, slope, offsets, *, margin):
+    direction = slope.sign()[..., None] * offsets.sign()
+    signed = direction * error
+    # The center contributes zero to the hinge. Four side probes per oriented point.
+    side = F.relu(margin * offsets.abs() - signed).sum(-1) / 4
+    bracket = (signed[..., 1] > 0) & (signed[..., 3] > 0)
+    return side, bracket
+
+
 def _crossing_terms(aligned, coarse, pts, normals, valid, cube_idx, wrap_ids, *, sheet_weights=None, sheet_meta=None):
     """V9.2: fit the integer and bracket it on the actual extraction field.
 
@@ -1625,12 +1651,7 @@ def _crossing_terms(aligned, coarse, pts, normals, valid, cube_idx, wrap_ids, *,
     the fine field is currently flat or reversed. Never refit a fractional
     offset to the labels. Average center and side terms independently.
     """
-    shape = aligned.shape[-3:]
-    unit = F.normalize(normals.float(), dim=-1)
-    offsets = torch.arange(-2, 3, device=pts.device, dtype=pts.dtype)
-    probes = pts[:, :, None] + offsets[:, None] * unit[:, :, None]
-    inside = _points_inside(probes, shape)
-    values = sample_grouped_3d(aligned, cube_idx, probes.flatten(1, 2))[..., 0].reshape(inside.shape)
+    offsets, _, inside, values, slope, oriented = _normal_probes(aligned, coarse, pts, normals, cube_idx)
     target, centers = _integer_targets(
         values[..., 2],
         valid & inside[..., 2],
@@ -1641,18 +1662,9 @@ def _crossing_terms(aligned, coarse, pts, normals, valid, cube_idx, wrap_ids, *,
         sheet_meta=sheet_meta,
     )
     error = values - target[..., None]
-    with torch.no_grad():
-        ends = torch.cat((pts - 2 * unit, pts, pts + 2 * unit), dim=1)
-        lo, mid, hi = sample_grouped_3d(coarse, cube_idx, ends, coord_shape=shape)[..., 0].chunk(3, dim=1)
-        slope = (hi - lo) / 4
-        # Avoid assigning a side at a tangent or from a border-replicated probe.
-        oriented = centers & inside.all(-1) & (slope.abs() >= 1.e-3) & ((mid - lo) * (hi - mid) > 0)
-        direction = slope.sign()[..., None] * offsets.sign()
+    oriented = centers & oriented
     center = F.smooth_l1_loss(error[..., 2], torch.zeros_like(slope), beta=.02, reduction="none")
-    signed = direction * error
-    # The center contributes zero to the hinge. Four side probes per oriented point.
-    side = F.relu(.02 * offsets.abs() - signed).sum(-1) / 4
-    bracket = (signed[..., 1] > 0) & (signed[..., 3] > 0)
+    side, bracket = _crossing_hinge(error, slope, offsets, margin=.02)
     membership = cube_idx[None] == torch.arange(len(aligned), device=pts.device)[:, None]
     c_sum, c_cnt = _sheet_balanced_sums(center, centers, membership, sheet_weights, unweighted_denom=True)
     s_sum, s_cnt = _sheet_balanced_sums(side, oriented, membership, sheet_weights, unweighted_denom=True)
@@ -1669,9 +1681,9 @@ def _crossing_terms(aligned, coarse, pts, normals, valid, cube_idx, wrap_ids, *,
     return loss, metrics, target, centers, error[..., 2]
 
 
-def _placement_huber(error, scale):
+def _placement_huber(error, scale, *, beta=1.):
     distance = error / scale
-    return F.smooth_l1_loss(distance, torch.zeros_like(distance), beta=1., reduction="none")
+    return F.smooth_l1_loss(distance, torch.zeros_like(distance), beta=beta, reduction="none")
 
 
 def phasor_refinement_loss(
@@ -1881,6 +1893,7 @@ def evaluate_implicit_cube(
     extract_band_thresh: float = 0.45,
     sheet_medians: list[float] | None = None,
     hit_thresh_vx: float = 1.5,
+    report_half_tolerance: bool = False,
     max_ray_vx: float = 12.0,
     ray_step_vx: float = 0.5,
 ) -> dict[str, float]:
@@ -1911,7 +1924,8 @@ def evaluate_implicit_cube(
     phi_al = phi_al_b[0, 0]  # (D, H, W)
 
     # 1) Pyramid residual RMS diagnostics
-    pyramid = delta_phi_48_single is not None and delta_phi_96_single is not None
+    pyramid = delta_phi_48_single is not None and (delta_phi_96_single is not None or aligned_base_single is not None)
+    refinement_metrics = {}
     if pyramid:
         # In v10 isolate the new 192³ residual. Neither arm gets an offset refit.
         if aligned_base_single is not None:
@@ -1924,7 +1938,8 @@ def evaluate_implicit_cube(
             coarse = align_phase_circular_3d(coarse, bp[None, None], band_thresh=band_thresh)[0][0, 0]
 
         dp48_rms = float(delta_phi_48_single.float().square().mean().sqrt().item())
-        dp96_rms = float(delta_phi_96_single.float().square().mean().sqrt().item())
+        if delta_phi_96_single is not None:
+            refinement_metrics["delta_phi_96_rms"] = float(delta_phi_96_single.float().square().mean().sqrt().item())
 
     # 2) Orientation angular error (degrees) via principal eigenvector of Q + I/3
     orientation_metrics = {}
@@ -1972,7 +1987,10 @@ def evaluate_implicit_cube(
     if bp is not None:
         b_pos = (bp > float(band_thresh)).float()[None, None]
         near_1vx = F.max_pool3d(b_pos, kernel_size=3, stride=1, padding=1)[0, 0] > 0.5
-        near_8vx = F.max_pool3d(b_pos, kernel_size=17, stride=1, padding=8)[0, 0] > 0.5
+        near_8vx = b_pos  # a 17³ maximum, one axis at a time
+        for kernel in ((17, 1, 1), (1, 17, 1), (1, 1, 17)):
+            near_8vx = F.max_pool3d(near_8vx, kernel_size=kernel, stride=1, padding=tuple(k // 2 for k in kernel))
+        near_8vx = near_8vx[0, 0] > 0.5
         iso_in_near = iso_mask & ct_fg & near_8vx
         if bool(iso_in_near.any()):
             iso_precision_near = float(near_1vx[iso_in_near].float().mean().item())
@@ -2043,6 +2061,8 @@ def evaluate_implicit_cube(
         err_true_p50 = float(td_all.median().item())
         err_true_p90 = float(torch.quantile(td_all, 0.90).item())
         gt_recall = float((td_all <= float(hit_thresh_vx)).float().mean().item())
+        if report_half_tolerance:
+            refinement_metrics["extract_recall_half_tol"] = float((td_all <= hit_thresh_vx / 2).float().mean())
         extract_miss = float((td_all >= max_ray_vx).float().mean().item())
         if pyramid:
             coarse_all = torch.cat(coarse_dists)
@@ -2095,7 +2115,7 @@ def evaluate_implicit_cube(
         shift = round(float(c_star.item()))
         cert_dists = []
         cert_extract_dists = []
-        unique_hits = []
+        unique_hits, half_hits = [], []
         masked_cert_dists = []
         for pts, nrm, _, _, _, wid in cert_items:
             roots, cross, _ = _normal_ray_crossings(
@@ -2103,6 +2123,8 @@ def evaluate_implicit_cube(
             )
             cert_extract_dists.append(_nearest_root_distance(roots, cross, max_ray_vx))
             unique_hits.append(((cross & (roots.abs() <= hit_thresh_vx)).sum(1) == 1).float().mean())
+            if report_half_tolerance:
+                half_hits.append(((cross & (roots.abs() <= hit_thresh_vx / 2)).sum(1) == 1).float().mean())
             if bp is not None:
                 masked_cert_dists.append(_trace_gt_normal_ray_dists(
                     phi_al, pts, nrm, sigma * (wid + shift), max_ray_vx=max_ray_vx,
@@ -2122,7 +2144,9 @@ def evaluate_implicit_cube(
         err_true_cert = float(torch.cat(cert_dists, dim=0).mean().item())
 
         exact_hits, wc_errs = [], []
-        signed_hits, anchored_hits = [], []
+        signed_hits, anchored_hits, anchored_half = [], [], []
+        if report_half_tolerance:
+            half_hits = torch.stack(half_hits).tolist()
         unique_hits = torch.stack(unique_hits).tolist()
         n_ord_pairs, n_ord_viol = 0, 0
         for ia in range(len(cert_items)):
@@ -2141,6 +2165,8 @@ def evaluate_implicit_cube(
                 signed_hits.append(float(signed_ok))
                 aligned_pair = signed_ok and ka == sigma * (wa + shift)
                 anchored_hits.append(.5 * (unique_hits[ia] + unique_hits[ib]) if aligned_pair else 0.)
+                if report_half_tolerance:
+                    anchored_half.append(.5 * (half_hits[ia] + half_hits[ib]) if aligned_pair else 0.)
                 wc_errs.append(abs(pred_dk - float(true_dk)))
 
                 # Local-normal-cylinder ordering check (lateral dist <= 3.0 vx from normal ray of a to b)
@@ -2156,6 +2182,8 @@ def evaluate_implicit_cube(
         wrap_count_exact_acc = float(sum(exact_hits) / len(exact_hits)) if exact_hits else float("nan")
         cert_signed_acc = sum(signed_hits) / len(signed_hits)
         cert_anchor_recall = sum(anchored_hits) / len(anchored_hits)
+        if report_half_tolerance:
+            refinement_metrics["cert_anchor_recall_half_tol"] = sum(anchored_half) / len(anchored_half)
         cert_all_ids = float(all(k == sigma * (wid + shift) for _, _, _, _, k, wid in cert_items))
         wrap_count_mae = float(sum(wc_errs) / len(wc_errs)) if wc_errs else float("nan")
         gt_order_viol = float(n_ord_viol) / float(n_ord_pairs) if n_ord_pairs > 0 else float("nan")
@@ -2169,7 +2197,6 @@ def evaluate_implicit_cube(
         wrap_count_mae = float("nan")
         gt_order_viol = float("nan")
 
-    refinement_metrics = {}
     if direct and pyramid:
         refinement_metrics["delta_phi_192_rms"] = float((phi_al - coarse).square().mean().sqrt())
         if monotonicity_margin is not None:
@@ -2196,7 +2223,7 @@ def evaluate_implicit_cube(
         "cert_extract_miss_rate": cert_extract_miss,
         **(dict(coarse_extract_err=coarse_err, coarse_extract_recall=coarse_recall,
                 fine_gain_vx=coarse_err - err_true, fine_recall_gain=gt_recall - coarse_recall,
-                delta_phi_48_rms=dp48_rms, delta_phi_96_rms=dp96_rms) if pyramid else {}),
+                delta_phi_48_rms=dp48_rms) if pyramid else {}),
         "err_true": err_true,
         "err_true_p50": err_true_p50,
         "err_true_p90": err_true_p90,

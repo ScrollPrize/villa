@@ -22,7 +22,7 @@ from pathlib import Path
 
 import numpy as np
 
-_CPP_SOURCE = r"""
+_GEOMETRY = r"""
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -141,6 +141,46 @@ static inline float eval_quad_d2_only(
 }
 
 }  // namespace
+
+"""
+_CPP_SOURCE = _GEOMETRY + r"""
+// Stable CSR for blocks of 4 x 4 x 8 voxels. Count, prefix, then fill in
+// input order so equal-distance quads have the same tie breaks as the CPU.
+extern "C" int64_t bin_quads(int side, float radius, int count, const float* packed,
+                              int* offsets, int* ids) {
+    const int gy = (side + 3) / 4, gx = (side + 7) / 8;
+    const int cells = gy * gy * gx;
+    int64_t total = 0;
+    for (int i = 0; i < count; ++i) {
+        const float* q = packed + i * 24;
+        int lo[3], hi[3];
+        for (int a = 0; a < 3; ++a) {
+            const int step = a == 2 ? 8 : 4;
+            const float mn = std::min({q[a], q[a+3], q[a+6], q[a+9]});
+            const float mx = std::max({q[a], q[a+3], q[a+6], q[a+9]});
+            lo[a] = std::max(0, int(std::ceil(mn - radius))) / step;
+            hi[a] = std::min(side, std::max(0, int(std::floor(mx + radius)) + 1));
+            hi[a] = (hi[a] + step - 1) / step;
+        }
+        for (int z = lo[0]; z < hi[0]; ++z)
+            for (int y = lo[1]; y < hi[1]; ++y)
+                for (int x = lo[2]; x < hi[2]; ++x) {
+                    const int cell = (z * gy + y) * gx + x;
+                    if (ids) ids[offsets[cell]++] = i;
+                    else {
+                        if (++total > INT32_MAX) return -1;
+                        ++offsets[cell+1];
+                    }
+                }
+    }
+    if (!ids) {
+        for (int j = 1; j <= cells; ++j) offsets[j] += offsets[j-1];
+    } else {
+        for (int j = cells; j > 0; --j) offsets[j] = offsets[j-1];
+        offsets[0] = 0;
+    }
+    return offsets[cells];
+}
 
 extern "C" void compute_exact_quad_sdf_v9(
     int32_t side,
@@ -478,6 +518,9 @@ def _load_native_lib() -> ctypes.CDLL | None:
 
     try:
         lib = ctypes.CDLL(str(so_path))
+        lib.bin_quads.argtypes = [ctypes.c_int, ctypes.c_float, ctypes.c_int, ctypes.c_void_p,
+                                  ctypes.c_void_p, ctypes.c_void_p]
+        lib.bin_quads.restype = ctypes.c_int64
         lib.compute_exact_quad_sdf_v9.argtypes = [
             ctypes.c_int32,  # side
             ctypes.c_int32,  # n_quads

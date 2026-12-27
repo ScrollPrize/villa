@@ -401,6 +401,7 @@ def test_infer_volume_default_half_res_q_int8_and_phase(tmp_path):
         max_ram_chunks=2,  # exercise spilling at half-res too!
         overwrite=True,
     )
+    assert summary["tta"] == "axis_up_3_median"
     assert summary["q_phase_half_res"] is True
     assert tuple(summary["q_phase_shape"]) == half_shape
 
@@ -823,12 +824,29 @@ def test_load_atlas_checkpoint_with_sheet_snap_head_and_stored_phase(tmp_path):
     assert np.allclose(tile["phi_96"][0], (pre96 + snap96).numpy(), atol=1e-5)
 
 
-def test_default_z_plus_side_2_tta_equivariance_and_crack_consensus(tmp_path):
-    """Verify default CLI/API TTA mode (`z_plus_side_2`), side-axis selection, exact Q conjugation,
+def test_median_phase_preserves_supported_crossings():
+    # The mean crosses zero on the middle edge, but none of the views do.
+    base = torch.linspace(-0.7, 0.7, 32).expand(8, 8, 32).contiguous()
+    views = [base - 0.12, base + 0.04, base + 0.08]
+    bands = [torch.ones_like(base)] * 3
+    qs = [torch.zeros(5, *base.shape)] * 3
+    b, q, mean = IV._fuse_tta_views_single(views, bands, qs)
+    bm, qm, median = IV._fuse_tta_views_single(views, bands, qs, median_phase=True)
+    assert torch.equal(b, bm) and torch.equal(q, qm)
+    assert torch.equal(median, views[1])
+    assert mean[0, 0, 15] < 0 < mean[0, 0, 16]
+    assert all((p[0, 0, 15] < 0) == (p[0, 0, 16] < 0) for p in views)
+    assert median[0, 0, 15] > 0
+    with pytest.raises(ValueError, match="three views"):
+        IV._fuse_tta_views_single(views[:2], bands[:2], qs[:2], median_phase=True)
+
+
+def test_tta_equivariance_and_crack_consensus(tmp_path):
+    """Verify default CLI/API TTA mode, side-axis selection, exact Q conjugation,
     medoid-inlier rejection of +/-1 wrap crack jumps, and end-to-end tile batch TTA accuracy."""
-    assert IV.DEFAULT_TTA_MODE == "z_plus_side_2"
+    assert IV.DEFAULT_TTA_MODE == "axis_up_3_median"
     parsed = IV._parse_args(["--volume", "v.zarr", "--ckpt", "c.pt", "--out", "o"])
-    assert parsed.tta == "z_plus_side_2"
+    assert parsed.tta == IV.DEFAULT_TTA_MODE
 
     # 1) Exact Q conjugation equivariance under Y-up (1,2,0) and X-up (2,0,1)
     n = torch.tensor([0.2, 0.85, -0.4873397], dtype=torch.float32)
@@ -874,10 +892,10 @@ def test_default_z_plus_side_2_tta_equivariance_and_crack_consensus(tmp_path):
     # Everywhere (including x>=8 where v2 jumped by +1.0), fused phase must stay locked to consensus (~0.005), NOT +0.33!
     assert float((phi_fused - phi_clean).abs().max()) < 0.02
 
-    # 3) End-to-end predict_tile_batch with tta="z_plus_side_2" and "axis_up_3" matches analytic ground truth
+    # 3) Check each TTA mode against the analytic ground truth.
     zpath, ct, fg, phi_true, band_true, Q_true = _make_synthetic_zarr_volume(tmp_path, (32, 32, 32))
     model = _AnalyticScrollModel(ct, phi_true, band_true, Q_true)
-    for mode in ("z_plus_side_2", "axis_up_3"):
+    for mode in ("z_plus_side_2", "axis_up_3", "axis_up_3_median"):
         out = IV.predict_tile_batch(model, ct[None], torch.device("cpu"), use_bf16=False, q_half_res=False, emit_tifxyz=True, tta=mode)
         assert float(np.abs(out["Q"][0][:, fg] - Q_true[:, fg]).max()) < 1e-4
         assert float(np.abs(out["band_u8"][0, fg].astype(np.float32) / 255.0 - band_true[fg]).max()) < 0.015

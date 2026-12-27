@@ -284,6 +284,25 @@ def test_conv333_cl_matches_conv3d(cin, cout, dil):
 
 
 @pytest.mark.skipif(not (torch.cuda.is_available() and HAS_TRITON), reason="needs CUDA + Triton")
+def test_snap_split_input_matches_concatenation():
+    """The three detached channels still contribute to the first convolution's weight gradient."""
+    torch.manual_seed(42)
+    conv = torch.nn.Conv3d(67, 16, 3, padding=1).cuda()
+    x = torch.randn(2, 64, 7, 9, 13, device="cuda", dtype=torch.bfloat16)
+    x = x.contiguous(memory_format=torch.channels_last_3d).requires_grad_()
+    aux = torch.randn_like(x[:, :3]).contiguous()
+    ref = conv333_cl(torch.cat((x, aux), dim=1), conv)
+    actual = conv333_cl(x, conv, aux=aux)
+    grad = torch.randn_like(ref)
+    inputs = (x, conv.weight, conv.bias)
+    expected = torch.autograd.grad(ref, inputs, grad)
+    got = torch.autograd.grad(actual, inputs, grad)
+    torch.testing.assert_close(actual, ref)
+    for a, b in zip(got, expected):
+        torch.testing.assert_close(a, b)
+
+
+@pytest.mark.skipif(not (torch.cuda.is_available() and HAS_TRITON), reason="needs CUDA + Triton")
 def test_snap_head_triton_matches_cudnn():
     from vesuvius.neural_tracing.winding_models.atlas_surface.model import SheetSnapHead
 
@@ -308,12 +327,12 @@ def test_snap_head_triton_matches_cudnn():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
-def test_compiled_checkpoint_rope_grads_match_eager():
+@pytest.mark.parametrize("use_triton_attention", [False, True])
+def test_compiled_checkpoint_rope_grads_match_eager(use_triton_attention):
     """Regression: torch.compile + checkpoint(use_reentrant=False) must preserve exact RoPE radii/angles grads."""
     from torch.utils.checkpoint import checkpoint
 
     from dinovol_2.model.backbone import build_backbone
-    from dinovol_2.model.dinov2_eva import _save_attention_context
     from vesuvius.neural_tracing.winding_models.atlas_winding.atlas_mini_h import BACKBONE
 
     torch.manual_seed(0)
@@ -337,8 +356,13 @@ def test_compiled_checkpoint_rope_grads_match_eager():
         )
 
     ref = grads(lambda x: blk(x, rope_coords=coords))
+    if use_triton_attention:
+        from vesuvius.neural_tracing.winding_models.atlas_surface._attention import patch_attention48
+
+        patch_attention48(bb)
+    bb.checkpoint_save_attention = True
     compiled_fn = torch.compile(
-        lambda x: checkpoint(blk, x, rope_coords=coords, use_reentrant=False, context_fn=_save_attention_context)
+        lambda x: checkpoint(blk, x, rope_coords=coords, use_reentrant=False, **bb._attention_checkpoint_kwargs())
     )
     got = grads(compiled_fn)
     for name, a, b in zip(("radii", "angles", "qkv"), got, ref):
@@ -346,3 +370,50 @@ def test_compiled_checkpoint_rope_grads_match_eager():
         cos = torch.nn.functional.cosine_similarity(a.flatten(), b.flatten(), dim=0).item()
         rel_norm = abs(a.norm().item() - b.norm().item()) / max(b.norm().item(), 1e-8)
         assert cos > 0.999 and rel_norm < 0.02, f"{name}: cos={cos:.5f}, rel_norm={rel_norm:.4f}"
+
+
+@pytest.mark.skipif(not (torch.cuda.is_available() and HAS_TRITON and torch.cuda.get_device_capability() == (12, 0)),
+                    reason="needs SM120 + Triton")
+@pytest.mark.parametrize("tokens", [63, 128, 389])
+def test_attention48_matches_sdpa(tokens):
+    """Include prefix tails, batched heads, noncontiguous qkv slices and upstream gradient."""
+    from vesuvius.neural_tracing.winding_models.atlas_surface._attention import _attn48
+
+    torch.manual_seed(11)
+    packed = torch.randn(2, tokens, 3, 4, 48, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    q, k, v = packed.unbind(2)
+    grad = torch.randn_like(packed)[:, :, 0]
+    actual, lse = _attn48(q.contiguous(), k.contiguous(), v.contiguous())
+    assert not lse.requires_grad
+    qh, kh, vh = (t.transpose(1, 2).float() for t in (q, k, v))
+    logits = (qh @ kh.transpose(-1, -2)) / 48**0.5
+    expected = (logits.softmax(-1) @ vh).transpose(1, 2)
+    torch.testing.assert_close(lse, logits.logsumexp(-1), atol=2.e-4, rtol=1.e-4)
+    got, = torch.autograd.grad(actual, packed, grad)
+    ref, = torch.autograd.grad(expected, packed, grad.float())
+    for a, b in [(actual, expected), *zip(got.unbind(2), ref.unbind(2))]:
+        assert (a.float() - b.float()).norm() < 0.01 * b.float().norm()
+
+
+@pytest.mark.skipif(not (torch.cuda.is_available() and HAS_TRITON), reason="needs CUDA + Triton")
+def test_stem_weight_gradient():
+    from vesuvius.neural_tracing.winding_models.triton_kernels import patch_stem_grad
+
+    torch.manual_seed(17)
+    model = AtlasV9Model(init_backbone="none").cuda()
+    stem = model.backbone.down_projection.stem
+    conv = stem.convs[0].conv
+    x = torch.randn(2, 1, 11, 13, 71, device="cuda")
+    grad = torch.randn(2, 11, 13, 71, 32, device="cuda", dtype=torch.bfloat16).movedim(-1, 1)
+    params = (conv.weight, conv.bias)
+    with torch.autocast("cuda", dtype=torch.bfloat16):
+        expected = conv(x)
+        patch_stem_grad(stem)
+        actual = conv(x)
+    torch.testing.assert_close(actual, expected)
+    for a, b in zip(torch.autograd.grad(actual, params, grad), torch.autograd.grad(expected, params, grad)):
+        assert (a - b).norm() < 0.01 * b.norm()
+    # Attribution and other uses that require CT gradients must use the ordinary convolution.
+    with torch.autocast("cuda", dtype=torch.bfloat16):
+        y = conv(x.requires_grad_())
+    assert torch.isfinite(torch.autograd.grad(y, x, grad)[0]).all()

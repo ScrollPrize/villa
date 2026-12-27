@@ -930,6 +930,20 @@ def test_phasor_mono_allows_widening_and_penalizes_airgap_reversals():
     assert float(delta_rev.grad.abs().max().item()) > 0.0
 
 
+def test_wsd_poly_schedule_decays_from_full_lr():
+    from vesuvius.neural_tracing.winding_models.atlas_surface import train as T
+
+    def scales(step, **kw):
+        return T.compute_lr_scales(
+            step, 30000, warmup=200, backbone_delay=0, backbone_ramp=1, schedule="wsd_poly", decay_steps=25500, **kw)
+
+    assert scales(4500) == (1.0, 1.0)
+    assert 0.9999 < scales(4501)[0] < 1.0
+    assert scales(17250)[0] == pytest.approx(0.05 + 0.95 * 0.5 ** 0.9)
+    assert scales(17250, decay_power=2.0)[1] == pytest.approx(0.05 + 0.95 * 0.25)
+    assert scales(30000) == pytest.approx((0.05, 0.05))
+
+
 def test_wsd_schedule_and_macro_mono_airgap_laplacian():
     """Verify WSD LR schedule, base macro-monotonicity, and air-gap harmonic Laplacian."""
     from vesuvius.neural_tracing.winding_models.atlas_surface import losses as L, train as T

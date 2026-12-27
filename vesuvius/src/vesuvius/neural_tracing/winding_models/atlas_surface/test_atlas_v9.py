@@ -1678,6 +1678,7 @@ def test_warm_start_adds_zero_wider_reach_layers_to_a_trained_snap_head():
     class Holder(torch.nn.Module):
         def __init__(self, extra):
             super().__init__()
+            self.decoder = torch.nn.Identity()
             self.heads = torch.nn.ModuleDict({"snap": SheetSnapHead(4, width=4, extra_dilations=extra)})
 
     old, new = Holder(()), Holder((8, 16))

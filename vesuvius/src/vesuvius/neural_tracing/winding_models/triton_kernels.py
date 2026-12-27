@@ -2359,9 +2359,9 @@ if HAS_TRITON:
 
     @triton.jit
     def _conv333_cl_fwd_kernel(
-        X_ptr, W_ptr, B_ptr, Y_ptr,
+        X_ptr, W_ptr, B_ptr, Y_ptr, Aux_ptr,
         NV, D, H, Wd,
-        CIN: tl.constexpr, NCK: tl.constexpr, COUT: tl.constexpr, COUT_P: tl.constexpr,
+        CIN: tl.constexpr, AUX: tl.constexpr, NCK: tl.constexpr, COUT: tl.constexpr, COUT_P: tl.constexpr,
         DIL: tl.constexpr, HAS_BIAS: tl.constexpr, BLOCK_M: tl.constexpr,
     ):
         CK: tl.constexpr = 16
@@ -2388,8 +2388,12 @@ if HAS_TRITON:
                     tap = (kz * 3 + ky) * 3 + kx
                     for c in tl.static_range(NCK):
                         ci = c * CK + ck
-                        a = tl.load(X_ptr + nb[:, None] * CIN + ci[None, :],
-                                    mask=m[:, None] & (ci[None, :] < CIN), other=0.0)
+                        if AUX and c == NCK - 1:
+                            a = tl.load(Aux_ptr + nb[:, None] * AUX + ck[None, :],
+                                        mask=m[:, None] & (ck[None, :] < AUX), other=0.0)
+                        else:
+                            a = tl.load(X_ptr + nb[:, None] * CIN + ci[None, :],
+                                        mask=m[:, None] & (ci[None, :] < CIN), other=0.0)
                         w = tl.load(W_ptr + ((tap * NCK + c) * CK + ck)[:, None] * COUT_P + co[None, :])
                         acc += tl.dot(a, w)
         if HAS_BIAS:
@@ -2400,18 +2404,20 @@ if HAS_TRITON:
     @triton.jit
     def _conv333_cl_wgrad_kernel(
         X_ptr, G_ptr, P_ptr,
-        NROWS, D, H, Wd, ROWS,
+        NROWS, D: tl.constexpr, H: tl.constexpr, Wd: tl.constexpr, ROWS,
         CIN: tl.constexpr, NCK: tl.constexpr, COUT: tl.constexpr, COUT_P: tl.constexpr,
-        DIL: tl.constexpr, BLOCK_X: tl.constexpr, TAPS: tl.constexpr,
+        DIL: tl.constexpr, BLOCK_X: tl.constexpr, TAPS: tl.constexpr, CK: tl.constexpr,
     ):
-        """P[chunk, tap, c, co, k] = sum over the voxels of `ROWS` x-rows of G[v, co] * X[v + offset(tap), c*16 + k],
-        for `TAPS` taps per program: one load of G per tile feeds a (COUT_P x 16*TAPS) tensor-core product. Rows are
+        """P[chunk, tap, c, co, k] = sum over the voxels of `ROWS` x-rows of G[v, co] * X[v + offset(tap), c*CK + k],
+        for `TAPS` taps per program: one load of G per tile feeds a (COUT_P x CK*TAPS) tensor-core product. Rows are
         walked in contiguous x-runs, so z/y bounds are per-row scalars and addresses 32-bit offsets from the row."""
-        CK: tl.constexpr = 16
-        NCOL: tl.constexpr = 16 * TAPS
-        pid_r = tl.program_id(0)
-        grp = tl.program_id(1)
-        c = tl.program_id(2)
+        NCOL: tl.constexpr = CK * TAPS
+        # Schedule taps and channels of the same rows together to reuse X and G in cache.
+        groups: tl.constexpr = tl.cdiv(27, TAPS)
+        pid = tl.program_id(0)
+        pid_r = pid // (groups * NCK)
+        grp = pid % groups
+        c = (pid // groups) % NCK
         j = tl.arange(0, NCOL)
         tap = grp * TAPS + j // CK
         tap_ok = tap < 27
@@ -2459,16 +2465,17 @@ def _conv333_pack(weight: torch.Tensor, cin: int, cout: int) -> torch.Tensor:
 
 
 def _conv333_launch(x: torch.Tensor, w_packed: torch.Tensor, bias: torch.Tensor | None, cin: int, cout: int,
-                    dilation: int) -> torch.Tensor:
+                    dilation: int, aux: torch.Tensor | None = None) -> torch.Tensor:
     n, _, d, h, wd = x.shape
     nv = n * d * h * wd
     y = torch.empty((n, cout, d, h, wd), device=x.device, dtype=torch.bfloat16, memory_format=torch.channels_last_3d)
     cout_p = w_packed.shape[2]
     block_m = 128
     _conv333_cl_fwd_kernel[(triton.cdiv(nv, block_m),)](
-        x, w_packed, bias if bias is not None else w_packed, y, nv, d, h, wd,
-        CIN=cin, NCK=w_packed.shape[1] // _CONV_CK, COUT=cout, COUT_P=cout_p, DIL=int(dilation),
-        HAS_BIAS=bias is not None, BLOCK_M=block_m, num_warps=4, num_stages=2,
+        x, w_packed, bias if bias is not None else w_packed, y, aux, nv, d, h, wd,
+        CIN=cin, AUX=0 if aux is None else aux.shape[1], NCK=w_packed.shape[1] // _CONV_CK,
+        COUT=cout, COUT_P=cout_p, DIL=int(dilation), HAS_BIAS=bias is not None,
+        BLOCK_M=block_m, num_warps=4, num_stages=2,
     )
     return y
 
@@ -2478,13 +2485,16 @@ def _conv333_cl_input(x: torch.Tensor) -> torch.Tensor:
 
 
 @torch.library.custom_op("winding_atlas::conv333_cl_fwd", mutates_args=())
-def _conv333_cl_fwd_op(x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor, dilation: int) -> torch.Tensor:
+def _conv333_cl_fwd_op(x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor, dilation: int,
+                       aux: torch.Tensor | None) -> torch.Tensor:
     cout, cin = int(weight.shape[0]), int(weight.shape[1])
-    return _conv333_launch(_conv333_cl_input(x), _conv333_pack(weight, cin, cout), bias.float(), cin, cout, dilation)
+    return _conv333_launch(_conv333_cl_input(x), _conv333_pack(weight, cin, cout), bias.float(), x.shape[1], cout,
+                           dilation, None if aux is None else _conv333_cl_input(aux))
 
 
 @_conv333_cl_fwd_op.register_fake
-def _conv333_cl_fwd_fake(x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor, dilation: int) -> torch.Tensor:
+def _conv333_cl_fwd_fake(x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor, dilation: int,
+                        aux: torch.Tensor | None) -> torch.Tensor:
     n, _, d, h, w = x.shape
     return torch.empty((n, int(weight.shape[0]), d, h, w), device=x.device, dtype=torch.bfloat16,
                        memory_format=torch.channels_last_3d)
@@ -2493,38 +2503,94 @@ def _conv333_cl_fwd_fake(x: torch.Tensor, weight: torch.Tensor, bias: torch.Tens
 @torch.library.custom_op("winding_atlas::conv333_cl_bwd", mutates_args=())
 def _conv333_cl_bwd_op(
     grad_y: torch.Tensor, x: torch.Tensor, weight: torch.Tensor, dilation: int, n_grad_in: int,
+    aux: torch.Tensor | None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """(grad of the first `n_grad_in` input channels, grad weight, grad bias)."""
-    cout, cin = int(weight.shape[0]), int(weight.shape[1])
+    cout = int(weight.shape[0])
     g = _conv333_cl_input(grad_y)
     xb = _conv333_cl_input(x)
-    n, _, d, h, wd = xb.shape
-    nv = n * d * h * wd
     # Input gradient: a convolution of grad_y with the flipped kernel, input and output channels swapped.
     w_t = weight[:, :n_grad_in].flip(2, 3, 4).transpose(0, 1)
     gx = _conv333_launch(g, _conv333_pack(w_t, cout, n_grad_in), None, cout, n_grad_in, dilation)
-    # Weight gradient.
-    nck = -(-cin // _CONV_CK)
+    gw = _conv333_weight_grad(xb, g, dilation)
+    if aux is not None:
+        gw = torch.cat((gw, _conv333_weight_grad(_conv333_cl_input(aux), g, dilation)), dim=1)
+    gb = g.sum(dim=(0, 2, 3, 4), dtype=torch.float32)
+    return gx, torch.empty_like(weight).copy_(gw), gb
+
+
+def _conv333_weight_grad(xb: torch.Tensor, g: torch.Tensor, dilation: int) -> torch.Tensor:
+    n, cin, d, h, wd = xb.shape
+    cout = g.shape[1]
+    # Pack all 27 taps of a single-channel stem in one 32-column dot.
+    # The snap head's three detached channels need just four columns per tap.
+    ck = 1 if cin == 1 else (4 if cin == 3 else _CONV_CK)
+    nck = -(-cin // ck)
     cout_p = max(16, triton.next_power_of_2(cout))
     nrows = n * d * h
     rows = 32
     nchunks = triton.cdiv(nrows, rows)
-    part = torch.empty((nchunks, 27, nck, cout_p, _CONV_CK), device=x.device, dtype=torch.float32)
-    taps = 8
-    _conv333_cl_wgrad_kernel[(nchunks, triton.cdiv(27, taps), nck)](
+    part = torch.empty((nchunks, 27, nck, cout_p, ck), device=xb.device, dtype=torch.float32)
+    taps = 32 if ck == 1 else 8
+    _conv333_cl_wgrad_kernel[(triton.cdiv(27, taps) * nck * nchunks,)](
         xb, g, part, nrows, d, h, wd, rows,
-        CIN=cin, NCK=nck, COUT=cout, COUT_P=cout_p, DIL=int(dilation), BLOCK_X=64, TAPS=taps,
-        num_warps=4, num_stages=2,
+        CIN=cin, NCK=nck, COUT=cout, COUT_P=cout_p, DIL=int(dilation), BLOCK_X=64, TAPS=taps, CK=ck,
+        num_warps=4 if ck == 16 else 1, num_stages=2,
     )
-    gw = part.sum(0)  # (27, nck, cout_p, 16)
-    gw = gw.permute(2, 1, 3, 0).reshape(cout_p, nck * _CONV_CK, 27)[:cout, :cin]
-    gw = torch.empty_like(weight).copy_(gw.reshape(cout, cin, 3, 3, 3))  # the weight's dtype and memory format
-    gb = g.sum(dim=(0, 2, 3, 4), dtype=torch.float32)
-    return gx, gw, gb
+    gw = part.sum(0)  # (27, nck, cout_p, ck)
+    gw = gw.permute(2, 1, 3, 0).reshape(cout_p, nck * ck, 27)[:cout, :cin]
+    return gw.reshape(cout, cin, 3, 3, 3)
+
+
+@torch.library.custom_op("winding_atlas::stem_wgrad", mutates_args=())
+def _stem_wgrad(x: torch.Tensor, g: torch.Tensor) -> torch.Tensor:
+    with torch.cuda.device(x.device):
+        dw = _conv333_weight_grad(x, _conv333_cl_input(g), dilation=1)
+    return dw.to(x.dtype).contiguous()
+
+
+@_stem_wgrad.register_fake
+def _stem_wgrad_fake(x, g):
+    return x.new_empty((g.shape[1], 1, 3, 3, 3))
+
+
+class _StemConv(torch.autograd.Function):
+    """Keep the cuDNN forward and avoid copying the 32-channel gradient to NCDHW."""
+
+    @staticmethod
+    def forward(ctx, x, weight, bias):
+        ctx.save_for_backward(x)
+        return F.conv3d(x, weight, bias, padding=1)
+
+    @staticmethod
+    def backward(ctx, g):
+        x, = ctx.saved_tensors
+        return None, _stem_wgrad(x, g), g.sum(dim=(0, 2, 3, 4))
+
+
+def _stem_forward(self, x):
+    if (HAS_TRITON and x.is_cuda and torch.is_grad_enabled() and not x.requires_grad
+            and torch.is_autocast_enabled("cuda") and torch.get_autocast_dtype("cuda") == torch.bfloat16
+            and x.is_contiguous() and x.ndim == 5 and x.shape[1] == 1
+            and not torch.are_deterministic_algorithms_enabled()):
+        return _StemConv.apply(x.bfloat16(), self.weight.bfloat16(), self.bias.bfloat16())
+    return nn.Conv3d.forward(self, x)
+
+
+def patch_stem_grad(stem: nn.Module) -> None:
+    """Specialize the DINOvol CT stem without changing parameters or state dict keys."""
+    from types import MethodType
+
+    conv = stem.convs[0].conv
+    if (type(conv) is not nn.Conv3d or conv.weight.shape != (32, 1, 3, 3, 3) or conv.bias is None
+            or conv.padding != (1, 1, 1) or conv.stride != (1, 1, 1) or conv.dilation != (1, 1, 1)
+            or conv.groups != 1 or conv.padding_mode != "zeros"):
+        raise ValueError("triton_stem_grad requires the DINOvol 1-to-32 channel CT stem")
+    conv.forward = MethodType(_stem_forward, conv)
 
 
 @_conv333_cl_bwd_op.register_fake
-def _conv333_cl_bwd_fake(grad_y, x, weight, dilation, n_grad_in):
+def _conv333_cl_bwd_fake(grad_y, x, weight, dilation, n_grad_in, aux):
     n, _, d, h, w = x.shape
     gx = torch.empty((n, int(n_grad_in), d, h, w), device=x.device, dtype=torch.bfloat16,
                      memory_format=torch.channels_last_3d)
@@ -2532,34 +2598,44 @@ def _conv333_cl_bwd_fake(grad_y, x, weight, dilation, n_grad_in):
 
 
 def _conv333_setup_ctx(ctx, inputs, output):
-    x, weight, bias, dilation = inputs
-    ctx.save_for_backward(x, weight)
+    x, weight, bias, dilation, aux = inputs
+    ctx.save_for_backward(x, weight, aux)
     ctx.dilation = int(dilation)
     ctx.x_dtype = x.dtype
     ctx.bias_dtype = bias.dtype
 
 
 def _conv333_bwd_dispatch(ctx, grad_y):
-    x, weight = ctx.saved_tensors
-    n_grad = int(weight.shape[1]) if ctx.needs_input_grad[0] else 0
+    x, weight, aux = ctx.saved_tensors
+    n_grad = int(x.shape[1]) if ctx.needs_input_grad[0] else 0
     if n_grad == 0:
         n_grad = 1  # keeps shapes static; the result is dropped
-    gx, gw, gb = _conv333_cl_bwd_op(grad_y, x, weight, ctx.dilation, n_grad)
+    gx, gw, gb = _conv333_cl_bwd_op(grad_y, x, weight, ctx.dilation, n_grad, aux)
     gx = gx.to(ctx.x_dtype) if ctx.needs_input_grad[0] else None
-    return gx, gw, gb.to(ctx.bias_dtype), None
+    return gx, gw, gb.to(ctx.bias_dtype), None, None
 
 
 _conv333_cl_fwd_op.register_autograd(_conv333_bwd_dispatch, setup_context=_conv333_setup_ctx)
 
 
-def conv333_cl(x: torch.Tensor, conv: nn.Conv3d) -> torch.Tensor:
-    """`conv(x)` for a 3x3x3, stride-1, "same"-padded (padding = dilation) nn.Conv3d with few channels, through the
-    channels-last Triton kernels on CUDA (bf16 out, as under autocast); F.conv3d elsewhere."""
-    dil = int(conv.dilation[0])
+def conv333_cl(x: torch.Tensor, conv: nn.Conv3d, *, aux: torch.Tensor | None = None) -> torch.Tensor:
+    """Apply a stride-1, same-padded 3³ convolution to x with optional trailing channels aux.
+
+    Uses channels-last Triton kernels on CUDA (bf16 out, as under autocast) and F.conv3d elsewhere.
+    Detached aux can occupy its own final K tile, avoiding a copy of x and an unused gradient.
+    """
     if not (HAS_TRITON and x.is_cuda and x.ndim == 5):
-        return conv(x)
+        return conv(x if aux is None else torch.cat((x, aux), dim=1))
+    if aux is not None:
+        if (aux.ndim != 5 or x.shape[0] != aux.shape[0] or x.shape[2:] != aux.shape[2:]
+                or x.device != aux.device or x.shape[1] + aux.shape[1] != conv.in_channels):
+            raise ValueError("Expected matching volumes with a combined channel count of conv.in_channels")
+        if aux.requires_grad or x.shape[1] % _CONV_CK or not 0 < aux.shape[1] <= _CONV_CK:
+            x = torch.cat((x, aux), dim=1)
+            aux = None
+    dil = int(conv.dilation[0])
     bias = conv.bias if conv.bias is not None else torch.zeros(conv.out_channels, device=x.device)
-    return _conv333_cl_fwd_op(x, conv.weight, bias, dil)
+    return _conv333_cl_fwd_op(x, conv.weight, bias, dil, aux)
 
 
 # ---------------------------------------------------------------------------

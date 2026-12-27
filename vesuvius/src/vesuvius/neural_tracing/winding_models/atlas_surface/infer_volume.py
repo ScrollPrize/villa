@@ -91,8 +91,8 @@ _SPILL_FLD_MAGIC = b"AFL1"
 _SPILL_PH2_MAGIC = b"AFL2"
 _PHASE_CONSENSUS_TOL = 0.35
 _Q_CHANNEL_NAMES = ("Q_zz", "Q_yy", "Q_zy", "Q_zx", "Q_yx")
-TTA_MODES = ("none", "z_plus_side_2", "axis_up_3")
-DEFAULT_TTA_MODE = "z_plus_side_2"
+TTA_MODES = ("none", "z_plus_side_2", "axis_up_3", "axis_up_3_median")
+DEFAULT_TTA_MODE = "axis_up_3_median"
 _PERM_Y_UP = (1, 2, 0)
 _PERM_X_UP = (2, 0, 1)
 
@@ -254,15 +254,17 @@ def _fuse_tta_views_single(
     phis: list[torch.Tensor],
     bps: list[torch.Tensor],
     qs: list[torch.Tensor],
+    *,
+    median_phase: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Medoid-anchored voxelwise inlier-consensus TTA fusion for one tile.
+    """Average band and Q, then fuse phase after sign and whole-turn alignment.
 
-    Averages `band_p` and `Q` directly across views, aligns every view's `phi_192` to the
-    highest-consensus (`circ_R` tie-broken) medoid view, and at each voxel averages only the
-    largest integer-consistent cluster (`|phi_v - anchor| < 0.35`) so `k` vs `k+1` crack
-    disagreements never smear into half-wrap `k+0.5` artifacts.
+    Take the middle of three aligned values for median fusion. The older modes
+    average the largest group within 0.35 turns of one of the views.
     """
     n = len(phis)
+    if median_phase and n != 3:
+        raise ValueError("Median phase fusion requires three views")
     if n == 1:
         return bps[0], qs[0], phis[0]
 
@@ -308,6 +310,11 @@ def _fuse_tta_views_single(
             al_p.append(p_al)
 
     P = torch.stack(al_p, dim=0)  # (N, S, S, S)
+    if median_phase:
+        # A majority can change sides of k on a grid edge only if an input
+        # crosses k on that edge in the same direction.
+        return bp_avg, q_avg, P.median(dim=0).values
+
     best_cnt = torch.full(P.shape[1:], -1, dtype=torch.int32, device=P.device)
     best_idx = torch.zeros(P.shape[1:], dtype=torch.long, device=P.device)
     for i in range(n):
@@ -373,8 +380,9 @@ def predict_tile_batch(
       - ``"none"``: single native view (default for low-level single-pass callers).
       - ``"z_plus_side_2"``: native `+Z`-up view + whichever of `Y`-up / `X`-up has the smallest
         predicted sheet-normal component (clearest side/edge-on view), fused with medoid-inlier
-        consensus (default for full-volume inference).
+        consensus.
       - ``"axis_up_3"``: all 3 cyclic axis-up views (`Z`, `Y`, `X`), fused with medoid-inlier consensus.
+      - ``"axis_up_3_median"``: same three aligned views with voxelwise median phase (full-volume default).
     """
     if str(tta) not in TTA_MODES:
         raise ValueError(f"Unsupported tta={tta!r}; expected one of {TTA_MODES}")
@@ -419,7 +427,7 @@ def predict_tile_batch(
                 bp_fused_list.append(bp_f)
                 q_fused_list.append(q_f)
                 p192_fused_list.append(p_f)
-        else:  # "axis_up_3"
+        else:  # Both three-view modes share the same predictions and alignment.
             x_y = _apply_perm_3d(x, _PERM_Y_UP)
             x_x = _apply_perm_3d(x, _PERM_X_UP)
             with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=amp_enabled):
@@ -435,6 +443,7 @@ def predict_tile_batch(
                     [p192_0[bi], _inv_perm_3d(p192_y[bi], _PERM_Y_UP), _inv_perm_3d(p192_x[bi], _PERM_X_UP)],
                     [bp0[bi], _inv_perm_3d(bp_y[bi], _PERM_Y_UP), _inv_perm_3d(bp_x[bi], _PERM_X_UP)],
                     [q0[bi], _inv_q5_perm(q_y[bi], _PERM_Y_UP), _inv_q5_perm(q_x[bi], _PERM_X_UP)],
+                    median_phase=tta == "axis_up_3_median",
                 )
                 bp_fused_list.append(bp_f)
                 q_fused_list.append(q_f)
@@ -2935,7 +2944,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--use-raw-model", action="store_true", help="Use raw model weights instead of EMA")
     p.add_argument("--vit-attention-mode", default=None, help="Override vit_attention_mode from checkpoint cfg")
     p.add_argument("--ct-norm", default=None, choices=CT_NORM_MODES, help="Override vc_reader CT normalization mode from checkpoint cfg")
-    p.add_argument("--tta", default=DEFAULT_TTA_MODE, choices=TTA_MODES, help="Test-time augmentation mode (z_plus_side_2 = default Z-up + clearest side axis up)")
+    p.add_argument("--tta", default=DEFAULT_TTA_MODE, choices=TTA_MODES, help="Test-time augmentation (default: %(default)s, median of aligned Z/Y/X-up phases)")
     p.add_argument("--no-tifxyz", action="store_true", help="Skip per-cube tifxyz extraction")
     p.add_argument("--tifxyz-step", type=int, default=2, help="Voxel spacing for tifxyz contour grids (scale=1/step)")
     p.add_argument("--tifxyz-min-band", type=float, default=0.25, help="Minimum mean band prob to emit a tifxyz surface")

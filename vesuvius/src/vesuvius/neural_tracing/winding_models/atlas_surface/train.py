@@ -19,7 +19,9 @@ import datetime
 import json
 import math
 import os
+import pickle
 import signal
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -31,13 +33,17 @@ import torch.distributed as dist
 from torch.nn.parallel import DistributedDataParallel as DDP
 from torch.utils.data import DataLoader, Subset
 
+from vesuvius.neural_tracing.winding_models.atlas_surface import context_metrics, losses_v15, neighbors, val_pairs
 from vesuvius.neural_tracing.winding_models.atlas_surface.air_labels import air_background_loss, air_mask
+from vesuvius.neural_tracing.winding_models.atlas_surface.ct_augmentation import NativeCTAugment
+from vesuvius.neural_tracing.winding_models.atlas_surface.context_figures import save_context_figure
 from vesuvius.neural_tracing.winding_models.atlas_surface.certify_wrap_ids import (
     draw_sheet_contours_on_ax,
 )
 from vesuvius.neural_tracing.winding_models.atlas_surface.dataset import (
     AtlasV9Dataset,
     collate_v9_batch,
+    materialize_quad_targets,
     pick_best_audit_slices,
     rasterize_sheet_slice_masks_from_targets,
     save_dataset_target_audit_figure,
@@ -73,6 +79,8 @@ from vesuvius.neural_tracing.winding_models.atlas_surface.model import (
     DEFAULT_CT_NORM,
     AtlasV9Model,
     ResidualPhaseHead,
+    V15,
+    build_v9_model,
     align_phase_circular_3d,
     eigendecomp_Q_3x3,
     invert_oh_to_vol,
@@ -98,12 +106,14 @@ def compute_lr_scales(
     min_scale: float = 0.05,
     schedule: str = "cosine",
     decay_steps: int = 0,
+    decay_power: float = 0.9,
 ) -> tuple[float, float]:
     """Return `(dec_head_scale, bb_dp_scale)` at 1-indexed `step`.
 
     - `schedule="cosine"`: linear warmup, then cosine decay to `min_scale` over the whole run.
     - `schedule="wsd"`: linear warmup, then constant `1.0` until `total_steps - decay_steps`,
       then cosine decay to `min_scale` over the final `decay_steps` (`decay_steps=0` stays constant).
+    - `schedule="wsd_poly"`: as `wsd`, with polynomial decay `(1 - progress) ** decay_power`.
     """
     s = max(1, int(step))
     tot = max(1, int(total_steps))
@@ -113,12 +123,14 @@ def compute_lr_scales(
     decay_start = max(w, tot - d_steps)
 
     def _post_warmup(cur: int, start: int) -> float:
-        if sched == "wsd":
+        if sched in ("wsd", "wsd_poly"):
             if d_steps <= 0 or cur <= decay_start:
                 return 1.0
             prog = float(cur - decay_start) / float(max(tot - decay_start, 1))
         else:
             prog = float(cur - start) / float(max(tot - start, 1))
+        if sched == "wsd_poly":
+            return float(min_scale) + (1.0 - float(min_scale)) * (1.0 - min(1.0, prog)) ** float(decay_power)
         return float(min_scale) + (1.0 - float(min_scale)) * 0.5 * (1.0 + math.cos(math.pi * min(1.0, prog)))
 
     if s <= w:
@@ -253,6 +265,24 @@ def _save_checkpoint(path: Path, payload: dict) -> None:
     tmp = path.with_suffix(".tmp.pt")
     torch.save(payload, tmp)
     os.replace(tmp, path)
+
+
+def _link_checkpoint(src: Path, dst: Path) -> None:
+    """Give a just-saved checkpoint a second name. Saves replace files, so the names never change each other."""
+    tmp = dst.with_suffix(".tmp.pt")
+    tmp.unlink(missing_ok=True)
+    os.link(src, tmp)
+    os.replace(tmp, dst)
+
+
+def _group_line(label: str, vm: dict[str, float], groups: dict) -> str:
+    """One line of per-group recalls; groups without two certified wraps show surface recall instead."""
+    parts = []
+    for name in sorted({g for names in groups.values() for g in names}):
+        key = "cert_anchor_recall" if f"{name}_cert_anchor_recall" in vm else "extract_recall"
+        count = sum(name in names for names in groups.values())
+        parts.append(f"{name}({count}) {'anchor' if key.startswith('cert') else 'surface'}={vm.get(f'{name}_{key}', math.nan):.2%}")
+    return f"[GROUPS {label}] " + " | ".join(parts)
 
 
 def compute_best_selection_score(vm: dict[str, float], version: int = SELECTION_VERSION) -> float:
@@ -513,7 +543,7 @@ def save_v9_val_figure(
         axes[2, 1].set_title(f"10. Q anisotropy (lam1 - lam2) @ Z={z_sl}", fontsize=10)
         axes[2, 1].axis("off")
 
-        if dp48_np is None and dp96_np is None:
+        if dp48_np is None or dp96_np is None:
             plane = phi_al_np[z_sl]
             panels = (
                 (np.abs(plane - np.rint(plane)), "11. Distance to integer (turns)", 0.5),
@@ -766,6 +796,15 @@ def _audit_phase(out: dict[str, torch.Tensor], index: int, band_p: torch.Tensor 
     return align_phase_circular_3d(up, band_p)[0]
 
 
+def _context_kwargs(batch, device, indices=slice(None)):
+    if "context_ct" not in batch:
+        return {}
+    kw = {"context_ct": batch["context_ct"][indices].to(device, non_blocking=True)}
+    if "fine_origin_cells" in batch:
+        kw["fine_origin_cells"] = batch["fine_origin_cells"][indices].to(device, non_blocking=True)
+    return kw
+
+
 @torch.no_grad()
 def _log_train_batch_audit(
     model: nn.Module,
@@ -776,6 +815,7 @@ def _log_train_batch_audit(
     step: int,
     *,
     multiview_only: bool = False,
+    context_figures: bool = False,
     fiber_thin: dict | None = None,
 ) -> None:
     """Save crisp human-verifiable TRAINING batch target + prediction (+ multiview) audits on rank 0."""
@@ -793,7 +833,10 @@ def _log_train_batch_audit(
 
     ct_pick = batch["ct"][best_ci : best_ci + 1].to(device, non_blocking=True)
     with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=(device.type == "cuda")):
-        out = model(ct_pick)
+        inputs = _context_kwargs(batch, device, slice(best_ci, best_ci + 1))
+        if context_figures and not multiview_only:
+            inputs["predict_context"] = True
+        out = model(ct_pick, **inputs)
     band_p = out["band"].sigmoid() if "band" in out else None
     bp_i = band_p[0, 0].detach().float().cpu().numpy() if band_p is not None else None
     phi_al = _audit_phase(out, 0, band_p)
@@ -807,10 +850,10 @@ def _log_train_batch_audit(
     if not multiview_only:
         z_sl, y_sl = save_v9_val_figure(
             vis_dir / f"train_{step:06d}_{scr}_z{lz}_preds.png",
-            batch["ct"][best_ci].numpy(),
-            batch["code"][best_ci].numpy(),
-            batch["target_band"][best_ci].numpy(),
-            batch["target_normal"][best_ci].numpy(),
+            batch["ct"][best_ci].cpu().numpy(),
+            batch["code"][best_ci].cpu().numpy(),
+            batch["target_band"][best_ci].cpu().numpy(),
+            batch["target_normal"][best_ci].cpu().numpy(),
             bp_i,
             out["Q"][0].detach().float() if "Q" in out else None,
             phi_al[0, 0].detach().float().cpu().numpy(),
@@ -824,10 +867,26 @@ def _log_train_batch_audit(
             save_targets_path=vis_dir / f"train_{step:06d}_{scr}_z{lz}_targets.png",
             targets_title=f"TRAIN Step {step} Augmented Target Audit (O_h + CT aug) | {scr} ({lx},{ly},{lz}) | k={cert_ks}",
         )
+        if "phi_context" in out:
+            foc = batch["fine_origin_cells"][best_ci].tolist() if "fine_origin_cells" in batch else None
+            ctx_kw = {"fine_origin_cells": foc} if foc is not None else {}
+            res_txt = ""
+            if "delta_phi_24" in out:
+                d24_r = float(out["delta_phi_24"][0].detach().float().square().mean().sqrt())
+                d48_r = float(out["delta_phi_48"][0].detach().float().square().mean().sqrt())
+                res_txt = f"   /   d24={d24_r:.3f} d48={d48_r:.3f}"
+                if foc is not None:
+                    res_txt += f" ori={tuple(foc)}"
+            save_context_figure(
+                vis_dir / f"train_{step:06d}_{scr}_z{lz}_context.png",
+                batch["ct"][best_ci].cpu().numpy(), phi_al[0, 0].detach().float().cpu().numpy(),
+                batch["context_ct"][best_ci].cpu().numpy(), out["phi_context"][0, 0].detach().float().cpu().numpy(),
+                f"TRAIN   /   Step {step:,}   /   {scr}   ({lx}, {ly}, {lz}){res_txt}", z_sl, y_sl,
+                **ctx_kw)
         if "fiber" in out and "fiber_code" in batch:
             save_fiber_figure(
                 vis_dir / f"train_{step:06d}_{scr}_z{lz}_fibers.png",
-                batch["ct"][best_ci].numpy(),
+                batch["ct"][best_ci].cpu().numpy(),
                 fiber_audit_slices(
                     out["fiber"][0], batch["fiber_code"][best_ci], z_sl, y_sl,
                     batch["fiber_flips"][best_ci].tolist(), batch["fiber_perm"][best_ci].tolist(), fiber_thin,
@@ -837,7 +896,7 @@ def _log_train_batch_audit(
                 y_slice=y_sl,
             )
 
-    if bool(batch["mv_has_pair"].item()):
+    if not getattr(model, "geometry_v15", False) and bool(batch["mv_has_pair"].item()):
         mv_ci = int(batch["mv_cube_idx"].item())
         ct1_t = batch["ct"][mv_ci : mv_ci + 1].to(device, non_blocking=True)
         mv_ct_t = batch["mv_ct_pair"].to(device, non_blocking=True)
@@ -865,7 +924,7 @@ def _log_train_batch_audit(
 
 
 class _V9TrainStepModule(nn.Module):
-    """Single-forward DDP wrapper computing the Atlas v14 objectives."""
+    """Single-forward DDP wrapper for the shared geometry targets and versioned phase objectives."""
 
     def __init__(self, model: AtlasV9Model, *, compile_loss: bool = False):
         super().__init__()
@@ -928,11 +987,15 @@ class _V9TrainStepModule(nn.Module):
         device: torch.device,
         cfg: dict,
         *,
-        band_guided_scale: float,
-        mv_scale: float,
+        band_guided_scale: float = 1.0,
+        mv_scale: float = 1.0,
+        winding_aux_scale: float = 1.0,
+        context_supervision_scale: float = 1.0,
         fine_scale: float = 1.0,
-        ema_model: AtlasV9Model | None,
+        ema_model: AtlasV9Model | None = None,
     ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+        if "ct_aug_plan" in batch:
+            raise RuntimeError("Apply the deferred CT augmentation before passing the batch to the student")
         ct = batch["ct"].to(device, non_blocking=True)
         pseudo_loss_w = float(cfg.get("pseudo_loss_weight", 1.0))
         use_pseudo_w = (
@@ -951,7 +1014,7 @@ class _V9TrainStepModule(nn.Module):
         cidx_src = batch["sheet_cube_idx"]
         wid_src = batch["sheet_wrap_id"]
         uncert_pair_bounds = None
-        # Extract tiny sheet metadata & A3 geometric pair bounds on CPU before GPU work (zero cudaStreamSynchronize!)
+        # Extract sheet metadata and conservative pair bounds before GPU work.
         if not cidx_src.is_cuda:
             cidx_cpu = cidx_src.tolist()
             wid_cpu = wid_src.tolist()
@@ -966,7 +1029,8 @@ class _V9TrainStepModule(nn.Module):
             in_cpu = val_src & ((pts_src >= 0) & (pts_src <= hi_cpu)).all(dim=-1)
             sheet_meta_in = (cidx_cpu, wid_cpu, in_cpu.sum(dim=1).tolist(), sw_cpu)
             uncert_pair_bounds = precompute_uncert_pair_bounds(
-                pts_src, nrm_src, val_src, sheet_meta_all, int(ct.shape[0])
+                pts_src, nrm_src, val_src, sheet_meta_all, int(ct.shape[0]),
+                max_uncert_pair_dist_vx=50. * cfg.get("geometry_scale", 1.),
             )
         s_pts = pts_src.to(device, non_blocking=True)
         s_val = val_src.to(device, non_blocking=True)
@@ -983,11 +1047,21 @@ class _V9TrainStepModule(nn.Module):
 
         with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=(device.type == "cuda")), \
                 torch.profiler.record_function("atlas/model_forward"):
-            out = self.model(ct)
+            if cfg.get("architecture") == V15:
+                view = batch.get("face_teacher")
+                predict_context = bool(cfg.get("context_winding_weight") or cfg.get("context_label_weight"))
+                target = (losses_v15.face_target(ema_model, view, include_context=bool(cfg.get("context_winding_weight")))
+                          if view is not None else None)
+                condition = neighbors.training_condition(batch, ct, ema_model)
+                context = _context_kwargs(batch, device)
+                if predict_context:
+                    context["predict_context"] = True
+                out = self.model(ct, neighbor=condition, **context)
+            else:
+                out = self.model(ct)
 
         t_norm = batch["target_normal"].to(device, non_blocking=True)
         t_band = batch["target_band"].to(device, non_blocking=True)
-        band_p = out["band"].sigmoid()
         code = batch["code"].to(device, non_blocking=True)
         l_band, l_orient, m_bo = band_and_orient_loss(
             out["band"], out["Q"], t_band, code, t_norm,
@@ -998,6 +1072,89 @@ class _V9TrainStepModule(nn.Module):
             pseudo_voxel=p_vox,
             pseudo_weight=pseudo_loss_w if p_vox is not None else 1.0,
         )
+        if cfg.get("architecture") == V15:
+            geom, metrics = losses_v15.geometry_loss(
+                out, ct, code, sheets, sheet_meta_in, uncert_pair_bounds, cfg,
+                slope_fn=self._int_slope_192, snap_fn=self._snap_slope,
+            )
+            total = cfg["band_weight"] * l_band + cfg["orientation_weight"] * l_orient + geom
+            if losses_v15.uses_face_teacher(cfg):
+                count_weight = cfg.get("face_count_weight", 0.) * mv_scale * winding_aux_scale
+                signed_face_weight = cfg.get("face_signed_weight", 0.) * mv_scale
+                face_loss = count_loss = signed_face_loss = total.new_zeros(())
+                if target is not None:
+                    if cfg.get("face_consistency_weight") or count_weight:
+                        face_loss, count_loss = losses_v15.face_consistency_losses(
+                            out["phi_192"], ct, view, target, global_phi=out["phi_96"] if count_weight else None)
+                    if cfg.get("face_signed_weight"):
+                        signed_face_loss = losses_v15.face_signed_loss(
+                            out["phi_192"], ct, view, target, global_phi=out["phi_96"])
+                weight = cfg["face_consistency_weight"] * mv_scale
+                if cfg.get("face_consistency_weight"):
+                    total = total + weight * face_loss
+                metrics.update(face_loss=face_loss.detach(), face_weight=total.new_tensor(weight),
+                               face_paired=total.new_tensor(float(target is not None)))
+                if cfg.get("face_signed_weight"):
+                    total = total + signed_face_weight * signed_face_loss
+                    metrics.update(face_signed_loss=signed_face_loss.detach(),
+                                   face_signed_weight=total.new_tensor(signed_face_weight))
+                if cfg.get("face_count_weight"):
+                    total = total + count_weight * count_loss
+                    metrics.update(face_count_loss=count_loss.detach(), face_count_weight=total.new_tensor(count_weight))
+                if predict_context:
+                    use_signed_ctx = bool(cfg.get("context_signed_loss", False))
+                    if cfg.get("context_winding_weight"):
+                        context_weight = cfg["context_winding_weight"] * mv_scale * winding_aux_scale
+                        directional = bool(cfg.get("context_direction_weight"))
+                        if use_signed_ctx:
+                            if target is not None:
+                                context_loss, predicted, reference = losses_v15.context_signed_winding_losses(
+                                    out["phi_context"], context["context_ct"], view, target[2])
+                            else:
+                                context_loss = out["phi_context"].sum() * 0.
+                                predicted = reference = context_loss.detach()
+                            total = total + context_weight * context_loss
+                            diagonal = view is not None and sum(map(abs, losses_v15._shifts(view))) > 1
+                            metrics.update(context_winding_loss=context_loss.detach(),
+                                           context_winding_weight=total.new_tensor(context_weight),
+                                           outer_pred=predicted.detach(), outer_ref=reference.detach(),
+                                           face_diagonal=total.new_tensor(float(diagonal)))
+                        else:
+                            if target is not None:
+                                context_loss, direction = losses_v15.context_winding_losses(
+                                    out["phi_context"], context["context_ct"], view, target[2], directional=directional)
+                            else:
+                                context_loss = out["phi_context"].sum() * 0.
+                                direction = (context_loss,) * 3
+                            total = total + context_weight * context_loss
+                            metrics.update(context_winding_loss=context_loss.detach(),
+                                           context_winding_weight=total.new_tensor(context_weight))
+                            if directional:
+                                direction_loss, predicted, reference = direction
+                                dw = cfg["context_direction_weight"] * context_supervision_scale
+                                total = total + dw * direction_loss
+                                diagonal = view is not None and sum(map(abs, losses_v15._shifts(view))) > 1
+                                metrics.update(context_direction_loss=direction_loss.detach(),
+                                               context_direction_weight=total.new_tensor(dw),
+                                               outer_pred=predicted.detach(), outer_ref=reference.detach(),
+                                               face_diagonal=total.new_tensor(float(diagonal)))
+                    if cfg.get("context_label_weight"):
+                        lw = cfg["context_label_weight"] * context_supervision_scale
+                        if use_signed_ctx:
+                            label_loss, coverage = losses_v15.context_signed_label_loss(
+                                out["phi_context"], batch["context_points"].to(device, non_blocking=True), ct.shape[-1])
+                        else:
+                            label_loss, coverage = losses_v15.context_label_loss(
+                                out["phi_context"], batch["context_pairs"].to(device, non_blocking=True), ct.shape[-1])
+                        total = total + lw * label_loss
+                        metrics.update(context_label_loss=label_loss.detach(),
+                                       context_label_weight=total.new_tensor(lw), context_labeled=coverage)
+            seam = neighbors.overlap_loss(out["phi_192"], condition)
+            metrics["overlap_loss"] = seam.detach()
+            metrics["conditioned"] = condition[:, 2].flatten(1).amax(1).mean()
+            return total + cfg["overlap_weight"] * seam, {**m_bo, **metrics}
+
+        band_p = out["band"].sigmoid()
         auxiliary = (
             float(cfg.get("band_loss_weight", 1.5)) * l_band
             + float(cfg.get("orient_loss_weight", 2.0)) * l_orient
@@ -1266,6 +1423,111 @@ class _V9TrainStepModule(nn.Module):
         return total, m_all
 
 
+def render_val_figures(job: dict) -> None:
+    """Render one validation cube's figures from CPU data (see `_val_figure_job`)."""
+    if "pair" in job:
+        val_pairs.save_pair_figure(**job["pair"])
+        return
+    vis_dir, place = job["vis_dir"], job["place"]
+    stem = f"val_{job['step']:06d}_{job['label']}_{place}"
+    tgt_path = vis_dir / f"val_targets_{job['label']}_{place}.png"
+    z_sl, y_sl = save_v9_val_figure(vis_dir / f"{stem}_preds.png", *job["preds_args"],
+                                 save_targets_path=None if tgt_path.exists() else tgt_path,
+                                 targets_title=job["targets_title"])
+    if job.get("context") is not None:
+        save_context_figure(vis_dir / f"{stem}_context.png", *job["context"], z_sl, y_sl)
+    save_v9_flattened_sheets_figure(vis_dir / f"{stem}_sheets.png", *job["sheets_args"],
+                                    band_p_np=job["band_p"], z_slice=z_sl)
+    if job["fiber"] is not None:
+        *fiber_args, z, y = job["fiber"]
+        save_fiber_figure(vis_dir / f"{stem}_fibers.png", *fiber_args, z_slice=z, y_slice=y)
+
+
+def _start_val_figures(job: dict, path: Path) -> subprocess.Popen:
+    """Render `job` in a separate CPU process, so that the GPUs do not wait for matplotlib."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "wb") as f:
+        pickle.dump(job, f, protocol=pickle.HIGHEST_PROTOCOL)
+    return subprocess.Popen(
+        [sys.executable, "-m", "vesuvius.neural_tracing.winding_models.atlas_surface.render_val_figures", str(path)],
+        env={**os.environ, "CUDA_VISIBLE_DEVICES": ""},
+    )
+
+
+def _val_figure_job(vis_dir: Path, step: int, batch: dict, ci: int, sel, out: dict, out_i: int,
+                    bp_i, q_i, cube_m: dict, fiber_thin: dict | None) -> dict:
+    """Copy to the CPU everything the figures of one validation cube need."""
+    lx, ly, lz = batch["low_xyz"][ci].tolist()
+    scr, src = str(batch["scroll"][ci]), str(batch["val_source"][ci])
+    where = f"{scr} ({lx},{ly},{lz}) [{src}]"
+    ct, code = batch["ct"][ci].numpy(), batch["code"][ci].numpy()
+    s_pts, s_nrm = batch["sheet_pts_zyx"][sel].numpy(), batch["sheet_normals"][sel].numpy()
+    s_val, s_wid = batch["sheet_valid"][sel].numpy(), batch["sheet_wrap_id"][sel].numpy()
+    band_p = bp_i[0].detach().float().cpu().numpy() if bp_i is not None else None
+    phi_al = _audit_phase(out, out_i, bp_i[None] if bp_i is not None else None)[0, 0].detach().float().cpu().numpy()
+    fiber = None
+    if "fiber" in out and "fiber_code" in batch:
+        fz, fy = pick_best_audit_slices(ct, code, s_pts, s_val, s_wid)
+        slices = fiber_audit_slices(out["fiber"][out_i], batch["fiber_code"][ci], fz, fy,
+                                    batch["fiber_flips"][ci].tolist(), batch["fiber_perm"][ci].tolist(), fiber_thin)
+        fiber = (ct, slices, f"VAL Step {step} Fibres | {where}{_fiber_metric_text(cube_m)}", fz, fy)
+    certified = sorted({int(v) for v in s_wid.tolist() if int(v) >= 0})
+    return {
+        "vis_dir": vis_dir, "step": step, "place": f"{scr}_z{lz}",
+        "preds_args": (
+            ct, code, batch["target_band"][ci].numpy(),
+            batch["target_normal"][ci].numpy(), band_p, q_i.detach().float().cpu() if q_i is not None else None,
+            phi_al, _audit_delta(out, out_i, "delta_phi_48"), _audit_delta(out, out_i, "delta_phi_96"),
+            s_pts, s_nrm, s_val, s_wid,
+            f"VAL Step {step} Preds vs Targets | {where} | cert={cube_m['cert_extract_err']:.2f}vx "
+            f"wc_acc={cube_m['wrap_count_exact_acc']:.2f} "
+            f"iso_p={cube_m['iso_precision_sup']:.2f}{_orientation_metric(cube_m)}",
+        ),
+        "targets_title": f"VAL Target Audit | {where} | certified k={certified}",
+        "sheets_args": (ct, phi_al, f"VAL Step {step} Flattened Sheets | {where}"),
+        "context": (ct, phi_al, batch["context_ct"][ci].numpy(),
+                    out["phi_context"][out_i, 0].detach().float().cpu().numpy(),
+                    f"VAL   /   Step {step:,}   /   {where}"
+                    + (f"   /   d24={cube_m['delta_24_rms']:.3f} d48={cube_m['delta_48_rms']:.3f}"
+                       if "delta_24_rms" in cube_m else "")) if "phi_context" in out else None,
+        "band_p": band_p,
+        "fiber": fiber,
+    }
+
+
+def pick_val_figures(windows: list[dict], names: list[str], n_fixed: int, n_rotating: int, turn: int,
+                     seed: int = 0) -> dict[tuple[str, tuple[int, int, int]], str]:
+    """Choose the validation windows to draw: `{(scroll, low_xyz): file label}`.
+
+    The first `n_fixed` windows with two or more certified wraps are drawn every time. The others take turns in a fixed
+    shuffled order, `n_rotating` per validation, so each is drawn once before any repeats.
+    """
+    keys = [
+        (names[int(w["scroll_idx"])], tuple(int(v) for v in w["low_xyz"])) for w in windows
+        if len({int(k) for k in (w.get("wrap_ids") or {}).values() if int(k) >= 0}) >= 2
+    ]
+    keys = list(dict.fromkeys(keys))
+    picked = {key: f"cube{i}" for i, key in enumerate(keys[:n_fixed])}
+    rest = keys[n_fixed:]
+    order = np.random.default_rng(seed).permutation(len(rest))
+    for i in range(min(n_rotating, len(rest))):
+        key = rest[order[(turn * n_rotating + i) % len(rest)]]
+        picked[key] = f"other{i}_x{key[1][0]}_y{key[1][1]}"
+    return picked
+
+
+def context_indices(windows, names, count, side_groups):
+    """A fixed, shuffled subset of unique certified windows, excluding auxiliary holdouts."""
+    candidates = [w for w in windows if not side_groups.intersection(w.get("val_groups") or ())]
+    keys = pick_val_figures(candidates, names, 0, count, turn=0)
+    indices = []
+    for i, w in enumerate(windows):
+        key = (names[int(w["scroll_idx"])], tuple(w["low_xyz"]))
+        if keys.pop(key, None) is not None:
+            indices.append(i)
+    return indices
+
+
 @torch.no_grad()
 def run_validation(
     ema_model: AtlasV9Model,
@@ -1282,41 +1544,114 @@ def run_validation(
     is_ddp: bool = False,
     is_main: bool = True,
     fiber_thin: dict | None = None,
+    figure_procs: list | None = None,
+    figure_labels: dict | None = None,
+    cube_groups: dict | None = None,
+    side_groups: frozenset = frozenset(),
+    pairs: dict | None = None,
+    pair_labels: dict | None = None,
+    report_half_tolerance: bool = False,
+    context_probe: bool = False,
+    context_figures: bool = False,
+    context_preview_dir: Path | None = None,
 ) -> dict[str, float]:
-    """Run deduplicated uncheatable validation on frozen `ema_model` (optionally DDP-sharded) and save visual figures."""
+    """Run deduplicated uncheatable validation on frozen `ema_model` (optionally DDP-sharded) and save visual figures.
+
+    Per-cube metrics go to `out_dir/val_cubes/<step>.json`. With a `figure_procs` list the figures render in separate
+    processes, which are appended to it; otherwise they render before this returns. `figure_labels` (see
+    `pick_val_figures`) names the cubes to draw, on whichever rank holds them; without it rank 0 draws its first
+    `n_vis_cubes`. The cubes in `pairs` (see `val_pairs`) are predicted again given their neighbour, and those named in
+    `pair_labels` drawn.
+
+    `cube_groups` maps `(scroll, low_xyz)` to names such as `curved`; each name also gets its own
+    `<name>_cert_anchor_recall` and `<name>_extract_recall`. Cubes of a group in `side_groups` count only towards those
+    two, so they never affect the selection score.
+    """
     ema_model.eval()
     if ema_compiled is not None:
         ema_compiled.eval()
     vis_dir = out_dir / "vis_val"
     vis_done = 0
-    fallback_vis_items: list[dict] = []
+    fallback_vis_jobs: list[dict] = []
+
+    def _figures(job: dict, label: str) -> None:
+        job["label"] = label
+        if figure_procs is None:
+            render_val_figures(job)
+        else:
+            figure_procs.append(_start_val_figures(job, vis_dir / f".job_{step:06d}_{label}.pkl"))
+
     seen_cubes: set[tuple[str, tuple[int, int, int]]] = set()
     local_records: list[tuple[tuple[str, tuple[int, int, int]], float, float, dict[str, float], list[float]]] = []
 
-    for b_idx, batch in enumerate(val_loader):
-        if b_idx >= int(max_batches):
-            break
-        # Deduplicate fallback val cubes BEFORE forward pass!
-        b_size = int(batch["ct"].shape[0])
-        keep_ci: list[int] = []
-        keep_keys: list[tuple[str, tuple[int, int, int]]] = []
-        for ci in range(b_size):
-            ckey = (str(batch["scroll"][ci]), tuple(int(v) for v in batch["low_xyz"][ci].tolist()))
-            if ckey not in seen_cubes:
-                seen_cubes.add(ckey)
-                keep_ci.append(ci)
-                keep_keys.append(ckey)
-        if not keep_ci:
-            continue
+    def _predictions():
+        """Yield `(batch, kept cubes, their keys, ct, model output)`, with the next batch already running on the GPU.
 
-        ct_all = batch["ct"][keep_ci].to(device, non_blocking=True)
-        infer_mod = (
-            ema_compiled
-            if (ema_compiled is not None and len(keep_ci) in compiled_batch_sizes)
-            else ema_model
-        )
-        with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=(device.type == "cuda")):
-            out = infer_mod(ct_all)
+        Scoring waits for results cube by cube, so the consumer runs on its own CUDA stream between yields.
+        """
+        cuda = device.type == "cuda"
+        model_stream = torch.cuda.current_stream(device) if cuda else None
+        score_stream = torch.cuda.Stream(device, priority=-1) if cuda else None
+        ready = None
+
+        def _hand_over(item: tuple) -> tuple:
+            if cuda:
+                torch.cuda.set_stream(score_stream)
+                score_stream.wait_event(item[-1])
+            return item[:-1]
+
+        def _take_back() -> None:
+            if cuda:
+                score_stream.synchronize()  # before the yielded tensors can be freed and reused
+                torch.cuda.set_stream(model_stream)
+
+        try:
+            for b_idx, batch in enumerate(val_loader):
+                if b_idx >= int(max_batches):
+                    break
+                # Deduplicate fallback val cubes BEFORE forward pass!
+                keep_ci: list[int] = []
+                keep_keys: list[tuple[str, tuple[int, int, int]]] = []
+                for ci in range(int(batch["ct"].shape[0])):
+                    ckey = (str(batch["scroll"][ci]), tuple(int(v) for v in batch["low_xyz"][ci].tolist()))
+                    if ckey not in seen_cubes:
+                        seen_cubes.add(ckey)
+                        keep_ci.append(ci)
+                        keep_keys.append(ckey)
+                if not keep_ci:
+                    continue
+
+                ct_all = batch["ct"][keep_ci].to(device, non_blocking=True)
+                infer_mod = (
+                    ema_compiled
+                    if (ema_compiled is not None and len(keep_ci) in compiled_batch_sizes)
+                    else ema_model
+                )
+                with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=cuda):
+                    inputs = _context_kwargs(batch, device, keep_ci)
+                    if context_probe:
+                        if context_preview_dir is not None and is_main and b_idx == 0:
+                            inputs["predict_context"] = True
+                        out = context_metrics.paired_forward(ema_model, ct_all, **inputs)
+                    else:
+                        # Use a single compiled graph across validation batches.
+                        if context_figures and (infer_mod is ema_compiled or figure_labels is None
+                                                or any(k in figure_labels for k in keep_keys)):
+                            inputs["predict_context"] = True
+                        out = infer_mod(ct_all, **inputs)
+                started = (batch, keep_ci, keep_keys, ct_all, out, model_stream.record_event() if cuda else None)
+                if ready is not None:
+                    yield _hand_over(ready)
+                    _take_back()
+                ready = started
+            if ready is not None:
+                yield _hand_over(ready)
+                _take_back()
+        finally:
+            if cuda:
+                torch.cuda.set_stream(model_stream)
+
+    for batch, keep_ci, keep_keys, ct_all, out in _predictions():
         band_p_all = out["band"].sigmoid() if "band" in out else None
 
         for out_i, ci in enumerate(keep_ci):
@@ -1340,30 +1675,56 @@ def run_validation(
             s_val = batch["sheet_valid"][sel].to(device, non_blocking=True)
             s_wid = batch["sheet_wrap_id"][sel].to(device, non_blocking=True)
 
+            def _score(o, i, medians=None, ct_i=ct_i, targets=(code, t_band, t_norm, s_pts, s_nrm, s_val, s_wid)):
+                return evaluate_implicit_cube(
+                    o["band"][i].sigmoid() if "band" in o else None,
+                    o["Q"][i] if "Q" in o else None,
+                    o["phi_96"][i],
+                    o["delta_phi_48"][i] if "delta_phi_48" in o else None,
+                    o["delta_phi_96"][i] if "delta_phi_96" in o else None,
+                    ct_i,
+                    *targets,
+                    phi_192_single=o["phi_192"][i] if "phi_192" in o else None,
+                    aligned_base_single=o["base_192"][i] if "base_192" in o else None,
+                    displacement_single=o["displacement"][i] if "displacement" in o else None,
+                    monotonicity_margin=monotonicity_margin,
+                    sheet_medians=medians,
+                    report_half_tolerance=report_half_tolerance,
+                )
+
             patch_medians: list[float] = []
-            cube_m = evaluate_implicit_cube(
-                bp_i,
-                q_i,
-                out["phi_96"][out_i],
-                out["delta_phi_48"][out_i] if "delta_phi_48" in out else None,
-                out["delta_phi_96"][out_i] if "delta_phi_96" in out else None,
-                ct_i,
-                code,
-                t_band,
-                t_norm,
-                s_pts,
-                s_nrm,
-                s_val,
-                s_wid,
-                phi_192_single=out["phi_192"][out_i] if "phi_192" in out else None,
-                aligned_base_single=out["base_192"][out_i] if "base_192" in out else None,
-                displacement_single=out["displacement"][out_i] if "displacement" in out else None,
-                monotonicity_margin=monotonicity_margin,
-                sheet_medians=patch_medians,
-            )
+            cube_m = _score(out, out_i, patch_medians)
+            if context_probe:
+                ablated = _score(out["without_context"], out_i)
+                cube_m.update(context_metrics.paired_metrics(out["context_attention"][out_i], cube_m, ablated))
+            pair = (pairs or {}).get(keep_keys[out_i])
+            if pair is not None:
+                pair_m, fields = val_pairs.score_pair(ema_model, ct_i, out, out_i, cube_m, pair, _score)
+                cube_m.update(pair_m)
+                label = (pair_labels or {}).get(keep_keys[out_i])
+                if label is not None:
+                    scr, (lx, ly, lz) = keep_keys[out_i]
+                    z_sl, y_sl = pick_best_audit_slices(
+                        batch["ct"][ci].numpy(), batch["code"][ci].numpy(), batch["sheet_pts_zyx"][sel].numpy(),
+                        batch["sheet_valid"][sel].numpy(), batch["sheet_wrap_id"][sel].numpy())
+                    _figures({"pair": val_pairs.pair_figure_job(
+                        vis_dir / f"pair_{step:06d}_{label}_{scr}_z{lz}.png", fields, pair_m,
+                        f"VAL Step {step} neighbour conditioning | {scr} ({lx},{ly},{lz})", z_sl, y_sl)}, f"pair_{label}")
+                del fields
             source = batch["val_source"][ci]
             if "phasor_delta_96" in out:
                 cube_m["phasor_rms"] = float(out["phasor_delta_96"][out_i].square().mean().sqrt())
+            if "delta_phi_24" in out:
+                d24_i = out["delta_phi_24"][out_i].detach().float()
+                d48_i = out["delta_phi_48"][out_i].detach().float()
+                cube_m["delta_24_rms"] = float(d24_i.square().mean().sqrt())
+                cube_m["delta_48_rms"] = float(d48_i.square().mean().sqrt())
+                m24_v = float(getattr(ema_model, "coarse_delta_24_max_turns", 0.0))
+                m48_v = float(getattr(ema_model, "coarse_delta_48_max_turns", 0.0))
+                if m24_v > 0.0:
+                    cube_m["delta_24_sat"] = float((d24_i.abs() > 0.9 * m24_v).float().mean())
+                if m48_v > 0.0:
+                    cube_m["delta_48_sat"] = float((d48_i.abs() > 0.9 * m48_v).float().mean())
             if "fiber" in out and "fiber_code" in batch:
                 cube_m.update(fiber_label_metrics(
                     out["fiber"][out_i], batch["fiber_code"][ci].to(device, non_blocking=True),
@@ -1384,134 +1745,41 @@ def run_validation(
             for key in ("extract_recall", "extract_err", "wrap_count_exact_acc"):
                 cube_m[f"{source}_{key}"] = cube_m[key]
             cube_m[f"{source}_cubes"] = 1.0
+            for group in (cube_groups or {}).get(keep_keys[out_i], ()):
+                for key in ("cert_anchor_recall", "extract_recall"):
+                    cube_m[f"{group}_{key}"] = cube_m[key]
             local_records.append((keep_keys[out_i], dn_i, dd_i, dict(cube_m), patch_medians))
 
+            if context_probe and context_preview_dir is not None and "phi_context" in out and out_i == 0:
+                # Show one EMA preview on resume, reusing the first paired evaluation.
+                scr, (lx, ly, lz) = keep_keys[out_i]
+                save_context_figure(
+                    context_preview_dir / f"val_{step:06d}_probe0_{scr}_z{lz}_context.png",
+                    batch["ct"][ci].numpy(), out["phi_192"][out_i, 0].float().cpu().numpy(),
+                    batch["context_ct"][ci].numpy(), out["phi_context"][out_i, 0].float().cpu().numpy(),
+                    f"VAL   /   Step {step:,}   /   {scr}   ({lx}, {ly}, {lz})   /   EMA preview",
+                    ct_i.shape[0] // 2, ct_i.shape[1] // 2)
             # Prioritize saving human-verifiable visual audits on rich multi-wrap certified cubes (rank 0)!
-            if is_main and vis_done < int(n_vis_cubes):
-                bp_np = bp_i[0].detach().float().cpu().numpy() if bp_i is not None else None
-                phi_al = _audit_phase(out, out_i, bp_i[None] if bp_i is not None else None)
-                s_wid_np = batch["sheet_wrap_id"][sel].numpy()
-                n_cert_k = len({int(v) for v in s_wid_np.tolist() if int(v) >= 0})
+            if figure_labels is not None:
+                label = figure_labels.get(keep_keys[out_i])
+                if label is not None:
+                    _figures(_val_figure_job(vis_dir, step, batch, ci, sel, out, out_i, bp_i, q_i, cube_m, fiber_thin),
+                             label)
+            elif is_main and vis_done < int(n_vis_cubes):
+                n_cert_k = len({int(v) for v in batch["sheet_wrap_id"][sel].tolist() if int(v) >= 0})
+                job_args = (vis_dir, step, batch, ci, sel, out, out_i, bp_i, q_i, cube_m, fiber_thin)
                 if n_cert_k >= 2:
-                    lx, ly, lz = batch["low_xyz"][ci].tolist()
-                    scr = str(batch["scroll"][ci])
-                    tgt_path = vis_dir / f"val_targets_cube{vis_done}_{scr}_z{lz}.png"
-                    z_sl, y_sl = save_v9_val_figure(
-                        vis_dir / f"val_{step:06d}_cube{vis_done}_{scr}_z{lz}_preds.png",
-                        batch["ct"][ci].numpy(),
-                        batch["code"][ci].numpy(),
-                        batch["target_band"][ci].numpy(),
-                        batch["target_normal"][ci].numpy(),
-                        bp_np,
-                        q_i.detach().float() if q_i is not None else None,
-                        phi_al[0, 0].detach().float().cpu().numpy(),
-                        _audit_delta(out, out_i, "delta_phi_48"),
-                        _audit_delta(out, out_i, "delta_phi_96"),
-                        batch["sheet_pts_zyx"][sel].numpy(),
-                        batch["sheet_normals"][sel].numpy(),
-                        batch["sheet_valid"][sel].numpy(),
-                        s_wid_np,
-                        f"VAL Step {step} Preds vs Targets | {scr} ({lx},{ly},{lz}) [{batch['val_source'][ci]}] | "
-                        f"cert={cube_m['cert_extract_err']:.2f}vx wc_acc={cube_m['wrap_count_exact_acc']:.2f} "
-                        f"iso_p={cube_m['iso_precision_sup']:.2f}{_orientation_metric(cube_m)}",
-                        save_targets_path=(None if tgt_path.exists() else tgt_path),
-                        targets_title=f"VAL Target Audit | {scr} ({lx},{ly},{lz}) [{batch['val_source'][ci]}] | certified k={sorted({int(v) for v in s_wid_np.tolist() if int(v) >= 0})}",
-                    )
-                    save_v9_flattened_sheets_figure(
-                        vis_dir / f"val_{step:06d}_cube{vis_done}_{scr}_z{lz}_sheets.png",
-                        batch["ct"][ci].numpy(),
-                        phi_al[0, 0].detach().float().cpu().numpy(),
-                        f"VAL Step {step} Flattened Sheets | {scr} ({lx},{ly},{lz}) [{batch['val_source'][ci]}]",
-                        band_p_np=bp_np,
-                        z_slice=z_sl,
-                    )
-                    if "fiber" in out and "fiber_code" in batch:
-                        save_fiber_figure(
-                            vis_dir / f"val_{step:06d}_cube{vis_done}_{scr}_z{lz}_fibers.png",
-                            batch["ct"][ci].numpy(),
-                            fiber_audit_slices(
-                                out["fiber"][out_i], batch["fiber_code"][ci], z_sl, y_sl,
-                                batch["fiber_flips"][ci].tolist(), batch["fiber_perm"][ci].tolist(), fiber_thin,
-                            ),
-                            f"VAL Step {step} Fibres | {scr} ({lx},{ly},{lz}) [{batch['val_source'][ci]}]"
-                            f"{_fiber_metric_text(cube_m)}",
-                            z_slice=z_sl,
-                            y_slice=y_sl,
-                        )
+                    _figures(_val_figure_job(*job_args), f"cube{vis_done}")
                     vis_done += 1
-                elif len(fallback_vis_items) < int(n_vis_cubes):
-                    fb_fiber = None
-                    if "fiber" in out and "fiber_code" in batch:
-                        fz, fy = pick_best_audit_slices(
-                            batch["ct"][ci].numpy(), batch["code"][ci].numpy(), batch["sheet_pts_zyx"][sel].numpy(),
-                            batch["sheet_valid"][sel].numpy(), s_wid_np,
-                        )
-                        fb_fiber = {
-                            "slices": fiber_audit_slices(
-                                out["fiber"][out_i], batch["fiber_code"][ci], fz, fy,
-                                batch["fiber_flips"][ci].tolist(), batch["fiber_perm"][ci].tolist(), fiber_thin,
-                            ),
-                            "z": fz, "y": fy,
-                        }
-                    fallback_vis_items.append({
-                        "fiber": fb_fiber,
-                        "ct": batch["ct"][ci].numpy(),
-                        "code": batch["code"][ci].numpy(),
-                        "target_band": batch["target_band"][ci].numpy(),
-                        "target_normal": batch["target_normal"][ci].numpy(),
-                        "band_p": bp_np,
-                        "Q": q_i.detach().float().cpu() if q_i is not None else None,
-                        "phi_al": phi_al[0, 0].detach().float().cpu().numpy(),
-                        "phi_96": out["phi_96"][out_i].detach().float().cpu(),
-                        "dp48": _audit_delta(out, out_i, "delta_phi_48"),
-                        "dp96": _audit_delta(out, out_i, "delta_phi_96"),
-                        "s_pts": batch["sheet_pts_zyx"][sel].numpy(),
-                        "s_nrm": batch["sheet_normals"][sel].numpy(),
-                        "s_val": batch["sheet_valid"][sel].numpy(),
-                        "s_wid": s_wid_np,
-                        "scroll": str(batch["scroll"][ci]),
-                        "low_xyz": batch["low_xyz"][ci].tolist(),
-                        "val_source": str(batch["val_source"][ci]),
-                        "cube_m": dict(cube_m),
-                    })
+                elif len(fallback_vis_jobs) < int(n_vis_cubes):
+                    fallback_vis_jobs.append(_val_figure_job(*job_args))
 
     # Top up remaining vis slots with fallback cubes if val set had fewer than n_vis_cubes certified cubes
     if is_main:
-        for fb in fallback_vis_items:
+        for job in fallback_vis_jobs:
             if vis_done >= int(n_vis_cubes):
                 break
-            lx, ly, lz = fb["low_xyz"]
-            scr = fb["scroll"]
-            cm = fb["cube_m"]
-            tgt_path = vis_dir / f"val_targets_cube{vis_done}_{scr}_z{lz}.png"
-            fbf = fb["fiber"]
-            z_sl, _ = save_v9_val_figure(
-                vis_dir / f"val_{step:06d}_cube{vis_done}_{scr}_z{lz}_preds.png",
-                fb["ct"], fb["code"], fb["target_band"], fb["target_normal"],
-                fb["band_p"], fb["Q"], fb["phi_al"], fb["dp48"], fb["dp96"],
-                fb["s_pts"], fb["s_nrm"], fb["s_val"], fb["s_wid"],
-                f"VAL Step {step} Preds vs Targets | {scr} ({lx},{ly},{lz}) [{fb['val_source']}] | "
-                f"cert={cm['cert_extract_err']:.2f}vx wc_acc={cm['wrap_count_exact_acc']:.2f} "
-                f"iso_p={cm['iso_precision_sup']:.2f}{_orientation_metric(cm)}",
-                save_targets_path=(None if tgt_path.exists() else tgt_path),
-                targets_title=f"VAL Target Audit | {scr} ({lx},{ly},{lz}) [{fb['val_source']}]",
-            )
-            save_v9_flattened_sheets_figure(
-                vis_dir / f"val_{step:06d}_cube{vis_done}_{scr}_z{lz}_sheets.png",
-                fb["ct"],
-                fb["phi_al"],
-                f"VAL Step {step} Flattened Sheets | {scr} ({lx},{ly},{lz}) [{fb['val_source']}]",
-                band_p_np=fb["band_p"],
-                z_slice=z_sl,
-            )
-            if fbf is not None:
-                save_fiber_figure(
-                    vis_dir / f"val_{step:06d}_cube{vis_done}_{scr}_z{lz}_fibers.png",
-                    fb["ct"], fbf["slices"],
-                    f"VAL Step {step} Fibres | {scr} ({lx},{ly},{lz}) [{fb['val_source']}]{_fiber_metric_text(cm)}",
-                    z_slice=fbf["z"],
-                    y_slice=fbf["y"],
-                )
+            _figures(job, f"cube{vis_done}")
             vis_done += 1
 
     if is_ddp:
@@ -1526,10 +1794,16 @@ def run_validation(
     dice_num, dice_den = 0.0, 0.0
     global_seen: set[tuple[str, tuple[int, int, int]]] = set()
     sheet_medians: list[float] = []
+    cube_rows: list[dict] = []
     for ckey, dn_i, dd_i, cube_m, medians in all_records:
         if ckey in global_seen:
             continue
         global_seen.add(ckey)
+        cube_rows.append({"scroll": ckey[0], "low_xyz": list(ckey[1]), "sheet_medians": medians, **cube_m})
+        side = side_groups.intersection((cube_groups or {}).get(ckey, ()))
+        if side:
+            cube_m = {f"{g}_{key}": cube_m[key] for g in side for key in ("cert_anchor_recall", "extract_recall")}
+            medians, dn_i, dd_i = [], 0.0, 0.0
         sheet_medians.extend(medians)
         dice_num += dn_i
         dice_den += dd_i
@@ -1556,6 +1830,12 @@ def run_validation(
     res["n_val_cubes"] = float(len(global_seen))
     res["n_cert_cubes"] = float(counts.get("err_true_cert", 0))
     res["n_extract_cubes"] = float(counts.get("extract_recall", 0))
+    if figure_procs is not None:
+        figure_procs[:] = [proc for proc in figure_procs if proc.poll() is None]
+    if is_main:
+        cubes_dir = out_dir / "val_cubes"
+        cubes_dir.mkdir(parents=True, exist_ok=True)
+        (cubes_dir / f"{step:06d}.json").write_text(json.dumps(cube_rows))
     return res
 
 
@@ -1672,6 +1952,10 @@ def load_v9_config(cfg_path: Path | None, *, resume: str = "", extra_defaults: d
         "val_workers": 4,
         "val_batches": 64,
         "n_vis_cubes": 4,
+        "n_vis_rotating": 0,
+        "n_val_pairs": 0,
+        "n_vis_pairs": 3,
+        "val_async_figures": True,
         "multiview_every_n_batches": 1,
         "grad_checkpointing": False,
         "compile_model": False,
@@ -1685,6 +1969,7 @@ def load_v9_config(cfg_path: Path | None, *, resume: str = "", extra_defaults: d
         "resume_reset_opt": False,
         "lr_schedule": "cosine",
         "lr_decay_steps": 0,
+        "lr_decay_power": 0.9,
         "warmup": 200,
         "trunk_warmup_delay_steps": 0,
         "trunk_warmup_ramp_steps": 500,
@@ -1729,18 +2014,42 @@ def load_v9_config(cfg_path: Path | None, *, resume: str = "", extra_defaults: d
         "val_on_start": True,
     }
     defaults.update(extra_defaults or {})
+    user_cfg = json.loads(cfg_path.read_text()) if cfg_path is not None else {}
+    v15 = user_cfg.get("architecture") == V15
+    removed = set()
+    if v15:
+        # Keep the v15 config and its serialized checkpoint free of inert legacy knobs.
+        removed = {
+            k for k in defaults
+            if (k.startswith(("phase_", "phasor_", "hfiber_", "fiber_", "air_", "multiview_", "pseudo_",
+                              "band_guided_")) and not k.startswith("phase_snap_") and k != "phase_head_res")
+            or k in {"band_loss_weight", "orient_loss_weight", "band_pos_weight", "band_ridge_int_weight",
+                     "sheet_int_192_weight", "densified_manifest"}
+        }
+        defaults.update(losses_v15.DEFAULTS, architecture=V15, neighbor_batch_prob=0., neighbor_stride=128,
+                        face_start_step=0, face_ramp_steps=300,
+                        winding_aux_start_step=0, winding_aux_ramp_steps=0,
+                        context_supervision_start_step=0, context_supervision_ramp_steps=0, face_diagonal_prob=0.,
+                        quad_backend="cpu", context_2x=False, context_phase_head=False,
+                        context_lr=1.e-4, context_head_lr=None, native_ct_aug=None, context_val_cubes=0,
+                        coarse_pyramid_2x=False, coarse_delta_24_max_turns=2.0, coarse_delta_48_max_turns=1.0,
+                        coarse_random_origin=True, coarse_origin_margin_cells=1, coarse_lr=1.e-4,
+                        coarse_grad_checkpointing=False, checkpoint_save_attention=False,
+                        triton_attention_48=False, triton_stem_grad=False,
+                        decoder_grad_checkpointing=True)
     if cfg_path is not None:
-        user_cfg = json.loads(cfg_path.read_text())
-        unknown = sorted(set(user_cfg.keys()) - set(defaults.keys()))
+        unknown = sorted(set(user_cfg) - (set(defaults) - removed))
         if unknown:
             raise ValueError(f"Unknown / inert config keys in {cfg_path}: {unknown}")
         defaults.update(user_cfg)
     if str(defaults["ct_norm"]) not in CT_NORM_MODES:
         raise ValueError(f"Unsupported ct_norm={defaults['ct_norm']!r}; expected one of {CT_NORM_MODES}")
-    if str(defaults["lr_schedule"]) not in ("cosine", "wsd"):
-        raise ValueError(f"Unsupported lr_schedule={defaults['lr_schedule']!r}; expected 'cosine' or 'wsd'")
+    if str(defaults["lr_schedule"]) not in ("cosine", "wsd", "wsd_poly"):
+        raise ValueError(f"Unsupported lr_schedule={defaults['lr_schedule']!r}; expected 'cosine', 'wsd' or 'wsd_poly'")
     if int(defaults["lr_decay_steps"]) < 0:
         raise ValueError("lr_decay_steps must be >= 0")
+    if not (math.isfinite(defaults["lr_decay_power"]) and defaults["lr_decay_power"] > 0):
+        raise ValueError("lr_decay_power must be finite and > 0")
     for key in ("phase_airgap_laplacian_weight", "phase_macro_mono_weight", "phase_int_slope_weight"):
         if not math.isfinite(defaults[key]) or defaults[key] < 0:
             raise ValueError(f"Invalid {key}")
@@ -1785,7 +2094,7 @@ def load_v9_config(cfg_path: Path | None, *, resume: str = "", extra_defaults: d
         ):
             if not math.isfinite(defaults[key]) or defaults[key] < 0:
                 raise ValueError(f"Invalid {key}")
-        if not defaults["localizer_lr"] or not defaults["pooled_phasor_max_turns"] or not defaults["phasor_loss_weight"]:
+        if not defaults["localizer_lr"] or not defaults["pooled_phasor_max_turns"] or (not v15 and not defaults["phasor_loss_weight"]):
             raise ValueError("Pooled phasor head needs positive localizer_lr, pooled_phasor_max_turns and phasor_loss_weight")
     elif weight:
         raise ValueError("Monotonicity requires pooled_phasor_grid")
@@ -1820,6 +2129,81 @@ def load_v9_config(cfg_path: Path | None, *, resume: str = "", extra_defaults: d
             raise FileNotFoundError(f"Warm-start checkpoint does not exist: {defaults['warm_start']}")
     if defaults["resume"] and not Path(defaults["resume"]).is_file():
         raise FileNotFoundError(f"Resume checkpoint does not exist: {defaults['resume']}")
+    if v15:
+        losses_v15.validate_config(defaults)
+        for key in ("face_start_step", "face_ramp_steps", "winding_aux_start_step", "winding_aux_ramp_steps",
+                    "context_supervision_start_step", "context_supervision_ramp_steps"):
+            if type(defaults[key]) is not int or defaults[key] < 0:
+                raise ValueError(f"{key} must be a nonnegative integer")
+        if losses_v15.uses_face_teacher(defaults) and not defaults["native_ct_aug"]:
+            raise ValueError("Shifted EMA losses require native_ct_aug and context_2x")
+        if defaults["context_winding_weight"] and defaults["side"] < 32:
+            raise ValueError("context_winding_weight requires side >= 32")
+        diag = defaults["face_diagonal_prob"]
+        if type(diag) not in (int, float) or not 0 <= diag <= 1:
+            raise ValueError("face_diagonal_prob must be in [0,1]")
+        if (defaults["context_direction_weight"] or defaults["context_label_weight"] or diag):
+            if not defaults["context_winding_weight"] or defaults["side"] < 64:
+                raise ValueError("Extended context supervision requires context_winding_weight and side >= 64")
+        if type(defaults["context_2x"]) is not bool:
+            raise ValueError("context_2x must be a boolean")
+        if type(defaults["coarse_pyramid_2x"]) is not bool:
+            raise ValueError("coarse_pyramid_2x must be a boolean")
+        decoder_ckpt = defaults["decoder_grad_checkpointing"]
+        if type(decoder_ckpt) is not bool and decoder_ckpt != "selective":
+            raise ValueError("decoder_grad_checkpointing must be a boolean or 'selective'")
+        for key in ("checkpoint_save_attention", "triton_attention_48", "triton_stem_grad"):
+            if type(defaults[key]) is not bool:
+                raise ValueError(f"{key} must be a boolean")
+        if defaults["coarse_pyramid_2x"] and defaults["context_2x"]:
+            raise ValueError("coarse_pyramid_2x and context_2x are mutually exclusive")
+        if type(defaults["context_phase_head"]) is not bool:
+            raise ValueError("context_phase_head must be a boolean")
+        if defaults["context_phase_head"] and not defaults["context_2x"]:
+            raise ValueError("context_phase_head requires context_2x")
+        if defaults["context_head_lr"] is not None:
+            if not math.isfinite(defaults["context_head_lr"]) or defaults["context_head_lr"] <= 0:
+                raise ValueError("context_head_lr must be finite and positive")
+        if type(defaults["context_val_cubes"]) is not int or defaults["context_val_cubes"] < 0:
+            raise ValueError("context_val_cubes must be a nonnegative integer")
+        if defaults["context_val_cubes"] and not defaults["context_2x"]:
+            raise ValueError("context_val_cubes requires context_2x")
+        if defaults["native_ct_aug"] is not None:
+            if not (defaults["context_2x"] or defaults["coarse_pyramid_2x"]):
+                raise ValueError("native_ct_aug requires context_2x or coarse_pyramid_2x")
+            NativeCTAugment(defaults["native_ct_aug"])  # Validate recipes before model or data loading.
+        if defaults["context_2x"]:
+            if defaults["vit_attention_mode"] != "full" or defaults["side"] % 16 or defaults["geometry_scale"] != 1:
+                raise ValueError("2× context needs full attention, fine targets and side divisible by 16")
+            if defaults["neighbor_batch_prob"] or defaults["n_val_pairs"] or defaults["overlap_weight"]:
+                raise ValueError("Disable neighbor_batch_prob, n_val_pairs and overlap_weight for 2× context")
+            if not math.isfinite(defaults["context_lr"]) or defaults["context_lr"] <= 0:
+                raise ValueError("context_lr must be finite and positive")
+        if defaults["coarse_pyramid_2x"]:
+            if defaults["side"] < 32 or defaults["side"] % 32 or defaults["geometry_scale"] != 1:
+                raise ValueError("coarse_pyramid_2x needs fine targets and side >= 32 divisible by 32")
+            if defaults["neighbor_batch_prob"] or defaults["n_val_pairs"] or defaults["overlap_weight"]:
+                raise ValueError("Disable neighbor_batch_prob, n_val_pairs and overlap_weight for coarse_pyramid_2x")
+            if not math.isfinite(defaults["coarse_lr"]) or defaults["coarse_lr"] <= 0:
+                raise ValueError("coarse_lr must be finite and positive")
+            for k in ("coarse_delta_24_max_turns", "coarse_delta_48_max_turns"):
+                if not math.isfinite(defaults[k]) or defaults[k] < 0:
+                    raise ValueError(f"Invalid {k}={defaults[k]!r}")
+            if type(defaults["coarse_random_origin"]) is not bool:
+                raise ValueError("coarse_random_origin must be a boolean")
+            if type(defaults["coarse_grad_checkpointing"]) is not bool:
+                raise ValueError("coarse_grad_checkpointing must be a boolean")
+            m_cells = defaults["coarse_origin_margin_cells"]
+            if type(m_cells) is not int or not (1 <= m_cells <= defaults["side"] // 32):
+                raise ValueError(f"coarse_origin_margin_cells must be an int in [1, {defaults['side'] // 32}]")
+        if defaults["quad_backend"] not in ("cpu", "cuda"):
+            raise ValueError("quad_backend must be cpu or cuda")
+        prob, stride = defaults["neighbor_batch_prob"], defaults["neighbor_stride"]
+        if type(prob) not in (float, int) or not 0 <= prob <= 1:
+            raise ValueError("neighbor_batch_prob must be in [0,1]")
+        if type(stride) is not int or stride % 2 or not 0 < stride < defaults["side"]:
+            raise ValueError("neighbor_stride must be even, positive and smaller than side")
+        return {k: v for k, v in defaults.items() if k not in removed}
     return defaults
 
 
@@ -1845,27 +2229,38 @@ def build_train_dataset(cfg: dict, index_data: dict, *, start_step: int = 0, ran
         epoch_length=max((int(cfg["steps"]) - start_step) * batch_size * accum + 256, 10_000),
         batch_size=batch_size,
         accum=accum,
-        multiview_every_n_batches=int(cfg["multiview_every_n_batches"]),
+        multiview_every_n_batches=int(cfg.get("multiview_every_n_batches", 0)),
+        neighbor_batch_prob=cfg.get("neighbor_batch_prob", 0.),
+        context_2x=bool(cfg.get("context_2x", False) or cfg.get("coarse_pyramid_2x", False)),
+        coarse_random_origin=bool(cfg.get("coarse_pyramid_2x", False) and cfg.get("coarse_random_origin", True)),
+        coarse_origin_margin_cells=int(cfg.get("coarse_origin_margin_cells", 1)),
+        defer_ct_aug=cfg.get("native_ct_aug") is not None,
+        face_teacher=losses_v15.uses_face_teacher(cfg),
+        face_diagonal_prob=cfg.get("face_diagonal_prob", 0.),
+        context_labels=bool(cfg.get("context_label_weight")),
+        context_signed_labels=bool(cfg.get("context_signed_loss", False)),
+        neighbor_stride=cfg.get("neighbor_stride", 0),
+        defer_quads=cfg.get("quad_backend") == "cuda",
         base_seed=int(cfg["seed"]),
         rank=rank,
         sample_offset=sample_offset,
-        densified_manifest=str(cfg["densified_manifest"]) or None,
-        pseudo_manifests=list(cfg["pseudo_manifests"]) if cfg["pseudo_manifests"] else None,
-        pseudo_prob=float(cfg["pseudo_prob"]),
-        pseudo_prob_final=cfg["pseudo_prob_final"],
-        pseudo_anneal_start_step=int(cfg["pseudo_anneal_start_step"]),
-        pseudo_anneal_end_step=int(cfg["pseudo_anneal_end_step"]),
-        pseudo_scroll_balance_alpha=float(cfg["pseudo_scroll_balance_alpha"]),
-        pseudo_scroll_balance_min_count=int(cfg["pseudo_scroll_balance_min_count"]),
-        pseudo_unseen_boost=float(cfg["pseudo_unseen_boost"]),
-        pseudo_enable_code3=bool(cfg["pseudo_enable_code3"]),
+        densified_manifest=str(cfg.get("densified_manifest", "")) or None,
+        pseudo_manifests=list(cfg.get("pseudo_manifests", [])) or None,
+        pseudo_prob=float(cfg.get("pseudo_prob", 0.)),
+        pseudo_prob_final=cfg.get("pseudo_prob_final"),
+        pseudo_anneal_start_step=int(cfg.get("pseudo_anneal_start_step", 0)),
+        pseudo_anneal_end_step=int(cfg.get("pseudo_anneal_end_step", 0)),
+        pseudo_scroll_balance_alpha=float(cfg.get("pseudo_scroll_balance_alpha", 0.5)),
+        pseudo_scroll_balance_min_count=int(cfg.get("pseudo_scroll_balance_min_count", 0)),
+        pseudo_unseen_boost=float(cfg.get("pseudo_unseen_boost", 2.)),
+        pseudo_enable_code3=bool(cfg.get("pseudo_enable_code3", True)),
         hfiber_cache_dirs=list(cfg["hfiber_cache_dirs"]) if cfg.get("hfiber_cache_dirs") else None,
         hfiber_max_fibers=int(cfg.get("hfiber_max_fibers", 48)),
         hfiber_points_per_fiber=int(cfg.get("hfiber_points_per_fiber", 48)),
         hfiber_min_pts=int(cfg.get("hfiber_min_pts", 12)),
         fiber_label_dir=cfg.get("fiber_label_dir"),
-        air_levels=cfg["air_levels"],
-        air_afv_dir=cfg["air_afv_dir"],
+        air_levels=cfg.get("air_levels", {}),
+        air_afv_dir=cfg.get("air_afv_dir"),
     )
 
 
@@ -1874,6 +2269,7 @@ def build_val_dataset(cfg: dict, index_data: dict) -> AtlasV9Dataset:
     return AtlasV9Dataset(
         index_data,
         "val",
+        context_2x=bool(cfg.get("context_2x", False) or cfg.get("coarse_pyramid_2x", False)),
         cache_dir=str(cfg["cache_dir"]),
         cache_writes=bool(cfg.get("cache_writes", False)),
         worker_cache_mb=min(int(cfg["worker_cache_mb"]), 512),
@@ -1900,18 +2296,38 @@ def _grown_fiber_layers(model: AtlasV9Model, sd: dict) -> dict:
     return {k: torch.zeros_like(v) for k, v in extra.items()}
 
 
+def _clone_context_phase_head(model: AtlasV9Model, sd: dict) -> dict:
+    """Initialize a newly added `heads.phi_context` as an exact copy of `heads.phi_24` (zero step-0 output change)."""
+    if "phi_context" not in model.heads:
+        return {}
+    if any(k.startswith("heads.phi_context.") for k in sd):
+        return {}
+    cloned = {}
+    for k, v in sd.items():
+        if k.startswith("heads.phi_24."):
+            cloned["heads.phi_context." + k[len("heads.phi_24."):]] = v.clone()
+    return cloned
+
+
 def _extend_fiber_opt_state(saved: dict, opt: torch.optim.Optimizer) -> dict:
-    """An optimizer state dict saved before the fibre head grew, made loadable into `opt`: the new parameters come last
-    in the fibre group (`FiberHead` registers them after its old ones, and the fibre group is the last group), so they
-    get fresh ids after all saved ones and no state. Any other mismatch is left for `load_state_dict` to reject."""
-    groups = saved["param_groups"]
+    """Make an older optimizer state dict loadable when `heads.fiber.extra` or a trailing `phi_context` group is added."""
+    groups = [dict(g) for g in saved["param_groups"]]
+    if (len(groups) + 1 == len(opt.param_groups)
+            and opt.param_groups[-1].get("name") == "phi_context"
+            and all(g.get("name") == og.get("name") and len(g["params"]) == len(og["params"])
+                    for g, og in zip(groups, opt.param_groups[:-1]))):
+        next_id = 1 + max(i for g in groups for i in g["params"])
+        n_new = len(opt.param_groups[-1]["params"])
+        new_group = {k: v for k, v in opt.param_groups[-1].items() if k != "params"}
+        new_group["params"] = list(range(next_id, next_id + n_new))
+        groups.append(new_group)
+        return {"state": saved["state"], "param_groups": groups}
     if len(groups) != len(opt.param_groups) or groups[-1].get("name") != "fiber" or opt.param_groups[-1]["name"] != "fiber":
         return saved
     n_old, n_new = len(groups[-1]["params"]), len(opt.param_groups[-1]["params"])
     if n_new <= n_old:
         return saved
     next_id = 1 + max(i for g in groups for i in g["params"])
-    groups = [dict(g) for g in groups]
     groups[-1]["params"] = list(groups[-1]["params"]) + list(range(next_id, next_id + n_new - n_old))
     return {"state": saved["state"], "param_groups": groups}
 
@@ -2106,6 +2522,31 @@ def _widen_192_warm_start(model: AtlasV9Model, sd: dict[str, torch.Tensor]) -> N
 def _warm_start_from_ema(model: AtlasV9Model, ck: dict) -> None:
     """Load EMA weights, keeping fresh randomly-initialized/shape-changed v14 heads."""
     sd = {k.replace("_orig_mod.", "").replace("module.", ""): v for k, v in ck["ema_model"].items()}
+    if getattr(model, "geometry_v15", False):
+        if getattr(model, "coarse_pyramid_2x", False) and not ck.get("cfg", {}).get("coarse_pyramid_2x"):
+            # Warm-start coarse-to-fine pyramid from a single-scale (or legacy context_2x) v15 checkpoint:
+            # initialize heads.phi_coarse from trained heads.phi_24, zero-init coarse_scale_embed & delta_phi_24.
+            for k in [k for k in list(sd) if k.startswith(("context_encoder.", "heads.phi_context."))]:
+                sd.pop(k)
+            if "coarse_scale_embed" not in sd:
+                sd["coarse_scale_embed"] = model.coarse_scale_embed.detach().clone()
+            if not any(k.startswith("heads.phi_coarse.") for k in sd):
+                for k in [k for k in list(sd) if k.startswith("heads.phi_24.")]:
+                    sd["heads.phi_coarse." + k[len("heads.phi_24."):]] = sd.pop(k).clone()
+            if not any(k.startswith("heads.delta_phi_24.") for k in sd):
+                sd.update(model.heads["delta_phi_24"].state_dict(prefix="heads.delta_phi_24."))
+        # Only a single-scale source may omit the entire context branch.
+        # A partially saved branch must still fail strict loading.
+        if (model.context_encoder is not None and not ck.get("cfg", {}).get("context_2x")
+                and not any(k.startswith("context_encoder.") for k in sd)):
+            sd.update(model.context_encoder.state_dict(prefix="context_encoder."))
+        # v15 migrates the matching no-fiber model. Fail on any other structural mismatch.
+        if "heads.delta_phi_96.weight" in sd:
+            sd.pop("heads.delta_phi_96.weight")
+            sd["decoder.neighbor.weight"] = torch.zeros_like(model.decoder.neighbor.weight)
+        sd.update(_clone_context_phase_head(model, sd))
+        model.load_state_dict(sd, strict=True)
+        return
     _widen_192_warm_start(model, sd)
     if getattr(model.decoder, "ctx_48", None) is not None and not any(k.startswith("decoder.ctx_48.") for k in sd):
         sd.update(model.decoder.ctx_48.state_dict(prefix="decoder.ctx_48."))
@@ -2175,48 +2616,139 @@ def _has_logged_val_step(log_path: Path, step: int, version: int = SELECTION_VER
     return False
 
 
-def build_v9_model(cfg: dict, *, init_backbone: str, grad_checkpointing: bool) -> AtlasV9Model:
-    """AtlasV9Model with the architecture settings of a training config (also the `cfg` stored in a checkpoint)."""
-    from vesuvius.neural_tracing.winding_models.atlas_surface.model import (
-        DECODER_WIDTHS,
-        FIBER_CHANNELS,
-        FIBER_V2_CHANNELS,
+def _v15_train_metrics(avg):
+    face = (f"face_loss={avg['face_loss']:.5f} face_weight={avg['face_weight']:.5f} "
+            f"face_paired={avg['face_paired']:.1%} " if "face_loss" in avg else "")
+    if "face_signed_loss" in avg:
+        face += f"face_signed_loss={avg['face_signed_loss']:.5f} face_signed_weight={avg['face_signed_weight']:.5f} "
+    if "face_count_loss" in avg:
+        face += f"face_count_loss={avg['face_count_loss']:.5f} face_count_weight={avg['face_count_weight']:.5f} "
+    if "context_winding_loss" in avg:
+        face += (f"context_winding_loss={avg['context_winding_loss']:.5f} "
+                 f"context_winding_weight={avg['context_winding_weight']:.5f} ")
+    if "context_direction_loss" in avg:
+        face += (f"context_direction_loss={avg['context_direction_loss']:.5f} "
+                 f"context_direction_weight={avg['context_direction_weight']:.5f} "
+                 f"outer_pred={avg['outer_pred']:.3f} outer_ref={avg['outer_ref']:.3f} "
+                 f"face_diagonal={avg['face_diagonal']:.1%} ")
+    elif "outer_pred" in avg:
+        face += (f"outer_pred={avg['outer_pred']:.3f} outer_ref={avg['outer_ref']:.3f} "
+                 f"face_diagonal={avg['face_diagonal']:.1%} ")
+    if "context_label_loss" in avg:
+        face += (f"context_label_loss={avg['context_label_loss']:.5f} "
+                 f"context_label_weight={avg['context_label_weight']:.5f} "
+                 f"context_labeled={avg['context_labeled']:.1%} ")
+    if "delta_24_rms" in avg:
+        s24 = f" d24_sat={avg['delta_24_sat']:.1%}" if "delta_24_sat" in avg else ""
+        s48 = f" d48_sat={avg['delta_48_sat']:.1%}" if "delta_48_sat" in avg else ""
+        face += (
+            f"coarse_w={avg.get('coarse_winding_loss', 0.0):.4f} "
+            f"d24_rms={avg['delta_24_rms']:.3f}{s24} d48_rms={avg['delta_48_rms']:.3f}{s48} "
+        )
+    pgrad = (
+        f"phase_grad(c/24/48)={avg.get('gn_phi_coarse', 0):.4g}/{avg.get('gn_delta_phi_24', 0):.4g}/{avg.get('gn_delta_phi_48', 0):.4g} "
+        if "delta_24_rms" in avg
+        else f"phase_grad(24/48)={avg.get('gn_phi_24', 0):.4g}/{avg.get('gn_delta_phi_48', 0):.4g} "
+    )
+    return (
+        f"conditioned={avg['conditioned']:.1%} overlap={avg['overlap_loss']:.5f} {face}"
+        f"winding={avg['winding_loss']:.4f} placement={avg['placement_loss']:.4f} "
+        f"scaled={avg['scaled_fraction']:.2%} crossing={avg['crossing_loss']:.5f} "
+        f"bracket1={avg['cross_bracket']:.2%} slope={avg['integer_slope_loss']:.4f} "
+        f"flat={avg['flat_fraction']:.3%} snap_slope={avg['snap_slope_loss']:.4f} "
+        f"{pgrad}"
+        f"grad_phasor={avg.get('gn_phasor', 0):.4g} grad_snap={avg.get('gn_sna', 0):.4g} "
     )
 
-    c1 = int(cfg.get("decoder_width_96", DECODER_WIDTHS[2]))
-    c0 = int(cfg.get("decoder_width_192", DECODER_WIDTHS[3]))
-    widths = (DECODER_WIDTHS[0], DECODER_WIDTHS[1], c1, c0)
-    f_out_cfg = cfg.get("fiber_out_channels")
-    if f_out_cfg is not None:
-        fiber_out_ch = int(f_out_cfg)
-    elif bool(cfg.get("fiber_decoder", False)) or float(cfg.get("fiber_body_weight", 0.0)) > 0.0:
-        fiber_out_ch = FIBER_V2_CHANNELS
-    else:
-        fiber_out_ch = FIBER_CHANNELS
-    return AtlasV9Model(
-        init_backbone=init_backbone,
-        widths=widths,
-        decoder_ctx_48=bool(cfg.get("decoder_ctx_48", False)),
-        decoder_ctx_96=bool(cfg.get("decoder_ctx_96", False)),
-        phase_head_res=bool(cfg.get("phase_head_res", False)),
-        extra_vit_blocks=int(cfg.get("extra_vit_blocks", 0)),
-        pooled_phasor_grid=cfg["pooled_phasor_grid"],
-        pooled_phasor_max_turns=cfg["pooled_phasor_max_turns"],
-        vit_attention_mode=cfg["vit_attention_mode"],
-        freeze_down_projection=bool(cfg["freeze_down_projection"]),
-        decoder_96_only=bool(cfg.get("decoder_96_only", False)),
-        grad_checkpointing=grad_checkpointing,
-        ct_norm=str(cfg["ct_norm"]),
-        phase_snap_width=int(cfg.get("phase_snap_width", 0)),
-        phase_snap_max_turns=float(cfg.get("phase_snap_max_turns", 0.3)),
-        phase_snap_extra_dilations=tuple(cfg.get("phase_snap_extra_dilations", ())),
-        phase_snap_triton=bool(cfg.get("phase_snap_triton", False)),
-        fiber_head=bool(cfg.get("fiber_head", False)),
-        fiber_extra_dilations=tuple(int(d) for d in cfg.get("fiber_head_extra_dilations", ())),
-        fiber_decoder=bool(cfg.get("fiber_decoder", False)),
-        fiber_decoder_checkpoint=bool(cfg.get("fiber_decoder_checkpoint", True)),
-        fiber_out_channels=fiber_out_ch,
+
+def _legacy_train_metrics(cfg, avg):
+    grad_192 = ""
+    if cfg["phase_crossing_weight"]:
+        grad_192 += (f"cross_center={avg['cross_center']:.5f} cross_side={avg['cross_side']:.5f} "
+                     f"bracket1={avg['cross_bracket']:.2%} ")
+    if cfg["pooled_phasor_grid"]:
+        grad_192 += (
+            f"grad_phasor={avg.get('gn_phasor', 0):.4g} "
+            f"ph_place={avg.get('phasor_place', float('nan')):.3f} "
+            f"ph_mae={avg.get('phasor_int_mae', float('nan')):.3f} "
+            f"ph_d2={avg.get('phasor_d2', float('nan')):.4f} "
+            f"ph_tan={avg.get('phasor_tan', float('nan')):.4f} "
+            f"ph_rms={avg.get('phasor_rms', float('nan')):.3f} "
+            f"ph_max={avg.get('phasor_max', float('nan')):.3f} "
+            f"ph_rev={avg.get('phasor_rev', float('nan')):.3%} "
+        )
+    if cfg["phase_monotonicity_weight"]:
+        grad_192 += (f"mono192={avg.get('mono192', float('nan')):.4f} "
+                     f"reverse192={avg.get('reverse192', float('nan')):.3%} ")
+    if cfg.get("phase_macro_mono_weight", 0.0):
+        grad_192 += f"b_rev={avg.get('base_macro_rev', float('nan')):.3%} "
+    if cfg.get("phase_airgap_laplacian_weight", 0.0):
+        grad_192 += f"lap_gap={avg.get('phase_airgap_lap', float('nan')):.4f} "
+    if cfg.get("phase_int_slope_weight", 0.0):
+        grad_192 += (
+            f"islope={avg.get('int_slope_loss', float('nan')):.4f} "
+            f"flat(96/192)={avg.get('int_slope_flat96', float('nan')):.3%}/"
+            f"{avg.get('int_slope_flat192', float('nan')):.3%} "
+        )
+    if cfg.get("sheet_int_192_weight", 0.0) or cfg.get("phase_snap_width", 0):
+        grad_192 += (
+            f"sheet_int={avg.get('sheet_int_loss', float('nan')):.4f} "
+            f"sheet_mae={avg.get('sheet_int_mae', float('nan')):.4f} "
+            f"sheet_in01={avg.get('sheet_int_within01', float('nan')):.2%} "
+            f"snap_rms={avg.get('snap_rms', float('nan')):.4f} "
+            f"snap_slope={avg.get('snap_slope_loss', float('nan')):.4f} "
+            f"snap_viol={avg.get('snap_slope_viol', float('nan')):.2%} "
+        )
+    if cfg.get("phase_gt_192_weight", 0.0):
+        grad_192 += (
+            f"gt192={avg.get('g192_phase_gt_loss', float('nan')):.4f} "
+            f"gt192_mae={avg.get('g192_phase_case_a_mae', float('nan')):.4f} "
+        )
+    if cfg.get("band_ridge_int_weight", 0.0):
+        grad_192 += (
+            f"ridge_int={avg.get('ridge_int_loss', float('nan')):.4f} "
+            f"ridge_mae={avg.get('ridge_frac_mae', float('nan')):.4f} "
+            f"ridge_share={avg.get('ridge_share', float('nan')):.3%} "
+        )
+    if cfg.get("phase_coarse_mono_weight", 0.0):
+        grad_192 += (f"c_rev96={avg.get('c_rev96', float('nan')):.3%} "
+                     f"c_rev192={avg.get('c_rev192', float('nan')):.3%} ")
+    if "air_share" in avg:
+        grad_192 += (
+            f"air(share={avg['air_share']:.2%},band={avg['air_band_loss']:.4f}/{avg['air_band_p']:.3f},"
+            f"fib={avg.get('air_fiber_loss', float('nan')):.4f}/{avg.get('air_fiber_p', float('nan')):.3f}) "
+        )
+    if cfg.get("hfiber_loss_weight", 0.0):
+        grad_192 += (
+            f"hf(c={avg.get('hfiber_const_loss', 0.0):.3f},"
+            f"i={avg.get('hfiber_int_loss', 0.0):.3f},"
+            f"b={avg.get('hfiber_band_loss', 0.0):.3f},"
+            f"t={avg.get('hfiber_tan_loss', 0.0):.3f}) "
+        )
+    if cfg.get("fiber_loss_weight", 0.0):
+        pres = str(cfg.get("fiber_presence_loss", "bce"))
+        fib_extra = ""
+        if "fiber_body_bce" in avg:
+            fib_extra += f",body={avg['fiber_body_bce']:.3f}/{avg.get('fiber_body_dice', float('nan')):.3f}"
+        if "fiber_ortho_loss" in avg:
+            fib_extra += f",ortho={avg['fiber_ortho_loss']:.4f}/{avg.get('fiber_ortho_nt2', float('nan')):.3f}"
+        grad_192 += (
+            f"fib({pres}={avg.get(f'fiber_{pres}', float('nan')):.4f},"
+            f"dice={avg.get('fiber_dice_loss', float('nan')):.3f},"
+            f"dir={avg.get('fiber_dir', float('nan')):.3f}{fib_extra}) "
+        )
+    head_stats = (
+        f"fine_rms={avg.get('fine_rms',0):.5f} "
+        f"phase_grad(24/48/96)={avg.get('gn_phi_24',0):.4g}/{avg.get('gn_delta_phi_48',0):.4g}/{avg.get('gn_delta_phi_96',0):.4g} "
     )
+    phase_stats = (
+        f"pgt={avg.get('phase_gt_loss',0):.3f} a_mae={avg.get('phase_case_a_mae',0):.3f} "
+        f"frac={avg.get('phase_fractional_loss',0):.3f} d2={avg.get('phase_d2_loss',0):.4f} "
+        f"loc={avg.get('phase_localization_loss',0):.3f} "
+    )
+    grad_192 += f"tan={avg.get('phase_tan_loss',0):.4f} gf={avg.get('phase_gfloor_loss',0):.3f} "
+    mv_stats = f"mv={avg['mv_mae']:.3f} " if "mv_mae" in avg else ""
+    return phase_stats + head_stats + grad_192 + mv_stats
 
 
 def main() -> None:
@@ -2229,7 +2761,8 @@ def main() -> None:
     cfg = load_v9_config(args.config, resume=args.resume)
     if args.reset_opt:
         cfg["resume_reset_opt"] = True
-    selection_version = SELECTION_VERSION
+    v15 = cfg.get("architecture") == V15
+    selection_version = ANCHORED_SELECTION if v15 else SELECTION_VERSION
     if cfg["disable_thp"]:
         _disable_thp()
 
@@ -2264,9 +2797,11 @@ def main() -> None:
         dist.barrier()
 
     index_data = json.loads(Path(cfg["index_path"]).read_bytes())
+    if cfg.get("geometry_scale", 1.) != 1. / index_data.get("surface_downsample", 1):
+        raise ValueError("geometry_scale must match the index surface_downsample")
     if is_main:
         print(
-            f"v9 index ready (world={world_size}, side={cfg['side']}): "
+            f"Atlas index ready (world={world_size}, side={cfg['side']}): "
             f"train={len(index_data['train_windows'])}, val={len(index_data['val_windows'])}",
             flush=True,
         )
@@ -2300,6 +2835,8 @@ def main() -> None:
         sd = {k.replace("_orig_mod.", "").replace("module.", ""): v for k, v in ck["model"].items()}
         grown = _grown_fiber_layers(model, sd)
         sd.update(grown)
+        cloned_ctx_head = _clone_context_phase_head(model, sd)
+        sd.update(cloned_ctx_head)
         model.load_state_dict(sd, strict=True)
         best_score, rebaseline = _resume_selection(ck, selection_version)
         if bool(cfg.get("resume_reset_best", False)):
@@ -2316,6 +2853,9 @@ def main() -> None:
             if grown:
                 print(f"Fibre head gained {len(grown)} zero-initialised tensors ({sorted(grown)}); model, EMA and "
                       f"optimizer state of all other parameters resumed", flush=True)
+            if cloned_ctx_head:
+                print(f"Cloned heads.phi_24 -> heads.phi_context ({len(cloned_ctx_head)} tensors) for exact step-0 parity",
+                      flush=True)
 
     if is_main:
         (out_dir / "resolved_config.json").write_text(json.dumps(cfg, indent=2))
@@ -2331,11 +2871,17 @@ def main() -> None:
     if resumed_ema_sd is not None:
         esd = {k.replace("_orig_mod.", "").replace("module.", ""): v for k, v in resumed_ema_sd.items()}
         esd.update(_grown_fiber_layers(ema_model, esd))
+        esd.update(_clone_context_phase_head(ema_model, esd))
         ema_model.load_state_dict(esd, strict=True)
         resumed_ema_sd = None
 
     use_compile = bool(cfg.get("compile_model", False)) and device.type == "cuda"
     if use_compile:
+        if is_ddp and v15:
+            # The bucket splitter can return Python integers as graph outputs,
+            # which AOTAutograd expects to be FX nodes. Compile the intact
+            # model, leaving gradient synchronization to ordinary DDP.
+            torch._dynamo.config.optimize_ddp = False
         # compile_mode: None (default) or a torch.compile mode such as "max-autotune-no-cudagraphs".
         compile_kw = {"mode": cfg["compile_mode"]} if cfg.get("compile_mode") else {}
         model = torch.compile(model, **compile_kw)
@@ -2351,6 +2897,9 @@ def main() -> None:
         head_lr=float(cfg["head_lr"]),
         localizer_lr=float(cfg["localizer_lr"]),
         snap_lr=float(cfg.get("snap_lr", 3.0e-4)),
+        context_lr=float(cfg.get("context_lr", 1.e-4)),
+        context_head_lr=None if cfg.get("context_head_lr") is None else float(cfg["context_head_lr"]),
+        coarse_lr=float(cfg.get("coarse_lr", 1.e-4)),
         fiber_lr=None if cfg.get("fiber_lr") is None else float(cfg["fiber_lr"]),
     )
     base_lrs = {g["name"]: float(g["lr"]) for g in groups}
@@ -2377,6 +2926,8 @@ def main() -> None:
     if is_main:
         pcounts = {g["name"]: round(sum(p.numel() for p in g["params"]) / 1e6, 2) for g in groups}
         version = f"v14 (phasor {cfg['pooled_phasor_grid']}³)" if cfg["pooled_phasor_grid"] else "v14 (pyramid)"
+        if v15:
+            version = "v15 (geometry)"
         if cfg.get("decoder_96_only"):
             version += " [96³ slim]"
         print(
@@ -2391,14 +2942,17 @@ def main() -> None:
                 f"airgap_lap={cfg['phase_airgap_laplacian_weight']}",
                 flush=True,
             )
-        if not cfg["multiview_loss_weight"] and not cfg["multiview_every_n_batches"]:
+        if v15:
+            print(f"Global winding weight={cfg['winding_weight']} placement={cfg['placement_weight']} "
+                  f"crossing={cfg['crossing_weight']} margin={cfg['crossing_margin']} turns/vx")
+        elif not cfg["multiview_loss_weight"] and not cfg["multiview_every_n_batches"]:
             print("Multiview disabled (no paired crops or EMA training passes)", flush=True)
-        if cfg["phase_crossing_weight"]:
+        if cfg.get("phase_crossing_weight"):
             print(f"Aligned phase crossing weight={cfg['phase_crossing_weight']} margin=0.02 wraps/vx", flush=True)
-        if cfg["phase_monotonicity_weight"]:
+        if cfg.get("phase_monotonicity_weight"):
             print(f"Refinement monotonicity weight={cfg['phase_monotonicity_weight']} "
                   f"margin={cfg['phase_monotonicity_margin']} wraps/vx", flush=True)
-        if cfg["pooled_phasor_grid"]:
+        if not v15 and cfg["pooled_phasor_grid"]:
             print(
                 f"PooledPhasorHead grid={cfg['pooled_phasor_grid']}³ max_turns={cfg['pooled_phasor_max_turns']} "
                 f"w={cfg['phasor_loss_weight']} d2={cfg['phasor_d2_weight']}(gap_boost={cfg['phasor_airgap_d2_boost']}) "
@@ -2411,6 +2965,7 @@ def main() -> None:
     batch_size = int(cfg["batch"])
     accum = int(cfg["accum"])
     train_ds = build_train_dataset(cfg, index_data, start_step=start_step, rank=rank)
+    augment_ct = NativeCTAugment(cfg["native_ct_aug"]) if cfg.get("native_ct_aug") else None
     if is_main and (train_ds._densified_by_win or train_ds._pseudo_items):
         p_scrolls = len({it["scroll"] for it in train_ds._pseudo_items})
         print(
@@ -2438,11 +2993,8 @@ def main() -> None:
     val_ds_full = build_val_dataset(cfg, index_data)
     max_val_cubes = min(len(val_ds_full), int(cfg["val_batches"]) * batch_size)
     if is_ddp:
-        # Contiguous shards so rank 0 owns [0..n0) and renders the exact same cube0..cube3 visual audits!
-        base_n, rem = divmod(max_val_cubes, world_size)
-        v_start = rank * base_n + min(rank, rem)
-        v_end = v_start + base_n + (1 if rank < rem else 0)
-        val_ds_local: torch.utils.data.Dataset = Subset(val_ds_full, list(range(v_start, v_end)))
+        # Every world_size-th window, so slow (densely labelled) cubes are shared evenly
+        val_ds_local: torch.utils.data.Dataset = Subset(val_ds_full, list(range(rank, max_val_cubes, world_size)))
     else:
         val_ds_local = Subset(val_ds_full, list(range(max_val_cubes)))
     val_nw = int(cfg["val_workers"])
@@ -2467,8 +3019,76 @@ def main() -> None:
         return val_cached_batches
 
     val_compiled_bs = (1, batch_size) if use_compile else ()
+    figure_procs: list | None = [] if cfg["val_async_figures"] else None
+
+    if int(cfg["n_val_pairs"]) > 0 and not v15:
+        raise ValueError("n_val_pairs needs the neighbour-conditioned v15 architecture")
+    val_pair_windows = val_pairs.pair_windows(index_data["val_windows"][:max_val_cubes], int(cfg["n_val_pairs"]))
+    val_pair_cts: dict | None = None
+
+    def _pair_options(at_step: int) -> dict:
+        nonlocal val_pair_cts
+        if not val_pair_windows:
+            return {}
+        names = [s["scroll"] for s in index_data["scrolls"]]
+        if val_pair_cts is None:
+            held = range(v_start, v_end) if is_ddp else range(max_val_cubes)
+            mine = {(int(w["scroll_idx"]), *w["low_xyz"]) for w in (index_data["val_windows"][i] for i in held)}
+            val_pair_cts = val_pairs.read_pairs(
+                val_ds_full, [w for w in val_pair_windows if (int(w["scroll_idx"]), *w["low_xyz"]) in mine],
+                int(cfg["neighbor_stride"]))
+        n_vis = int(cfg["n_vis_pairs"])
+        labels = pick_val_figures(val_pair_windows, names, min(1, n_vis), max(0, n_vis - 1),
+                                  at_step // int(cfg["val_every"]))
+        return {"pairs": val_pair_cts, "pair_labels": labels}
+
+    def _figure_labels(at_step: int) -> dict | None:
+        if int(cfg["n_vis_rotating"]) <= 0:
+            return None
+        return pick_val_figures(index_data["val_windows"][:max_val_cubes], [s["scroll"] for s in index_data["scrolls"]],
+                                int(cfg["n_vis_cubes"]), int(cfg["n_vis_rotating"]), at_step // int(cfg["val_every"]))
+    val_groups = {
+        (index_data["scrolls"][w["scroll_idx"]]["scroll"], tuple(int(v) for v in w["low_xyz"])): tuple(w["val_groups"])
+        for w in index_data["val_windows"] if w.get("val_groups")
+    }
+    side_groups = frozenset(index_data.get("side_val_groups", ()))
+    context_figures = bool(
+        cfg.get("coarse_pyramid_2x") or cfg.get("context_winding_weight") or cfg.get("context_label_weight")
+    )
+    probe_count = cfg.get("context_val_cubes", 0)
+    probe_batches = None
+
+    def _context_probe(at_step):
+        nonlocal probe_batches
+        if not probe_count:
+            return
+        if probe_batches is None:
+            indices = context_indices(index_data["val_windows"][:max_val_cubes],
+                                      [s["scroll"] for s in index_data["scrolls"]], probe_count, side_groups)
+            if not indices:
+                raise ValueError("No eligible certified windows for context diagnostics")
+            # Isolate loader seeding from training. Each rank caches only its assigned validation cubes.
+            probe_batches = list(DataLoader(
+                Subset(val_ds_full, indices[rank::world_size]), batch_size=batch_size,
+                num_workers=min(val_nw, 4), collate_fn=collate_v9_batch, worker_init_fn=_v9_worker_init_fn,
+                generator=torch.Generator().manual_seed(int(cfg["seed"]) + rank)))
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
+        probe = run_validation(ema_base, probe_batches, device, out_dir / "context", at_step,
+                               max_batches=len(probe_batches), n_vis_cubes=0, is_ddp=is_ddp,
+                               is_main=is_main, context_probe=True,
+                               context_preview_dir=(out_dir / "vis_val" if context_figures and at_step == start_step
+                                                    else None))
+        if is_main:
+            row = {k: v for k, v in probe.items() if k.startswith("ctx_")}
+            with (out_dir / "context.jsonl").open("a") as stream_out:
+                stream_out.write(json.dumps({"step": at_step, **row}, allow_nan=False) + "\n")
+            print(context_metrics.summary_line(at_step, row), flush=True)
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
+
     track_slopes = bool(
-        cfg["phase_monotonicity_weight"]
+        cfg.get("phase_monotonicity_weight")
         or cfg.get("phasor_mono_weight", 0.0)
         or cfg.get("phase_macro_mono_weight", 0.0)
     )
@@ -2491,6 +3111,12 @@ def main() -> None:
             is_ddp=is_ddp,
             is_main=is_main,
             fiber_thin=fiber_thin_kwargs(cfg),
+            figure_procs=figure_procs,
+            figure_labels=_figure_labels(start_step),
+            context_figures=context_figures,
+            cube_groups=val_groups, side_groups=side_groups,
+            report_half_tolerance=cfg.get("geometry_scale") == .5,
+            **_pair_options(start_step),
         )
         if is_main:
             sel_s = compute_best_selection_score(vm, selection_version)
@@ -2511,11 +3137,17 @@ def main() -> None:
                 _save_checkpoint(out_dir / "last.pt", baseline)
                 print(f"Rebased selection v{selection_version} at {start_step}: {sel_s:.3f}", flush=True)
             print(_validation_line(f"{start_step:06d} start", vm, sel_s, selection_version), flush=True)
+            if val_groups:
+                print(_group_line(f"{start_step:06d}", vm, val_groups), flush=True)
+            if val_pair_windows:
+                print(val_pairs.pair_line(start_step, vm), flush=True)
             with open(log_path, "a") as lf:
                 lf.write(json.dumps({"kind": "val", "selection_version": selection_version, "step": start_step, "sel_score": sel_s, **vm}) + "\n")
     if is_ddp:
         dist.barrier()
 
+    if run_start_val or has_resume:
+        _context_probe(start_step)
     stream = iter(train_loader)
     t_log = time.time()
     data_t = 0.0
@@ -2562,6 +3194,7 @@ def main() -> None:
             backbone_ramp=int(cfg["backbone_warmup_ramp_steps"]),
             schedule=lr_sched,
             decay_steps=lr_decay,
+            decay_power=float(cfg["lr_decay_power"]),
         )
         trunk_delay = int(cfg["trunk_warmup_delay_steps"])
         if trunk_delay > 0:
@@ -2573,6 +3206,7 @@ def main() -> None:
                 backbone_ramp=int(cfg["trunk_warmup_ramp_steps"]),
                 schedule=lr_sched,
                 decay_steps=lr_decay,
+                decay_power=float(cfg["lr_decay_power"]),
             )
         else:
             trunk_scale = dh_scale
@@ -2586,12 +3220,24 @@ def main() -> None:
                 sc = dh_scale
             pg["lr"] = base_lrs[name] * sc
 
-        bg_scale = compute_ramp_scale(
-            step, int(cfg["band_guided_phase_start_step"]), int(cfg["band_guided_phase_ramp_steps"])
-        )
-        mv_scale = compute_ramp_scale(
-            step, int(cfg["multiview_start_step"]), int(cfg["multiview_ramp_steps"])
-        )
+        if v15:
+            loss_options = dict(
+                ema_model=ema_base,
+                mv_scale=compute_ramp_scale(step, cfg["face_start_step"], cfg["face_ramp_steps"]),
+                winding_aux_scale=compute_ramp_scale(
+                    step, cfg["winding_aux_start_step"], cfg["winding_aux_ramp_steps"]),
+                context_supervision_scale=compute_ramp_scale(
+                    step, cfg["context_supervision_start_step"], cfg["context_supervision_ramp_steps"]),
+            )
+        else:
+            loss_options = dict(
+                band_guided_scale=compute_ramp_scale(
+                    step, cfg["band_guided_phase_start_step"], cfg["band_guided_phase_ramp_steps"]
+                ),
+                mv_scale=compute_ramp_scale(step, cfg["multiview_start_step"], cfg["multiview_ramp_steps"]),
+                fine_scale=compute_ramp_scale(step, cfg["phase_fine_start_step"], cfg["phase_fine_ramp_steps"]),
+                ema_model=ema_model,
+            )
 
         opt.zero_grad(set_to_none=True)
         for micro_i in range(accum):
@@ -2611,15 +3257,17 @@ def main() -> None:
                 print(f"[DATA rank={rank} step={step}] waited {waited:.2f}s for a batch", flush=True)
             data_t += waited
 
+            if augment_ct is not None:
+                with torch.profiler.record_function("atlas/ct_augmentation"):
+                    augment_ct(batch, device)
+                    if batch.get("face_teacher") is not None:
+                        augment_ct(batch["face_teacher"], batch["ct"].device)
+            if "quad_inputs" in batch:
+                with torch.profiler.record_function("atlas/quad_targets"):
+                    materialize_quad_targets(batch, device, cfg.get("geometry_scale", 1.))
             with sync_ctx:
                 with torch.profiler.record_function("atlas/forward_and_losses"):
-                    loss, m_all = ddp_runner(
-                        batch, device, cfg,
-                        band_guided_scale=bg_scale,
-                        mv_scale=mv_scale,
-                        fine_scale=compute_ramp_scale(step, cfg["phase_fine_start_step"], cfg["phase_fine_ramp_steps"]),
-                        ema_model=ema_model,
-                    )
+                    loss, m_all = ddp_runner(batch, device, cfg, **loss_options)
                 with torch.profiler.record_function("atlas/backward"):
                     (loss * inv_accum).backward()
             # Keep metric accumulation on GPU -> zero per-step .item() CUDA sync stalls!
@@ -2634,7 +3282,7 @@ def main() -> None:
         for name, gn in group_norms.items():
             acc_m_t.setdefault(f"gn_{name[:3]}", []).append(gn)
 
-        for name in ("phi_24", "delta_phi_48", "delta_phi_96", "phasor"):
+        for name in ("phi_24", "phi_coarse", "delta_phi_24", "delta_phi_48", "delta_phi_96", "phasor"):
             if name not in base_model.heads:
                 continue
             norms = [p.grad.detach().float().norm() for p in base_model.heads[name].parameters()
@@ -2669,10 +3317,10 @@ def main() -> None:
             is_train_vis = (step == start_step + 1) or (step % int(cfg["val_every"]) == 0) or (step == total_steps)
             if is_train_vis:
                 _log_train_batch_audit(base_model, ema_base, batch, device, out_dir / "vis_train", step,
-                                       fiber_thin=fiber_thin_kwargs(cfg))
+                                       fiber_thin=fiber_thin_kwargs(cfg), context_figures=context_figures)
                 if bool(batch["mv_has_pair"].item()):
                     logged_first_mv = True
-            elif (not logged_first_mv) and bool(batch["mv_has_pair"].item()):
+            elif not v15 and (not logged_first_mv) and bool(batch["mv_has_pair"].item()):
                 _log_train_batch_audit(
                     base_model, ema_base, batch, device, out_dir / "vis_train", step, multiview_only=True
                 )
@@ -2683,6 +3331,27 @@ def main() -> None:
             max_wait = torch.tensor(data_t, device=device)
             if is_ddp:
                 dist.all_reduce(max_wait, op=dist.ReduceOp.MAX)
+                if v15:
+                    keys = ("conditioned", "overlap_loss")
+                    if losses_v15.uses_face_teacher(cfg):
+                        keys += ("face_loss", "face_weight", "face_paired")
+                    if cfg["face_signed_weight"]:
+                        keys += ("face_signed_loss", "face_signed_weight")
+                    if cfg["face_count_weight"]:
+                        keys += ("face_count_loss", "face_count_weight")
+                    if cfg["context_winding_weight"]:
+                        keys += ("context_winding_loss", "context_winding_weight")
+                        if cfg["context_signed_loss"]:
+                            keys += ("outer_pred", "outer_ref", "face_diagonal")
+                    if cfg["context_direction_weight"] and not cfg["context_signed_loss"]:
+                        keys += ("context_direction_loss", "context_direction_weight", "outer_pred", "outer_ref",
+                                 "face_diagonal")
+                    if cfg["context_label_weight"]:
+                        keys += ("context_label_loss", "context_label_weight", "context_labeled")
+                    stats = torch.stack([torch.stack(acc_m_t[k]).mean() for k in keys])
+                    dist.all_reduce(stats)
+                    for key, value in zip(keys, stats / world_size):
+                        acc_m_t[key] = [value]
             if is_main:
                 dt = max(time.time() - t_log, 1e-3)
                 crops_s = (acc_n * batch_size * accum * world_size) / dt
@@ -2696,101 +3365,18 @@ def main() -> None:
                     if bool(fin.any()):
                         avg[k] = float(stk[fin].mean().item())
                 loss_avg = float(acc_loss_t.item()) / max(acc_n, 1)
-                grad_192 = ""
-                if cfg["phase_crossing_weight"]:
-                    grad_192 += (f"cross_center={avg['cross_center']:.5f} cross_side={avg['cross_side']:.5f} "
-                                 f"bracket1={avg['cross_bracket']:.2%} ")
-                if cfg["pooled_phasor_grid"]:
-                    grad_192 += (
-                        f"grad_phasor={avg.get('gn_phasor', 0):.4g} "
-                        f"ph_place={avg.get('phasor_place', float('nan')):.3f} "
-                        f"ph_mae={avg.get('phasor_int_mae', float('nan')):.3f} "
-                        f"ph_d2={avg.get('phasor_d2', float('nan')):.4f} "
-                        f"ph_tan={avg.get('phasor_tan', float('nan')):.4f} "
-                        f"ph_rms={avg.get('phasor_rms', float('nan')):.3f} "
-                        f"ph_max={avg.get('phasor_max', float('nan')):.3f} "
-                        f"ph_rev={avg.get('phasor_rev', float('nan')):.3%} "
-                    )
-                if cfg["phase_monotonicity_weight"]:
-                    grad_192 += (f"mono192={avg.get('mono192', float('nan')):.4f} "
-                                 f"reverse192={avg.get('reverse192', float('nan')):.3%} ")
-                if cfg.get("phase_macro_mono_weight", 0.0):
-                    grad_192 += f"b_rev={avg.get('base_macro_rev', float('nan')):.3%} "
-                if cfg.get("phase_airgap_laplacian_weight", 0.0):
-                    grad_192 += f"lap_gap={avg.get('phase_airgap_lap', float('nan')):.4f} "
-                if cfg.get("phase_int_slope_weight", 0.0):
-                    grad_192 += (
-                        f"islope={avg.get('int_slope_loss', float('nan')):.4f} "
-                        f"flat(96/192)={avg.get('int_slope_flat96', float('nan')):.3%}/"
-                        f"{avg.get('int_slope_flat192', float('nan')):.3%} "
-                    )
-                if cfg.get("sheet_int_192_weight", 0.0) or cfg.get("phase_snap_width", 0):
-                    grad_192 += (
-                        f"sheet_int={avg.get('sheet_int_loss', float('nan')):.4f} "
-                        f"sheet_mae={avg.get('sheet_int_mae', float('nan')):.4f} "
-                        f"sheet_in01={avg.get('sheet_int_within01', float('nan')):.2%} "
-                        f"snap_rms={avg.get('snap_rms', float('nan')):.4f} "
-                        f"snap_slope={avg.get('snap_slope_loss', float('nan')):.4f} "
-                        f"snap_viol={avg.get('snap_slope_viol', float('nan')):.2%} "
-                    )
-                if cfg.get("phase_gt_192_weight", 0.0):
-                    grad_192 += (
-                        f"gt192={avg.get('g192_phase_gt_loss', float('nan')):.4f} "
-                        f"gt192_mae={avg.get('g192_phase_case_a_mae', float('nan')):.4f} "
-                    )
-                if cfg.get("band_ridge_int_weight", 0.0):
-                    grad_192 += (
-                        f"ridge_int={avg.get('ridge_int_loss', float('nan')):.4f} "
-                        f"ridge_mae={avg.get('ridge_frac_mae', float('nan')):.4f} "
-                        f"ridge_share={avg.get('ridge_share', float('nan')):.3%} "
-                    )
-                if cfg.get("phase_coarse_mono_weight", 0.0):
-                    grad_192 += (f"c_rev96={avg.get('c_rev96', float('nan')):.3%} "
-                                 f"c_rev192={avg.get('c_rev192', float('nan')):.3%} ")
-                if "air_share" in avg:
-                    grad_192 += (
-                        f"air(share={avg['air_share']:.2%},band={avg['air_band_loss']:.4f}/{avg['air_band_p']:.3f},"
-                        f"fib={avg.get('air_fiber_loss', float('nan')):.4f}/{avg.get('air_fiber_p', float('nan')):.3f}) "
-                    )
-                if cfg.get("hfiber_loss_weight", 0.0):
-                    grad_192 += (
-                        f"hf(c={avg.get('hfiber_const_loss', 0.0):.3f},"
-                        f"i={avg.get('hfiber_int_loss', 0.0):.3f},"
-                        f"b={avg.get('hfiber_band_loss', 0.0):.3f},"
-                        f"t={avg.get('hfiber_tan_loss', 0.0):.3f}) "
-                    )
-                if cfg.get("fiber_loss_weight", 0.0):
-                    pres = str(cfg.get("fiber_presence_loss", "bce"))
-                    fib_extra = ""
-                    if "fiber_body_bce" in avg:
-                        fib_extra += f",body={avg['fiber_body_bce']:.3f}/{avg.get('fiber_body_dice', float('nan')):.3f}"
-                    if "fiber_ortho_loss" in avg:
-                        fib_extra += f",ortho={avg['fiber_ortho_loss']:.4f}/{avg.get('fiber_ortho_nt2', float('nan')):.3f}"
-                    grad_192 += (
-                        f"fib({pres}={avg.get(f'fiber_{pres}', float('nan')):.4f},"
-                        f"dice={avg.get('fiber_dice_loss', float('nan')):.3f},"
-                        f"dir={avg.get('fiber_dir', float('nan')):.3f}{fib_extra}) "
-                    )
-                head_stats = (
-                    f"fine_rms={avg.get('fine_rms',0):.5f} "
-                    f"phase_grad(24/48/96)={avg.get('gn_phi_24',0):.4g}/{avg.get('gn_delta_phi_48',0):.4g}/{avg.get('gn_delta_phi_96',0):.4g} "
-                )
-                phase_stats = (
-                    f"pgt={avg.get('phase_gt_loss',0):.3f} a_mae={avg.get('phase_case_a_mae',0):.3f} "
-                    f"frac={avg.get('phase_fractional_loss',0):.3f} d2={avg.get('phase_d2_loss',0):.4f} "
-                    f"loc={avg.get('phase_localization_loss',0):.3f} "
-                )
-                grad_192 += f"tan={avg.get('phase_tan_loss',0):.4f} gf={avg.get('phase_gfloor_loss',0):.3f} "
-                mv_stats = f"mv={avg['mv_mae']:.3f} " if "mv_mae" in avg else ""
+                detail = _v15_train_metrics(avg) if v15 else _legacy_train_metrics(cfg, avg)
                 band_stats = f"band={avg['band_loss']:.3f} " if "band_loss" in avg else ""
                 q_stats = f"Q={avg['orient_loss']:.3f} " if "orient_loss" in avg else ""
                 ext_gn = f",ext={avg.get('gn_ext',0):.2f}" if "gn_ext" in avg else ""
+                ctx_gn = f",ctx={avg['gn_con']:.6f}" if "gn_con" in avg else ""
+                chd_gn = f",chd={avg['gn_phi']:.4f}" if "gn_phi" in avg else ""
                 fib_gn = f",fib={avg.get('gn_fib',0):.2f}" if "gn_fib" in avg else ""
                 print(
                     f"[IT {step:6d}] loss={loss_avg:.3f} {band_stats}"
-                    f"{q_stats}{phase_stats}{head_stats}{grad_192}"
-                    f"{mv_stats}| gn(dec={avg.get('gn_dec',0):.2f},hd={avg.get('gn_hea',0):.2f},"
-                    f"dp={avg.get('gn_dow',0):.2f},bb={avg.get('gn_bac',0):.2f}{ext_gn}{fib_gn}) | "
+                    f"{q_stats}{detail}"
+                    f"| gn(dec={avg.get('gn_dec',0):.2f},hd={avg.get('gn_hea',0):.2f},"
+                    f"dp={avg.get('gn_dow',0):.2f},bb={avg.get('gn_bac',0):.2f}{ext_gn}{fib_gn}{ctx_gn}{chd_gn}) | "
                     f"{crops_s:.2f} crops/s data_max={max_wait.item()/dt:.2f} vram={vram_g:.1f}G",
                     flush=True,
                 )
@@ -2811,10 +3397,20 @@ def main() -> None:
                 is_ddp=is_ddp,
                 is_main=is_main,
                 fiber_thin=fiber_thin_kwargs(cfg),
+                figure_procs=figure_procs,
+                figure_labels=_figure_labels(step),
+                context_figures=context_figures,
+                cube_groups=val_groups, side_groups=side_groups,
+                report_half_tolerance=cfg.get("geometry_scale") == .5,
+                **_pair_options(step),
             )
             if is_main:
                 sel_s = compute_best_selection_score(vm, selection_version)
                 print(_validation_line(f"{step:06d}", vm, sel_s, selection_version), flush=True)
+                if val_groups:
+                    print(_group_line(f"{step:06d}", vm, val_groups), flush=True)
+                if val_pair_windows:
+                    print(val_pairs.pair_line(step, vm), flush=True)
                 with open(log_path, "a") as lf:
                     lf.write(json.dumps({"kind": "val", "selection_version": selection_version, "step": step, "sel_score": sel_s, **vm}) + "\n")
                 ema_base = ema_model._orig_mod if hasattr(ema_model, "_orig_mod") else ema_model
@@ -2831,11 +3427,12 @@ def main() -> None:
                 _save_checkpoint(out_dir / "last.pt", payload)
                 if sel_s < best_score:
                     best_score = sel_s
-                    _save_checkpoint(out_dir / "best.pt", payload)
+                    _link_checkpoint(out_dir / "last.pt", out_dir / "best.pt")
                 if step % int(cfg["ckpt_every"]) == 0:
-                    _save_checkpoint(out_dir / f"ckpt_{step:06d}.pt", payload)
+                    _link_checkpoint(out_dir / "last.pt", out_dir / f"ckpt_{step:06d}.pt")
             if is_ddp:
                 dist.barrier()
+            _context_probe(step)
             # Validation leaves PyTorch's cache near the card's capacity; vc_reader's CUDA transforms (CT normalisation,
             # fibre-line components) allocate outside that cache and fail without free memory.
             if device.type == "cuda":
@@ -2844,6 +3441,8 @@ def main() -> None:
             t_log = time.time()
             data_t = 0.0
 
+    for proc in figure_procs or ():
+        proc.wait()
     if is_ddp:
         dist.destroy_process_group()
 
