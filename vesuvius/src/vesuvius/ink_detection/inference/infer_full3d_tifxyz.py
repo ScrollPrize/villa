@@ -251,7 +251,20 @@ def tifxyz_occupied_chunks(
     if not np.any(in_bounds):
         raise ValueError(f"No tifxyz points fall inside input volume shape {array_shape_zyx}")
     chunk_indices = indices_zyx[in_bounds] // np.asarray(chunk_shape_zyx)
-    return {ChunkId(*(int(value) for value in row)) for row in np.unique(chunk_indices, axis=0)}
+    del indices_zyx
+
+    # Use exact integer dimensions so a rounded grid cannot alias edge chunks.
+    grid = tuple(
+        (int(size) - 1) // int(chunk) + 1
+        for size, chunk in zip(array_shape_zyx, chunk_shape_zyx)
+    )
+    if math.prod(grid) <= np.iinfo(np.intp).max:
+        flat = np.ravel_multi_index(chunk_indices.T, grid)
+        unique = zip(*np.unravel_index(np.unique(flat), grid))
+    else:
+        # A sparse volume can have more possible chunks than fit in an index.
+        unique = np.unique(chunk_indices, axis=0)
+    return {ChunkId(int(z), int(y), int(x)) for z, y, x in unique}
 
 
 def expand_chunks(
@@ -351,25 +364,53 @@ def build_patch_plan_for_chunks(
 ) -> list[PatchSpec]:
     """Return sorted global-grid patches covering every target chunk."""
 
-    patches = set()
+    patches, _ = _plan_patches_and_counts(
+        target_chunks=target_chunks,
+        array_shape_zyx=array_shape_zyx,
+        chunk_shape_zyx=chunk_shape_zyx,
+        patch_size_zyx=patch_size_zyx,
+        stride_zyx=stride_zyx,
+    )
+    return patches
+
+
+def _plan_patches_and_counts(
+    *,
+    target_chunks: Iterable[ChunkId],
+    array_shape_zyx: tuple[int, int, int],
+    chunk_shape_zyx: tuple[int, int, int],
+    patch_size_zyx: tuple[int, int, int],
+    stride_zyx: tuple[int, int, int],
+) -> tuple[list[PatchSpec], dict[ChunkId, int]]:
+    """Plan all global-grid patches and count their intersections per target."""
+
+    axis_starts: list[dict[int, list[int]]] = [{}, {}, {}]
+    patch_starts = set()
+    counts = {}
     for chunk in target_chunks:
-        starts, stops = chunk_bounds(
-            chunk,
-            chunk_shape_zyx=chunk_shape_zyx,
-            array_shape_zyx=array_shape_zyx,
-        )
-        per_axis = [
-            _global_patch_starts_for_interval(
-                interval_start=starts[axis],
-                interval_stop=stops[axis],
-                volume_length=array_shape_zyx[axis],
-                patch_size=patch_size_zyx[axis],
-                stride=stride_zyx[axis],
-            )
-            for axis in range(3)
-        ]
-        patches.update(PatchSpec(*values) for values in itertools.product(*per_axis))
-    return sorted(patches)
+        per_axis = []
+        for axis, index in enumerate((chunk.z, chunk.y, chunk.x)):
+            cache = axis_starts[axis]
+            if index not in cache:
+                start = index * chunk_shape_zyx[axis]
+                cache[index] = _global_patch_starts_for_interval(
+                    interval_start=start,
+                    interval_stop=min(start + chunk_shape_zyx[axis], array_shape_zyx[axis]),
+                    volume_length=array_shape_zyx[axis],
+                    patch_size=patch_size_zyx[axis],
+                    stride=stride_zyx[axis],
+                )
+            per_axis.append(cache[index])
+
+        # Each axis lists every intersecting start exactly once, including
+        # the final edge-aligned patch. Their product is complete per chunk.
+        count = math.prod(map(len, per_axis))
+        if count:
+            counts[chunk] = count
+            patch_starts.update(itertools.product(*per_axis))
+
+    patches = [PatchSpec(*values) for values in sorted(patch_starts)]
+    return patches, counts
 
 
 def compute_chunk_contribution_counts(
@@ -447,19 +488,12 @@ def build_native_plan(
         max(1, int(round(size * (1.0 - float(overlap)))))
         for size in patch_size_zyx
     )
-    patches = build_patch_plan_for_chunks(
+    patches, counts = _plan_patches_and_counts(
         target_chunks=target,
         array_shape_zyx=array_shape_zyx,
         chunk_shape_zyx=chunk_shape_zyx,
         patch_size_zyx=patch_size_zyx,
         stride_zyx=stride,
-    )
-    counts = compute_chunk_contribution_counts(
-        patches,
-        target_chunks=target,
-        array_shape_zyx=array_shape_zyx,
-        chunk_shape_zyx=chunk_shape_zyx,
-        patch_size_zyx=patch_size_zyx,
     )
     missing = target - set(counts)
     if missing:
