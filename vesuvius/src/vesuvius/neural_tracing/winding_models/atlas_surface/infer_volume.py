@@ -169,7 +169,6 @@ def predict_tile_batch(
     Normalization is performed identically to training inside `AtlasV9Model.forward` via
     `vc_reader.transforms.Normalize` (no `/255` prescaling or `>> 8` bit truncation).
     """
-    side = int(ct_batch.shape[-1])
     x_raw = torch.from_numpy(np.ascontiguousarray(ct_batch)).to(device=device, non_blocking=True)
     if x_raw.dtype not in (torch.uint8, torch.float32):
         x_raw = x_raw.float()
@@ -180,6 +179,13 @@ def predict_tile_batch(
     with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=amp_enabled):
         out = model(x)
 
+    tensors = _project_batch(out, fg, q_half_res=q_half_res, emit_tifxyz=emit_tifxyz)
+    return {k: v.cpu().numpy() if v is not None else None for k, v in tensors.items()}
+
+
+def _project_batch(out, fg, *, q_half_res: bool, emit_tifxyz: bool):
+    """Project outputs on device, sharing the same math with CUDA graph replay."""
+    side = int(fg.shape[-1])
     band_p = out["band"].float().sigmoid()[:, 0]  # (B, S, S, S)
     Q = out["Q"].float()  # (B, 5, S, S, S)
     if "base_96" in out and "phasor_delta_96" in out:
@@ -213,12 +219,12 @@ def predict_tile_batch(
         q_out_t = Q
 
     return {
-        "band_u8": bp_u8.cpu().numpy(),
-        "band_96_u8": bp_96_u8.cpu().numpy(),
-        "fg_96": fg_96.cpu().numpy(),
-        "Q": q_out_t.cpu().numpy().astype(np.float32, copy=False),
-        "phi_96": phi_96_ref.cpu().numpy().astype(np.float32, copy=False),
-        "phi_192_f16": phi_192.to(torch.float16).cpu().numpy() if (emit_tifxyz and phi_192 is not None) else None,
+        "band_u8": bp_u8,
+        "band_96_u8": bp_96_u8,
+        "fg_96": fg_96,
+        "Q": q_out_t.float(),
+        "phi_96": phi_96_ref.float(),
+        "phi_192_f16": phi_192.to(torch.float16) if (emit_tifxyz and phi_192 is not None) else None,
     }
 
 
@@ -898,6 +904,17 @@ def _stage1_worker(
             return sp, ct_pad
         return sp, raw
 
+    def predict(batch):
+        return predict_tile_batch(
+            model, batch, device, use_bf16=not bool(cfg["fp32"]),
+            q_half_res=q_half_res, emit_tifxyz=emit_tifxyz,
+        )
+
+    if cfg.get("cuda_replay"):
+        from ._cuda_replay import checked_predictor
+
+        predict = checked_predictor(model, device, predict, _project_batch, cfg)
+
     read_pool = concurrent.futures.ThreadPoolExecutor(max_workers=max(2, batch_size))
     prefetch_q: list[concurrent.futures.Future] = []
     prefetch_ahead = max(batch_size * 3, 12)
@@ -933,14 +950,7 @@ def _stage1_worker(
             continue
 
         ct_stack = np.stack(batch_ct, axis=0)
-        preds = predict_tile_batch(
-            model,
-            ct_stack,
-            device,
-            use_bf16=not bool(cfg["fp32"]),
-            q_half_res=q_half_res,
-            emit_tifxyz=emit_tifxyz,
-        )
+        preds = predict(ct_stack)
         band_u8_b = preds["band_u8"]
         band_96_u8_b = preds["band_96_u8"]
         fg_96_b = preds["fg_96"]
@@ -2148,6 +2158,7 @@ def run_volume_inference(
     gpus: list[int] | None = None,
     batch_size: int = 2,
     compile_model: bool = False,
+    cuda_replay: bool = False,
     fp32: bool = False,
     use_raw_model: bool = False,
     vit_attention_mode: str | None = None,
@@ -2344,6 +2355,7 @@ def run_volume_inference(
         "ckpt": str(ckpt) if ckpt is not None else "",
         "use_raw_model": bool(use_raw_model),
         "compile_model": bool(compile_model),
+        "cuda_replay": bool(cuda_replay),
         "vit_attention_mode": vit_attention_mode,
         "ct_norm": ct_norm,
         "fp32": bool(fp32),
@@ -2534,6 +2546,8 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--phase-dtype", choices=("float32", "float16"), default="float32", help="Dtype for continuous phase field")
     p.add_argument("--gpus", default="0", help="Comma-separated GPU IDs (or 'cpu' for CPU)")
     p.add_argument("--batch-size", type=int, default=2, help="Inference batch size per GPU")
+    p.add_argument("--cuda-replay", action="store_true",
+                   help="Opt in to checked WSM v3 CUDA replay (BF16, batch 4, side 192, half-res Q, --no-tifxyz)")
     p.add_argument("--compile", action="store_true", help="Enable torch.compile on model")
     p.add_argument("--fp32", action="store_true", help="Disable bf16 autocast")
     p.add_argument("--use-raw-model", action="store_true", help="Use raw model weights instead of EMA")
@@ -2583,6 +2597,7 @@ def main(argv: list[str] | None = None) -> None:
         gpus=gpu_list,
         batch_size=args.batch_size,
         compile_model=args.compile,
+        cuda_replay=args.cuda_replay,
         fp32=args.fp32,
         use_raw_model=args.use_raw_model,
         vit_attention_mode=args.vit_attention_mode,

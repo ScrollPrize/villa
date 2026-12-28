@@ -830,7 +830,10 @@ class AtlasV9Model(nn.Module):
     ) -> tuple[torch.Tensor, list[torch.Tensor], tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]]:
         """Trunk and decoder: the normalised input, the conv encoder's skips and the decoder features
         `(y_24, y_48, y_96, feat)` at 1/8, 1/4, 1/2 and full resolution (`feat` is None when the 192³ stage is skipped)."""
-        x = normalize_ct(ct, mode=self.ct_norm)
+        return self._decode_normalized(normalize_ct(ct, mode=self.ct_norm), phase_only=phase_only)
+
+    def _decode_normalized(self, x: torch.Tensor, *, phase_only: bool):
+        """Keep data-dependent CT normalization outside CUDA graph capture."""
         if self._channels_last_3d and x.is_cuda:
             x = x.contiguous(memory_format=torch.channels_last_3d)
         b, _, d, h, w = x.shape
