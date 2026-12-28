@@ -31,6 +31,12 @@ target_include_directories(vc_geometry PUBLIC "$<BUILD_INTERFACE:${CMAKE_CURRENT
     PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
 find_package(ZLIB REQUIRED)
 target_link_libraries(vc_geometry PUBLIC nlohmann_json::nlohmann_json PRIVATE vc_reader::catalog ZLIB::ZLIB)
+if(MINGW AND VC_OBJECT_STORE_SHARED)
+    # vc_reader::catalog is a static library that vc_objects links too. A MinGW DLL exports every symbol, also
+    # those of the catalog objects it contains; vc_objects then got them from this DLL and from the archive
+    # ("multiple definition"). The catalog code here stays private to this DLL.
+    target_link_options(vc_geometry PRIVATE "LINKER:--exclude-libs,$<TARGET_FILE_NAME:vc_reader::catalog>")
+endif()
 target_compile_features(vc_geometry PUBLIC cxx_std_20)
 if(VC_OBJECT_STORE_WITH_LEMON)
     # LEMON 1.3.1 uses std::allocator members removed in C++20: keep it in a C++17 unit.
