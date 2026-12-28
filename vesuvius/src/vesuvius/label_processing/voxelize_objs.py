@@ -482,6 +482,7 @@ def process_surface(surface_path, include_normals, include_surface_frame,
     grid[surface.valid] = _map_geometry(points, transform_info)
     # Samples are transformed after the interpolation, so far from the origin they round away from these vertices.
     size = np.maximum(points.max(axis=0), -points.min(axis=0)).astype(np.float64)
+    del points  # a copy of every vertex
     if transform_info is not None:
         perm, matrix = transform_info["perm"], np.abs(transform_info["matrix"].astype(np.float64))
         size = (matrix[:3, :3] @ size[list(perm)] + matrix[:3, 3])[np.argsort(perm)]
