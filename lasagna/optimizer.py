@@ -2576,6 +2576,7 @@ def optimize(
 				mesh_normals=True,
 				ext_surfaces=(self_map_mode == "off"),
 			))
+		stage_needs = stage_needs.with_normal_validity(data)
 		if not is_cyl_shelling_stage:
 			print(
 				f"[optimizer] {label}: forward_needs={stage_needs.summary()} "
@@ -3313,6 +3314,7 @@ def optimize(
 			_stage_done(f"{label}.ensure_data", _t)
 
 		def _prefetch_model_points(needs_: fit_model.ModelForwardNeeds, *, sync: bool = True) -> None:
+			needs_ = needs_.with_normal_validity(data)
 			if not _active_caches:
 				return
 			with torch.no_grad():

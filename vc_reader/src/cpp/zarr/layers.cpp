@@ -126,10 +126,12 @@ std::optional<CacheLayer> decodedLayer(const fs::path& root, const ArrayMeta& so
     if (!stored) {
         if (!create)
             return std::nullopt;
-        if (compress && (source.shape.size() != 3 || source.type.kind != 'u' ||
-                         (source.type.itemsize != 1 && source.type.itemsize != 2)))
-            throw std::invalid_argument("compress_cache needs 3-D uint8 or uint16 chunks");
         stored = compress ? source.delta3dZarray() : source.decodedZarray();
+        if (compress && (!delta3d_layout_supported(source.shape.size(),
+                                                   source.delta3dChannelAxis()) ||
+                         source.type.kind != 'u' || (source.type.itemsize != 1 && source.type.itemsize != 2)))
+            throw std::invalid_argument(
+                "compress_cache needs 3-D uint8 or uint16 chunks, or 4-D ones of a vc-delta3d source with a channel_axis");
         // Where the chunks come from. The source's own documents are the file
         // cache's (.vc_reader_source in this folder), not repeated here.
         const Json record{{"vc_reader", {{"source_url", url}}}};
@@ -147,13 +149,15 @@ std::optional<CacheLayer> decodedLayer(const fs::path& root, const ArrayMeta& so
     const bool ok = sameArray(*stored, source, true) && readableCache(*stored);
     if (ok && !allowLossy && !losslessCodec(stored->value("compressor", Json())))
         return std::nullopt;
-    if (!ok)
+    // 4-D vc-delta3d chunks are cached in the source's byte order, so the cache states the source's dtype.
+    const auto storedMeta = ok ? parseArrayMeta(*stored) : ArrayMeta{};
+    if (!ok || (!storedMeta.delta3dChannelAxis().empty() && storedMeta.dtype != source.dtype))
         throw std::invalid_argument("disk cache " + utf8String(root) + " holds a different array than " + url +
                                  " (the remote .zarray changed?); delete that cache directory to refill it");
     CacheLayer layer;
     layer.kind = "decoded";
     layer.root = utf8String(root);
-    layer.stored = parseArrayMeta(*stored);
+    layer.stored = storedMeta;
     layer.allowLossy = allowLossy;
     return layer;
 }
@@ -400,7 +404,7 @@ void detail::atomicWriteFile(const fs::path& path, const std::function<void(std:
 
 LayerSpec CacheLayer::spec() const
 {
-    return LayerSpec{kind, root, stored.codec(), allowLossy};
+    return LayerSpec{kind, root, stored.codec(), allowLossy, stored.delta3dChannelAxis()};
 }
 
 std::vector<fs::path> cacheRoots(const std::vector<std::string>& cacheDirs)
