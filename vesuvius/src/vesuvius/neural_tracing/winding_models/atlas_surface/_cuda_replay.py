@@ -115,10 +115,9 @@ def _specialize(model, kernels, table):
                     else block.rope_embed.get_embed_from_coords(rope_coords)
                 )
             raw = a.qkv(block.norm1(x))
-            # The fused reduction follows the ATen CUDA 2.5.1 FP32 summation order
-            # and uses eps rounded to BF16. Keep native RMSNorm on other builds.
+            # Enable fused Q/K preparation only on the tested SM89 builds.
             if (
-                torch.__version__ == "2.5.1+cu124"
+                torch.__version__ in ("2.5.1+cu124", "2.12.1+cu130")
                 and torch.cuda.get_device_capability(raw.device) == (8, 9)
                 and all(
                     isinstance(n, torch.nn.RMSNorm) and n.eps == 1e-6

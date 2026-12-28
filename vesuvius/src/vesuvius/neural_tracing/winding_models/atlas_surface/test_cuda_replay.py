@@ -236,11 +236,14 @@ def test_packed_attention_inputs():
         _replay_kernels as kernels,
     )
 
-    if torch.__version__ != "2.5.1+cu124" or torch.cuda.get_device_capability() != (
+    if torch.__version__ not in (
+        "2.5.1+cu124",
+        "2.12.1+cu130",
+    ) or torch.cuda.get_device_capability() != (
         8,
         9,
     ):
-        pytest.skip("Only selected on the legacy SM89 backend")
+        pytest.skip("Only selected on the tested SM89 builds")
     g = torch.Generator(device="cuda").manual_seed(846)
     raw = torch.randn(4, 13829, 1440, device="cuda", generator=g, dtype=torch.bfloat16)
     raw[:, :5, ::2] = -0.0

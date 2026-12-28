@@ -386,23 +386,45 @@ def _pairwise(x, R: tl.constexpr, N: tl.constexpr):
 
 
 @triton.jit
-def _qk(X, Weight, Sin, Cos, Y, T: tl.constexpr, R: tl.constexpr):
-    # Reduction order of native contiguous 48-wide RMSNorm on PyTorch 2.5.1.
+def _qk(
+    X, Weight, Sin, Cos, Y, T: tl.constexpr, R: tl.constexpr, VECTORIZED: tl.constexpr
+):
+    # Match the FP32 reduction order and epsilon of the selected ATen backend.
     row = tl.program_id(0) * R + tl.arange(0, R)
     lane = tl.arange(0, 32)
     t = row % T
     h = (row // T) % 10
     src = (row // (10 * T) * T + t) * 1440 + h * 48
     base = src[:, None] + lane[None, :]
-    lo = tl.load(X + base).to(tl.float32)
-    hi = tl.load(X + base + 32, mask=lane[None, :] < 16, other=0.0).to(tl.float32)
-    s = lo * lo + hi * hi
-    s16 = _pairwise(s, R, 16)
-    s8 = _pairwise(s16, R, 8)
-    s4 = _pairwise(s8, R, 4)
-    s2 = _pairwise(s4, R, 2)
-    s1 = _pairwise(s2, R, 1)
-    inv = tl.rsqrt(s1 * (1.0 / 48.0) + 9.98377799987793e-7)
+    if VECTORIZED:
+        # Four consecutive BF16 samples per lane, descending shuffle offsets.
+        # Reverse the group index so the first split adds lanes 0+8, 1+9, etc.
+        j = tl.arange(0, 16)
+        group = (j % 2) * 8 + ((j // 2) % 2) * 4 + ((j // 4) % 2) * 2 + j // 8
+        totals = tl.full((R, 16), 0.0, tl.float32)
+        for k in tl.static_range(4):
+            value = tl.load(
+                X + src[:, None] + group[None, :] * 4 + k,
+                mask=group[None, :] < 12,
+                other=0.0,
+            ).to(tl.float32)
+            totals += value * value
+        s8 = _pairwise(totals, R, 8)
+        s4 = _pairwise(s8, R, 4)
+        s2 = _pairwise(s4, R, 2)
+        s1 = _pairwise(s2, R, 1)
+        inv = tl.rsqrt(tl.div_rn(s1, tl.full((R, 1), 48.0, tl.float32)) + 1.0e-6)
+    else:
+        # The older CUDA reduction rounds eps to BF16 before the FP32 add.
+        lo = tl.load(X + base).to(tl.float32)
+        hi = tl.load(X + base + 32, mask=lane[None, :] < 16, other=0.0).to(tl.float32)
+        s = lo * lo + hi * hi
+        s16 = _pairwise(s, R, 16)
+        s8 = _pairwise(s16, R, 8)
+        s4 = _pairwise(s8, R, 4)
+        s2 = _pairwise(s4, R, 2)
+        s1 = _pairwise(s2, R, 1)
+        inv = tl.rsqrt(s1 * (1.0 / 48.0) + 9.98377799987793e-7)
     a = tl.load(X + base, mask=lane[None, :] < 24, other=0.0).to(tl.float32)
     b = tl.load(X + base + 24, mask=lane[None, :] < 24, other=0.0).to(tl.float32)
     w0 = (
@@ -472,6 +494,7 @@ def assemble(raw, rope, weights):
             y,
             13829,
             8,
+            torch.__version__ == "2.12.1+cu130",
             num_warps=4,
             enable_fp_fusion=False,
         )
