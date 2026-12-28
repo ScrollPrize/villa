@@ -414,6 +414,20 @@ def test_no_skeleton_and_dense_volume_parity(tmp_path, monkeypatch):
     _assert_parity(mod, tmp_path / "dense", vol_dense, step=2, no_skeleton=True, workers=2)
 
 
+@pytest.mark.parametrize("workers", [1, 4])
+@pytest.mark.parametrize("count, dtype", [(255, np.uint8), (256, np.uint16)])
+def test_skeleton_preserves_component_ids(monkeypatch, workers, count, dtype):
+    mod = _load_winding_module(monkeypatch)
+    # Each isolated voxel is its own component and its own skeleton.
+    labels = np.zeros((17, 17, 9), dtype=np.int32)
+    labels[1::2, 1::2, 1::2].flat[:count] = np.arange(1, count + 1)
+
+    skeleton, _ = mod._skeletonize_components(labels, count, workers)
+
+    assert skeleton.dtype == dtype
+    np.testing.assert_array_equal(skeleton, labels)
+
+
 def test_min_voxels_and_too_few_components(tmp_path, monkeypatch):
     """Size filtering + clean return code 1 when fewer than 2 components remain."""
     mod = _load_winding_module(monkeypatch)
