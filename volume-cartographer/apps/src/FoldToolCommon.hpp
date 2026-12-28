@@ -17,14 +17,6 @@ inline double secs(std::chrono::steady_clock::time_point t0)
     return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 }
 
-inline std::string uuidText(const vc::objects::StripFiberUuid& u)
-{
-    char s[37];
-    std::snprintf(s, sizeof s, "%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x", u[0], u[1], u[2],
-                  u[3], u[4], u[5], u[6], u[7], u[8], u[9], u[10], u[11], u[12], u[13], u[14], u[15]);
-    return s;
-}
-
 // multi-page 8-bit grey TIFF, each page named (PageName tag: GIMP layer names), compression per page
 // (COMPRESSION_JPEG at quality 90, COMPRESSION_LZW, ...)
 inline void writeLayers(const std::string& path, const std::vector<cv::Mat>& pages, const std::vector<std::string>& names,
