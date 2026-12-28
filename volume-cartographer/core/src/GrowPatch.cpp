@@ -3945,6 +3945,8 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
                         break;
                 }
 
+                if (control && control->stopping())
+                    break;
                 auto const points_placed = call_neural_tracer_for_points(batch_cands, trace_params, neural_tracer.get());
 
                 for (cv::Vec2i const &p : points_placed) {

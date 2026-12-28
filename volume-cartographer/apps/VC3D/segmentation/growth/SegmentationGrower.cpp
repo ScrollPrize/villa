@@ -668,8 +668,10 @@ bool SegmentationGrower::start(const VolumeContext& volumeContext,
     ctx.allowedGrowthMask = request.allowedGrowthMask;
 
     ctx.growthVolumeId = growthVolumeId;
-    // Not for corrections: finishing clears the pending points, so a stopped run would lose them.
-    if (!inpaintOnly && !usingCorrections && !request.manualAddPreview) {
+    const auto inpaint = request.customParams.find("inpaint");
+    const bool willInpaint = inpaint == request.customParams.end() ? inpaintOnly : *inpaint == true;
+    // Finishing a correction clears its pending points.
+    if (!willInpaint && !usingCorrections && !request.manualAddPreview) {
         ctx.control = std::make_shared<TracerControl>();
     }
 
@@ -1204,8 +1206,12 @@ void SegmentationGrower::onFutureFinished()
     bool correctionsSaved = true;
     // Keep the growth's corrections with the revisions before and after it.
     auto* annotated = primarySurface ? primarySurface : request.segmentationSurface.get();
-    if (request.usingCorrections && request.beforePin && request.correctionsBounds && _context.module && annotated &&
-        _context.state && _context.state->currentVolume() && _context.module->saveSurface(annotated)) {
+    const bool annotate = request.usingCorrections && request.beforePin && request.correctionsBounds &&
+                          _context.module && annotated && _context.state && _context.state->currentVolume();
+    if (annotate && sessionActive) {
+        saved = _context.module->saveSurface(annotated);
+    }
+    if (annotate && saved) {
         if (const auto afterPin = _context.module->storePin(annotated)) {
             vc3d::corrections::GrowthAnnotation annotation;
             annotation.surfaceUuid = afterPin->reference().objectUuid;
@@ -1245,15 +1251,14 @@ void SegmentationGrower::onFutureFinished()
         }
     }
 
-    if (request.usingCorrections && _context.module && correctionsSaved) {
+    if (request.usingCorrections && _context.module && saved && correctionsSaved) {
         _context.module->clearPendingCorrections();
     }
 
     qCInfo(lcSegGrowth) << "Tracer growth completed successfully";
     delete result.surface;
 
-    // In an edit session the growth is written by the next autosave.
-    const bool savePending = sessionActive && _context.module->autosaveStatus().pending;
+    const bool savePending = sessionActive && !annotate && _context.module->autosaveStatus().pending;
     QString message;
     if (!saved) {
         message = tr("Growth ended, but the object store refused the grown surface: it is only on screen, not saved.");

@@ -89,8 +89,10 @@ async def vc3d_save_segment(
 ) -> dict[str, Any]:
     """Write the active segment's pending edits to the store now.
 
-    Segment edits are normally flushed by a periodic autosave; this forces that
-    flush immediately (the programmatic equivalent of not waiting for the timer).
+    If an autosave is running, the job reports that write's result. Newer
+    edits are queued for a separate write. To check those edits, wait until
+    vc3d_get_state shows autosave.saveInProgress=false, then call this tool
+    if autosave.pending is still true.
 
     If nothing is dirty and no save is already in flight, this is a no-op and
     returns immediately with jobId=null and state="idle". Otherwise the flush runs
@@ -125,9 +127,10 @@ async def vc3d_grow_segment(
     block until the job finishes (30-minute cap) and return the terminal
     job.status inline instead of just the jobId.
 
-    The job fails when the growth fails or the store refuses the surface. A
-    succeeded job with result.savePending=true is grown but not written yet:
-    vc3d_save_segment writes it and reports the outcome.
+    The job fails if growth or an immediate surface write fails.
+    result.savePending=true means the grown surface awaits autosave.
+    If a save is already running, vc3d_save_segment reports only that
+    earlier write's outcome.
     """
     result = await _call(
         "segmentation.grow",
