@@ -2228,8 +2228,8 @@ def load_v9_config(cfg_path: Path | None, *, resume: str = "", extra_defaults: d
             raise ValueError("coarse_unet_2x must be a boolean")
         if sum(bool(defaults[k]) for k in ("context_2x", "coarse_pyramid_2x", "coarse_unet_2x")) > 1:
             raise ValueError("context_2x, coarse_pyramid_2x and coarse_unet_2x are mutually exclusive")
-        if defaults["checkpoint_save_projections"] not in ("none", "outputs", "mlp"):
-            raise ValueError("checkpoint_save_projections must be 'none', 'outputs' or 'mlp'")
+        if defaults["checkpoint_save_projections"] not in ("none", "outputs", "outputs_qkv", "mlp"):
+            raise ValueError("checkpoint_save_projections must be 'none', 'outputs', 'outputs_qkv' or 'mlp'")
         decoder_ckpt = defaults["decoder_grad_checkpointing"]
         if type(decoder_ckpt) is not bool and decoder_ckpt not in ("selective", "spatial"):
             raise ValueError("decoder_grad_checkpointing must be a boolean, 'selective' or 'spatial'")

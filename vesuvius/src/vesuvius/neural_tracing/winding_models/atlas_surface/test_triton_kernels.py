@@ -322,7 +322,7 @@ def test_snap_weight_gradient_strips(cin, dilation, height):
 
 
 @pytest.mark.skipif(not (torch.cuda.is_available() and HAS_TRITON), reason="needs CUDA + Triton")
-@pytest.mark.parametrize("channels,shape", [(64, (7, 9, 13)), (32, (8, 24, 64))])
+@pytest.mark.parametrize("channels,shape", [(64, (7, 9, 13)), (32, (8, 24, 64)), (64, (8, 24, 64))])
 def test_snap_split_input_matches_concatenation(channels, shape):
     """The three detached channels still contribute to the first convolution's weight gradient."""
     torch.manual_seed(42)
@@ -339,9 +339,9 @@ def test_snap_split_input_matches_concatenation(channels, shape):
     torch.testing.assert_close(actual, ref)
     torch.testing.assert_close(got[0], expected[0])
     torch.testing.assert_close(got[2], expected[2])
-    if channels == 32:
-        # The 32-channel path rolls the feature gradient reduction across rows.
-        # Compare all 35 weight channels to a common double-precision sum.
+    if shape[-1] == 64:
+        # Both feature widths roll the gradient reduction across rows.
+        # Check the feature and auxiliary channels against a common FP64 sum.
         w = conv.weight.detach().double().requires_grad_()
         y = F.conv3d(torch.cat((x.detach(), aux), dim=1).double(), w, padding=1)
         dw, = torch.autograd.grad(y, w, grad.double())

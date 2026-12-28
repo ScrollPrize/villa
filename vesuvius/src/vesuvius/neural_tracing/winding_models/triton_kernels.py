@@ -2653,12 +2653,20 @@ def _conv333_launch(x: torch.Tensor, w_packed: torch.Tensor, bias: torch.Tensor 
     nv = n * d * h * wd
     y = torch.empty((n, cout, d, h, wd), device=x.device, dtype=torch.bfloat16, memory_format=torch.channels_last_3d)
     cout_p = w_packed.shape[2]
-    # Snap input has 32 features and three detached channels. The reverse
-    # convolution needs just the feature gradients (16 -> 32).
-    snap_input = cin == 32 and cout == 16 and aux is not None and aux.shape[1] == 3 and dilation == 1
-    snap_dx = cin == 16 and cout == 32 and aux is None and dilation == 1
-    rows, block, warps = (3, 32, 2) if snap_input or snap_dx else (4, 64, 2 if cin == 16 else 4)
+    # Only the feature channels need an input gradient. Wider snap inputs
+    # benefit from a narrower x tile, while dX needs fewer rows per tile.
     sm = torch.cuda.get_device_capability(x.device) if not torch.version.hip else None
+    widths = (32, 64) if sm == (12, 0) else (32,)
+    snap_input = cin in widths and cout == 16 and aux is not None and aux.shape[1] == 3 and dilation == 1
+    snap_dx = cin == 16 and cout in widths and aux is None and dilation == 1
+    if (snap_input and cin == 32) or (snap_dx and cout == 32):
+        rows, block, warps = 3, 32, 2
+    elif snap_input:
+        rows, block, warps = 4, 32, 2
+    elif snap_dx:
+        rows, block, warps = 2, 64, 2
+    else:
+        rows, block, warps = 4, 64, 2 if cin == 16 else 4
     # These SM-specific tile choices tune throughput. The general convolution
     # below also runs on Ampere, including the 32-channel case.
     if sm == (8, 0) and cin == cout == 16:

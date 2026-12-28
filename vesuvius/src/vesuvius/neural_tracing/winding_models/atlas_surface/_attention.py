@@ -67,7 +67,7 @@ if HAS_TRITON:
 
     @triton.jit
     def _attn48_backward(
-        Q, K, V, G, Delta, LSE, DQ, DK, DV, N: tl.constexpr, H: tl.constexpr,
+        Q, K, V, G, Delta, LSE2, DQ, DK, DV, N: tl.constexpr, H: tl.constexpr,
         SCALE: tl.constexpr, SCALE2: tl.constexpr, M: tl.constexpr, B: tl.constexpr,
     ):
         # Each program owns a key/value tile and accumulates its gradients
@@ -91,7 +91,7 @@ if HAS_TRITON:
             a = m[:, None] * (H * 48) + head
             q = tl.load(Q + a + c[None, :], mask=m[:, None] < N, other=0.)
             g = tl.load(G + a + c[None, :], mask=m[:, None] < N, other=0.)
-            lse = tl.load(LSE + bh * N + m, mask=m < N, other=float("inf"))
+            lse2 = tl.load(LSE2 + bh * N + m, mask=m < N, other=float("inf"))
             delta = tl.load(Delta + bh * N + m, mask=m < N, other=0.)
             s = tl.dot(k, tl.trans(q))
             dp = tl.dot(v, tl.trans(g))
@@ -101,7 +101,7 @@ if HAS_TRITON:
             dp = tl.dot(v1, tl.trans(g1), dp)
             # Padded keys must contribute zero even if all real logits are very negative.
             s = tl.where(n[:, None] < N, s, -float("inf"))
-            p = tl.exp2(s * SCALE2 - lse[None, :] * 1.4426950408889634)
+            p = tl.exp2(tl.fma(s, tl.full((B, M), SCALE2, tl.float32), -lse2[None, :]))
             ds = ((dp - delta[None, :]) * p).to(tl.bfloat16)
             pb = p.to(tl.bfloat16)
             dv = tl.dot(pb, g, dv)
@@ -147,8 +147,9 @@ def _attn48_bwd(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, g: torch.Tens
     dq = torch.zeros_like(q, dtype=torch.float32)
     dk, dv = torch.empty_like(k), torch.empty_like(v)
     with torch.cuda.device(q.device):
+        # Convert each log-sum-exp once, outside the loop over key tiles.
         _attn48_backward[(triton.cdiv(n, 64), batch * h)](
-            q, k, v, g, delta, lse, dq, dk, dv, n, h, _SCALE, _SCALE2, 64, 64,
+            q, k, v, g, delta, lse * math.log2(math.e), dq, dk, dv, n, h, _SCALE, _SCALE2, 64, 64,
             num_warps=4, num_stages=3,
         )
     return dq.mul_(_SCALE).to(q.dtype), dk, dv
@@ -210,9 +211,15 @@ _context = partial(create_selective_checkpoint_contexts, _policy)
 def _projection_policy(ctx, op, *args, mode, width, hidden, save_attention, **kwargs):
     # The packed SwiGLU expansion produces both the gate and value. Its output
     # costs 2 * hidden elements per token, versus width for each output projection.
+    # The fused QKV projection can be bias-free (mm) or biased (addmm).
+    # Retaining it avoids replaying the product without saving the wide gate.
+    if mode == "outputs_qkv" and op in (torch.ops.aten.mm.default, torch.ops.aten.addmm.default):
+        rhs = args[1] if op is torch.ops.aten.mm.default else args[2]
+        if rhs.shape == (width, 3 * width):
+            return CheckpointPolicy.MUST_SAVE
     if op is torch.ops.aten.addmm.default:
         src, dst = args[2].shape
-        if mode == "outputs" and dst == width:
+        if mode in ("outputs", "outputs_qkv") and dst == width:
             return CheckpointPolicy.MUST_SAVE
         if mode == "mlp" and (src, dst) in ((width, 2 * hidden), (hidden, width)):
             return CheckpointPolicy.MUST_SAVE
@@ -223,7 +230,7 @@ def _projection_policy(ctx, op, *args, mode, width, hidden, save_attention, **kw
 
 def patch_projection_checkpointing(backbone, mode):
     """Select retained transformer products without changing block boundaries or parameters."""
-    if mode not in ("outputs", "mlp"):
+    if mode not in ("outputs", "outputs_qkv", "mlp"):
         raise ValueError(f"Unknown checkpoint_save_projections mode: {mode!r}")
     policy = partial(_projection_policy, mode=mode, width=backbone.embed_dim,
                      hidden=backbone.blocks[0].mlp.fc2.in_features, save_attention=backbone.checkpoint_save_attention)

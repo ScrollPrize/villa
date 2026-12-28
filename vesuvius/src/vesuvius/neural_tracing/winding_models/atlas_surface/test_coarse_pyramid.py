@@ -297,7 +297,7 @@ def test_dataset_random_coarse_origin_oh_and_holdout(monkeypatch, tmp_path):
 
 
 @pytest.mark.parametrize("full_checkpoint", [False, True])
-@pytest.mark.parametrize("projections", ["none", "outputs", "mlp"])
+@pytest.mark.parametrize("projections", ["none", "outputs", "outputs_qkv", "mlp"])
 def test_checkpointed_coarse_attention_gradients(full_checkpoint, projections):
     torch.manual_seed(13)
     model = _tiny_coarse_pyramid(coarse_grad_checkpointing=True, grad_checkpointing=full_checkpoint,
@@ -318,6 +318,19 @@ def test_checkpointed_coarse_attention_gradients(full_checkpoint, projections):
 
     for actual, expected in zip(run(True), run(False)):
         torch.testing.assert_close(actual, expected)
+
+
+def test_outputs_qkv_checkpoint_policy():
+    from torch.utils.checkpoint import CheckpointPolicy
+    from ._attention import _projection_policy
+
+    x = torch.empty(7, 16)
+    qkv = torch.empty(16, 48)
+    kwargs = dict(mode="outputs_qkv", width=16, hidden=64, save_attention=False)
+    for op, args in ((torch.ops.aten.mm.default, (x,)), (torch.ops.aten.addmm.default, (torch.empty(48), x))):
+        assert _projection_policy(None, op, *args, qkv, **kwargs) == CheckpointPolicy.MUST_SAVE
+    gate = _projection_policy(None, torch.ops.aten.addmm.default, torch.empty(128), x, torch.empty(16, 128), **kwargs)
+    assert gate == CheckpointPolicy.PREFER_RECOMPUTE
 
 
 def test_resolve_config_coarse_pyramid(tmp_path):
@@ -345,7 +358,7 @@ def test_resolve_config_coarse_pyramid(tmp_path):
             train.load_v9_config(cfg_path)
 
     cfg_path.write_text(json.dumps(dict(base_cfg, checkpoint_save_attention=True, decoder_grad_checkpointing=False,
-                                      triton_head_projection=True)))
+                                      checkpoint_save_projections="outputs_qkv", triton_head_projection=True)))
     model = train.build_v9_model(train.load_v9_config(cfg_path), init_backbone="none", grad_checkpointing=True)
     assert model.backbone.grad_checkpointing and model.backbone.checkpoint_save_attention
     assert not model.decoder_grad_checkpointing

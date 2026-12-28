@@ -1237,7 +1237,7 @@ class AtlasV9Model(nn.Module):
         coarse_delta_48_max_turns: float = 1.0,
         coarse_grad_checkpointing: bool = False,
         checkpoint_save_attention: bool = False,
-        checkpoint_save_projections: Literal["none", "outputs", "mlp"] = "none",
+        checkpoint_save_projections: Literal["none", "outputs", "outputs_qkv", "mlp"] = "none",
         triton_attention_48: bool = False,
         triton_stem_grad: bool = False,
         triton_encoder_grad: bool = False,

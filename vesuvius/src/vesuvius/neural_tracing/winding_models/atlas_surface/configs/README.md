@@ -70,6 +70,7 @@ attention, BF16 autocast and `phase_snap_triton` enabled.
   "triton_stem_grad": true,
   "triton_encoder_grad": true,
   "triton_decoder_grad": true,
+  "triton_head_projection": true,
   "compile_phasor": true
 }
 ```
@@ -86,6 +87,10 @@ standard attention as well as `triton_attention_48`.
 - `"none"` (default) recomputes the projections.
 - `"outputs"` retains the attention and MLP output projections, each 480 values
   per token. This is a good starting point for the 5090.
+- `"outputs_qkv"` also retains the packed query, key and value projection.
+  At batch one with 14 blocks, 13,829 tokens and both scales, the extra
+  BF16 tensors use about 1.04 GiB compared with `"outputs"`. This skips
+  one matrix multiplication per block and scale during backward.
 - `"mlp"` retains both SwiGLU projections, including the 6,912-wide gate and
   value tensor. This saves more compute but takes about 5.3 GiB extra versus
   `"none"` at batch 1 with 14 blocks and both scales. It can exceed the memory
@@ -124,10 +129,17 @@ The 32-input path also requires width divisible by 64. The wider paths require
 height at least 96. The weight gradient kernel reuses neighboring rows across
 three taps and sums partial products in FP32. Its temporary storage grows
 with the number of tiles. The same reduction also runs on eligible
-`phase_snap_triton` convolutions.
+`phase_snap_triton` convolutions. On SM 12.0 the snap input kernel reuses
+rows for either 32 or 64 feature channels plus three detached channels.
+Only the feature channels need an input gradient.
 
-The four Triton options above fall back to the original operations when
-deterministic algorithms are requested or Triton is unavailable. Expect
+`triton_head_projection` fuses the final 1³ projection gradients of the band,
+orientation and snap heads on eligible channels-last BF16 features. The
+orientation projection uses FP32 weights and output.
+
+The attention, stem, encoder, decoder and head projection options fall back
+to the original operations when deterministic algorithms are requested or
+Triton is unavailable. Expect
 small numerical differences from convolution and attention rounding.
 
 With `compile_model`, `compile_phasor` lets PyTorch compile the full-resolution
