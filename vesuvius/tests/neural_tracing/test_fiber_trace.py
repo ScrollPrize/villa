@@ -553,22 +553,14 @@ def test_array_record_normal_shape_mismatch_fails(tmp_path: Path):
         FiberTraceBatchBuilder(config)
 
 
-def test_remote_zarr_requires_cache_dir_before_network(tmp_path: Path):
-    fiber_path = tmp_path / "fiber.json"
-    _write_fiber(fiber_path)
-    config = {
-        "crop_size": [8, 8, 8],
-        "batch_size": 2,
-        "datasets": [
-            {
-                "base_volume_path": "https://example.com/volume.zarr",
-                "lasagna_manifest_path": str(tmp_path / "pred.lasagna.json"),
-                "fiber_paths": [str(fiber_path)],
-            }
-        ],
-    }
-    with pytest.raises(ValueError, match="volume_cache_dir"):
-        FiberTraceBatchBuilder(config)
+def test_remote_zarr_uses_vc3d_cache_root_then_configured_cache_dir(tmp_path: Path):
+    from vesuvius.neural_tracing.datasets.common import _volume_open_options
+
+    url = "https://example.com/volume.zarr"
+    assert _volume_open_options(url, None, {}, None)["cache_dir"] == "vc3d"
+    configured = _volume_open_options(url, None, {"volume_cache_dir": str(tmp_path)}, None)
+    assert configured["cache_dir"] == ["vc3d", str(tmp_path)]
+    assert "cache_dir" not in _volume_open_options(str(tmp_path / "local.zarr"), None, {}, None)
 
 
 def test_manifest_zarr_access_uses_common_helpers_without_direct_fallback(

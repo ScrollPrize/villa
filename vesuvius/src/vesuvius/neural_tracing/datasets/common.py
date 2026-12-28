@@ -37,22 +37,29 @@ def _resolve_config_relative_path(path_value, config):
     return Path.cwd() / path_obj
 
 
+def volume_cache_dirs(volume_path: str, cache_root: str | None) -> str | list[str] | None:
+    """``cache_dir`` for ``vc_reader.reader.open_zarr`` of a CT volume.
+
+    Remote volumes use VC3D's configured cache root first, then the config's
+    ``volume_cache_dir``; local volumes are read in place.
+    """
+    if not str(volume_path).startswith(_REMOTE_PREFIXES):
+        return None
+    return ["vc3d", str(cache_root)] if cache_root else "vc3d"
+
+
 def _volume_open_options(path, auth_json_path, config, threads):
-    """vc_reader's open arguments from a dataset config: ``volume_cache_dir``
-    (required for a remote volume), ``volume_cache_offline``, and HTTP basic
-    auth from ``auth_json_path``."""
+    """vc_reader's open arguments from a dataset config: the remote cache
+    (``volume_cache_dirs``), ``volume_cache_offline``, and HTTP basic auth
+    from ``auth_json_path``."""
     path = str(path)
     config = {} if config is None else config
     options = {"threads": threads}
     if path.startswith(_REMOTE_PREFIXES):
         cache_dir = config.get('volume_cache_dir')
-        if not cache_dir:
-            raise ValueError(
-                f"Remote volume path {path!r} requires 'volume_cache_dir' in config. "
-                f"Set it to a local directory for caching, e.g. "
-                f'{{"volume_cache_dir": "/data/zarr_cache"}}'
-            )
-        options["cache_dir"] = str(_resolve_config_relative_path(cache_dir, config) or cache_dir)
+        if cache_dir:
+            cache_dir = _resolve_config_relative_path(cache_dir, config) or cache_dir
+        options["cache_dir"] = volume_cache_dirs(path, cache_dir)
         options["offline"] = bool(config.get('volume_cache_offline', False))
     if auth_json_path and path.startswith(_HTTP_PREFIXES):
         options["auth"] = load_basic_auth(_resolve_config_relative_path(auth_json_path, config))
