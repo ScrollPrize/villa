@@ -1,10 +1,15 @@
-"""Checked, opt-in WSM v3 prediction. One instance per dedicated CUDA worker."""
+"""Checked WSM v3 prediction. One instance per dedicated CUDA worker."""
 
 import copy
 import math
+import warnings
+
 import numpy as np
 import torch
 from torch.nn import functional as F
+
+
+_TESTED_BUILDS = ("2.5.1+cu124", "2.12.1+cu130")
 
 
 def _check_outputs(expected, actual):
@@ -25,7 +30,11 @@ def _check_outputs(expected, actual):
 
 
 def checked_predictor(model, device, eager, project, cfg):
-    """Check all outputs on the first full batch. Short final batches stay eager."""
+    """Check the first full batch once per worker. Only auto may fall back on failure."""
+    mode = cfg["cuda_replay"]
+    if mode == "off":
+        return eager
+    auto = mode == "auto"
     if (
         device.type != "cuda"
         or cfg["fp32"]
@@ -35,9 +44,19 @@ def checked_predictor(model, device, eager, project, cfg):
         or cfg["batch_size"] != 4
         or cfg["side"] != 192
     ):
+        if auto:
+            return eager
         raise ValueError(
             "CUDA replay needs BF16, batch 4, side 192, half-resolution Q, --no-tifxyz and no --compile"
         )
+    if auto and (
+        torch.__version__ not in _TESTED_BUILDS
+        or torch.cuda.get_device_name(device) != "NVIDIA GeForce RTX 4090"
+        or cfg.get("use_raw_model", False)
+        or getattr(model, "pooled_phasor_grid", None) != 16
+        or getattr(model, "ct_norm", None) != "zscore_nonzero"
+    ):
+        return eager
     if (
         model.training
         or not model._channels_last_3d
@@ -47,20 +66,43 @@ def checked_predictor(model, device, eager, project, cfg):
         or len(model.backbone.blocks) != 10
         or not model.heads["Q"].fp32_out
     ):
+        if auto:
+            return eager
         raise ValueError("CUDA replay requires the full WSM v3 evaluation model")
     replay = None
+    disabled = False
 
     def predict(batch):
-        nonlocal replay
+        nonlocal replay, disabled
+        if disabled:
+            return eager(batch)
         if batch.shape != (4, 192, 192, 192) or batch.dtype != np.uint8:
+            if not auto and len(batch) == 4:
+                raise ValueError(
+                    "CUDA replay requires uint8 batches of four 192³ tiles"
+                )
             # Release graph storage before running the high-memory eager path.
             replay = None
             return eager(batch)
         if replay is None:
             expected = eager(batch)
-            candidate = _Replay(model, device, project, batch)
-            result = candidate(batch)
-            _check_outputs(expected, result)
+            # Keep eager failures and errors on subsequent replays visible.
+            # A backend may raise its own compiler exception during setup.
+            # Only here do we already have a valid result to return.
+            try:
+                candidate = _Replay(model, device, project, batch)
+                result = candidate(batch)
+                _check_outputs(expected, result)
+            except Exception as exc:
+                if not auto:
+                    raise
+                disabled = True
+                warnings.warn(
+                    f"CUDA replay disabled for this worker after first-batch check: {exc}",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
+                return expected
             replay = candidate
             return result
         return replay(batch)
@@ -117,7 +159,7 @@ def _specialize(model, kernels, table):
             raw = a.qkv(block.norm1(x))
             # Enable fused Q/K preparation only on the tested SM89 builds.
             if (
-                torch.__version__ in ("2.5.1+cu124", "2.12.1+cu130")
+                torch.__version__ in _TESTED_BUILDS
                 and torch.cuda.get_device_capability(raw.device) == (8, 9)
                 and all(
                     isinstance(n, torch.nn.RMSNorm) and n.eps == 1e-6

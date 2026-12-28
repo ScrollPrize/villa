@@ -1,4 +1,4 @@
-"""Contract tests for the opt-in CUDA predictor. No model download required."""
+"""Contract tests for the checked CUDA predictor. No model download required."""
 
 from types import SimpleNamespace
 import numpy as np
@@ -8,7 +8,17 @@ import torch
 from vesuvius.neural_tracing.winding_models.atlas_surface import _cuda_replay as replay
 
 
-def _worker(monkeypatch, mismatch=False, **flags):
+def _worker(
+    monkeypatch,
+    mismatch=False,
+    *,
+    version="2.12.1+cu130",
+    gpu="NVIDIA GeForce RTX 4090",
+    device="cuda",
+    **flags,
+):
+    monkeypatch.setattr(torch, "__version__", version)
+    monkeypatch.setattr(torch.cuda, "get_device_name", lambda _: gpu)
     calls = []
 
     def eager(a):
@@ -29,6 +39,7 @@ def _worker(monkeypatch, mismatch=False, **flags):
 
     monkeypatch.setattr(replay, "_Replay", capture)
     cfg = dict(
+        cuda_replay="auto",
         fp32=False,
         compile_model=False,
         emit_tifxyz=False,
@@ -39,19 +50,21 @@ def _worker(monkeypatch, mismatch=False, **flags):
     model = SimpleNamespace(
         training=False,
         _channels_last_3d=True,
-        pooled_phasor_grid=8,
+        pooled_phasor_grid=16,
+        ct_norm="zscore_nonzero",
         decoder_96_only=False,
         vit_attention_mode="full",
         backbone=SimpleNamespace(blocks=range(10)),
         heads={"Q": SimpleNamespace(fp32_out=True)},
     )
     return replay.checked_predictor(
-        model, torch.device("cuda"), eager, None, cfg | flags
+        model, torch.device(device), eager, None, cfg | flags
     ), calls
 
 
-def test_reuse_and_eager_tail(monkeypatch):
-    predict, calls = _worker(monkeypatch)
+@pytest.mark.parametrize("version", ["2.5.1+cu124", "2.12.1+cu130"])
+def test_reuse_and_eager_tail(monkeypatch, version):
+    predict, calls = _worker(monkeypatch, version=version)
     batch = np.broadcast_to(np.uint8(0), (4, 192, 192, 192))
     predict(batch)
     predict(batch)
@@ -60,8 +73,42 @@ def test_reuse_and_eager_tail(monkeypatch):
     assert calls == ["eager", "capture", "replay", "replay", "eager", "eager"]
 
 
-def test_first_mismatch_never_enables_replay(monkeypatch):
-    predict, calls = _worker(monkeypatch, mismatch=True)
+def test_auto_skips_non_uint8_but_on_requires_replay_for_full_batches(monkeypatch):
+    batch = np.broadcast_to(np.uint16(0), (4, 192, 192, 192))
+    predict, calls = _worker(monkeypatch)
+    predict(batch)
+    assert calls == ["eager"]
+    predict, calls = _worker(monkeypatch, cuda_replay="on")
+    predict(batch[:1])
+    with pytest.raises(ValueError, match="uint8"):
+        predict(batch)
+    assert calls == ["eager"]
+
+
+def test_auto_keeps_errors_after_capture_visible(monkeypatch):
+    predict, calls = _worker(monkeypatch)
+
+    def capture(*args):
+        batches = iter([{"Q": np.zeros(1, "f4"), "phi_192_f16": None}])
+
+        def run(batch):
+            result = next(batches, None)
+            if result is None:
+                raise RuntimeError("replay failed")
+            return result
+
+        return run
+
+    monkeypatch.setattr(replay, "_Replay", capture)
+    batch = np.broadcast_to(np.uint8(0), (4, 192, 192, 192))
+    predict(batch)
+    with pytest.raises(RuntimeError, match="replay failed"):
+        predict(batch)
+    assert calls == ["eager"]
+
+
+def test_on_raises_for_mismatch(monkeypatch):
+    predict, calls = _worker(monkeypatch, mismatch=True, cuda_replay="on")
     for _ in range(2):
         with pytest.raises(ValueError, match="byte comparison for Q"):
             predict(np.broadcast_to(np.uint8(0), (4, 192, 192, 192)))
@@ -80,8 +127,91 @@ def test_first_mismatch_never_enables_replay(monkeypatch):
     ],
 )
 def test_incompatible_modes(monkeypatch, flags):
+    predict, calls = _worker(monkeypatch, **flags)
+    predict(np.broadcast_to(np.uint8(0), (4, 192, 192, 192)))
+    assert calls == ["eager"]
     with pytest.raises(ValueError, match="CUDA replay"):
-        _worker(monkeypatch, **flags)
+        _worker(monkeypatch, cuda_replay="on", **flags)
+
+
+@pytest.mark.parametrize(
+    "flags",
+    [
+        dict(device="cpu"),
+        dict(cuda_replay="off"),
+        dict(use_raw_model=True),
+        dict(version="2.12.1+cu128"),
+        dict(gpu="NVIDIA GeForce RTX 4090 Laptop GPU"),
+    ],
+)
+def test_auto_bypasses_untested_stacks_and_off(monkeypatch, flags):
+    predict, calls = _worker(monkeypatch, **flags)
+    predict(np.broadcast_to(np.uint8(0), (4, 192, 192, 192)))
+    assert calls == ["eager"]
+
+
+def test_auto_returns_eager_bytes_and_disables_after_mismatch(monkeypatch):
+    predict, calls = _worker(monkeypatch, mismatch=True)
+    batch = np.broadcast_to(np.uint8(0), (4, 192, 192, 192))
+    with pytest.warns(RuntimeWarning, match="byte comparison for Q"):
+        result = predict(batch)
+    assert not np.signbit(result["Q"]).any()
+    predict(batch)
+    assert calls == ["eager", "capture", "replay", "eager"]
+
+
+@pytest.mark.parametrize("mode", ["auto", "on"])
+def test_capture_failure(monkeypatch, mode):
+    predict, calls = _worker(monkeypatch, cuda_replay=mode)
+
+    def fail(*args):
+        calls.append("capture")
+        raise RuntimeError("capture failed")
+
+    monkeypatch.setattr(replay, "_Replay", fail)
+    batch = np.broadcast_to(np.uint8(0), (4, 192, 192, 192))
+    if mode == "on":
+        with pytest.raises(RuntimeError, match="capture failed"):
+            predict(batch)
+    else:
+        with pytest.warns(RuntimeWarning, match="capture failed"):
+            assert predict(batch)["Q"].shape == (1,)
+        predict(batch)
+        assert calls == ["eager", "capture", "eager"]
+
+
+@pytest.mark.parametrize(
+    "args,expected",
+    [
+        ([], "auto"),
+        (["--cuda-replay"], "on"),
+        (["--cuda-replay", "off"], "off"),
+        (["--cuda-replay", "auto"], "auto"),
+        (["--cuda-replay", "on"], "on"),
+    ],
+)
+def test_cli_mode(args, expected):
+    from vesuvius.neural_tracing.winding_models.atlas_surface import infer_volume as iv
+
+    parsed = iv._parse_args(
+        ["--volume", "in", "--ckpt", "model", "--out", "out", *args]
+    )
+    assert parsed.cuda_replay == expected
+
+
+def test_api_default_and_invalid_mode(tmp_path):
+    import inspect
+    from vesuvius.neural_tracing.winding_models.atlas_surface import infer_volume as iv
+
+    assert (
+        inspect.signature(iv.run_volume_inference).parameters["cuda_replay"].default
+        == "auto"
+    )
+    with pytest.raises(ValueError, match="cuda_replay"):
+        iv.run_volume_inference(
+            volume="in", ckpt="model", out_dir=tmp_path / "out", cuda_replay="never"
+        )
+    assert not (tmp_path / "out").exists()
 
 
 @pytest.mark.parametrize(
@@ -148,6 +278,7 @@ def test_wsm_replay_real_volume(monkeypatch):
         )
 
     cfg = dict(
+        cuda_replay="on",  # Never time a silent fallback against itself.
         fp32=False,
         compile_model=False,
         emit_tifxyz=False,

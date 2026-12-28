@@ -912,7 +912,7 @@ def _stage1_worker(
             q_half_res=q_half_res, emit_tifxyz=emit_tifxyz,
         )
 
-    if cfg.get("cuda_replay"):
+    if cfg["cuda_replay"] != "off":
         from ._cuda_replay import checked_predictor
 
         predict = checked_predictor(model, device, predict, _project_batch, cfg)
@@ -2160,7 +2160,7 @@ def run_volume_inference(
     gpus: list[int] | None = None,
     batch_size: int = 2,
     compile_model: bool = False,
-    cuda_replay: bool = False,
+    cuda_replay: str | bool = "auto",
     fp32: bool = False,
     use_raw_model: bool = False,
     vit_attention_mode: str | None = None,
@@ -2185,7 +2185,15 @@ def run_volume_inference(
     afv_path: str | Path | None = None,
     log_every: int = 50,
 ) -> dict[str, Any]:
-    """Run full-volume overlapping Atlas v14 inference end-to-end."""
+    """Run full-volume overlapping Atlas v14 inference end-to-end.
+
+    cuda_replay defaults to "auto" on tested configurations. "on" requires
+    replay for full batches and "off" always uses standard prediction.
+    """
+    if isinstance(cuda_replay, bool):
+        cuda_replay = "on" if cuda_replay else "off"
+    if cuda_replay not in ("auto", "on", "off"):
+        raise ValueError("cuda_replay must be auto, on, or off")
     if ckpt is None and model_override is None and not resume_from_stage2:
         raise ValueError("Provide either `ckpt` or `model_override`")
     if overlap < 4 or overlap >= side // 2:
@@ -2357,7 +2365,7 @@ def run_volume_inference(
         "ckpt": str(ckpt) if ckpt is not None else "",
         "use_raw_model": bool(use_raw_model),
         "compile_model": bool(compile_model),
-        "cuda_replay": bool(cuda_replay),
+        "cuda_replay": cuda_replay,
         "vit_attention_mode": vit_attention_mode,
         "ct_norm": ct_norm,
         "fp32": bool(fp32),
@@ -2548,8 +2556,9 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--phase-dtype", choices=("float32", "float16"), default="float32", help="Dtype for continuous phase field")
     p.add_argument("--gpus", default="0", help="Comma-separated GPU IDs (or 'cpu' for CPU)")
     p.add_argument("--batch-size", type=int, default=2, help="Inference batch size per GPU")
-    p.add_argument("--cuda-replay", action="store_true",
-                   help="Opt in to checked WSM v3 CUDA replay (BF16, batch 4, side 192, half-res Q, --no-tifxyz)")
+    p.add_argument("--cuda-replay", nargs="?", const="on", choices=("auto", "on", "off"), default="auto",
+                   help="Try checked replay on tested RTX 4090 builds (WSM v3 BF16, batch 4, side 192, "
+                        "half-res Q, --no-tifxyz). Use on to require it or off for standard inference.")
     p.add_argument("--compile", action="store_true", help="Enable torch.compile on model")
     p.add_argument("--fp32", action="store_true", help="Disable bf16 autocast")
     p.add_argument("--use-raw-model", action="store_true", help="Use raw model weights instead of EMA")
