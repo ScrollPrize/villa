@@ -8,7 +8,7 @@ import torch
 from torch.nn import functional as F
 
 from vesuvius.neural_tracing.winding_models.triton_kernels import trilinear_upsample_3d
-from .model import invert_oh_to_vol, sample_grouped_3d
+from .model import apply_oh_to_vol, invert_oh_to_vol, sample_grouped_3d
 from .neighbors import sheet_position
 from .losses import (
     _crossing_hinge,
@@ -33,6 +33,8 @@ DEFAULTS = {
     "context_direction_weight": 0.,
     "context_signed_loss": False,
     "coarse_deep_sup_weight": 0.,
+    "siamese_overlap_weight": 0.,
+    "siamese_band_weight": 0.25,
     "band_weight": 1.5,
     "orientation_weight": 2.0,
     "winding_weight": 2.0,
@@ -63,8 +65,10 @@ def validate_config(cfg):
             raise ValueError(f"Invalid {name}={value!r}")
     if cfg["placement_slope_min"] > cfg["placement_slope_max"]:
         raise ValueError("placement_slope_min exceeds placement_slope_max")
-    if not cfg["pooled_phasor_grid"] or cfg["phase_snap_width"] <= 0 or cfg["decoder_96_only"]:
-        raise ValueError("Atlas v15 requires a full decoder with pooled phasor and sheet snap")
+    if cfg["phase_snap_width"] <= 0 or cfg["decoder_96_only"] or (
+        not cfg.get("coarse_unet_2x", False) and not cfg["pooled_phasor_grid"]
+    ):
+        raise ValueError("Atlas v15 requires a full decoder with sheet snap (and pooled phasor unless coarse_unet_2x)")
 
 
 def uses_face_teacher(cfg):
@@ -429,6 +433,132 @@ def surface_localization_loss(phi, global_phi, pts, normals, valid, cube_idx, wr
     }
 
 
+@torch.no_grad()
+def siamese_pair_target(
+    ema_model,
+    phi_global_a: torch.Tensor,
+    c_cube_a: torch.Tensor,
+    batch: dict,
+    device: torch.device,
+) -> dict[str, torch.Tensor]:
+    """Run the EMA fine refiner on shifted, independently O_h-rotated & CT-augmented `pair_ct`,
+    reusing `phi_global_a.detach()` transformed into Crop B's O_h frame and sharing `c_cube_a`
+    (zero EMA ViT forward, exact shared global phase coordinate system)."""
+    if ema_model is None or ema_model.training:
+        raise ValueError("siamese_pair_target requires an eval-mode EMA model")
+    pair_ct = batch["pair_ct"].to(device, non_blocking=True)
+    o_b_aug = batch["pair_o_b_aug"].to(device, non_blocking=True)
+    flips_a = batch["pair_flips_a"].tolist()
+    perm_a = batch["pair_perm_a"].tolist()
+    flips_b = batch["pair_flips_b"].tolist()
+    perm_b = batch["pair_perm_b"].tolist()
+    pg_b_list = []
+    pg_det = phi_global_a.detach()
+    for i in range(int(pg_det.shape[0])):
+        world = invert_oh_to_vol(pg_det[i, 0], tuple(bool(v) for v in flips_a[i]), tuple(int(v) for v in perm_a[i]))
+        in_b = apply_oh_to_vol(world, tuple(bool(v) for v in flips_b[i]), tuple(int(v) for v in perm_b[i]))
+        pg_b_list.append(in_b[None, None])
+    phi_global_b = torch.cat(pg_b_list, dim=0)
+    with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=(device.type == "cuda")):
+        out_b = ema_model(
+            pair_ct,
+            phi_global=phi_global_b,
+            fine_origin_cells=o_b_aug,
+            phase_offset=c_cube_a.detach(),
+            pair_target=True,
+        )
+    return {
+        "phi_96": out_b["phi_96"].detach(),
+        "phi_192": out_b["phi_192"].detach(),
+        "band": out_b["band"].detach(),
+    }
+
+
+def siamese_overlap_loss(
+    out_a: dict[str, torch.Tensor],
+    out_b: dict[str, torch.Tensor],
+    ct_a: torch.Tensor,
+    ct_b: torch.Tensor,
+    batch: dict,
+    *,
+    beta: float = 0.10,
+    band_weight: float = 0.25,
+) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+    """Exact unwrapped overlap consistency between Student Crop A and shifted, independently O_h-rotated
+    & CT-augmented EMA Crop B sharing the same `phi_global` and `c_region` (`sign=+1`, `offset=0`)."""
+    zero_g = out_a["phi_96"].float().sum() * 0.0 + out_a["phi_192"].float().sum() * 0.0 + out_a["band"].float().sum() * 0.0
+    side = int(ct_a.shape[-1])
+    half = side // 2
+    valid_list = batch["pair_valid"].tolist()
+    o_a_list = batch["pair_o_a_world"].tolist()
+    o_b_list = batch["pair_o_b_world"].tolist()
+    flips_a = batch["pair_flips_a"].tolist()
+    perm_a = batch["pair_perm_a"].tolist()
+    flips_b = batch["pair_flips_b"].tolist()
+    perm_b = batch["pair_perm_b"].tolist()
+
+    l96_list, l192_list, lband_list = [], [], []
+    n_paired = 0
+    for i in range(int(ct_a.shape[0])):
+        if not bool(valid_list[i]):
+            continue
+        d_vox = [16 * (int(o_b_list[i][ax]) - int(o_a_list[i][ax])) for ax in range(3)]
+        sl_a_192 = tuple(slice(max(0, dv), min(side, side + dv)) for dv in d_vox)
+        sl_b_192 = tuple(slice(max(0, -dv), min(side, side - dv)) for dv in d_vox)
+        if any(s.stop <= s.start for s in sl_a_192):
+            continue
+        sl_a_96 = tuple(slice(max(0, dv // 2), min(half, half + dv // 2)) for dv in d_vox)
+        sl_b_96 = tuple(slice(max(0, -dv // 2), min(half, half - dv // 2)) for dv in d_vox)
+
+        oa = (tuple(bool(v) for v in flips_a[i]), tuple(int(v) for v in perm_a[i]))
+        ob = (tuple(bool(v) for v in flips_b[i]), tuple(int(v) for v in perm_b[i]))
+        cta_w = invert_oh_to_vol(ct_a[i], *oa)[sl_a_192]
+        ctb_w = invert_oh_to_vol(ct_b[i], *ob)[sl_b_192]
+        valid_192 = (cta_w != 0) & (ctb_w != 0)
+        v_f = valid_192.float()
+        if float(v_f.sum()) < 1.0:
+            continue
+
+        bp_b = invert_oh_to_vol(out_b["band"][i, 0], *ob)[sl_b_192].float().sigmoid().detach()
+        w_192 = bp_b.square() * v_f
+        w_96 = F.avg_pool3d(w_192[None, None], 2)[0, 0]
+
+        p96_a = invert_oh_to_vol(out_a["phi_96"][i, 0], *oa)[sl_a_96].float()
+        p96_b = invert_oh_to_vol(out_b["phi_96"][i, 0], *ob)[sl_b_96].float().detach()
+        l96 = (F.smooth_l1_loss(p96_a, p96_b, beta=beta, reduction="none") * w_96).sum() / w_96.sum().clamp_min(1.0)
+
+        p192_a = invert_oh_to_vol(out_a["phi_192"][i, 0], *oa)[sl_a_192].float()
+        p192_b = invert_oh_to_vol(out_b["phi_192"][i, 0], *ob)[sl_b_192].float().detach()
+        l192 = (F.smooth_l1_loss(p192_a, p192_b, beta=beta, reduction="none") * w_192).sum() / w_192.sum().clamp_min(1.0)
+
+        band_a = invert_oh_to_vol(out_a["band"][i, 0], *oa)[sl_a_192].float()
+        lband = (F.binary_cross_entropy_with_logits(band_a, bp_b, reduction="none") * v_f).sum() / v_f.sum().clamp_min(1.0)
+
+        l96_list.append(l96)
+        l192_list.append(l192)
+        lband_list.append(lband)
+        n_paired += 1
+
+    if n_paired == 0:
+        z = zero_g
+        return z, {
+            "siamese_phi96_loss": z.detach(),
+            "siamese_phi192_loss": z.detach(),
+            "siamese_band_loss": z.detach(),
+            "siamese_paired": ct_a.new_zeros((), dtype=torch.float32),
+        }
+    l96_m = torch.stack(l96_list).mean()
+    l192_m = torch.stack(l192_list).mean()
+    lband_m = torch.stack(lband_list).mean()
+    total = l96_m + l192_m + float(band_weight) * lband_m
+    return total, {
+        "siamese_phi96_loss": l96_m.detach(),
+        "siamese_phi192_loss": l192_m.detach(),
+        "siamese_band_loss": lband_m.detach(),
+        "siamese_paired": ct_a.new_tensor(n_paired / float(ct_a.shape[0]), dtype=torch.float32),
+    }
+
+
 def geometry_loss(out, ct, code, sheets, sheet_meta, pair_bounds, cfg, *,
                   slope_fn=integer_crossing_slope_loss, snap_fn=snap_slope_loss):
     """Train the global pyramid and its detached local refinements separately."""
@@ -450,18 +580,19 @@ def geometry_loss(out, ct, code, sheets, sheet_meta, pair_bounds, cfg, *,
     metrics.update(snap_metrics)
     metrics.update(winding_loss=winding.detach(), integer_slope_loss=slope.detach(),
                    flat_fraction=flat.detach(), snap_slope_loss=snap.detach())
-    if has_coarse_pyr and "delta_phi_24" in out:
-        d24 = out["delta_phi_24"].detach().float()
+    if has_coarse_pyr:
         d48 = out["delta_phi_48"].detach().float()
         metrics["coarse_winding_loss"] = m_pgt["phase_24_loss"]
-        metrics["delta_24_rms"] = d24.square().mean().sqrt()
         metrics["delta_48_rms"] = d48.square().mean().sqrt()
-        m24 = float(cfg.get("coarse_delta_24_max_turns", 0.0))
         m48 = float(cfg.get("coarse_delta_48_max_turns", 0.0))
-        if m24 > 0.0:
-            metrics["delta_24_sat"] = (d24.abs() > 0.9 * m24).float().mean()
         if m48 > 0.0:
             metrics["delta_48_sat"] = (d48.abs() > 0.9 * m48).float().mean()
+        if "delta_phi_24" in out:
+            d24 = out["delta_phi_24"].detach().float()
+            metrics["delta_24_rms"] = d24.square().mean().sqrt()
+            m24 = float(cfg.get("coarse_delta_24_max_turns", 0.0))
+            if m24 > 0.0:
+                metrics["delta_24_sat"] = (d24.abs() > 0.9 * m24).float().mean()
     return (
         cfg["winding_weight"] * winding + cfg["placement_weight"] * place + cfg["crossing_weight"] * cross
         + cfg["integer_slope_weight"] * slope + cfg["snap_slope_weight"] * snap

@@ -67,7 +67,10 @@ attention, BF16 autocast and `phase_snap_triton` enabled.
   "checkpoint_save_projections": "outputs",
   "decoder_grad_checkpointing": false,
   "triton_attention_48": true,
-  "triton_stem_grad": true
+  "triton_stem_grad": true,
+  "triton_encoder_grad": true,
+  "triton_decoder_grad": true,
+  "compile_phasor": true
 }
 ```
 
@@ -98,19 +101,84 @@ with `decoder_grad_checkpointing` when `grad_checkpointing` is enabled.
   along with normalization and upsampling.
 - `true` (default) checkpoints both stages without explicitly saving convolution outputs.
 
-The two Triton options are off by default. `triton_attention_48` requires
+These Triton options are off by default. `triton_attention_48` requires
 `vit_attention_mode: "full"`. It uses tiled full attention for unmasked BF16
-training with 48 channels per head, zero dropout and SM 12.0. It keeps all
-prefix and spatial tokens. The query gradient uses FP32 atomic additions, so
-rounding can vary between runs. `triton_stem_grad` computes the weight gradient
+training with 48 channels per head and zero dropout. It keeps all prefix
+and spatial tokens. SM 8.0 uses a 128-query Triton tile and PyTorch FlashAttention
+backward when PyTorch includes FlashAttention. SM 12.0 uses Triton
+in both directions. Query gradients can vary slightly between runs due to
+the order of FP32 additions. `triton_stem_grad` computes the weight gradient
 of the 1-to-32 channel CT convolution directly from the channels-last output
-gradient during CUDA BF16 autocast. Both use the original operations when
-deterministic algorithms are requested, during no-grad evaluation or when
-Triton is unavailable. Expect small numerical differences during training.
+gradient during CUDA BF16 autocast. On SM 8.0 with widths divisible by 64,
+it also computes the forward pass for contiguous CT inputs, including EMA
+inputs. The kernel packs the 27 spatial taps into a 32-column product.
+
+`triton_encoder_grad` specializes gradients of the 32- and 64-channel residual
+convolutions and the first stride-two convolution. `triton_decoder_grad` computes
+weight gradients for 3³ convolutions from 128 to 64, 64 to 64 and 64 to 32
+channels in the decoder and orientation head. SM 12.0 uses all these paths.
+SM 8.0 uses the stride-two input gradient and the 64-to-32 weight gradient.
+Both options require CUDA BF16
+autocast, channels-last activations and spatial dimensions divisible by 32.
+The 32-input path also requires width divisible by 64. The wider paths require
+height at least 96. The weight gradient kernel reuses neighboring rows across
+three taps and sums partial products in FP32. Its temporary storage grows
+with the number of tiles. The same reduction also runs on eligible
+`phase_snap_triton` convolutions.
+
+The four Triton options above fall back to the original operations when
+deterministic algorithms are requested or Triton is unavailable. Expect
+small numerical differences from convolution and attention rounding.
+
+With `compile_model`, `compile_phasor` lets PyTorch compile the full-resolution
+pooled phasor head together with the other heads during training. This lets the
+compiler combine feature gradients. It defaults to false. Keep it off with
+DDPOptimizer, which can fail when subgraph boundaries carry Python integers.
+Evaluation and the chunked pooling fallback still run the head eagerly.
 
 These settings preserve parameter names and shapes. Batch size is per GPU.
 Account for the number of GPUs and `accum` when choosing the number of crops
 per optimizer step.
+
+### Siamese coarse U-Net on a single A100 or RTX 5090
+
+`atlas30k_coarse_unet_siamese.json` uses two 192³ student crops per update.
+Each has a 2× context crop for the ViT and an independently augmented, shifted
+fine crop for the EMA U-Net. The teacher reuses the detached regional phase
+and phase offset. It skips the ViT and orientation head. The paired loss ramps
+from zero at step 500 to its full weight at step 1000.
+
+The config pins `warm_start` to the coarse pyramid step-4000 checkpoint. Set `index_path`,
+`cache_dir` and `out` for the host. The trainer loads the EMA backbone, scale
+embedding, token features and coarse phase head. The fine U-Net and fine heads
+start fresh. Run from the repository root in the training environment with
+the native CUDA reader available.
+
+```bash
+export PYTHONPATH="$PWD/vesuvius/src:$PWD/dinovol:${PYTHONPATH:-}"
+export PYTORCH_ALLOC_CONF=expandable_segments:True
+python -m vesuvius.neural_tracing.winding_models.atlas_surface.train --config /path/to/local-config.json
+```
+
+The 80 GB A100 config disables gradient checkpointing throughout. On SM 8.0,
+`phase_snap_triton` reuses input rows across the dilated 16-channel convolutions
+and accumulates weight gradients in FP32. Allow for a higher first-update peak
+while cuDNN selects convolution algorithms.
+
+On a 32 GB RTX 5090, set `grad_checkpointing`, `decoder_grad_checkpointing`,
+`coarse_grad_checkpointing` and `checkpoint_save_attention` to `true` and set
+`checkpoint_save_projections` to `"outputs"` for batch two.
+The fine U-Net checkpoints the 192³ encoder and both high-resolution decoder
+stages. The orientation head retains its spatial convolution and recomputes
+the FP32 projection input. The snap head keeps its activations. The 5090
+kernels specialize the bias-free fine stem, 32-channel residual and orientation
+gradients, and the snap input with three detached channels. Parameter names,
+shapes and BF16 autocast are unchanged.
+
+For this U-Net, `coarse_grad_checkpointing: true` also recomputes the coarse
+CT encoder convolutions in backward. Set it to `false` for maximum throughput
+if memory permits. With `grad_checkpointing: true` the ViT still uses
+checkpointing in both cases.
 
 ### Fine-resolution training with 2× context
 

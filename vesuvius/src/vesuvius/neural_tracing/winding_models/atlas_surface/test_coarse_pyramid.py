@@ -332,9 +332,12 @@ def test_resolve_config_coarse_pyramid(tmp_path):
     assert resolved["checkpoint_save_projections"] == "none"
     assert resolved["triton_attention_48"] is False
     assert resolved["triton_stem_grad"] is False
+    assert resolved["triton_encoder_grad"] is False
+    assert resolved["triton_decoder_grad"] is False
+    assert resolved["compile_phasor"] is False
     assert resolved["decoder_grad_checkpointing"] is True
     for key in ("checkpoint_save_attention", "checkpoint_save_projections", "decoder_grad_checkpointing",
-                "triton_attention_48", "triton_stem_grad"):
+                "triton_attention_48", "triton_stem_grad", "triton_encoder_grad", "triton_decoder_grad", "compile_phasor"):
         cfg_path.write_text(json.dumps(dict(base_cfg, **{key: "false"})))
         with pytest.raises(ValueError, match=key):
             train.load_v9_config(cfg_path)

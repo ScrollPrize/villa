@@ -118,6 +118,24 @@ def test_group_norm_3d_fwd_bwd():
         assert torch.allclose(b_ref.grad, b_op.grad, atol=1e-3, rtol=1e-3)
 
 
+@pytest.mark.skipif(not (torch.cuda.is_available() and HAS_TRITON), reason="needs CUDA + Triton")
+def test_huber_variable_sheet_count():
+    """The first four counts occur at steps 4, 5, 7 and 22 of the 192³ training probe."""
+    from vesuvius.neural_tracing.winding_models.triton_kernels import _huber_tile
+
+    torch.manual_seed(136)
+    for k, tile in ((2, 16), (9, 16), (3, 16), (7, 16), (16, 16), (17, 32), (33, 64)):
+        assert _huber_tile(k, 1024) == (tile, 256)
+        ids = torch.arange(k, dtype=torch.float32)
+        phases = ids[:, None] + 0.3 * torch.randn(k, 1024)
+        mask = torch.rand_like(phases) > 0.2
+        mask[-1] = False
+        ref = L._solve_huber_offset_masked(phases, mask, ids, 1.)
+        for sample, sign in ((phases, 1.), (-phases, torch.tensor(-1., device="cuda"))):
+            got = solve_huber_offset_masked_fast(sample.cuda(), mask.cuda(), ids.cuda(), sign)
+            torch.testing.assert_close(got.cpu(), ref, atol=1.e-5, rtol=0.)
+
+
 def test_phasor_demod_pool_3d_fallback_and_cuda():
     torch.manual_seed(4)
     feat = torch.randn((1, 32, 32, 32, 32), dtype=torch.float32, requires_grad=True)
@@ -259,18 +277,20 @@ def test_huber_bisect_tensor_sign_no_graph_break():
 
 
 @pytest.mark.skipif(not (torch.cuda.is_available() and HAS_TRITON), reason="needs CUDA + Triton")
-@pytest.mark.parametrize("cin,cout,dil", [(35, 16, 1), (16, 16, 2), (16, 16, 16), (32, 32, 1)])
+@pytest.mark.parametrize("cin,cout,dil", [(35, 16, 1), (16, 16, 2), (16, 16, 4), (16, 16, 16), (32, 32, 1)])
 def test_conv333_cl_matches_conv3d(cin, cout, dil):
     """Forward, input, weight and bias gradients of the channels-last Triton 3x3x3 convolution against cuDNN under
     bf16 autocast, on a non-cubic crop (bf16 rounding is the only expected difference)."""
     torch.manual_seed(0)
     cl = torch.channels_last_3d
-    shape = (2, cin, 20, 24, 28)
+    # Dilation four exercises the interleaved four-row kernel on SM120.
+    spatial = (8, 16, 64) if dil == 4 else (20, 24, 28)
+    shape = (2, cin, *spatial)
     conv_ref = torch.nn.Conv3d(cin, cout, 3, padding=dil, dilation=dil).cuda()
     conv_new = torch.nn.Conv3d(cin, cout, 3, padding=dil, dilation=dil).cuda()
     conv_new.load_state_dict(conv_ref.state_dict())
     x0 = torch.randn(shape, device="cuda", dtype=torch.bfloat16).contiguous(memory_format=cl)
-    g = torch.randn((2, cout, 20, 24, 28), device="cuda", dtype=torch.bfloat16).contiguous(memory_format=cl)
+    g = torch.randn((2, cout, *spatial), device="cuda", dtype=torch.bfloat16).contiguous(memory_format=cl)
     out = {}
     for name, conv, fn in (("ref", conv_ref, lambda x: conv_ref(x)), ("new", conv_new, lambda x: conv333_cl(x, conv_new))):
         x = x0.clone().requires_grad_(True)
@@ -284,25 +304,30 @@ def test_conv333_cl_matches_conv3d(cin, cout, dil):
 
 
 @pytest.mark.skipif(not (torch.cuda.is_available() and HAS_TRITON), reason="needs CUDA + Triton")
-@pytest.mark.parametrize("cin,dilation", [(16, 4), (16, 16), (64, 1)])
-def test_snap_weight_gradient_strips(cin, dilation):
+@pytest.mark.parametrize("cin,dilation,height", [(16, 4, 12), (16, 16, 12), (32, 1, 24), (64, 1, 12),
+                                                  (16, 4, 64), (16, 16, 192), (64, 1, 32)])
+def test_snap_weight_gradient_strips(cin, dilation, height):
     from vesuvius.neural_tracing.winding_models.triton_kernels import _conv333_weight_grad
 
     torch.manual_seed(28)
-    x, g = [torch.randn(2, 8, 12, 64, c, device="cuda", dtype=torch.bfloat16).movedim(-1, 1)
+    x, g = [torch.randn(2, 8, height, 64, c, device="cuda", dtype=torch.bfloat16).movedim(-1, 1)
             for c in (cin, 16)]
     got = _conv333_weight_grad(x, g, dilation)
-    weight = torch.zeros(16, cin, 3, 3, 3, device="cuda", requires_grad=True)
-    ref, = torch.autograd.grad(F.conv3d(x.float(), weight, padding=dilation, dilation=dilation), weight, g.float())
-    torch.testing.assert_close(got, ref, atol=0.002, rtol=2.e-5)
+    # Use a double reference for long reductions where cuDNN's FP32
+    # summation error alone can exceed the absolute tolerance near zero.
+    dtype = torch.float64 if height > 12 else torch.float32
+    weight = torch.zeros(16, cin, 3, 3, 3, device="cuda", dtype=dtype, requires_grad=True)
+    ref, = torch.autograd.grad(F.conv3d(x.to(dtype), weight, padding=dilation, dilation=dilation), weight, g.to(dtype))
+    torch.testing.assert_close(got.to(dtype), ref, atol=0.002, rtol=2.e-5)
 
 
 @pytest.mark.skipif(not (torch.cuda.is_available() and HAS_TRITON), reason="needs CUDA + Triton")
-def test_snap_split_input_matches_concatenation():
+@pytest.mark.parametrize("channels,shape", [(64, (7, 9, 13)), (32, (8, 24, 64))])
+def test_snap_split_input_matches_concatenation(channels, shape):
     """The three detached channels still contribute to the first convolution's weight gradient."""
     torch.manual_seed(42)
-    conv = torch.nn.Conv3d(67, 16, 3, padding=1).cuda()
-    x = torch.randn(2, 64, 7, 9, 13, device="cuda", dtype=torch.bfloat16)
+    conv = torch.nn.Conv3d(channels + 3, 16, 3, padding=1).cuda()
+    x = torch.randn(2, channels, *shape, device="cuda", dtype=torch.bfloat16)
     x = x.contiguous(memory_format=torch.channels_last_3d).requires_grad_()
     aux = torch.randn_like(x[:, :3]).contiguous()
     ref = conv333_cl(torch.cat((x, aux), dim=1), conv)
@@ -312,8 +337,17 @@ def test_snap_split_input_matches_concatenation():
     expected = torch.autograd.grad(ref, inputs, grad)
     got = torch.autograd.grad(actual, inputs, grad)
     torch.testing.assert_close(actual, ref)
-    for a, b in zip(got, expected):
-        torch.testing.assert_close(a, b)
+    torch.testing.assert_close(got[0], expected[0])
+    torch.testing.assert_close(got[2], expected[2])
+    if channels == 32:
+        # The 32-channel path rolls the feature gradient reduction across rows.
+        # Compare all 35 weight channels to a common double-precision sum.
+        w = conv.weight.detach().double().requires_grad_()
+        y = F.conv3d(torch.cat((x.detach(), aux), dim=1).double(), w, padding=1)
+        dw, = torch.autograd.grad(y, w, grad.double())
+        torch.testing.assert_close(got[1].double(), dw, atol=0.002, rtol=2.e-5)
+    else:
+        torch.testing.assert_close(got[1], expected[1])
 
 
 @pytest.mark.skipif(not (torch.cuda.is_available() and HAS_TRITON), reason="needs CUDA + Triton")
@@ -398,8 +432,9 @@ def test_compiled_checkpoint_rope_grads_match_eager(use_triton_attention, projec
         assert cos > 0.999 and rel_norm < 0.02, f"{name}: cos={cos:.5f}, rel_norm={rel_norm:.4f}"
 
 
-@pytest.mark.skipif(not (torch.cuda.is_available() and HAS_TRITON and torch.cuda.get_device_capability() == (12, 0)),
-                    reason="needs SM120 + Triton")
+@pytest.mark.skipif(not (torch.cuda.is_available() and HAS_TRITON
+                         and torch.cuda.get_device_capability() in ((8, 0), (12, 0))),
+                    reason="needs SM80 or SM120 + Triton")
 @pytest.mark.parametrize("tokens", [63, 128, 389])
 def test_attention48_matches_sdpa(tokens):
     """Include prefix tails, batched heads, noncontiguous qkv slices and upstream gradient."""
@@ -422,16 +457,19 @@ def test_attention48_matches_sdpa(tokens):
 
 
 @pytest.mark.skipif(not (torch.cuda.is_available() and HAS_TRITON), reason="needs CUDA + Triton")
-def test_stem_weight_gradient():
+@pytest.mark.parametrize("fine", [False, True])
+def test_stem_weight_gradient(fine):
     from vesuvius.neural_tracing.winding_models.triton_kernels import patch_stem_grad
 
     torch.manual_seed(17)
-    model = AtlasV9Model(init_backbone="none").cuda()
-    stem = model.backbone.down_projection.stem
-    conv = stem.convs[0].conv
+    if fine:
+        stem = conv = torch.nn.Conv3d(1, 32, 3, padding=1, bias=False).cuda()
+    else:
+        stem = AtlasV9Model(init_backbone="none").cuda().backbone.down_projection.stem
+        conv = stem.convs[0].conv
     x = torch.randn(2, 1, 11, 13, 71, device="cuda")
     grad = torch.randn(2, 11, 13, 71, 32, device="cuda", dtype=torch.bfloat16).movedim(-1, 1)
-    params = (conv.weight, conv.bias)
+    params = tuple(conv.parameters())
     with torch.autocast("cuda", dtype=torch.bfloat16):
         expected = conv(x)
         patch_stem_grad(stem)
@@ -443,3 +481,95 @@ def test_stem_weight_gradient():
     with torch.autocast("cuda", dtype=torch.bfloat16):
         y = conv(x.requires_grad_())
     assert torch.isfinite(torch.autograd.grad(y, x, grad)[0]).all()
+
+
+@pytest.mark.skipif(not (torch.cuda.is_available() and HAS_TRITON and torch.cuda.get_device_capability() == (8, 0)),
+                    reason="needs SM80 + Triton")
+@pytest.mark.parametrize("bias", [False, True])
+def test_ampere_ct_stem(bias):
+    from vesuvius.neural_tracing.winding_models.triton_kernels import patch_stem_grad
+
+    torch.manual_seed(45)
+    conv = torch.nn.Conv3d(1, 32, 3, padding=1, bias=bias).cuda()
+    x = torch.randn(2, 1, 7, 13, 128, device="cuda")
+    grad = torch.randn(2, 32, 7, 13, 128, device="cuda", dtype=torch.bfloat16)
+    with torch.autocast("cuda", dtype=torch.bfloat16):
+        expected = conv(x)
+        patch_stem_grad(conv)
+        actual = torch.compile(conv, fullgraph=True)(x)
+        with torch.no_grad():
+            torch.testing.assert_close(conv(x), actual)
+    assert actual.is_contiguous(memory_format=torch.channels_last_3d)
+    params = tuple(conv.parameters())
+    got = torch.autograd.grad(actual, params, grad)
+    ref = torch.autograd.grad(expected, params, grad)
+    for a, b in zip((actual, *got), (expected, *ref)):
+        assert (a.float() - b.float()).norm() < 0.005 * b.float().norm()
+
+
+@pytest.mark.skipif(not (torch.cuda.is_available() and HAS_TRITON
+                         and torch.cuda.get_device_capability() in ((8, 0), (12, 0))),
+                    reason="needs SM80 or SM120 + Triton")
+@pytest.mark.parametrize("cin,cout,stride", [(32, 32, 1), (32, 64, 2), (64, 32, 1), (64, 64, 1), (128, 64, 1)])
+def test_spatial_convolution_gradients(cin, cout, stride):
+    """Include batch boundaries, non-cubic inputs and all eight parities of the stride-two gradient."""
+    from vesuvius.neural_tracing.winding_models.triton_kernels import patch_decoder_grad, patch_encoder_grad
+
+    torch.manual_seed(93)
+    conv = torch.nn.Conv3d(cin, cout, 3, padding=1, bias=False, stride=stride)
+    conv.to(device="cuda", memory_format=torch.channels_last_3d)
+    h, w = (96, 32) if cin >= 64 else (32, 64)
+    x = torch.randn(2, 32, h, w, cin, device="cuda", dtype=torch.bfloat16).movedim(-1, 1).requires_grad_()
+    with torch.autocast("cuda", dtype=torch.bfloat16):
+        expected = conv(x)
+    grad = torch.randn_like(expected).contiguous()
+    params = (x, conv.weight)
+    ref = torch.autograd.grad(expected, params, grad)
+    patch = patch_encoder_grad if cin == 32 else patch_decoder_grad
+    patch(conv)
+    for fn in (conv, torch.compile(conv, fullgraph=True)):
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            actual = fn(x)
+        torch.testing.assert_close(actual, expected)
+        for got, want in zip(torch.autograd.grad(actual, params, grad), ref):
+            assert (got.float() - want.float()).norm() < 0.005 * want.float().norm()
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(
+    not (torch.cuda.is_available() and HAS_TRITON), reason="needs CUDA + Triton"))])
+def test_upsampled_decoder_skip(device):
+    from vesuvius.neural_tracing.winding_models.triton_kernels import ConvGNSiLU3d
+
+    torch.manual_seed(91)
+    proj = ConvGNSiLU3d(torch.nn.Conv3d(9, 16, 1), torch.nn.GroupNorm(4, 16), torch.nn.SiLU())
+    proj.to(device=device, memory_format=torch.channels_last_3d)
+    skip = torch.randn(2, 8, 10, 14, 9, device=device).movedim(-1, 1).requires_grad_()
+    low = torch.randn(2, 4, 5, 7, 16, device=device).movedim(-1, 1).requires_grad_()
+    expected = torch.cat((trilinear_upsample_3d(low, (8, 10, 14)), proj(skip)), dim=1)
+    actual = proj(skip, upsample=low)
+    torch.testing.assert_close(actual, expected)
+    grad = torch.randn_like(expected)
+    args = (skip, low, *proj.parameters())
+    for got, want in zip(torch.autograd.grad(actual, args, grad), torch.autograd.grad(expected, args, grad)):
+        torch.testing.assert_close(got, want)
+
+
+@pytest.mark.skipif(not (torch.cuda.is_available() and HAS_TRITON), reason="needs CUDA + Triton")
+def test_compiled_phasor_gradients():
+    from vesuvius.neural_tracing.winding_models.atlas_surface.model import PooledPhasorHead
+
+    torch.manual_seed(92)
+    head = PooledPhasorHead(16, grid=4, width=8, compile_phasor=True).cuda()
+    # The zero-initialized output would hide errors in the feature gradient.
+    with torch.no_grad():
+        head.out_proj.weight.normal_(std=0.1)
+    feat = torch.randn(1, 16, 16, 16, 16, device="cuda", dtype=torch.bfloat16).movedim(-1, 1).requires_grad_()
+    ct, phase, bp = torch.randn(3, 1, 1, 16, 16, 16, device="cuda")
+    args = (feat, ct, ct.abs(), phase, F.avg_pool3d(phase, 2), bp.sigmoid())
+    ref = head(*args)
+    got = torch.compile(head, fullgraph=True)(*args)
+    torch.testing.assert_close(got, ref, atol=1.e-5, rtol=1.e-4)
+    inputs = (feat, head.ev_proj.weight, head.out_proj.weight)
+    grad = torch.randn_like(ref)
+    for a, b in zip(torch.autograd.grad(got, inputs, grad), torch.autograd.grad(ref, inputs, grad)):
+        assert torch.isfinite(a).all() and (a.float() - b.float()).norm() < 0.01 * b.float().norm()

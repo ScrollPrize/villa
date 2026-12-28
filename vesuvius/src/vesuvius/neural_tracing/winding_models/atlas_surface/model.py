@@ -36,8 +36,11 @@ from vesuvius.neural_tracing.winding_models.atlas_winding.atlas_mini_h import (
 from vesuvius.neural_tracing.winding_models.triton_kernels import (
     ConvGNSiLU3d,
     ConvGNSiLUConv3d,
+    can_pool_phasors,
     conv333_cl,
     convert_conv3d_to_channels_last_3d,
+    patch_decoder_grad,
+    patch_encoder_grad,
     patch_fast_channel_norm,
     patch_fast_vit_attention,
     patch_fused_rms_norm,
@@ -426,14 +429,18 @@ def regional_phase_offset(
 def crop_coarse_with_halo(
     phi_global: torch.Tensor,
     fine_origin_cells: torch.Tensor | tuple[int, int, int] | list[int] | None = None,
+    *,
+    scale: int = 2,
 ) -> torch.Tensor:
-    """Slice a haloed sub-block from `phi_global` (`(B, C, gd, gh, gw)` at 2× spacing), upsample 2×
-    with `align_corners=False`, and trim the 2-cell upsampled halo so cell centers land bit-identically
-    on the fine crop's `y_24` (`(gd, gh, gw)`) lattice with zero boundary clamping.
+    """Slice a haloed sub-block from `phi_global` (`(B, C, gd, gh, gw)` at 2× spacing), upsample by
+    `scale` (`2` for fine `y_24`, `4` for fine `y_48`) with `align_corners=False`, and trim the
+    upsampled halo so cell centers land bit-identically on the fine lattice with zero clamping.
 
     `fine_origin_cells` specifies the fine crop's origin in coarse-cell units (16 native vx/cell),
     valid in `[1, g - g // 2 - 1]` along each axis (e.g., `[1, 11]` for `g=24`, centered at `6`).
     """
+    if scale < 2 or scale % 2:
+        raise ValueError(f"Expected even scale >= 2, got {scale}")
     b, c, gd, gh, gw = phi_global.shape
     if gd < 4 or gh < 4 or gw < 4 or gd % 4 or gh % 4 or gw % 4:
         raise ValueError(f"Coarse grid shape {(gd, gh, gw)} must have sides >= 4 divisible by 4")
@@ -469,8 +476,19 @@ def crop_coarse_with_halo(
         t = phi_global.gather(2, iz[:, None, :, None, None].expand(b, c, hd, gh, gw))
         t = t.gather(3, iy[:, None, None, :, None].expand(b, c, hd, hh, gw))
         halo = t.gather(4, ix[:, None, None, None, :].expand(b, c, hd, hh, hw))
-    up = trilinear_upsample_3d(halo.float().contiguous(), (2 * hd, 2 * hh, 2 * hw))
-    return up[:, :, 2 : 2 + gd, 2 : 2 + gh, 2 : 2 + gw]
+    up = trilinear_upsample_3d(halo.float().contiguous(), (scale * hd, scale * hh, scale * hw))
+    out_d, out_h, out_w = (scale // 2) * gd, (scale // 2) * gh, (scale // 2) * gw
+    return up[:, :, scale : scale + out_d, scale : scale + out_h, scale : scale + out_w]
+
+
+def _phase_grad_features_3d(phi: torch.Tensor) -> torch.Tensor:
+    """Shift-invariant, O_h-equivariant 4-ch coarse geometry `(dphi/dz, dphi/dy, dphi/dx, |grad phi|)`."""
+    p = F.pad(phi.float(), (1, 1, 1, 1, 1, 1), mode="replicate")
+    gz = 0.5 * (p[:, :, 2:, 1:-1, 1:-1] - p[:, :, :-2, 1:-1, 1:-1])
+    gy = 0.5 * (p[:, :, 1:-1, 2:, 1:-1] - p[:, :, 1:-1, :-2, 1:-1])
+    gx = 0.5 * (p[:, :, 1:-1, 1:-1, 2:] - p[:, :, 1:-1, 1:-1, :-2])
+    gmag = (gz.square() + gy.square() + gx.square() + 1e-6).sqrt()
+    return torch.cat((gz, gy, gx, gmag), dim=1)
 
 
 # ---------------------------------------------------------------------------
@@ -645,9 +663,9 @@ class CleanTrilinearDecoder(nn.Module):
             return self.ctx_96(y) if self.ctx_96 is not None else y
 
         def _stage_192(a: torch.Tensor, s0_raw: torch.Tensor, ct_in: torch.Tensor) -> torch.Tensor:
-            up = trilinear_upsample_3d(self.proj_96(a), (d, h, w))
-            s0 = self.skip0_proj(torch.cat((s0_raw, ct_in.to(s0_raw.dtype)), dim=1))
-            return self.block_192(torch.cat((up, s0), dim=1))
+            up = self.proj_96(a)
+            skip = torch.cat((s0_raw, ct_in.to(s0_raw.dtype)), dim=1)
+            return self.block_192(self.skip0_proj(skip, upsample=up))
 
         ckpt_kwargs = {}
         if use_ckpt == "selective":
@@ -696,12 +714,14 @@ class PooledPhasorHead(nn.Module):
         k_ev: int = 12,
         width: int = 48,
         max_turns: float = 0.55,
+        compile_phasor: bool = False,
     ):
         super().__init__()
         if type(grid) is not int or grid < 4 or grid % 2:
             raise ValueError("PooledPhasorHead grid must be an even integer >= 4")
         if not (math.isfinite(max_turns) and max_turns > 0):
             raise ValueError("PooledPhasorHead max_turns must be finite and positive")
+        self.compile_phasor = compile_phasor
         self.grid = grid
         self.k_ev = int(k_ev)
         self.max_turns = float(max_turns)
@@ -715,10 +735,15 @@ class PooledPhasorHead(nn.Module):
         nn.init.zeros_(self.out_proj.weight)
         nn.init.zeros_(self.out_proj.bias)
 
-    # Keep chunked 192³->G³ pooling and torch.gradient out of DDPOptimizer subgraphs
-    # (PyTorch 2.11 DDPOptimizer fails when a subgraph boundary carries Python ints).
-    @torch.compiler.disable
-    def forward(
+    def forward(self, feat, ct_std, ct_raw, base_192, base_96, bp):
+        # The fused pool is one custom op. Keeping it in the same compiled
+        # region as the other heads lets Inductor combine feature gradients.
+        fused = (self.compile_phasor and self.training and feat.shape[2:] == base_192.shape[2:]
+                 and can_pool_phasors(feat, self.grid))
+        compute = self._compute if fused else self._eager
+        return compute(feat, ct_std, ct_raw, base_192, base_96, bp)
+
+    def _compute(
         self,
         feat: torch.Tensor,
         ct_std: torch.Tensor,
@@ -818,6 +843,10 @@ class PooledPhasorHead(nn.Module):
             knots = self.max_turns * torch.tanh(self.out_proj(u0))
             knots_smooth = _spline_samples(knots)
             return trilinear_upsample_3d(knots_smooth, (d // 2, h // 2, w // 2))
+
+    # Keep the chunked fallback and the default DDP path out of the graph.
+    # PyTorch 2.11 DDPOptimizer fails at subgraph boundaries carrying Python ints.
+    _eager = torch.compiler.disable(_compute)
 
 
 class SheetSnapHead(nn.Module):
@@ -1000,6 +1029,113 @@ class FiberDecoder(nn.Module):
         return self._stage_192(h96, skip0, ct_std)
 
 
+class CoarseTokenFeatures(nn.Module):
+    """24³ coarse token bottleneck (`480 -> c3` + 2× ResBlock) matching `CleanTrilinearDecoder.token_features`."""
+
+    def __init__(self, c3: int = DECODER_WIDTHS[0]):
+        super().__init__()
+        self.tokens_proj = _proj1x1(480, c3)
+        self.bottom1 = Block(c3, c3)
+        self.bottom2 = Block(c3, c3)
+
+    def forward(self, tokens: torch.Tensor) -> torch.Tensor:
+        return self.bottom2(self.bottom1(self.tokens_proj(tokens)))
+
+
+class FineUNetRefiner(nn.Module):
+    """Lightweight pure-CNN 3D U-Net refiner for `coarse_unet_2x` (zero fine ViT).
+
+    Encodes fine `192³` CT down to `24³` via symmetric even-kernel stride-2 stages, fuses shift-invariant,
+    O_h-equivariant coarse phase gradients `(grad phi_coarse, |grad phi_coarse|)` at the `24³` dilated
+    bottleneck (~120 vx RF), and decodes back to `(y_24, y_48, y_96, feat_192)`.
+    """
+
+    def __init__(
+        self,
+        widths: tuple[int, int, int, int] = DECODER_WIDTHS,
+        *,
+        ctx_48: bool = True,
+        ctx_96: bool = True,
+    ):
+        super().__init__()
+        c3, c2, c1, c0 = widths  # default (256, 128, 64, 32)
+        g0 = 8 if c0 % 8 == 0 else 4
+        g1 = c1 // 8 if (c1 > 64 and c1 % 8 == 0) else 8
+
+        # Fine 3D CNN encoder: 192³ -> 96³ -> 48³ -> 24³ (even stride-2 kernels preserve voxel midpoints).
+        self.enc0_in = ConvGNSiLU3d(nn.Conv3d(1, c0, 3, padding=1, bias=False), nn.GroupNorm(g0, c0), nn.SiLU())
+        self.enc0 = Block(c0, c0, groups=g0)
+        self.down1 = ConvGNSiLU3d(nn.Conv3d(c0, c1, 2, stride=2, bias=False), nn.GroupNorm(g1, c1), nn.SiLU())
+        self.enc1 = Block(c1, c1, groups=g1)
+        self.down2 = ConvGNSiLU3d(nn.Conv3d(c1, c2, 2, stride=2, bias=False), nn.GroupNorm(8, c2), nn.SiLU())
+        self.enc2 = Block(c2, c2)
+        self.down3 = ConvGNSiLU3d(nn.Conv3d(c2, c3, 2, stride=2, bias=False), nn.GroupNorm(8, c3), nn.SiLU())
+        self.enc3 = Block(c3, c3)
+
+        # Shift-invariant, O_h-equivariant coarse geometry fusion + wide dilated 24³ bottleneck.
+        self.coarse_geom_proj = nn.Conv3d(4, c3, 1, bias=False)
+        self.ctx_24_a = DilatedResBlock(c3, d1=1, d2=2, zero_init=False)
+        self.ctx_24_b = DilatedResBlock(c3, d1=2, d2=4, zero_init=True)
+
+        # Acyclic trilinear decoder: 24³ -> 48³ -> 96³ -> 192³.
+        self.proj_24 = _proj1x1(c3, c2)
+        self.skip2_proj = _proj1x1(c2, c2)
+        self.block_48 = Block(2 * c2, c2)
+        self.ctx_48 = DilatedResBlock(c2, d1=1, d2=2, zero_init=True) if ctx_48 else None
+
+        self.proj_48 = _proj1x1(c2, c1, groups=g1)
+        self.skip1_proj = _proj1x1(c1, c1, groups=g1)
+        self.block_96 = Block(2 * c1, c1, groups=g1)
+        self.ctx_96 = DilatedResBlock(c1, d1=2, d2=4, groups=g1, zero_init=True) if ctx_96 else None
+
+        self.proj_96 = _proj1x1(c1, c0, groups=g0)
+        self.skip0_proj = _proj1x1(c0 + 1, c0, groups=g0)
+        self.block_192 = Block(2 * c0, c0, groups=g0)
+
+    def forward(
+        self,
+        ct_std: torch.Tensor,
+        phi_coarse_24: torch.Tensor,
+        *,
+        use_ckpt: bool = False,
+        phase_only: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
+        _, _, d, h, w = ct_std.shape
+
+        def _encode_192(x: torch.Tensor) -> torch.Tensor:
+            return self.enc0(self.enc0_in(x))
+
+        # Keep the skip, but release the full-resolution encoder intermediates
+        # before running the decoder and the paired EMA crop.
+        s0 = checkpoint(_encode_192, ct_std, use_reentrant=False) if use_ckpt else _encode_192(ct_std)
+        s1 = self.enc1(self.down1(s0))
+        s2 = self.enc2(self.down2(s1))
+        s3 = self.enc3(self.down3(s2))
+
+        c_geom = _phase_grad_features_3d(phi_coarse_24).to(s3.dtype)
+        y_24 = self.ctx_24_b(self.ctx_24_a(s3 + self.coarse_geom_proj(c_geom)))
+
+        up_48 = trilinear_upsample_3d(self.proj_24(y_24), (d // 4, h // 4, w // 4))
+        y_48 = self.block_48(torch.cat((up_48, self.skip2_proj(s2)), dim=1))
+        if self.ctx_48 is not None:
+            y_48 = self.ctx_48(y_48)
+
+        def _stage_96(a: torch.Tensor, s1_in: torch.Tensor) -> torch.Tensor:
+            up = trilinear_upsample_3d(self.proj_48(a), (d // 2, h // 2, w // 2))
+            y = self.block_96(torch.cat((up, self.skip1_proj(s1_in)), dim=1))
+            return self.ctx_96(y) if self.ctx_96 is not None else y
+
+        def _stage_192(a: torch.Tensor, s0_in: torch.Tensor, ct_in: torch.Tensor) -> torch.Tensor:
+            skip = torch.cat((s0_in, ct_in.to(s0_in.dtype)), dim=1)
+            return self.block_192(self.skip0_proj(skip, upsample=self.proj_96(a)))
+
+        y_96 = checkpoint(_stage_96, y_48, s1, use_reentrant=False) if use_ckpt else _stage_96(y_48, s1)
+        if phase_only:
+            return y_24, y_48, y_96, None
+        feat = checkpoint(_stage_192, y_96, s0, ct_std, use_reentrant=False) if use_ckpt else _stage_192(y_96, s0, ct_std)
+        return y_24, y_48, y_96, feat
+
+
 class ContextEncoder(nn.Module):
     """One context token per 16³ coarse voxels, centered on the same region as the fine crop."""
 
@@ -1052,6 +1188,7 @@ class AtlasV9Model(nn.Module):
         context_2x: bool = False,
         context_phase_head: bool = False,
         coarse_pyramid_2x: bool = False,
+        coarse_unet_2x: bool = False,
         coarse_delta_24_max_turns: float = 2.0,
         coarse_delta_48_max_turns: float = 1.0,
         coarse_grad_checkpointing: bool = False,
@@ -1059,6 +1196,9 @@ class AtlasV9Model(nn.Module):
         checkpoint_save_projections: Literal["none", "outputs", "mlp"] = "none",
         triton_attention_48: bool = False,
         triton_stem_grad: bool = False,
+        triton_encoder_grad: bool = False,
+        triton_decoder_grad: bool = False,
+        compile_phasor: bool = False,
         decoder_grad_checkpointing: bool | Literal["selective", "spatial"] = True,
     ):
         super().__init__()
@@ -1072,8 +1212,16 @@ class AtlasV9Model(nn.Module):
         if pooled_phasor_grid and (pooled_phasor_grid < 4 or pooled_phasor_grid % 2):
             raise ValueError("pooled_phasor_grid must be an even integer >= 4")
         self.geometry_v15 = geometry_v15
-        if geometry_v15 and (decoder_96_only or fiber_head or fiber_decoder or not pooled_phasor_grid or phase_snap_width <= 0):
-            raise ValueError("Atlas v15 needs the full decoder, phasor and snap, with no fiber head")
+        if coarse_unet_2x and (not geometry_v15 or context_2x or coarse_pyramid_2x):
+            raise ValueError("coarse_unet_2x requires Atlas v15 and cannot be combined with context_2x or coarse_pyramid_2x")
+        if coarse_unet_2x and pooled_phasor_grid:
+            raise ValueError("coarse_unet_2x omits PooledPhasorHead (set pooled_phasor_grid=0)")
+        if geometry_v15 and (
+            decoder_96_only or fiber_head or fiber_decoder or phase_snap_width <= 0
+            or (not coarse_unet_2x and not pooled_phasor_grid)
+        ):
+            raise ValueError("Atlas v15 needs the full decoder, snap (and phasor unless coarse_unet_2x), with no fiber head")
+        self.coarse_unet_2x = bool(coarse_unet_2x)
         self.pooled_phasor_grid = pooled_phasor_grid
         self.decoder_96_only = bool(decoder_96_only)
         self.widths = tuple(int(v) for v in widths)
@@ -1124,6 +1272,8 @@ class AtlasV9Model(nn.Module):
         patch_fast_channel_norm(self.backbone)
         self.vit_attention_mode = str(vit_attention_mode).lower().strip()
         self.freeze_down_projection = bool(freeze_down_projection)
+        if triton_encoder_grad:
+            patch_encoder_grad(self.backbone.down_projection)
         if triton_stem_grad:
             patch_stem_grad(self.backbone.down_projection.stem)
         if triton_attention_48:
@@ -1150,13 +1300,24 @@ class AtlasV9Model(nn.Module):
         self.backbone.norm.requires_grad_(True)
         self.backbone.eval()
 
-        self.decoder = CleanTrilinearDecoder(
-            widths=self.widths,
-            decoder_96_only=self.decoder_96_only,
-            ctx_48=bool(decoder_ctx_48),
-            ctx_96=bool(decoder_ctx_96),
-            condition_neighbors=geometry_v15,
-        )
+        if self.coarse_unet_2x:
+            self.coarse_token_features = CoarseTokenFeatures(c3)
+            self.decoder = FineUNetRefiner(
+                widths=self.widths,
+                ctx_48=bool(decoder_ctx_48),
+                ctx_96=bool(decoder_ctx_96),
+            )
+            if triton_stem_grad and c0 == 32:
+                patch_stem_grad(self.decoder.enc0_in[0])
+        else:
+            self.coarse_token_features = None
+            self.decoder = CleanTrilinearDecoder(
+                widths=self.widths,
+                decoder_96_only=self.decoder_96_only,
+                ctx_48=bool(decoder_ctx_48),
+                ctx_96=bool(decoder_ctx_96),
+                condition_neighbors=geometry_v15,
+            )
 
         self.heads = nn.ModuleDict()
         head_ch = c1 if self.decoder_96_only else c0
@@ -1169,6 +1330,9 @@ class AtlasV9Model(nn.Module):
             nn.Conv3d(q_hid, 5, 1),
             fp32_out=True,
         )
+        if triton_decoder_grad:
+            patch_decoder_grad(self.decoder, fine_unet=self.coarse_unet_2x)
+            patch_decoder_grad(self.heads["Q"], fine_unet=self.coarse_unet_2x)
         if coarse_pyramid_2x and (not geometry_v15 or context_2x):
             raise ValueError("coarse_pyramid_2x requires Atlas v15 and cannot be combined with context_2x")
         if not (math.isfinite(coarse_delta_24_max_turns) and coarse_delta_24_max_turns >= 0.0):
@@ -1180,12 +1344,16 @@ class AtlasV9Model(nn.Module):
         self.coarse_delta_48_max_turns = float(coarse_delta_48_max_turns)
         self.coarse_grad_checkpointing = bool(coarse_grad_checkpointing)
         self.coarse_scale_embed = (
-            nn.Parameter(torch.zeros(1, 1, BACKBONE["embed_dim"])) if self.coarse_pyramid_2x else None
+            nn.Parameter(torch.zeros(1, 1, BACKBONE["embed_dim"]))
+            if (self.coarse_pyramid_2x or self.coarse_unet_2x)
+            else None
         )
         if phase_head_res:
             if self.coarse_pyramid_2x:
                 self.heads["phi_coarse"] = ResidualPhaseHead(c3, d1=1, d2=2, linear_std=0.01)
                 self.heads["delta_phi_24"] = ResidualPhaseHead(c3, d1=1, d2=2, linear_std=0.0)
+            elif self.coarse_unet_2x:
+                self.heads["phi_coarse"] = ResidualPhaseHead(c3, d1=1, d2=2, linear_std=0.01)
             else:
                 self.heads["phi_24"] = ResidualPhaseHead(c3, d1=1, d2=2, linear_std=0.01)
             self.heads["delta_phi_48"] = ResidualPhaseHead(c2, d1=1, d2=2, linear_std=0.0)
@@ -1195,6 +1363,9 @@ class AtlasV9Model(nn.Module):
                 self.heads["delta_phi_24"] = nn.Conv3d(c3, 1, 1, bias=False)
                 nn.init.normal_(self.heads["phi_coarse"].weight, mean=0.0, std=0.01)
                 nn.init.zeros_(self.heads["delta_phi_24"].weight)
+            elif self.coarse_unet_2x:
+                self.heads["phi_coarse"] = nn.Conv3d(c3, 1, 1, bias=False)
+                nn.init.normal_(self.heads["phi_coarse"].weight, mean=0.0, std=0.01)
             else:
                 self.heads["phi_24"] = nn.Conv3d(c3, 1, 1, bias=False)
                 nn.init.normal_(self.heads["phi_24"].weight, mean=0.0, std=0.01)
@@ -1205,11 +1376,11 @@ class AtlasV9Model(nn.Module):
             nn.init.zeros_(self.heads["delta_phi_96"].weight)
         if pooled_phasor_grid:
             self.heads["phasor"] = PooledPhasorHead(
-                head_ch, grid=pooled_phasor_grid, max_turns=pooled_phasor_max_turns,
+                head_ch, grid=pooled_phasor_grid, max_turns=pooled_phasor_max_turns, compile_phasor=compile_phasor,
             )
         if int(phase_snap_width) > 0:
-            if not pooled_phasor_grid or self.decoder_96_only:
-                raise ValueError("phase_snap_width needs pooled_phasor_grid and the 192³ decoder")
+            if (not pooled_phasor_grid and not self.coarse_unet_2x) or self.decoder_96_only:
+                raise ValueError("phase_snap_width needs pooled_phasor_grid (or coarse_unet_2x) and the 192³ decoder")
             self.heads["snap"] = SheetSnapHead(
                 head_ch, width=int(phase_snap_width), max_turns=float(phase_snap_max_turns),
                 extra_dilations=tuple(int(d) for d in phase_snap_extra_dilations),
@@ -1267,6 +1438,8 @@ class AtlasV9Model(nn.Module):
         """Convert 3D decoder and head Conv3d weights to channels_last_3d (zero numeric change)."""
         convert_conv3d_to_channels_last_3d(self.decoder)
         convert_conv3d_to_channels_last_3d(self.heads)
+        if self.coarse_token_features is not None:
+            convert_conv3d_to_channels_last_3d(self.coarse_token_features)
         if self.context_encoder is not None:
             convert_conv3d_to_channels_last_3d(self.context_encoder)
         self._channels_last_3d = True
@@ -1301,9 +1474,15 @@ class AtlasV9Model(nn.Module):
         # Sanity invariant: exact disjoint partition of all trainable params
         context_params = list(self.context_encoder.parameters()) if self.context_encoder is not None else []
         coarse_embed_params = [self.coarse_scale_embed] if self.coarse_scale_embed is not None else []
+        coarse_tok_params = (
+            [p for p in self.coarse_token_features.parameters() if p.requires_grad]
+            if self.coarse_token_features is not None
+            else []
+        )
         grouped_ids = {
             id(p) for p in (
-                dp_params + bb_params + extra_bb_params + dec_params + head_params + context_params + coarse_embed_params
+                dp_params + bb_params + extra_bb_params + dec_params + head_params
+                + context_params + coarse_embed_params + coarse_tok_params
             )
         }
         all_req_ids = {id(p) for p in self.parameters() if p.requires_grad}
@@ -1352,17 +1531,18 @@ class AtlasV9Model(nn.Module):
                 "params": ctx_head,
                 "lr": float(context_lr if context_head_lr is None else context_head_lr),
             })
-        if self.coarse_pyramid_2x:
-            # Distinct 3-char prefix ("coa") for coarse scale embed + phi_coarse + delta_phi_24 heads.
+        if self.coarse_pyramid_2x or self.coarse_unet_2x:
+            # Distinct 3-char prefix ("coa") for coarse scale embed + coarse token bottleneck + phi_coarse (+ delta_phi_24).
+            coarse_head_names = ("phi_coarse", "delta_phi_24") if self.coarse_pyramid_2x else ("phi_coarse",)
             coarse_head_params = [
-                p for name in ("phi_coarse", "delta_phi_24")
+                p for name in coarse_head_names
                 for p in self.heads[name].parameters() if p.requires_grad
             ]
             coarse_head_ids = {id(p) for p in coarse_head_params}
             groups[3]["params"] = [p for p in groups[3]["params"] if id(p) not in coarse_head_ids]
             groups.append({
                 "name": "coarse_pyramid",
-                "params": coarse_embed_params + coarse_head_params,
+                "params": coarse_embed_params + coarse_tok_params + coarse_head_params,
                 "lr": float(coarse_lr),
             })
         return [g for g in groups if g["params"]]
@@ -1388,7 +1568,10 @@ class AtlasV9Model(nn.Module):
         """Run the shared DINOvol backbone at 2× spacing with `coarse_scale_embed` and no CNN skips."""
         bb = self.backbone
         b, _, d, h, w = context.shape
-        ckpt_coarse = self.coarse_grad_checkpointing and not self.grad_checkpointing and torch.is_grad_enabled()
+        # The fine U-Net has its own skips. Replay the coarse CT encoder in
+        # full when requested, even with global transformer checkpointing.
+        ckpt_coarse = (self.coarse_grad_checkpointing and torch.is_grad_enabled()
+                       and (self.coarse_unet_2x or not self.grad_checkpointing))
         if ckpt_coarse:
             feat = checkpoint(bb.down_projection, context, use_reentrant=False)
             tokens = feat.flatten(2).transpose(1, 2).contiguous()
@@ -1422,16 +1605,20 @@ class AtlasV9Model(nn.Module):
         Can be computed once per 384³ regional block at inference and reused across multiple fine crops
         via `forward(ct, phi_global=phi_global, fine_origin_cells=..., phase_offset=...)`.
         """
-        if not self.coarse_pyramid_2x:
-            raise ValueError("predict_coarse requires coarse_pyramid_2x=True")
+        if not (self.coarse_pyramid_2x or self.coarse_unet_2x):
+            raise ValueError("predict_coarse requires coarse_pyramid_2x=True or coarse_unet_2x=True")
         context = normalize_ct(context_ct, mode=self.ct_norm)
         _, _, d, h, w = context.shape
         if d < 32 or h < 32 or w < 32 or any(n % 32 for n in (d, h, w)):
-            raise ValueError(f"coarse_pyramid_2x requires spatial dims >= 32 divisible by 32, got {(d, h, w)}")
+            raise ValueError(f"Coarse pyramid requires spatial dims >= 32 divisible by 32, got {(d, h, w)}")
         if self._channels_last_3d and context.is_cuda:
             context = context.contiguous(memory_format=torch.channels_last_3d)
         coarse_tokens = self._encode_coarse_tokens(context)
-        coarse_feat = self.decoder.token_features(coarse_tokens)
+        coarse_feat = (
+            self.coarse_token_features(coarse_tokens)
+            if self.coarse_token_features is not None
+            else self.decoder.token_features(coarse_tokens)
+        )
         with torch.amp.autocast(device_type=context.device.type, enabled=False):
             phi_global = self.heads["phi_coarse"](coarse_feat.float())
             return phi_global - phi_global.mean(dim=(2, 3, 4), keepdim=True)
@@ -1448,6 +1635,7 @@ class AtlasV9Model(nn.Module):
         phi_global: torch.Tensor | None = None,
         fine_origin_cells: torch.Tensor | tuple[int, int, int] | list[int] | None = None,
         phase_offset: torch.Tensor | float | None = None,
+        pair_target: bool = False,
     ) -> dict[str, torch.Tensor]:
         """Forward pass on raw `ct: (B, Z, Y, X)` or `(B, 1, Z, Y, X)` (sides divisible by 8).
 
@@ -1458,8 +1646,11 @@ class AtlasV9Model(nn.Module):
         ablate_context explicitly removes all coarse tokens for paired evaluation (legacy context_2x).
         Optional neighbor is (B,3,Z/2,Y/2,X/2) from neighbors.py, in this crop’s frame.
         With phase_only=True, return just phi_96 (skips 192³ decoder stage and heads).
+        With pair_target=True, return only the Siamese phase and band targets, skipping orientation.
         predict_context adds a full-region coarse prediction (`phi_context`) on the context grid.
         """
+        if pair_target and (phase_only or predict_context or not (self.coarse_unet_2x or self.coarse_pyramid_2x)):
+            raise ValueError("pair_target requires a full coarse-to-fine forward without predict_context")
         d, h, w = ct.shape[-3:]
         feat_side = d // 2 if self.decoder_96_only else d
         if self.pooled_phasor_grid and (
@@ -1469,13 +1660,13 @@ class AtlasV9Model(nn.Module):
                 f"pooled_phasor_grid={self.pooled_phasor_grid} needs a cubic input with feat_side={feat_side} >= "
                 f"{self.pooled_phasor_grid} divisible by {self.pooled_phasor_grid}"
             )
-        if self.coarse_pyramid_2x:
+        if self.coarse_pyramid_2x or self.coarse_unet_2x:
             if ablate_context:
                 raise ValueError("ablate_context is only supported for legacy context_2x models")
             if (context_ct is None) == (phi_global is None):
-                raise ValueError("coarse_pyramid_2x requires exactly one of context_ct or phi_global")
+                raise ValueError("Coarse pyramid requires exactly one of context_ct or phi_global")
             if d < 32 or h < 32 or w < 32 or any(n % 32 for n in (d, h, w)):
-                raise ValueError(f"coarse_pyramid_2x requires spatial dims >= 32 divisible by 32, got {(d, h, w)}")
+                raise ValueError(f"Coarse pyramid requires spatial dims >= 32 divisible by 32, got {(d, h, w)}")
             if phi_global is None:
                 if context_ct.shape != ct.shape:
                     raise ValueError(f"context_ct shape {tuple(context_ct.shape)} must match ct shape {tuple(ct.shape)}")
@@ -1488,19 +1679,34 @@ class AtlasV9Model(nn.Module):
                 phi_global = phi_global.expand(ct.shape[0], *phi_global.shape[1:])
             elif phi_global.shape[0] != ct.shape[0]:
                 raise ValueError(f"phi_global batch {phi_global.shape[0]} does not match ct batch {ct.shape[0]}")
-            x_dec, skips, decoded, _ = self._decode(
-                ct, phase_only=phase_only, neighbor=neighbor, context_ct=None,
-                ablate_context=False, predict_context=False)
-            out = self._heads_forward(
-                ct, x_dec, x_dec, skips, *decoded, phase_only,
-                phi_global=phi_global, fine_origin_cells=fine_origin_cells, phase_offset=phase_offset,
-            )
+            if self.coarse_unet_2x:
+                x_dec = normalize_ct(ct, mode=self.ct_norm)
+                if self._channels_last_3d and x_dec.is_cuda:
+                    x_dec = x_dec.contiguous(memory_format=torch.channels_last_3d)
+                with torch.amp.autocast(device_type=x_dec.device.type, enabled=False):
+                    phi_coarse_24 = crop_coarse_with_halo(phi_global, fine_origin_cells, scale=2)
+                use_ckpt = bool(self.grad_checkpointing and torch.is_grad_enabled() and self.decoder_grad_checkpointing)
+                decoded = self.decoder(x_dec, phi_coarse_24, use_ckpt=use_ckpt, phase_only=phase_only)
+                out = self._heads_forward(
+                    ct, x_dec, x_dec, [], *decoded, phase_only,
+                    phi_global=phi_global, fine_origin_cells=fine_origin_cells,
+                    phase_offset=phase_offset, phi_coarse_24=phi_coarse_24, pair_target=pair_target,
+                )
+            else:
+                x_dec, skips, decoded, _ = self._decode(
+                    ct, phase_only=phase_only, neighbor=neighbor, context_ct=None,
+                    ablate_context=False, predict_context=False)
+                out = self._heads_forward(
+                    ct, x_dec, x_dec, skips, *decoded, phase_only,
+                    phi_global=phi_global, fine_origin_cells=fine_origin_cells, phase_offset=phase_offset,
+                    pair_target=pair_target,
+                )
             if predict_context and not phase_only:
                 out["phi_context"] = phi_global
             return out
 
         if phi_global is not None or fine_origin_cells is not None:
-            raise ValueError("phi_global and fine_origin_cells require coarse_pyramid_2x=True")
+            raise ValueError("phi_global and fine_origin_cells require coarse_pyramid_2x=True or coarse_unet_2x=True")
         if predict_context and (context_ct is None or ablate_context or phase_only):
             raise ValueError("predict_context requires the full forward with context_ct")
         x_dec, skips, decoded, context_tokens = self._decode(
@@ -1579,6 +1785,8 @@ class AtlasV9Model(nn.Module):
         phi_global: torch.Tensor | None = None,
         fine_origin_cells: torch.Tensor | tuple[int, int, int] | list[int] | None = None,
         phase_offset: torch.Tensor | float | None = None,
+        pair_target: bool = False,
+        phi_coarse_24: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
         d, h, w = x.shape[2:]
         head_feat = y_96 if self.decoder_96_only else feat
@@ -1587,8 +1795,13 @@ class AtlasV9Model(nn.Module):
                 band = self.heads["band"](head_feat, skips[0], x_dec).float()
             else:
                 band = self.heads["band"](head_feat).float()
-            Q_raw = self.heads["Q"](head_feat).float()
-            Q = trilinear_upsample_3d(Q_raw, (d, h, w)) if self.decoder_96_only else Q_raw
+            if not pair_target:
+                if self.coarse_unet_2x and self.grad_checkpointing and torch.is_grad_enabled():
+                    # Retain the 3³ result and reconstruct the large FP32 projection input.
+                    Q_raw = checkpoint(self.heads["Q"], head_feat, use_reentrant=False, context_fn=_spatial_context)
+                else:
+                    Q_raw = self.heads["Q"](head_feat).float()
+                Q = trilinear_upsample_3d(Q_raw, (d, h, w)) if self.decoder_96_only else Q_raw
             if "fiber" in self.heads:
                 if isinstance(self.heads["fiber"], FiberDecoder):
                     fiber = self.heads["fiber"](y_96, skips[1], skips[0], x_dec)
@@ -1599,10 +1812,20 @@ class AtlasV9Model(nn.Module):
                     fiber = trilinear_upsample_3d(fib, (d, h, w)) if self.decoder_96_only else fib
 
         # Explicit FP32 coarse-to-fine residual phase pyramid (autocast disabled on heads & upsamples)
-        phi_coarse_24 = None
         delta_phi_24 = None
         with torch.amp.autocast(device_type=x.device.type, enabled=False):
-            if self.coarse_pyramid_2x:
+            if self.coarse_unet_2x:
+                if phi_coarse_24 is None:
+                    phi_coarse_24 = crop_coarse_with_halo(phi_global, fine_origin_cells, scale=2)
+                phi_coarse_48 = crop_coarse_with_halo(phi_global, fine_origin_cells, scale=4)
+                phi_24_c = phi_coarse_24 - phi_coarse_24.mean(dim=(2, 3, 4), keepdim=True)
+                raw_d48 = self.heads["delta_phi_48"](y_48.float())
+                m48 = self.coarse_delta_48_max_turns
+                delta_phi_48 = m48 * torch.tanh(raw_d48 / m48) if m48 > 0.0 else raw_d48
+                phi_48 = phi_coarse_48 + delta_phi_48
+                # Preserve the shared regional phase gauge established by phi_global (no per-crop mean-centering).
+                phi_96 = trilinear_upsample_3d(phi_48, (d // 2, h // 2, w // 2))
+            elif self.coarse_pyramid_2x:
                 phi_coarse_24 = crop_coarse_with_halo(phi_global, fine_origin_cells)
                 phi_24_c = phi_coarse_24 - phi_coarse_24.mean(dim=(2, 3, 4), keepdim=True)
                 raw_d24 = self.heads["delta_phi_24"](y_24.float())
@@ -1634,20 +1857,21 @@ class AtlasV9Model(nn.Module):
             return {"phi_96": phi_96}
         out = {
             "band": band,
-            "Q": Q,
+            "Q": None if pair_target else Q,
             "phi_24_c": phi_24_c,
             "delta_phi_48": delta_phi_48,
             "phi_96": phi_96,
         }
-        if self.coarse_pyramid_2x:
+        if self.coarse_pyramid_2x or self.coarse_unet_2x:
             out["phi_global"] = phi_global
             out["phi_coarse_24"] = phi_coarse_24
+        if self.coarse_pyramid_2x:
             out["delta_phi_24"] = delta_phi_24
         if "delta_phi_96" in self.heads:
             out["delta_phi_96"] = delta_phi_96
         if "fiber" in self.heads:
             out["fiber"] = fiber
-        if self.pooled_phasor_grid:
+        if self.pooled_phasor_grid or self.coarse_unet_2x:
             with torch.amp.autocast(device_type=x.device.type, enabled=False):
                 bp = band.sigmoid().detach()
                 phi_96_det = phi_96.detach()
@@ -1663,10 +1887,14 @@ class AtlasV9Model(nn.Module):
                     base_192 = phi_192_up - c_cube.view(-1, 1, 1, 1, 1)
                 base_192 = base_192.detach()
                 base_96 = (phi_96_det - c_cube.view(-1, 1, 1, 1, 1)).detach()
-            delta_96 = self.heads["phasor"](head_feat, x_dec, ct, base_192, base_96, bp)
-            with torch.amp.autocast(device_type=x.device.type, enabled=False):
-                delta_192 = trilinear_upsample_3d(delta_96, (d, h, w))
-                refined = base_192 + delta_192
+            if self.pooled_phasor_grid:
+                delta_96 = self.heads["phasor"](head_feat, x_dec, ct, base_192, base_96, bp)
+                with torch.amp.autocast(device_type=x.device.type, enabled=False):
+                    delta_192 = trilinear_upsample_3d(delta_96, (d, h, w))
+                    refined = base_192 + delta_192
+                out.update(phasor_delta_96=delta_96, delta_phi_192=delta_192)
+            else:
+                refined = base_192
             if "snap" in self.heads:
                 snap_192 = self.heads["snap"](head_feat, refined, bp)
                 out.update(phi_192_pre_snap=refined, snap_192=snap_192)
@@ -1674,12 +1902,12 @@ class AtlasV9Model(nn.Module):
             out.update(
                 base_192=base_192,
                 base_96=base_96,
-                phasor_delta_96=delta_96,
                 phi_192=refined,
-                delta_phi_192=delta_192,
             )
-            if self.coarse_pyramid_2x:
+            if self.coarse_pyramid_2x or self.coarse_unet_2x:
                 out["c_cube"] = c_cube
+        if pair_target:
+            return {k: out[k] for k in ("phi_96", "phi_192", "band")}
         return out
 
 
@@ -1701,9 +1929,13 @@ def build_v9_model(cfg: dict, *, init_backbone: str, grad_checkpointing: bool) -
         context_2x=cfg.get("context_2x", False),
         context_phase_head=bool(cfg.get("context_phase_head", False)),
         coarse_pyramid_2x=bool(cfg.get("coarse_pyramid_2x", False)),
+        coarse_unet_2x=bool(cfg.get("coarse_unet_2x", False)),
         coarse_delta_24_max_turns=float(cfg.get("coarse_delta_24_max_turns", 2.0)),
         coarse_delta_48_max_turns=float(cfg.get("coarse_delta_48_max_turns", 1.0)),
         coarse_grad_checkpointing=bool(cfg.get("coarse_grad_checkpointing", False)),
+        triton_encoder_grad=bool(cfg.get("triton_encoder_grad", False)),
+        triton_decoder_grad=bool(cfg.get("triton_decoder_grad", False)),
+        compile_phasor=bool(cfg.get("compile_phasor", False)),
         triton_stem_grad=bool(cfg.get("triton_stem_grad", False)),
         triton_attention_48=bool(cfg.get("triton_attention_48", False)),
         checkpoint_save_attention=bool(cfg.get("checkpoint_save_attention", False)),

@@ -1284,6 +1284,8 @@ class AtlasV9Dataset(Dataset):
         context_2x: bool = False,
         coarse_random_origin: bool = False,
         coarse_origin_margin_cells: int = 1,
+        siamese_fine_pair: bool = False,
+        siamese_max_shift_cells: int = 6,
         defer_ct_aug: bool = False,
         face_teacher: bool = False,
         face_diagonal_prob: float = 0.,
@@ -1503,21 +1505,25 @@ class AtlasV9Dataset(Dataset):
         self.context_2x = context_2x
         self.coarse_random_origin = bool(coarse_random_origin)
         self.coarse_origin_margin_cells = int(coarse_origin_margin_cells)
+        self.siamese_fine_pair = bool(siamese_fine_pair) and (split == "train")
+        self.siamese_max_shift_cells = int(siamese_max_shift_cells)
         self._context_volumes = {}
         if context_2x:
             if self.side % 16 or self.surface_downsample != 1 or any(b is None for b in self.holdout_boxes):
                 raise ValueError("2× context requires fine surfaces, explicit holdout_boxes and side divisible by 16")
             if pseudo_manifests or densified_manifest or neighbor_batch_prob or self.multiview_every_n_batches:
                 raise ValueError("2× context supports single-view human crops only")
-        if self.coarse_random_origin:
+        if self.coarse_random_origin or self.siamese_fine_pair:
             if not context_2x:
-                raise ValueError("coarse_random_origin requires context_2x=True")
+                raise ValueError("coarse_random_origin / siamese_fine_pair require context_2x=True")
             if self.side < 32 or self.side % 32:
-                raise ValueError(f"coarse_random_origin requires side >= 32 divisible by 32, got {self.side}")
+                raise ValueError(f"coarse_random_origin / siamese_fine_pair require side >= 32 divisible by 32, got {self.side}")
             if not (1 <= self.coarse_origin_margin_cells <= self.side // 32):
                 raise ValueError(
                     f"coarse_origin_margin_cells={self.coarse_origin_margin_cells} must be in [1, {self.side // 32}]"
                 )
+        if self.siamese_fine_pair and (self.side < 64 or self.siamese_max_shift_cells < 1):
+            raise ValueError("siamese_fine_pair requires side >= 64 and siamese_max_shift_cells >= 1")
         # Each persistent worker owns a separate LRU. Patch sizes vary widely.
         self._surf_cache_limit = max(0, int(surface_cache_mb)) << 20
         self._surf_cache_bytes = 0
@@ -1705,6 +1711,77 @@ class AtlasV9Dataset(Dataset):
                 return cand
         center = np.full(3, self.side // 32, dtype=np.int64)
         return center if self._coarse_box_allowed(scroll_idx, low_zyx - 16 * center) else None
+
+    def _sample_siamese_pair(
+        self,
+        idx: int,
+        vol,
+        scroll_idx: int,
+        low_zyx: np.ndarray,
+        o_a: np.ndarray,
+        orient_a: tuple[tuple[bool, bool, bool], tuple[int, int, int]],
+    ) -> dict:
+        """Sample a shifted, independently O_h-rotated & CT-augmented overlapping fine crop inside the same 384³ box."""
+        rng = np.random.default_rng([self.base_seed, self.rank, self.sample_offset + idx, 38401])
+        lo_c = self.coarse_origin_margin_cells
+        hi_c = self.side // 16 - lo_c
+        max_sh = min(self.siamese_max_shift_cells, self.side // 32)
+        coarse_lo = low_zyx - 16 * o_a
+        flips_a, perm_a = orient_a
+
+        ct_b = None
+        o_b = o_a.copy()
+        for _ in range(16):
+            # Shift 1, 2, or 3 axes so Crop A's outer faces regularly sit inside Crop B's interior
+            # while maintaining >= 50% overlap on every axis (|o_b - o_a| <= side // 32).
+            cand = o_a.copy()
+            n_axes = int(rng.integers(1, 4))
+            axes = rng.permutation(3)[:n_axes]
+            for a in axes:
+                lo_a = max(lo_c, int(o_a[a]) - max_sh)
+                hi_a = min(hi_c, int(o_a[a]) + max_sh)
+                choices = [v for v in range(lo_a, hi_a + 1) if v != int(o_a[a])]
+                if choices:
+                    cand[a] = int(choices[int(rng.integers(len(choices)))])
+            if np.array_equal(cand, o_a):
+                continue
+            low_b = coarse_lo + 16 * cand
+            if not self._coarse_box_allowed(scroll_idx, coarse_lo):
+                continue
+            read_b = self._read_ct(vol, scroll_idx, low_b)
+            if read_b is not None:
+                ct_b = read_b
+                o_b = cand
+                break
+
+        flips_b = tuple(bool(v) for v in rng.integers(0, 2, size=3))
+        perm_b = tuple(int(v) for v in rng.permutation(3))
+        n_diff = self.side // 16
+        o_b_aug = tuple(n_diff - int(o_b[a]) if flips_b[a] else int(o_b[a]) for a in range(3))
+        o_b_aug = tuple(o_b_aug[p] for p in perm_b)
+        valid = ct_b is not None
+        if not valid:
+            ct_b = np.zeros((self.side,) * 3, dtype=np.uint8)
+        out = {
+            "pair_valid": torch.tensor(valid, dtype=torch.bool),
+            "pair_o_a_world": torch.tensor(o_a, dtype=torch.long),
+            "pair_o_b_world": torch.tensor(o_b, dtype=torch.long),
+            "pair_o_b_aug": torch.tensor(o_b_aug, dtype=torch.long),
+            "pair_flips_a": torch.tensor(flips_a, dtype=torch.bool),
+            "pair_perm_a": torch.tensor(perm_a, dtype=torch.long),
+            "pair_flips_b": torch.tensor(flips_b, dtype=torch.bool),
+            "pair_perm_b": torch.tensor(perm_b, dtype=torch.long),
+        }
+        if self.defer_ct_aug:
+            seed_b = int(rng.integers(0, 2**63, dtype=np.uint64))
+            out["pair_ct"] = torch.from_numpy(ct_b)
+            out["pair_ct_aug_plan"] = (flips_b, perm_b, [seed_b])
+        else:
+            ct_b_aug = apply_oh_np_vol(ct_b, flips_b, perm_b)
+            if self.split == "train" and self.enable_intensity_aug and valid:
+                ct_b_aug = apply_nonlinear_ct_aug(ct_b_aug, rng)
+            out["pair_ct"] = torch.from_numpy(ct_b_aug)
+        return out
 
     def _read_context(self, scroll_idx, low, fine_origin_cells=None):
         """Read a 2× field of view (centered by default, or offset by `fine_origin_cells` coarse cells)."""
@@ -2311,6 +2388,9 @@ class AtlasV9Dataset(Dataset):
                 if self.split == "train" and self.enable_intensity_aug:
                     context = apply_nonlinear_ct_aug(context, rng)
                 dense["context_ct"] = torch.from_numpy(context)
+                if self.siamese_fine_pair:
+                    o_a_w = coarse_origin if coarse_origin is not None else np.full(3, self.side // 32, dtype=np.int64)
+                    dense.update(self._sample_siamese_pair(idx, vol, s_idx, low_zyx, o_a_w, (flips1, perm1)))
             return {
                 **fiber, **dense,
                 "ct": torch.from_numpy(ct),
@@ -2358,6 +2438,13 @@ def collate_v9_batch(items: list[dict]) -> dict:
         dense["context_ct"] = stack_ct("context_ct")
     if "fine_origin_cells" in items[0]:
         dense["fine_origin_cells"] = torch.stack([it["fine_origin_cells"] for it in items], dim=0)
+    if "pair_ct" in items[0]:
+        dense["pair_ct"] = stack_ct("pair_ct")
+        for k in ("pair_valid", "pair_o_a_world", "pair_o_b_world", "pair_o_b_aug",
+                  "pair_flips_a", "pair_perm_a", "pair_flips_b", "pair_perm_b"):
+            dense[k] = torch.stack([it[k] for it in items], dim=0)
+    if "pair_ct_aug_plan" in items[0]:
+        dense["pair_ct_aug_plan"] = [it["pair_ct_aug_plan"] for it in items]
     if "context_pairs" in items[0]:
         dense["context_pairs"] = torch.stack([it["context_pairs"] for it in items])
     if "context_points" in items[0]:

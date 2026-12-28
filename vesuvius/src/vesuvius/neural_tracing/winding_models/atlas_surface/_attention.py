@@ -1,4 +1,4 @@
-"""Full, unmasked BF16 attention for the 48-wide DINOvol heads on RTX 5090.
+"""Full, unmasked BF16 attention for the 48-wide DINOvol heads on A100 and RTX 5090.
 
 Keep the head in 32 + 16 columns instead of padding the tensor-core products
 to 64. Grid axis 1 flattens batch and head. All volume-sized tensors use
@@ -127,8 +127,9 @@ def _attn48(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> tuple[torch.Te
     batch, n, h, _ = q.shape
     y, lse = _attn48_fake(q, k, v)
     with torch.cuda.device(q.device):
-        _attn48_forward[(triton.cdiv(n, 64), batch * h)](
-            q, k, v, y, lse, n, h, _SCALE, _SCALE2, 64, 128, num_warps=4, num_stages=2,
+        rows, stages = (128, 3) if torch.cuda.get_device_capability(q.device) == (8, 0) else (64, 2)
+        _attn48_forward[(triton.cdiv(n, rows), batch * h)](
+            q, k, v, y, lse, n, h, _SCALE, _SCALE2, rows, 128, num_warps=4, num_stages=stages,
         )
     return y, lse
 
@@ -165,6 +166,17 @@ def _setup(ctx, inputs, output):
 
 def _backward(ctx, grad, _grad_lse):
     q, k, v, y, lse = ctx.saved_tensors
+    if torch.cuda.get_device_capability(q.device) == (8, 0):
+        # Flash backward is faster on Ampere. Our forward already returns
+        # its natural-log LSE in [batch, heads, tokens] order. Fixed lengths
+        # need no sequence offsets, and zero dropout consumes no RNG state.
+        n = q.shape[1]
+        rng = q.new_empty((2,), dtype=torch.uint64)
+        grads = torch.ops.aten._scaled_dot_product_flash_attention_backward.default(
+            *(t.transpose(1, 2) for t in (grad.contiguous(), q, k, v, y)),
+            lse, None, None, n, n, 0., False, rng, rng[0],
+        )
+        return tuple(t.transpose(1, 2) for t in grads)
     delta = (grad.float() * y.float()).sum(-1).transpose(1, 2).contiguous()
     return _attn48_bwd(q, k, v, grad.contiguous(), delta, lse)
 
@@ -178,7 +190,9 @@ def _attention(self, q, k, v, *, attn_mask=None, spatial_shape=None):
             and q.shape == k.shape == v.shape and q.shape[-1] == 48 and 0 < q.numel() < 2**30
             and q.dtype == k.dtype == v.dtype == torch.bfloat16 and attn_mask is None
             and not (self.training and self.attn_drop.p) and not torch.are_deterministic_algorithms_enabled()
-            and torch.cuda.get_device_capability(q.device) == (12, 0)):
+            and (torch.cuda.get_device_capability(q.device) == (12, 0)
+                 or (torch.cuda.get_device_capability(q.device) == (8, 0)
+                     and torch.backends.cuda.is_flash_attention_available()))):
         y, _ = _attn48(*(t.transpose(1, 2).contiguous() for t in (q, k, v)))
         return y.transpose(1, 2)
     return EvaAttention._attention(self, q, k, v, attn_mask=attn_mask, spatial_shape=spatial_shape)

@@ -93,3 +93,26 @@ class NativeCTAugment:
             batch["ct"] = x[::2, 0].contiguous()
             batch["context_ct"] = x[1::2, 0].contiguous()
             del batch["ct_aug_plan"]
+
+            if "pair_ct" in batch and "pair_ct_aug_plan" in batch:
+                pair_ct = batch["pair_ct"]
+                if pair_ct.dtype != torch.uint8:
+                    raise ValueError("native_ct_aug expects raw uint8 pair_ct")
+                if pair_ct.device != device:
+                    pair_ct = pair_ct.to(device, non_blocking=True)
+                p_aligned, p_seeds = [], []
+                for vol, (flips, perm, v_seeds) in zip(pair_ct, batch["pair_ct_aug_plan"], strict=True):
+                    spatial = _orientation(device, tuple(flips), tuple(perm))
+                    v1 = vol[None, None]
+                    p_aligned.append(_run(spatial, v1, [0]) if spatial else v1.float())
+                    p_seeds.extend(v_seeds)
+                px = torch.cat(p_aligned).div_(255.)
+                pvalid = px > 0
+                if blur:
+                    pbl = _run(blur, torch.cat((px, pvalid), dim=1), [s ^ (1 << 63) for s in p_seeds])
+                    px = (pbl[:, :1] / pbl[:, 1:].clamp_min(1e-4)).masked_fill_(~pvalid, 0.)
+                if effects:
+                    px = _run(effects, px, p_seeds)
+                px = px.mul_(255.).round_().clamp_(1, 255).masked_fill_(~pvalid, 0).byte()
+                batch["pair_ct"] = px[:, 0].contiguous()
+                del batch["pair_ct_aug_plan"]
