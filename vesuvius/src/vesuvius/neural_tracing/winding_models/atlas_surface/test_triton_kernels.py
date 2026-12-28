@@ -594,6 +594,24 @@ def test_head_projection_fallback(outputs):
         torch.testing.assert_close(a, b)
 
 
+@pytest.mark.skipif(not HAS_TRITON or bool(torch.version.hip), reason="needs NVIDIA Triton")
+@pytest.mark.parametrize("sm", [(8, 0), (12, 0)])
+def test_head_projection_dispatch(sm):
+    """Check SM80 and SM120 dispatch independently of the test runner's GPU."""
+    from unittest.mock import patch
+
+    from torch._subclasses.fake_tensor import FakeTensorMode
+    from vesuvius.neural_tracing.winding_models.atlas_surface import _head_projection as hp
+
+    with FakeTensorMode(), torch.device("cuda:0"), patch.object(torch.cuda, "get_device_capability", return_value=sm):
+        layer = hp.HeadProjection3d(32, 5, fp32_out=True)
+        x = torch.empty((2, 32, 192, 192, 192), dtype=torch.bfloat16, memory_format=torch.channels_last_3d)
+        with patch.object(hp, "_head_project", wraps=hp._head_project) as project:
+            y = layer(x)
+            project.assert_called_once()
+        assert y.dtype == torch.float32 and y.shape == (2, 5, 192, 192, 192)
+
+
 @pytest.mark.skipif(not (torch.cuda.is_available() and HAS_TRITON), reason="needs CUDA + Triton")
 @pytest.mark.parametrize("channels,outputs", [(16, 1), (32, 1), (64, 1), (32, 5)])
 def test_head_projection_gradients(channels, outputs):

@@ -110,7 +110,7 @@ class HeadProjection3d(nn.Conv3d):
                 and (self.fp32_out or (torch.is_autocast_enabled("cuda")
                                       and torch.get_autocast_dtype("cuda") == torch.bfloat16))
                 and not torch.are_deterministic_algorithms_enabled()
-                and torch.cuda.get_device_capability(x.device) == (12, 0)):
+                and torch.cuda.get_device_capability(x.device)[0] >= 8):
             if self.fp32_out:
                 return _head_project(x, self.weight, self.bias)
             return _head_project(x, self.weight.bfloat16(), self.bias.bfloat16())

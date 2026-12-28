@@ -2659,6 +2659,8 @@ def _conv333_launch(x: torch.Tensor, w_packed: torch.Tensor, bias: torch.Tensor 
     snap_dx = cin == 16 and cout == 32 and aux is None and dilation == 1
     rows, block, warps = (3, 32, 2) if snap_input or snap_dx else (4, 64, 2 if cin == 16 else 4)
     sm = torch.cuda.get_device_capability(x.device) if not torch.version.hip else None
+    # These SM-specific tile choices tune throughput. The general convolution
+    # below also runs on Ampere, including the 32-channel case.
     if sm == (8, 0) and cin == cout == 16:
         rows = 3
     if ((snap_input or snap_dx or (aux is None and cin == cout and cin in (16, 32)))
@@ -2963,6 +2965,9 @@ class _SpatialConv(torch.autograd.Function):
 
 
 def _spatial_conv_forward(self, x):
+    # Choose by measured backward cost, not kernel availability. On A100
+    # the rolling 32-voxel tile at width 96 lost to cuDNN for both 64 and
+    # 128 input channels. Stride two and 64 -> 32 benefited from Triton.
     if (HAS_TRITON and x.is_cuda and not torch.version.hip and torch.is_grad_enabled()
             and x.ndim == 5 and x.dtype == torch.bfloat16 and x.is_contiguous(memory_format=torch.channels_last_3d)
             and torch.is_autocast_enabled("cuda") and torch.get_autocast_dtype("cuda") == torch.bfloat16
