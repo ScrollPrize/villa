@@ -1,6 +1,7 @@
 // vc_tomography/geometry.hpp: the detector's map, the poses of every frame from a geometry calibration, and the
 // reconstruction's per-projection terms.
 #include "vc_tomography/geometry.hpp"
+#include "vc_tomography/helical.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -11,6 +12,7 @@
 #include <string_view>
 
 #include "calibration/util.hpp"
+#include "calibration/frame_timing.hpp"
 #include "io/json.hpp"
 #include "io/text_file.hpp"
 
@@ -304,9 +306,24 @@ Poses joint_scan_poses(const Json& cal, int rows, std::size_t s, const std::vect
         const Json* given = heights.find(st.name);  // (a stretch without one stands at the scan's height)
         const double h = given ? number_of(*given, "a stretch's height") : 0.0;
         for (std::size_t k = st.offset; k < st.offset + st.frames; ++k) extra[k] = h, placed[k] = 1;
-        if (st.frames < 2) continue;
+        if (st.frames < 2 || per_row == 0.0) continue;
         gradient(ang.data() + st.offset, st.frames, step.data() + st.offset);
         travel_per_frame(H.data() + st.offset, st.frames, travel.data() + st.offset);
+        const Json* count = member(cal, "layout", "the geometry").find("frames_per_turn");
+        const auto first = ang.begin() + st.offset;
+        const int per_turn = count ? static_cast<int>(count->number) :
+            (first[0] == first[st.frames - 1] ? 0 : grid_angle_count(std::vector<double>(first, first + st.frames)));
+        std::vector<double> time(st.frames, 0.0);
+        for (std::size_t k = 1; k < st.frames; ++k)
+            time[k] = time[k - 1] + calibration::exposure_periods(first[k] - first[k - 1], per_turn);
+        if (time.back() > st.frames - 1) {
+            // Use the same derivative stencil for the elapsed time as for each recorded coordinate.
+            std::vector<double> periods(st.frames);
+            gradient(time.data(), st.frames, periods.data());
+            for (std::size_t k = 0; k < st.frames; ++k) step[st.offset + k] /= periods[k];
+            travel_per_frame(time.data(), st.frames, periods.data());
+            for (std::size_t k = 0; k < st.frames; ++k) travel[st.offset + k] /= periods[k];
+        }
     }
     Poses q;
     for (auto* v : {&q.row, &q.row_per_col, &q.axis, &q.col_per_row, &q.col_scale, &q.row_scale, &q.angle_deg, &q.angle_deg_per_row}) v->assign(n, 0.0);
@@ -457,40 +474,48 @@ std::vector<std::array<std::size_t, 2>> Calibration::frames_placed(std::size_t s
 
 MergedLayout Calibration::merged_layout(const std::vector<Poses>& poses, const std::vector<std::vector<double>>& H, const std::vector<std::size_t>& first_frame, double quantum) const {
     const Json& lay = member(*doc_, "layout", "the geometry");
-    // the frames of the first scan's helix that were on disk
-    const std::array<std::size_t, 2> helix = frames_on_disk(0);
-    const std::size_t a = helix[0], b = helix[1], S = poses.size();
+    const std::size_t S = poses.size();
     const double sign = number(lay, "row_sign", "the layout");
     if (!S || H.size() != S || (!first_frame.empty() && first_frame.size() != S)) throw Error("geometry: the poses, the heights and the first frames are not of the same scans");
     // Scans without a helix (circular scans) do not travel, and their frames are not one another's (a scan may be
     // a frame short): each is placed by the medians over its own stretch's frames on disk.
     const std::vector<JointStretch> stretches = joint_stretches(*doc_, 0);
-    const bool travels = stretches[main_stretch(stretches)].helix;
-    const auto frames_of = [&](std::size_t s) { return travels || s == 0 ? helix : frames_on_disk(s); };
-    for (std::size_t s = 0; s < S; ++s)
-        if (poses[s].axis.size() < frames_of(s)[1] || H[s].size() < frames_of(s)[1]) throw Error("geometry: the poses do not reach the helix' end");
+    const auto& anchor_stretch = stretches[main_stretch(stretches)];
     const auto from = [&](std::size_t s) { return first_frame.empty() ? std::size_t{0} : first_frame[s]; };
+    std::vector<std::array<std::size_t, 2>> frames(S);
+    for (std::size_t s = 0; s < S; ++s) {
+        frames[s] = frames_on_disk(s);
+        const auto [first, end] = frames[s];
+        if (first >= end || end > poses[s].axis.size() || end > poses[s].row.size() || end > H[s].size() || from(s) >= H[s].size())
+            throw Error("geometry: invalid frame range for scan " + std::to_string(s));
+    }
     const auto q = [&](double v) { return std::nearbyint(v / quantum) * quantum; };  // halves to the even one, as the step always rounded
     const auto axis_of = [&](std::size_t s) {
-        const std::array<std::size_t, 2> f = frames_of(s);
+        const auto& f = frames[s];
         return calibration::median_of(std::vector<double>(poses[s].axis.begin() + static_cast<std::ptrdiff_t>(f[0]), poses[s].axis.begin() + static_cast<std::ptrdiff_t>(f[1])));
     };
     // the row a slice is read at beyond what the record alone gives (z_pix: the record's height from the scan's first frame)
     const auto row_of = [&](std::size_t s, std::size_t k) { return poses[s].row[k] + sign * (H[s][k] - H[s][from(s)]); };
     MergedLayout out;
+    const std::size_t anchor_offset = anchor_stretch.offset;
     const double axis0 = axis_of(0);
     out.cor_main_detector = q(axis0);
     out.axis_first_scan = axis0, out.quantum = quantum;
     for (std::size_t s = 1; s < S; ++s) {
         const double axis = axis_of(s);
         double rows_ = 0;
-        if (travels) {  // at equal frames: the two scans travel alike
+        if (anchor_stretch.helix) {
+            // Match frame indices within the helices. Earlier rest stretches may differ in length.
+            const std::size_t offset = joint_helix(*doc_, s)[0];
+            const std::size_t a = std::max(frames[0][0] - anchor_offset, frames[s][0] - offset);
+            const std::size_t b = std::min(frames[0][1] - anchor_offset, frames[s][1] - offset);
+            if (a >= b) throw Error("geometry: no common helix frames with scan " + std::to_string(s));
             std::vector<double> diff(b - a);
-            for (std::size_t k = a; k < b; ++k) diff[k - a] = row_of(s, k) - row_of(0, k);
+            for (std::size_t k = a; k < b; ++k) diff[k - a] = row_of(s, offset + k) - row_of(0, anchor_offset + k);
             rows_ = calibration::median_of(diff);
         } else {
             const auto rows_over = [&](std::size_t scan) {
-                const std::array<std::size_t, 2> f = frames_of(scan);
+                const auto& f = frames[scan];
                 std::vector<double> v(f[1] - f[0]);
                 for (std::size_t k = f[0]; k < f[1]; ++k) v[k - f[0]] = row_of(scan, k);
                 return calibration::median_of(v);
@@ -508,17 +533,21 @@ Terms reconstruction_terms(const Poses& pose, const std::vector<double>& H, doub
                            double z_readjustment, double row_origin) {
     const std::size_t n = pose.row.size();
     if (H.size() != n) throw Error("geometry: the heights and the poses differ in length");
+    if (pose.axis.size() != n || (!pose.row_per_col.empty() && pose.row_per_col.size() != n))
+        throw Error("geometry: the axes or row slopes and the poses differ in length");
     Terms t;
+    t.slope_col = rot_center - column_offset;
     t.angles_deg = pose.angle_deg;
     t.row_offset.resize(n), t.col_offset.resize(n);
     for (std::size_t k = 0; k < n; ++k) {
         const double z_pix = row_sign * (H[k] - H[0]);
-        t.row_offset[k] = static_cast<float>(-(pose.row[k] + row_origin) - z_readjustment - z_pix);
+        // pose.row is measured at this frame's axis. The sampler evaluates the slope about slope_col.
+        const double roll_at_pivot = pose.row_per_col.empty() ? 0.0 : pose.row_per_col[k] * (t.slope_col - pose.axis[k]);
+        t.row_offset[k] = static_cast<float>(-(pose.row[k] + row_origin + roll_at_pivot) - z_readjustment - z_pix);
         t.col_offset[k] = static_cast<float>(pose.axis[k] + column_offset - rot_center);
     }
     t.row_slope = to_float(pose.row_per_col), t.col_slope = to_float(pose.col_per_row);
     t.col_scale = to_float(pose.col_scale), t.row_scale = to_float(pose.row_scale);
-    t.slope_col = rot_center - column_offset;
     t.slope_row = (rows - 1) / 2.0;
     t.scale_col = pose.scale_col;
     return t;

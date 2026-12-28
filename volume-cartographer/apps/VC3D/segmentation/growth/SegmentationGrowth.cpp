@@ -251,7 +251,8 @@ TracerGrowthResult runTracerGrowth(const SegmentationGrowthRequest& request,
                                       std::filesystem::path(),
                                       nlohmann::json{},
                                       correctionCollection,
-                                      context.allowedGrowthMask.empty() ? nullptr : &context.allowedGrowthMask);
+                                      context.allowedGrowthMask.empty() ? nullptr : &context.allowedGrowthMask,
+                                      level.placement);
 
         // Note: the mask channel is preserved inside the tracer
 

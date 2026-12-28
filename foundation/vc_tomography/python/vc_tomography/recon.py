@@ -88,12 +88,14 @@ class HelicalRecon:
     frames, darks and flats from a projection store (STORE.zarr) at the level `reduce` (1, 2, 3: a half, a quarter,
     an eighth) instead of the detector's files; the slices are then of those frames. bin: b > 1 reads the frames in
     bins of b x b stored pixels, each the bin's mean (a detector's mean binning done on reading), the darks and flats
-    binned the same way; the slices are then of the binned frames."""
+    binned the same way; the slices are then of the binned frames. scans: the folders below projections_dir to take
+    the scans from, when it holds more than this acquisition (a session's RAW_DATA)."""
 
-    def __init__(self, projections_dir, cache_dir=None, device="cuda", params=None, log=print, projection_store=None, reduce=0, bin=1):
+    def __init__(self, projections_dir, cache_dir=None, device="cuda", params=None, log=print, projection_store=None, reduce=0, bin=1,
+                 scans=None):
         self.projections_dir, self.cache_dir, self.device, self.log = projections_dir, cache_dir, device, log
         self._r = _core.Reconstruction(str(projections_dir), _json(dict(params or {})), str(cache_dir or ""), device, log, log is print,
-                                       str(projection_store or ""), int(reduce), int(bin))
+                                       str(projection_store or ""), int(reduce), int(bin), [str(s) for s in (scans or ())])
         self.scans = [self._r.scan(k) for k in range(self._r.scan_count)]
         self.main, self.companion = self.scans[0], (self.scans[1] if len(self.scans) > 1 else None)
         self._built()

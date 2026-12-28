@@ -129,6 +129,28 @@ HR_HD void bspline_prefilter_row(float* c, int n, int degree) {
     }
 }
 
+// The transpose of bspline_prefilter_row, in place: coefficients' gradient -> samples' gradient (the forward's steps
+// transposed, in the reverse order).
+HR_HD void bspline_prefilter_row_adjoint(float* g, int n, int degree) {
+    if (n < 2) return;
+    const float z3[1] = {-0.267949192431123f};
+    const float z5[2] = {-0.430575347099973f, -0.0430962882032647f};
+    const float* zs = degree == 5 ? z5 : z3;
+    const int np = degree == 5 ? 2 : 1;
+    const float gain = degree == 5 ? 120.f : 6.f;
+    for (int q = np - 1; q >= 0; --q) {
+        const float z = zs[q];
+        for (int i = 0; i < n - 1; ++i) {                                    // anticausal pass, transposed
+            const float t = g[i];
+            g[i] = -z * t;
+            g[i + 1] += z * t;
+        }
+        g[n - 1] = z / (z * z - 1.f) * g[n - 1];
+        for (int i = n - 1; i >= 1; --i) g[i - 1] += z * g[i];               // causal pass, transposed
+    }
+    for (int i = 0; i < n; ++i) g[i] *= gain;
+}
+
 // taps of kernel K: row[i0 + tap_lo<K>() + t], t = 0 .. tap_count<K>() - 1, i0 = floor(u)
 template <int K>
 HR_HD int tap_count() { return K == Linear ? 2 : ((K == Cubic || K == BSpline3) ? 4 : 6); }
@@ -175,6 +197,30 @@ HR_HD float combine_taps(const float* v, float w) {
             ws += wk;
         }
         return acc / ws;
+    }
+}
+
+// The weights of the taps that combine_taps<K> gives at the fraction w (its value is sum_t v[t] wt[t]; equal to it to
+// rounding): what a transposed backprojection spreads a pixel's value onto
+template <int K>
+HR_HD void tap_weights(float w, float* wt) {
+    if (K == Linear) {
+        wt[0] = 1.f - w;
+        wt[1] = w;
+    } else if (K == Cubic) {
+        wt[0] = keys(w + 1.f); wt[1] = keys(w); wt[2] = keys(1.f - w); wt[3] = keys(2.f - w);
+    } else if (K == BSpline3) {
+        const float t2 = 1.f - w;
+        wt[0] = bspline3_outer(w + 1.f);
+        wt[1] = bspline3_inner(w);
+        wt[2] = t2 < 1.f ? bspline3_inner(t2) : 1.f / 6.f;
+        wt[3] = bspline3_outer(2.f - w);
+    } else if (K == BSpline5) {
+        for (int k = -2; k <= 3; ++k) wt[k + 2] = bspline5(w - static_cast<float>(k));
+    } else {
+        float ws = 0.f;
+        for (int k = -2; k <= 3; ++k) ws += (wt[k + 2] = lanczos3(w - static_cast<float>(k)));
+        for (int k = 0; k < 6; ++k) wt[k] /= ws;
     }
 }
 

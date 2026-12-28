@@ -14340,7 +14340,7 @@ void LineAnnotationController::dispatchSideStripIntersectionQuery(
         refreshLatestSideStripIntersectionToken();
     };
 
-    const auto* stripPointsPtr = stripSurface ? stripSurface->rawPointsPtr() : nullptr;
+    const auto* stripPointsPtr = stripSurface ? std::as_const(*stripSurface).rawPointsPtr() : nullptr;
     if (!stripPointsPtr || stripPointsPtr->rows < 2 || stripPointsPtr->cols < 2) {
         invalidateInFlightQueries();
         pane->dialog->setGeneratedSideStripIntersectionResult(0);

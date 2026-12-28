@@ -559,6 +559,9 @@ int main() try {
         VolumeAffine translation;
         translation(0, 3) = 10; translation(1, 3) = -3; translation(2, 3) = 20;
         masked.registerVolumeTransform(txn, "masked-source", "masked-target", translation, "masked grid regression");
+        VolumeAffine negative;
+        negative(0, 3) = -3; negative(1, 3) = -4; negative(2, 3) = -7;
+        masked.registerVolumeTransform(txn, "masked-source", "negative", negative, "masked fill");
         const auto uuid = masked.upsertObject(txn, record);
         vc::geometry::Surface shape{1, 2, {1, 1}, {{2, 4, 6}, {8, 10, 12}}};
         shape.validity = {0, 1};
@@ -571,6 +574,15 @@ int main() try {
                 editable.points == std::vector<float>{2,4,6,8,10,12} && visible.valid == editable.valid,
                 "shared surface materialization masks for display but preserves coordinates for editing");
         const auto transformed = GeometrySnapshot(reader).surface(selected).viewTransformedAt("masked-target");
+        const auto negativeView = GeometrySnapshot(reader).surface(selected).viewTransformedAt("negative");
+        auto filled = shape;
+        filled.validity.clear();
+        filled.points = {{-1, 0, -1}, {5, 6, 5}};
+        const auto saved = negativeView.canonicalSurface(filled);
+        require(saved.valid(0, 0) && saved.points[0] == shape.points[0], "negative display fill restores masked vertex");
+        const auto edits = negativeView.surfaceEdits(0, 0, 1, 1, {filled.points[0]});
+        require(edits.size() == 1 && edits[0].array == "valid" && edits[0].bytes == std::vector<uint8_t>{255},
+                "negative display fill needs only the mask edit when hidden coordinates match");
         const auto transformedVisible = readSurfaceGrid(reader, selected, &transformed);
         const auto transformedEditable = readSurfaceGrid(reader, selected, &transformed, false);
         require(transformedVisible.points == std::vector<float>{-1,-1,-1,18,7,32} &&

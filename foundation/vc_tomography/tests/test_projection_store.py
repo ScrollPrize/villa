@@ -10,6 +10,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+from vc_reader.reader import ZarrWriter
 from vc_tomography import _core
 
 from helpers import find_tool
@@ -113,6 +114,62 @@ def test_frames_not_yet_written_are_an_error_not_zeros(stored, tmp_path):
     assert np.array_equal(np.asarray(reader.read_frames(np.zeros(1, np.int32), np.array([99], np.int32)))[0], frames[FIRST + 99][::8, ::8])
     with pytest.raises(Exception, match="frame 100 of .* is not stored"):
         reader.read_frames(np.zeros(1, np.int32), np.array([100], np.int32))
+
+
+def _write_frames(group, first, ready):
+    writer = _core.ProjectionStoreWriter(group, 0)
+    data = np.full((2, writer.rows, writer.cols), first, np.uint16)
+    ready.wait(timeout=30)
+    writer.write(first, data)
+
+
+def test_partial_shard_resume_and_concurrent_writes(tmp_path):
+    import multiprocessing as mp
+
+    spec = dict(tile="T", scan="s", role="projection", frame_first=0, frames=104, rows=256, cols=32, files=[])
+    _core.declare_projection_store_scan(str(tmp_path), json.dumps(spec), 0, "source", "uint16")
+    group = str(tmp_path / "T" / "s")
+    writer = _core.ProjectionStoreWriter(group, 0)
+    data = np.zeros((1, 256, 32), np.uint16)
+    writer.write(96, data)
+    writer.write(103, data)
+    assert not writer.holds(96, 8)
+
+    def read(frame):
+        reader = _core.RawReader([group], "", 256, 32, 0)
+        return np.asarray(reader.read_frames(np.zeros(1, np.int32), np.array([frame], np.int32)))[0]
+
+    with pytest.raises(ValueError, match="frame 98 of .* is not stored"):
+        read(98)
+    ctx = mp.get_context("spawn")
+    ready = ctx.Barrier(3)
+    workers = [ctx.Process(target=_write_frames, args=(group, first, ready)) for first in (97, 99, 101)]
+    for worker in workers:
+        worker.start()
+    for worker in workers:
+        worker.join(timeout=45)
+        assert worker.exitcode == 0
+    assert writer.holds(96, 8)
+    for frame, expected in enumerate((0, 97, 97, 99, 99, 101, 101, 0), 96):
+        assert (read(frame) == expected).all()
+
+    # Remove just one interior row chunk. Both end frames and the shard still exist.
+    assert ZarrWriter.open(Path(group) / "0").remove_chunk((99, 1, 0))
+    assert not writer.holds(96, 8)
+    with pytest.raises(ValueError, match=r"frame 99 of .* is not stored \(chunk 1\)"):
+        read(99)
+    writer.write(99, np.full_like(data, 99))
+    assert writer.holds(96, 8)
+    assert (read(99) == 99).all()
+
+
+def test_missing_dark_in_parallel_calibration(stored, tmp_path):
+    scan, tile, _, _ = stored
+    group = tmp_path / scan.sample_name
+    shutil.copytree(tile, group)
+    assert ZarrWriter.open(group / "scan0002" / "2").remove_chunk((7, 0, 0))
+    with pytest.raises(ValueError, match="frame 7 of .* is not stored"):
+        _core.calibrate_intensity([scan], 0, [], projection_store=str(tmp_path), reduce=2)
 
 
 def test_a_scans_frames_are_found_in_the_store(stored):

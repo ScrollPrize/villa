@@ -95,6 +95,12 @@ int interp_from_name(const std::string& name);
 namespace cpu {
 void backproject(const float* sino, const float* angles, float* slice, int n_angles, int n_det,
                  int ny, int nx, const BackprojectParams& p);
+// The transpose (adjoint) of backproject with the same parameters: a slice (ny, nx) -> rows (n_angles, n_det), each
+// computed pixel's value times scale spread onto the taps it reads, by the weights it reads them with, at the same
+// positions (the same arithmetic). <backproject(s), g> = <s, backproject_adjoint(g)> to rounding. Pixels that
+// backproject does not compute (clipped, outside the listed tiles) contribute nothing.
+void backproject_adjoint(const float* slice, const float* angles, float* sino, int n_angles, int n_det,
+                         int ny, int nx, const BackprojectParams& p);
 }  // namespace cpu
 
 #ifdef VC_TOMOGRAPHY_WITH_CUDA
@@ -102,6 +108,11 @@ namespace cuda {
 // device pointers (angles on the host: they are copied to the device internally)
 void backproject(const float* sino, const float* angles_host, float* slice, int n_angles,
                  int n_det, int ny, int nx, const BackprojectParams& p, void* stream = nullptr);
+// the transpose of cuda::backproject (positions computed as it computes them). The sums are kept in 64-bit fixed
+// point (units of max|slice| |scale| 2 ny nx / 2^62), so the result does not depend on the order of the additions:
+// the same on every run. The slice's values must be finite.
+void backproject_adjoint(const float* slice, const float* angles_host, float* sino, int n_angles,
+                         int n_det, int ny, int nx, const BackprojectParams& p, void* stream = nullptr);
 }  // namespace cuda
 #endif
 

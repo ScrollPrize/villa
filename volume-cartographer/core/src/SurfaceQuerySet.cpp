@@ -1,15 +1,19 @@
 #include "vc/core/util/SurfaceQuerySet.hpp"
 #include "vc/core/util/QuadSurface.hpp"
+std::shared_ptr<vc::object_links::SurfaceGrid> residentSurfaceGrid(const QuadSurface& surface) {
+    const auto* points=surface.rawPointsPtr();
+    if (!points || points->empty()) return {};
+    std::vector<uint8_t> validity;
+    (void)surface.gridVertices(validity,points);
+    return std::make_shared<vc::object_links::SurfaceGrid>(*points,surface.scale(),validity);
+}
 void SurfaceQuerySet::rebuild(const std::vector<SurfacePtr>& surfaces) {
     std::vector<vc::object_links::SurfaceIndex::SurfacePtr> geometry;
     identities_.clear(); geometry_.clear();
     for (const auto& surface:surfaces) {
         if (!surface || geometry_.contains(surface.get())) continue;
-        const auto* points=surface->rawPointsPtr();
-        if (!points || points->empty()) continue;
-        std::vector<uint8_t> validity;
-        (void)surface->gridVertices(validity,points);
-        auto resident=std::make_shared<vc::object_links::SurfaceGrid>(*points,surface->scale(),validity);
+        auto resident=residentSurfaceGrid(*surface);
+        if (!resident) continue;
         identities_.emplace(resident.get(),Identity{surface,surface->gridToPtr({0,0})});
         geometry_.emplace(surface.get(),resident);
         geometry.push_back(std::move(resident));
@@ -26,7 +30,7 @@ std::vector<SurfaceQuerySet::LookupResult> SurfaceQuerySet::locateAll(const Poin
     std::vector<LookupResult> result;
     for (const auto& hit:index_.locateAll(queryFor(query))) {
         const auto& identity=identities_.at(hit.surface.get());
-        result.push_back({identity.surface,identity.ptrOrigin+cv::Vec3f(hit.grid[0],hit.grid[1],0),hit.distance});
+        result.push_back({identity.surface,residentHitPtr(identity.ptrOrigin,hit.grid),hit.distance});
     }
     return result;
 }
@@ -35,5 +39,5 @@ std::optional<SurfaceQuerySet::LookupResult> SurfaceQuerySet::locate(const Point
     const auto hit=index_.locate(queryFor(query));
     if (!hit) return {};
     const auto& identity=identities_.at(hit->surface.get());
-    return LookupResult{identity.surface,identity.ptrOrigin+cv::Vec3f(hit->grid[0],hit->grid[1],0),hit->distance};
+    return LookupResult{identity.surface,residentHitPtr(identity.ptrOrigin,hit->grid),hit->distance};
 }

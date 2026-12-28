@@ -251,6 +251,7 @@ HR_HD float column_weight_at(const AccumScanView& s, const float* weight, int k,
     const int tv = padded_row(s, k, t, pad);
     const int rr = s.row0[k] + tv;
     if (pad) {
+        if (!s.weight_vertical_padding) return 0.f;
         // (a row that pads the detector repeats its first or last but one row: where that row's pixel has no flat
         // signal there is no value to repeat, and the padding has no weight either)
         const std::size_t pix = static_cast<std::size_t>(rr) * s.det_cols + c, plane = static_cast<std::size_t>(s.det_rows) * s.det_cols;
@@ -499,26 +500,30 @@ HR_HD void measured_support(float* r, float* w, int NX, float thr) {
     for (int x = 0; x < NX; ++x) if (w[x] < lim) w[x] = 0.f;
 }
 
-// Filter context only. Read exclusively from measured pixels, which are never modified,
-// so rows can be filled in parallel without making the result depend on scheduling.
-HR_HD void fill_measured_row(float* frame, const float* w, int H, int NX, int t, float empty) {
-    int src = -1;
-    for (int d = 0; d < H && src < 0; ++d) {
-        for (int side = 0; side < 2 && src < 0; ++side) {
-            const int y = side ? t + d : t - d;
-            if (y < 0 || y >= H) continue;
-            for (int x = 0; x < NX; ++x) if (w[static_cast<std::size_t>(y) * NX + x] > 0.f) { src = y; break; }
-        }
+// Start with y for a supported row and -1 for an empty row. Choose the closest measured
+// row at each height, breaking ties towards the lower index. An empty view stays empty.
+HR_HD void nearest_filter_rows(int* source, int height) {
+    int prev = -1;
+    for (int y = 0; y < height; ++y) {
+        if (source[y] == y) prev = y;
+        else source[y] = prev;
     }
-    float* row = frame + static_cast<std::size_t>(t) * NX;
-    const float* own_w = w + static_cast<std::size_t>(t) * NX;
-    for (int x = 0; x < NX; ++x) {
-        if (own_w[x] > 0.f) continue;
-        if (src < 0) { row[x] = empty; continue; }
-        const float* sw = w + static_cast<std::size_t>(src) * NX;
-        const int q = sw[x] > 0.f ? x : nearest_supported(sw, NX, x, 0.f);
-        row[x] = q >= 0 ? frame[static_cast<std::size_t>(src) * NX + q] : empty;
+    int next = -1;
+    for (int y = height - 1; y >= 0; --y) {
+        const int left = source[y];
+        if (left == y) next = y;
+        else if (next >= 0 && (left < 0 || next - y < y - left)) source[y] = next;
     }
+}
+
+// Fill only filter inputs. The measured weights and the source pixels are never modified.
+HR_HD void fill_filter_pixel(float* frame, const float* w, int nx, int y, int x, int src, float empty, bool fill_columns) {
+    const std::size_t dst = static_cast<std::size_t>(y) * nx + x;
+    if (src == y && (!fill_columns || w[dst] > 0.f)) return;
+    if (src < 0) { frame[dst] = empty; return; }
+    const std::size_t row = static_cast<std::size_t>(src) * nx;
+    const int col = !fill_columns || w[row + x] > 0.f ? x : nearest_supported(w + row, nx, x, 0.f);
+    frame[dst] = col < 0 ? empty : frame[row + col];
 }
 
 // the columns of [x0, x1) whose weight is below lim take the value of the nearest column (either side, anywhere in

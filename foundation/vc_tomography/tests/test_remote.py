@@ -289,9 +289,10 @@ def test_http_range_coalescing_reduces_requests(tmp_path, no_stream_directory):
         assert n_added <= 4, f"expected range coalescing (<= 4 requests for 16 adjacent frames), got {n_added}"
 
 
-def test_remote_mosaic_and_angle_subset(tmp_path, no_stream_directory):
+def test_remote_mosaic_and_angle_subset(tmp_path, no_stream_directory, device):
     """MosaicReconstruction works over remote HTTP URLs (no std::filesystem::path mangling) and with angle_subset
-    (including odd subsetted n_grid rounded to even and synchronized angle_grid_phase across tiles)."""
+    (including odd measured-view counts and synchronized angle_grid_phase across tiles), and one reconstruction
+    asked for slices again after its tiles have let go of the device."""
     import json
     from vc_tomography import mosaic
 
@@ -374,7 +375,7 @@ def test_remote_mosaic_and_angle_subset(tmp_path, no_stream_directory):
         return master
 
     bucket = tmp_path / "bucket" / "mosaic"
-    # 62 angles/turn: even at full rate, odd (31) under angle_subset="0/2" -> tests odd-to-even rounding!
+    # 62 angles/turn: even at full rate, odd (31) under angle_subset="0/2" -> preserve all 31 measured angles.
     m0 = write_helical_tile(bucket, "tile_A", 62, angle_offset_deg=0.0)
     m1 = write_helical_tile(bucket, "tile_B", 62, angle_offset_deg=0.8)
 
@@ -406,23 +407,23 @@ def test_remote_mosaic_and_angle_subset(tmp_path, no_stream_directory):
         })
 
     local_cal = make_cal([str(m0), str(m1)])
-    local_rec = mosaic.canvas_reconstruction(str(bucket), local_cal, device="cpu", taper=4, log=None)
+    local_rec = mosaic.canvas_reconstruction(str(bucket), local_cal, device=device, taper=4, log=None)
     lo, hi = local_rec.doable
     mid = (lo + hi) // 2
     local_slice = local_rec.reconstruct(mid, mid + 1)
 
     with s3_server(tmp_path / "bucket") as url:
         remote_cal = make_cal([f"{url}/mosaic/tile_A/tile_A_0001/tile_A_0001.h5", f"{url}/mosaic/tile_B/tile_B_0001/tile_B_0001.h5"])
-        remote_rec = mosaic.canvas_reconstruction(f"{url}/mosaic", remote_cal, device="cpu", taper=4, log=None)
+        remote_rec = mosaic.canvas_reconstruction(f"{url}/mosaic", remote_cal, device=device, taper=4, log=None)
         assert remote_rec.doable == local_rec.doable
         remote_slice = remote_rec.reconstruct(mid, mid + 1)
         np.testing.assert_allclose(remote_slice, local_slice, atol=1e-6)
 
-        # angle_subset="0/2" on 62 angles/turn -> 31 -> rounded to even 30, with synchronized phases across both tiles
+        # angle_subset="0/2" on 62 angles/turn -> 31 measured angles, with synchronized phases across both tiles
         progress_logs: list[str] = []
-        sub_rec = mosaic.canvas_reconstruction(f"{url}/mosaic", remote_cal, device="cpu", taper=4, params={"angle_subset": "0/2"}, log=progress_logs.append)
+        sub_rec = mosaic.canvas_reconstruction(f"{url}/mosaic", remote_cal, device=device, taper=4, params={"angle_subset": "0/2"}, log=progress_logs.append)
         sub_info = json.loads(sub_rec.info())
-        assert sub_info["n_angles"] % 2 == 0 and sub_info["n_angles"] == 30
+        assert sub_info["n_angles"] == 31
         progress_logs.clear()
         sub_slice = sub_rec.reconstruct(mid, mid + 1)
         assert any("tile 1/2" in line and "left" in line for line in progress_logs)
@@ -433,7 +434,7 @@ def test_remote_mosaic_and_angle_subset(tmp_path, no_stream_directory):
 
         # Explicit preview margin override on MosaicReconstruction (measured_only=True) must not throw
         marg_rec = mosaic.canvas_reconstruction(
-            f"{url}/mosaic", remote_cal, device="cpu", taper=4,
+            f"{url}/mosaic", remote_cal, device=device, taper=4,
             params={"angle_subset": "0/2", "filters": "paganin(delta_beta=1000)+unsharp(sigma=1.2,coeff=4)", "margin": 4},
             log=None,
         )
@@ -442,14 +443,14 @@ def test_remote_mosaic_and_angle_subset(tmp_path, no_stream_directory):
 
         # 2x2x2 pre-binning (bin=2 spatial + angle_bin=2 temporal) + multi-slice chunking invariance
         bin_rec = mosaic.canvas_reconstruction(
-            f"{url}/mosaic", remote_cal, device="cpu", taper=4, bin=2,
+            f"{url}/mosaic", remote_cal, device=device, taper=4, bin=2,
             params={"angle_bin": 2},
             log=None,
         )
         bin_info = json.loads(bin_rec.info())
         assert bin_info["bin"] == 2
         assert bin_info["angle_bin"] == 2
-        assert bin_info["n_angles"] % 2 == 0 and bin_info["n_angles"] == 30
+        assert bin_info["n_angles"] == 31
         assert bin_rec.max_chunk > 1
         blo, bhi = bin_rec.doable
         bmid = (blo + bhi) // 2
@@ -460,19 +461,20 @@ def test_remote_mosaic_and_angle_subset(tmp_path, no_stream_directory):
     # Also test vc_tomography_reconstruct CLI on the local mosaic with OME-Zarr (float32 + vc-delta3d uint8),
     # --bin 2, --set angle_bin=2, --levels 2, and --previews
     import subprocess
-    from PIL import Image
-    from tests.helpers import find_tool
+    from vc_reader import images
+    from vc_reader.reader import open_zarr
+    from helpers import find_tool
 
     tool = find_tool("vc_tomography_reconstruct")
     if tool is not None:
         cal_path = tmp_path / "local_mosaic_geometry.json"
         cal_path.write_text(local_cal)
-        local_bin = mosaic.canvas_reconstruction(str(bucket), str(cal_path), device="cpu", taper=4, bin=2, params={"angle_bin": 2}, log=None)
+        local_bin = mosaic.canvas_reconstruction(str(bucket), str(cal_path), device=device, taper=4, bin=2, params={"angle_bin": 2}, log=None)
         blo, bhi = local_bin.doable
         out_root = tmp_path / "mosaic_zarr_out"
         cmd = [
             str(tool), str(bucket),
-            "--device", "cpu",
+            "--device", device,
             "--bin", "2",
             "--set", f"geometry={cal_path}",
             "--set", "tile_taper=4",
@@ -501,13 +503,126 @@ def test_remote_mosaic_and_angle_subset(tmp_path, no_stream_directory):
         assert (run_dir / "preview_mid.png").is_file()
         # preview_mid.png is read back from volume_uint8.zarr (decoding vc-delta3d!):
         # corner pixel (0, 0) lies outside both tile discs -> exact 0 even though u8_window[0] = -50 < 0!
-        mid_png = np.asarray(Image.open(run_dir / "preview_mid.png"))
+        mid_png = images.read(run_dir / "preview_mid.png")
         assert mid_png.shape == tuple(manifest["shape_zyx"][1:])
         assert int(mid_png[0, 0]) == 0
         assert int(mid_png.max()) > 0
-        zarr = pytest.importorskip("zarr")
-        f32_arr = zarr.open(str(run_dir / "volume.zarr" / "0"), mode="r")[:]
+        f32_arr = open_zarr(str(run_dir / "volume.zarr" / "0"))[:]
         assert f32_arr.shape == tuple(manifest["shape_zyx"])
         assert np.isfinite(f32_arr).all()
 
 
+def test_frames_a_file_never_received_fail_only_when_read(tmp_path, no_stream_directory):
+    """An entry stopped before its end leaves slots in its last detector file that were never written (PHerc1482 D_TA,
+    ESRF 2026-12-01: the last 2 of det3_1019.h5): the frames written are read, on disk and remotely; a frame not
+    written is an error when it is read, not before."""
+    bucket = tmp_path / "bucket"
+    name = "/entry_0000/instrument/det3/data"
+    path = bucket / "scan" / "det3_0000.h5"
+    path.parent.mkdir(parents=True)
+    data = np.random.default_rng(3).integers(0, 60000, (8, 96, 128)).astype(np.uint16)
+    with h5py.File(path, "w") as f:
+        d = f.create_dataset(name, shape=(10, 96, 128), dtype=np.uint16, chunks=(1, 96, 128))
+        d[:8] = data                                                     # slots 8 and 9: never written
+    fi, fr, row0 = np.zeros(8, np.int32), np.arange(8, dtype=np.int32), np.full(8, 10, np.int32)
+    with s3_server(bucket) as url:
+        for r in (_core.RawReader([str(path)], name, 96, 128), _core.RawReader([f"{url}/scan/det3_0000.h5"], name, 96, 128)):
+            assert np.array_equal(r.read_frames(fi, fr, 2), data)
+            assert np.array_equal(r.read_rows(fi, fr, row0, 20, 2), data[:, 10:30])
+            r.prefetch_rows(np.zeros(10, np.int32), np.arange(10, dtype=np.int32), np.zeros(10, np.int32), 32)
+            assert np.array_equal(r.read_rows(fi, fr, row0, 20, 2), data[:, 10:30])
+            for read in (lambda: r.read_frames(fi[:1], fr[:1] + 8, 2), lambda: r.read_rows(fi[:1], fr[:1] + 9, row0[:1], 20, 2)):
+                with pytest.raises(ValueError, match="frame [89] not written"):
+                    read()
+
+
+_READ_AFTER_A_FAILED_ANNOUNCEMENT = """
+import sys
+import numpy as np
+from vc_tomography import _core
+url, name = sys.argv[1], sys.argv[2]
+r = _core.RawReader([f"{url}/scan/det3_0000.h5", f"{url}/scan/det3_0001.h5"], name, 96, 128)
+fi, fr, row0 = np.zeros(4, np.int32), np.arange(4, dtype=np.int32), np.full(4, 10, np.int32)
+first = r.read_rows(fi, fr, row0, 20, 2)
+r.prefetch_rows(np.array([0, 0, 0, 0, 1], np.int32), np.arange(5, dtype=np.int32), np.zeros(5, np.int32), 40)
+assert np.array_equal(r.read_rows(fi, fr, row0, 20, 2), first)
+print("read")
+"""
+
+
+def test_rows_announced_with_a_file_that_cannot_be_inspected_are_still_read(tmp_path, no_stream_directory):
+    """Rows announced ahead in one batch with a file that turns out unreadable: the windows of the batch's other
+    frames were held before the batch's request was to go out, and a read of them took them as coming and waited
+    for ever (the D pair's calibration, ESRF 2026-12-01). They are read now (in a process of their own, so that
+    a hang fails the test instead of stopping it)."""
+    import subprocess
+    import sys
+    bucket = tmp_path / "bucket"
+    name = "/entry_0000/instrument/det3/data"
+    _frames(bucket / "scan" / "det3_0000.h5", 8, 1)
+    good = (bucket / "scan" / "det3_0000.h5").stat().st_size
+    (bucket / "scan" / "det3_0001.h5").write_bytes(np.random.default_rng(2).integers(0, 256, good, np.uint8).tobytes())
+    with s3_server(bucket) as url:
+        done = subprocess.run([sys.executable, "-c", _READ_AFTER_A_FAILED_ANNOUNCEMENT, url, name], capture_output=True, text=True, timeout=120)
+    assert done.returncode == 0 and done.stdout.strip() == "read", done.stderr[-2000:]
+
+
+def _role_environment(monkeypatch, tmp_path, url):
+    """the environment of a pod whose service account has a role (IRSA), with STS and S3 at the local server"""
+    for name in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "AWS_PROFILE", "AWS_DEFAULT_PROFILE",
+                 "AWS_ENDPOINT_URL", "AWS_CONTAINER_CREDENTIALS_FULL_URI", "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI"):
+        monkeypatch.delenv(name, raising=False)
+    token = tmp_path / "token"
+    token.write_text("a-service-account-token\n")
+    monkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", str(tmp_path / "no-credentials"))
+    monkeypatch.setenv("AWS_CONFIG_FILE", str(tmp_path / "no-config"))
+    monkeypatch.setenv("AWS_REGION", "us-east-1")
+    monkeypatch.setenv("AWS_ROLE_ARN", f"arn:aws:iam::123456789012:role/{tmp_path.name}")   # (keys are kept per role)
+    monkeypatch.setenv("AWS_WEB_IDENTITY_TOKEN_FILE", str(token))
+    monkeypatch.setenv("AWS_ENDPOINT_URL_STS", url)
+    monkeypatch.setenv("AWS_ENDPOINT_URL_S3", url)
+
+
+def test_a_private_bucket_is_read_signed_with_a_roles_keys(tmp_path, monkeypatch, no_stream_directory):
+    root = tmp_path / "data" / "acq"
+    root.mkdir(parents=True)
+    for name, yrot in (("sample_HA", 1.5), ("sample_TA", 3.0)):
+        _write_scan(root, name, yrot_mm=yrot)
+    local = bliss.discover_scans(str(root))
+    bucket = "private-" + tmp_path.name.lower().replace("_", "-")[-40:]     # (buckets are kept for the process)
+    server = s3_server(tmp_path / "data", bucket=bucket)
+    with server as url:
+        _role_environment(monkeypatch, tmp_path, url)
+        # an s3:// location stays one (it is not turned into an unsigned https:// one)
+        remote = bliss.discover_scans(f"s3://{bucket}/acq")
+        assert [s.name for s in remote] == [s.name for s in local]
+        for r, l in zip(remote, local):
+            assert r.master == f"s3://{bucket}/acq/" + os.path.relpath(l.master, root)
+            assert np.array_equal(r.angles_deg, l.angles_deg)
+            r.check_files()
+        assert server.issued and set(server.signed) <= set(server.issued) and None not in server.signed
+
+
+def test_a_roles_keys_are_renewed_before_they_run_out(tmp_path, monkeypatch, no_stream_directory):
+    bucket = "renew-" + tmp_path.name.lower().replace("_", "-")[-40:]
+    name = "/entry_0000/instrument/det3/data"
+    data = _frames(tmp_path / "data" / "scan" / "det3_0000.h5", 40, 1)
+    fi, fr = np.zeros(3, np.int32), np.array([0, 7, 39], np.int32)
+    server = s3_server(tmp_path / "data", bucket=bucket, key_life=1.0)      # keys within 10 min of their end: renewed
+    with server as url:
+        _role_environment(monkeypatch, tmp_path, url)
+        r = _core.RawReader([f"s3://{bucket}/scan/det3_0000.h5"], name, 96, 128)
+        assert np.array_equal(r.read_frames(fi, fr, 2), data[fr])
+        time.sleep(1.2)                                                     # the keys of the first reads have expired
+        assert np.array_equal(r.read_frames(fi, fr[::-1].copy(), 2), data[fr[::-1]])
+        assert len(server.issued) >= 2 and None not in server.signed
+
+
+def test_a_private_bucket_without_credentials_says_so(tmp_path, monkeypatch, no_stream_directory):
+    bucket = "nokeys-" + tmp_path.name.lower().replace("_", "-")[-40:]
+    (tmp_path / "data" / "acq").mkdir(parents=True)
+    with s3_server(tmp_path / "data", bucket=bucket) as url:
+        _role_environment(monkeypatch, tmp_path, url)
+        monkeypatch.delenv("AWS_ROLE_ARN")
+        with pytest.raises(Exception, match="denied.*unsigned"):
+            bliss.discover_scans(f"s3://{bucket}/acq")
