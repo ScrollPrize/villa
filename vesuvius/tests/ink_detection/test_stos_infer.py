@@ -310,6 +310,14 @@ def test_infer_near_surface_equals_the_surface_on_the_lattice(tmp_path: Path, st
         assert all(tuple(c) in wide for c in moved_P3[inside_P].tolist())
 
 
+def _ct_root(tmp_path, entry):
+    from vc_reader.reader import create_group, open_node
+
+    path = tmp_path / "ct.zarr"
+    create_group(path, attrs={"multiscales": [entry]}, auth=None)
+    return open_node(path)
+
+
 @pytest.mark.parametrize("n", (16, 12))
 def test_write_cells_places_a_sparse_volume_over_the_ct(tmp_path: Path, n: int) -> None:
     from vc_reader.reader import open_node
@@ -327,7 +335,8 @@ def test_write_cells_places_a_sparse_volume_over_the_ct(tmp_path: Path, n: int) 
             {"type": "scale", "scale": [2.4, 2.4, 2.4]}, {"type": "translation", "translation": [10.0, 0.0, 0.0]}]}],
     }
     out = tmp_path / "ink.zarr"
-    write_cells(out, cells_C3, data_CDHW, volume_shape=(1200, 1200, 1199), stride=4, ct_multiscales=ct, resolution=0, overwrite=False)
+    write_cells(out, cells_C3, data_CDHW, volume_shape=(1200, 1200, 1199), stride=4,
+                ct_root=_ct_root(tmp_path, ct), resolution=0, overwrite=False)
     full_DHW = np.zeros((300 + n,) * 3, dtype=np.uint8)
     for c, d in zip(cells_C3 * n, data_CDHW):
         full_DHW[tuple(slice(v, v + n) for v in c)] = d
@@ -355,28 +364,32 @@ def test_write_cells_places_a_sparse_volume_over_the_ct(tmp_path: Path, n: int) 
 def test_write_cells_at_the_volume_edge_with_series_transforms(tmp_path: Path) -> None:
     from vc_reader.reader import open_node
 
-    # 127 nodes and cells of 12: the last cell reaches past the only chunk.
     cells_C3 = np.array([[10, 10, 10]])
     ct = {
-        "datasets": [{"path": "0", "coordinateTransformations": [{"type": "scale", "scale": [1.0, 1.0, 1.0]}]}],
+        "datasets": [
+            {"path": "0", "coordinateTransformations": [{"type": "scale", "scale": [1.0] * 3}]},
+            {"path": "1", "coordinateTransformations": [
+                {"type": "scale", "scale": [2.0] * 3}, {"type": "translation", "translation": [0, -1, 2]}]},
+        ],
         "coordinateTransformations": [{"type": "scale", "scale": [2.4, 2.4, 2.4]}],
     }
     write_cells(
         tmp_path / "ink.zarr", cells_C3, np.full((1, 12, 12, 12), 200, np.uint8), volume_shape=(508, 508, 508), stride=4,
-        ct_multiscales=ct, resolution=0, overwrite=False,
+        ct_root=_ct_root(tmp_path, ct), resolution=1, overwrite=False,
     )
     root = open_node(str(tmp_path / "ink.zarr"))
     assert (root["0"][120:, 120:, 120:] == 200).all() and int((root["0"][:] > 0).sum()) == 7**3
-    np.testing.assert_allclose(
-        root.attrs["multiscales"][0]["datasets"][0]["coordinateTransformations"][0]["scale"], [9.6] * 3
-    )
+    transforms = root.multiscales[0]["datasets"][0]["coordinateTransformations"]
+    np.testing.assert_allclose(transforms[0]["scale"], [19.2] * 3)
+    np.testing.assert_allclose(transforms[1]["translation"], [0, -2.4, 4.8])
 
 
-def test_near_surface_refuses_a_level_without_transforms_before_inference(tmp_path: Path, monkeypatch) -> None:
+def test_near_surface_ct_transforms(tmp_path: Path, monkeypatch, capsys) -> None:
     from types import SimpleNamespace
+    from unittest.mock import Mock
 
     from vc_reader import tifxyz
-    from vc_reader.reader import create_group
+    from vc_reader.reader import create_group, open_node
     from vesuvius.ink_detection.stos import infer
 
     def level(path, *transforms):
@@ -389,17 +402,16 @@ def test_near_surface_refuses_a_level_without_transforms_before_inference(tmp_pa
     model = SimpleNamespace(config=SimpleNamespace(view_side=8, field_stride=4), eval=lambda: None)
     monkeypatch.setattr(infer, "load_checkpoint", lambda *args, **kwargs: (model, None))
 
-    class Started(Exception):
-        pass
+    predict = Mock(return_value=[(np.zeros((1, 3), int), np.ones((1, 1, 1, 1)))])
+    monkeypatch.setattr(infer, "infer_near_surface", predict)
 
-    def start(*args, **kwargs):
-        raise Started
-
-    monkeypatch.setattr(infer, "infer_near_surface", start)
-
-    def run(name, datasets, resolution, **series):
+    def run(name, datasets, resolution, version=2, **series):
         ct = tmp_path / f"{name}.zarr"
-        group = create_group(ct, attrs={"multiscales": [{"version": "0.4", "datasets": datasets, **series}]}, auth=None)
+        entry = {"datasets": datasets, **series}
+        attrs = {"multiscales": [{"version": "0.4", **entry}]}
+        if version == 3:
+            attrs = {"ome": {"version": "0.5", "multiscales": [entry]}}
+        group = create_group(ct, attrs=attrs, version=version, auth=None)
         for path in ("0", "1"):
             group.create_array(path, shape=(16, 16, 16), chunks=(16, 16, 16), dtype=np.uint8, separator="/")[:] = 1
         infer.main(["--checkpoint", "x", "--volume", str(ct), "--tifxyz", str(tmp_path / "surf"), "--device", "cpu",
@@ -408,14 +420,26 @@ def test_near_surface_refuses_a_level_without_transforms_before_inference(tmp_pa
     for name, datasets in (("empty", [level("0", scale), level("1")]), ("unlisted", [level("0", scale)])):
         with pytest.raises(ValueError, match="--resolution 1: .* level\\(s\\) 0 and not for this one"):
             run(name, datasets, 1)
-    with pytest.raises(Started):  # the selected level is the one that counts
+    with pytest.raises(ValueError, match="first dataset"):
         run("selected", [level("0"), level("1", scale)], 1)
-    with pytest.raises(Started):  # no transforms at all: a warning
-        run("none", [level("0"), level("1")], 1)
+    with pytest.raises(ValueError, match="first dataset"):
+        run("invalid", [level("0", {"type": "identity"}), level("1", scale)], 1, version=3)
     with pytest.raises(ValueError, match="for the whole series and not for this one"):
         run("series", [level("0"), level("1")], 1, coordinateTransformations=[scale])
     with pytest.raises(ValueError, match="declares no OME scale for this level"):
         run("unscaled", [level("0", {"type": "translation", "translation": [1, 1, 1]})], 0)
+    predict.assert_not_called()
+
+    run("none", [level("0"), level("1")], 1)
+    assert "no OME transforms" in capsys.readouterr().out
+    axes = [{"name": a, "type": "space", "unit": "micrometer"} for a in "zyx"]
+    run("nested", [level("0", scale), level("1", {"type": "scale", "scale": [4.8] * 3})], 1, version=3, axes=axes)
+    assert "no OME transforms" not in capsys.readouterr().out
+    entry = open_node(tmp_path / "nested-ink.zarr").multiscales[0]
+    assert entry["axes"] == axes
+    transforms = entry["datasets"][0]["coordinateTransformations"]
+    np.testing.assert_allclose(transforms[0]["scale"], [19.2] * 3)
+    np.testing.assert_allclose(transforms[1]["translation"], [1.2] * 3)
 
 
 @pytest.mark.parametrize(
@@ -449,5 +473,5 @@ def test_write_cells_refuses_a_level_without_transforms(tmp_path: Path) -> None:
     ct = {"datasets": [{"path": "0", "coordinateTransformations": [{"type": "scale", "scale": [2.4, 2.4, 2.4]}]}, {"path": "1"}]}
     with pytest.raises(ValueError, match="--resolution 1"):
         write_cells(tmp_path / "ink.zarr", np.zeros((1, 3), int), np.full((1, 8, 8, 8), 200, np.uint8),
-                    volume_shape=(32, 32, 32), stride=4, ct_multiscales=ct, resolution=1, overwrite=False)
+                    volume_shape=(32, 32, 32), stride=4, ct_root=_ct_root(tmp_path, ct), resolution=1, overwrite=False)
     assert not (tmp_path / "ink.zarr").exists()

@@ -323,12 +323,13 @@ def _halve_logits(data_u8_DHW: np.ndarray) -> np.ndarray:
 
 
 def _level_transforms(multiscales: dict | None, resolution: int) -> list[dict]:
-    """OME transforms of one CT level, then those of the series; none if the CT declares none."""
+    """Validate the requested level and return VC3D's physical frame for the first dataset."""
     multiscales = multiscales or {}
     axes = [a.get("name") if isinstance(a, dict) else a for a in multiscales.get("axes") or "zyx"]
     if axes != ["z", "y", "x"]:
         raise ValueError(f"the CT has OME axes {axes}: 3D ink around a surface needs z, y, x")
-    levels = {str(d.get("path")): d.get("coordinateTransformations") for d in multiscales.get("datasets", [])}
+    datasets = multiscales.get("datasets", [])
+    levels = {str(d.get("path")): d.get("coordinateTransformations") for d in datasets}
     series = multiscales.get("coordinateTransformations") or []
     if not any(levels.values()) and not series:
         return []
@@ -338,8 +339,9 @@ def _level_transforms(multiscales: dict | None, resolution: int) -> list[dict]:
             f"{'level(s) ' + ', '.join(k for k, v in levels.items() if v) if any(levels.values()) else 'the whole series'} "
             "and not for this one, so the ink cannot be placed over it"
         )
-    transforms = levels[str(resolution)] + series
-    for t in transforms:
+    selected = levels[str(resolution)]
+    reference = datasets[0].get("coordinateTransformations") or []
+    for t in selected + reference + series:
         kind = t.get("type")
         if kind == "identity":
             continue
@@ -351,14 +353,16 @@ def _level_transforms(multiscales: dict | None, resolution: int) -> list[dict]:
             or not all(type(v) in (int, float) and np.isfinite(v) and (v > 0 or kind == "translation") for v in values)
         ):
             raise ValueError(f"the CT has an OME {kind} of {values}: expected three finite{' positive' * (kind == 'scale')} numbers")
-    if all(t.get("type") != "scale" for t in levels[str(resolution)]):
+    if all(t.get("type") != "scale" for t in selected):
         raise ValueError(f"--resolution {resolution}: the CT declares no OME scale for this level")
-    return transforms
+    if datasets[0].get("path") in (None, "") or all(t.get("type") != "scale" for t in reference):
+        raise ValueError("the first dataset needs a path and an OME scale for VC3D to place the ink")
+    return reference + series
 
 
 def write_cells(
     output_path: Path, cells_C3: np.ndarray, data_u8_CDHW: np.ndarray, *, volume_shape, stride: int,
-    ct_multiscales: dict | None, resolution: int, overwrite: bool, levels: int = 4,
+    ct_root, resolution: int, overwrite: bool, levels: int = 4,
 ) -> None:
     """Sparse OME-Zarr over the whole volume: node j of level 0 lies on input voxel stride * j; only cell chunks exist."""
     from vc_reader.reader import create_group, ome_multiscales
@@ -366,8 +370,13 @@ def write_cells(
     if output_path.exists() and not overwrite:
         raise FileExistsError(f"output already exists: {output_path}")
     entry = ome_multiscales(name=output_path.stem, levels=levels - 1)
+    multiscales = getattr(ct_root, "multiscales", [])
+    ct_multiscales = multiscales[0] if multiscales else None
     transforms = _level_transforms(ct_multiscales, resolution)
-    scale, origin = [1.0 if transforms else float(2**resolution)] * 3, [0.0] * 3
+    if transforms:
+        scale, origin = ct_root.placement(str(resolution))
+    else:
+        scale, origin = [float(2**resolution)] * 3, [0.0] * 3
     for t in transforms:
         if t["type"] == "scale":
             scale, origin = ([v * f for v, f in zip(values, t["scale"])] for values in (scale, origin))
@@ -652,7 +661,8 @@ def main(argv: list[str] | None = None) -> None:
             raise ValueError(f"{args.tifxyz}: no valid surface points")
         if args.out.exists() and not args.overwrite:
             raise FileExistsError(f"output already exists: {args.out}")
-        multiscales = open_volume_root(args.volume, args.auth_json).attrs.get("multiscales")
+        ct_root = open_volume_root(args.volume, args.auth_json)
+        multiscales = getattr(ct_root, "multiscales", [])
         if not _level_transforms(multiscales[0] if multiscales else None, args.resolution):
             print("warning: the CT declares no OME transforms, so VC3D will not place this ink over it")
         layers = infer_near_surface(
@@ -672,7 +682,7 @@ def main(argv: list[str] | None = None) -> None:
             np.concatenate(data),
             volume_shape=volume.shape,
             stride=args.output_stride,
-            ct_multiscales=multiscales[0] if multiscales else None,
+            ct_root=ct_root,
             resolution=args.resolution,
             overwrite=args.overwrite,
         )
