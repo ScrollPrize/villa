@@ -478,8 +478,16 @@ def process_surface(surface_path, include_normals, include_surface_frame,
     # Transform only valid coordinates: missing vertices remain missing even
     # when an affine translates the sentinel into the output volume.
     grid = np.full(surface.xyz.shape, np.nan, dtype=np.float32)
-    grid[surface.valid] = _map_geometry(surface.xyz[surface.valid], transform_info)
-    blocks, stretched = _sampling_blocks(grid, (0, 0, z_start), (shape[2], shape[1], z_stop), fast)
+    points = surface.xyz[surface.valid]
+    grid[surface.valid] = _map_geometry(points, transform_info)
+    # Samples are transformed after the interpolation, so far from the origin they round away from these vertices.
+    size = np.maximum(points.max(axis=0), -points.min(axis=0)).astype(np.float64)
+    if transform_info is not None:
+        perm, matrix = transform_info["perm"], np.abs(transform_info["matrix"].astype(np.float64))
+        size = (matrix[:3, :3] @ size[list(perm)] + matrix[:3, 3])[np.argsort(perm)]
+    rounding = size * 2.0 ** -19  # as in _cell_bounds
+    box_low, box_high = (0, 0, z_start) - rounding, (shape[2], shape[1], z_stop) + rounding
+    blocks, stretched = _sampling_blocks(grid, box_low, box_high, fast)
     if stretched and z_start == 0:
         print(f"{surface_path}: {stretched} cells have edges over 8 times the median and may join "
               "vertices across a gap; without --fast they set the density of the whole surface", flush=True)
@@ -493,8 +501,7 @@ def process_surface(surface_path, include_normals, include_surface_frame,
             return True
         low, high = nearby.min(axis=0), nearby.max(axis=0)
         margin = (high - low) / 2 + 1
-        return bool((high + margin < (0, 0, z_start)).any() or
-                    (low - margin > (shape[2], shape[1], z_stop)).any())
+        return bool((high + margin < box_low).any() or (low - margin > box_high).any())
 
     def sample_tile(start):
         (row, col, rows, cols, row_steps, col_steps), row_start, col_start = start
@@ -1102,13 +1109,15 @@ def _publish(staged):
         for target, backup in backups.items():
             backup.rename(staged[target].parent / "previous")  # deleted with the temporary directory
     finally:
-        for target, backup in backups.items():
-            if os.path.lexists(backup):
-                print(f"WARNING: the previous {target} is in {backup}")
-            else:
-                backup.parent.rmdir()
-        if defer:
-            signal.signal(signal.SIGINT, handler)
+        try:
+            for target, backup in backups.items():
+                if os.path.lexists(backup):
+                    print(f"WARNING: the previous {target} is in {backup}")
+                else:
+                    backup.parent.rmdir()
+        finally:
+            if defer:
+                signal.signal(signal.SIGINT, handler)
 
 
 def _voxelize(args, parser, stage):

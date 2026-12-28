@@ -229,6 +229,19 @@ def test_a_surface_collapsed_to_a_point_keeps_its_voxel(tmp_path):
     assert ids.tolist() == [2 * 25 + 2 * 5 + 2]
 
 
+@pytest.mark.parametrize('order', [(0, 1, 2), (2, 0, 1)])
+@pytest.mark.parametrize('fast', [False, True])
+def test_samples_that_round_into_the_volume_are_kept(tmp_path, order, fast):
+    # The vertices land at z = -2, but at 70000 float32 moves some samples between them by 1/128 of a unit.
+    row, col = np.mgrid[:2, :2].astype(np.float32)
+    xyz = np.stack((70000 + col, 70000 + row, np.full_like(row, 70000)), axis=-1)
+    tifxyz.write(tmp_path / 'a', tifxyz.Surface(xyz), tile=16)
+    shift = np.float32([-8960000, -8960000, -8960002])[list(order)]
+    transform = {'matrix': np.c_[128 * np.eye(3, dtype=np.float32), shift], 'perm': order}
+    kept = voxelizer.process_surface(tmp_path / 'a', False, False, transform, (1, 96, 96), fast=fast)[0]
+    assert len(kept) == 9
+
+
 def test_samples_that_round_up_to_the_volume_edge_are_dropped():
     edge = np.nextafter(np.float32(0.5), np.float32(0))
     xyz = np.array([[edge, 2, 2], [0, 1, 1]], dtype=np.float32)
@@ -583,6 +596,20 @@ def test_related_outputs_are_replaced_together_or_not_at_all(tmp_path, monkeypat
         kept += 1
         assert all(list(output.parent.iterdir()) == [output] for output in outputs)
     assert kept == 6  # three outputs put aside, three put in place
+    assert all(contents(output) != before for output, before in zip(outputs, old))
+
+
+def test_a_failed_cleanup_gives_interrupts_back(tmp_path, monkeypatch):
+    outputs = export_three_outputs(tmp_path, monkeypatch)
+    old = [contents(output) for output in outputs]
+
+    def locked(path):
+        raise PermissionError('locked')
+
+    monkeypatch.setattr(voxelizer.Path, 'rmdir', locked)
+    with pytest.raises(PermissionError):
+        voxelizer.main()
+    assert signal.getsignal(signal.SIGINT) is signal.default_int_handler
     assert all(contents(output) != before for output, before in zip(outputs, old))
 
 
