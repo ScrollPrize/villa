@@ -176,6 +176,9 @@ Storage dtypes are `|u1`, `<u2`, `<i4`, `<i8`, `<u8`, `<f4`, `<f8`. Reads are
 checksum-verified: damaged payloads raise instead of returning bytes.
 `geometry_point_annotations` returns per-point annotations aligned with that
 revision's sequence (by stable ID, not array order).
+`geometry_allocated_point_ids` returns the stable IDs that revision records as
+allocated, deleted ones included — see
+[structural sequence edits](editing.md#structural-sequence-edits).
 
 For resident packed polylines, `geometry/PolylineArc.hpp` provides a non-owning
 `vc::geometry::PolylineArcIndex` over point offsets and a possibly strided
@@ -209,6 +212,9 @@ content publishes a **new** checked action — see
 [retire and restore](editing.md#retire-restore-delete). Relationships at a
 selection are read with `relationships_at_versions(refs)`, and the whole graph
 with `graph_read` — see [graph edges](graph-edges.md#traversal-and-graph-reads).
+One relationship as a numbered version recorded it is
+`relationship_at_version(store_uuid, generation, relationship_uuid, version)`
+(`None` for a version that removed it).
 
 Inside a graph read, use `graph.geometry_snapshot()` for typed geometry or transformed views of its selected references. This borrows the graph's existing pinned transaction instead of acquiring another reader-pool slot. Closing the graph invalidates the borrowed snapshot and its views, which then reject reads. A separate `store.geometry_snapshot()` owns another transaction and should not be nested inside a single-reader graph operation.
 

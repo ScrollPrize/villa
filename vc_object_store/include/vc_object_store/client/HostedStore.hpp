@@ -35,11 +35,11 @@ struct HostedStoreOptions {
     long requestTimeoutMs = 0;
     // A link_objects request answers only when its detection is done, so it
     // is sent with this stall timeout instead of stallTimeoutS (and no
-    // whole-request limit). Set it with the service's --request-deadline
-    // (default 300 s): below the detection's duration the client gives up
-    // and retries; the service then has the retry wait for the detection
-    // already running rather than start another, and the outcome is still
-    // known only once a retry is answered.
+    // whole-request limit); it bounds this client's wait per attempt and must
+    // exceed the longest link. It does not cancel the detection: below its
+    // duration the client gives up and retries, the service has the retry wait
+    // for the detection already running rather than start another, and the
+    // outcome is known only once a retry is answered.
     long linkTimeoutS = 300;
     // Geometry array reads larger than this are fetched as several ranges
     // (the server refuses single responses above its own limit).

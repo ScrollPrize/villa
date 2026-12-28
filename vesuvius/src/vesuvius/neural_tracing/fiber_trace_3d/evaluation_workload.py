@@ -61,7 +61,7 @@ def prepare(workload, *, pilot_only=False):
     from lasagna.manager.config import load_config
     from vesuvius.neural_tracing.fiber_trace_2d.fiber_json import load_fiber_file
     from vc_reader.reader import open_group
-    from vesuvius.neural_tracing.fiber_trace_2d.sampling import volume_cache_dirs
+    from vesuvius.neural_tracing.datasets.common import volume_cache_dirs
     from vesuvius.neural_tracing.fiber_trace_3d.live_evaluate import validate_input_lattice
 
     CHECKPOINT, SPLIT, ROOT, BINARY = (Path(workload[k]) for k in ("checkpoint", "split_root", "output_root", "native_binary"))

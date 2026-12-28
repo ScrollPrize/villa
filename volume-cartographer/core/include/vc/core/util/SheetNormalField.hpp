@@ -29,6 +29,9 @@ public:
     // sampling lattice stay fixed within each 3-voxel cache cell.
     std::optional<cv::Vec3f> normalAt(const cv::Vec3f& world, bool continuous = false);
 
+    // Underlying 3D uint8 volume used for normal estimation (shared with FoldBridge walks).
+    [[nodiscard]] std::shared_ptr<vcr::Array> volume() const noexcept { return _volume; }
+
 private:
     std::shared_ptr<vcr::Array> _volume;
     std::mutex _mutex;

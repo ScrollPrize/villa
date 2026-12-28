@@ -148,3 +148,16 @@ def test_namespace_must_be_a_uuid(tmp_path, namespace):
         report = store.ingest_geometry_source("fiber", tmp_path / "fibers", uuid_namespace=namespace)
         assert report["ingested"] == 0 and "invalid UUID" in " ".join(report["problems"])
 
+
+
+def test_a_fiber_file_naming_allocated_ids_is_an_ordinary_source_problem(tmp_path):
+    write_v3_fibers(tmp_path / "fibers")
+    document = dict(type="vc3d_fiber", version=3, filename="alone.json", sequence=2,
+                    control_points=[{"position": [5, 0, 0]}, {"position": [5, 1, 0]}], line_points=[[5, 0, 0], [5, 1, 0]],
+                    control_points_allocated_ids=[7])
+    (tmp_path / "fibers" / "alone.json").write_text(json.dumps(document))
+    with ObjectStore.create(str(tmp_path / "plain.vcobj"), author="test") as store:
+        report = store.ingest_geometry_source("fiber", tmp_path / "fibers")
+        # As for any malformed fiber file: the folder is not imported, and nothing is fatal.
+        assert report["ingested"] == 0 and report["fatal_error"] is None
+        assert len(report["problems"]) == 1 and "allocated point IDs" in report["problems"][0]

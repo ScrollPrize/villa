@@ -317,6 +317,7 @@ private:
     void repositionStatsBarRight();
     void notifyNormalOffsetChanged();
     void setZOffset(float value);
+    void openOverlayLevels();
     void openLevels();
     // Starts the background read of what the last frames could not sample from
     // the caches (see ViewerLoad), unless one is running.

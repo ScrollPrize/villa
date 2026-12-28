@@ -71,8 +71,8 @@ from vesuvius.neural_tracing.fiber_trace_2d.sampling import (
     format_seconds,
     level_points,
     prefetch_samples,
-    volume_cache_dirs,
 )
+from vesuvius.neural_tracing.datasets.common import volume_cache_dirs
 from vc_reader.reader import ZarrReader
 
 

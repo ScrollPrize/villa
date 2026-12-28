@@ -115,7 +115,13 @@ struct Listing {
 Listing listPage(const Access& access, const std::string& location, const std::string& keyPrefix = {},
                  const std::string& continuationToken = {}, int maxKeys = 1000);
 // AWS keys from AWS_ACCESS_KEY_ID/..., then the AWS_PROFILE (or default) profile of
-// the shared credentials and config files. kind is "s3"; region is the profile's.
+// the shared credentials and config files, then (no profile asked for) the temporary
+// keys of the process's identity: a Kubernetes service account's role (IRSA,
+// AWS_ROLE_ARN + AWS_WEB_IDENTITY_TOKEN_FILE; STS at AWS_ENDPOINT_URL_STS if set) or the
+// container credentials endpoint (AWS_CONTAINER_CREDENTIALS_FULL_URI / _RELATIVE_URI).
+// Temporary keys carry their expiry and are fetched again ten minutes before it, so ask
+// again (or reloadEnvironmentKeys) rather than keeping them. kind is "s3"; region is the
+// profile's (or AWS_REGION for an identity's keys).
 std::optional<Auth> awsCredentials(const std::string& profile = {});
 // A bucket's region from S3's x-amz-bucket-region header (cached); nullopt if unknown.
 std::optional<std::string> bucketRegion(const std::string& bucket);

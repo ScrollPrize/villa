@@ -47,6 +47,7 @@ std::vector<std::string> sshArguments(const Url& url, const Options& options, bo
     std::vector<std::string> args{"ssh", "-T", interactive ? "-oBatchMode=no" : "-oBatchMode=yes",
         interactive ? "-oStrictHostKeyChecking=ask" : "-oStrictHostKeyChecking=yes",
         forwarding.empty() ? "-oClearAllForwardings=yes" : "-oClearAllForwardings=no",
+        "-oGSSAPIAuthentication=no", "-oCompression=no",
         "-oConnectTimeout=" + std::to_string(options.connectTimeout.count())};
     if (!url.user.empty()) args.insert(args.end(), {"-l", url.user});
     if (url.port) args.insert(args.end(), {"-p", std::to_string(*url.port)});
