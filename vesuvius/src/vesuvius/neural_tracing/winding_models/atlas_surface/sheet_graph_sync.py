@@ -158,7 +158,7 @@ def _save_cache_tile(path: Path, u_sub: np.ndarray, qa_sub: np.ndarray, nid_sub:
         f.write(cn)
 
 
-def _load_cache_tile(path: Path) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+def _load_cache_tile_packed(path: Path) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     with open(path, "rb") as f:
         hdr = f.read(40)
         magic, d, h, w, lu, lq, ln = struct.unpack("<4sIIIQQQ", hdr)
@@ -168,10 +168,15 @@ def _load_cache_tile(path: Path) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         cq = f.read(lq)
         cn = f.read(ln)
     n = d * h * w
-    u = np.frombuffer(decompress_bytes(cu, _CACHE_CODEC, n * 2), dtype=np.int16).reshape(d, h, w).astype(np.float32) / 256.0
-    qa = np.frombuffer(decompress_bytes(cq, _CACHE_CODEC, n), dtype=np.uint8).reshape(d, h, w).astype(np.float32) / 255.0
+    u = np.frombuffer(decompress_bytes(cu, _CACHE_CODEC, n * 2), dtype=np.int16).reshape(d, h, w)
+    qa = np.frombuffer(decompress_bytes(cq, _CACHE_CODEC, n), dtype=np.uint8).reshape(d, h, w)
     nid = np.frombuffer(decompress_bytes(cn, _CACHE_CODEC, n * 2), dtype=np.int16).reshape(d, h, w)
     return u, qa, nid
+
+
+def _load_cache_tile(path: Path) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    u, qa, nid = _load_cache_tile_packed(path)
+    return u.astype(np.float32) / 256.0, qa.astype(np.float32) / 255.0, nid
 
 
 def extract_tile_sheet_branches(
@@ -914,6 +919,59 @@ def _worker_afv_band_attach(rows_chunk: list[tuple[int, str]]):
     return out_stars
 
 
+def _phase_tiles(tiles, bounds, load, cache_tiles_dir, b_trim, ov_half):
+    """Yield tile crops, tapers and node offsets in graph order."""
+    za_b, zb_b, y0_s, y1_s, x0_s, x1_s = bounds
+    for tm in tiles:
+        tid, oz, oy, ox, vd, vh, vw, tf, iz0, iz1, iy0, iy1, ix0, ix1, off, _ = tm
+        oz0, oz1 = max(iz0, za_b), min(iz1, zb_b)
+        oy0, oy1 = max(iy0, y0_s), min(iy1, y1_s)
+        ox0, ox1 = max(ix0, x0_s), min(ix1, x1_s)
+        if oz0 >= oz1 or oy0 >= oy1 or ox0 >= ox1:
+            continue
+        u_t, q_t, n_t = load(cache_tiles_dir / f"t{tid:07d}.sgt")
+        sl_t = (slice(oz0 - iz0, oz1 - iz0), slice(oy0 - iy0, oy1 - iy0), slice(ox0 - ix0, ox1 - ix0))
+        wt_z = axis_taper(vd, tf[0], tf[1], b_trim, ov_half)[oz0 - oz : oz1 - oz]
+        wt_y = axis_taper(vh, tf[2], tf[3], b_trim, ov_half)[oy0 - oy : oy1 - oy]
+        wt_x = axis_taper(vw, tf[4], tf[5], b_trim, ov_half)[ox0 - ox : ox1 - ox]
+        sl_b = (slice(oz0 - za_b, oz1 - za_b), slice(oy0 - y0_s, oy1 - y0_s), slice(ox0 - x0_s, ox1 - x0_s))
+        if n_t.shape != (iz1 - iz0, iy1 - iy0, ix1 - ix0):
+            raise ValueError(f"Unexpected sheet tile shape for {tid}")
+        yield sl_b, (u_t[sl_t], q_t[sl_t], n_t[sl_t]), (wt_z, wt_y, wt_x), off
+
+
+def _blend_numpy(tiles, shape, W_n, n_trust):
+    """Reference two-pass phase blend for environments without Numba."""
+    pb = np.zeros(shape, dtype=np.float32)
+    wb = np.zeros(shape, dtype=np.float32)
+    loaded = []
+    for sl_b, (u1, q1, n1), (wt_z, wt_y, wt_x), off in tiles:
+        m = n1 >= 0
+        if not m.any():
+            continue
+        gnid = np.maximum(n1.astype(np.int32) + off, 0)
+        pt = np.where(m, W_n[gnid].astype(np.float32) + (u1 - np.rint(u1)), 0.0)
+        w1 = wt_z[:, None, None] * wt_y[None, :, None] * wt_x[None, None, :]
+        sc = np.where(m, (w1 + 1e-4) * (q1 * q1) * np.maximum(n_trust[gnid], 0.02), 0.0)
+        cur = wb[sl_b]
+        bt = sc > cur
+        wb[sl_b] = np.where(bt, sc, cur)
+        pb[sl_b] = np.where(bt, pt, pb[sl_b])
+        loaded.append((sl_b, m, pt, sc))
+
+    if not loaded:
+        return pb
+    pn = np.zeros(shape, dtype=np.float32)
+    wd = np.zeros(shape, dtype=np.float32)
+    for sl_b, m, pt, sc in loaded:
+        inl = m & (np.abs(pt - pb[sl_b]) < 0.35)
+        sc_in = np.where(inl, sc, 0.0)
+        pn[sl_b] += pt * sc_in
+        wd[sl_b] += sc_in
+
+    return np.where(wd > 0.0, pn / np.maximum(wd, 1e-8), 0.0)
+
+
 def _worker_step5_write_zchunk(cz: int) -> int:
     """Reconstruct and write one full Z-chunk row `[cz*cs, min(D, (cz+1)*cs))` directly into ZarrWriter."""
     cs: int = _F_CTX["chunk_size"]
@@ -932,7 +990,19 @@ def _worker_step5_write_zchunk(cz: int) -> int:
     if not btiles:
         return 0
 
-    # Process in 4x4 XY super-blocks (1024x1024) to keep per-worker RAM tiny (~1.2 GB)
+    # Keep the original NumPy path when the optional JIT is unavailable or disabled.
+    try:
+        from numba import config
+    except ImportError:
+        config = None
+    if config is not None and not config.DISABLE_JIT:
+        from ._phase_blend import blend
+        load = _load_cache_tile_packed
+    else:
+        blend = _blend_numpy
+        load = _load_cache_tile
+
+    # Process in chunk-aligned XY blocks.
     z_phase = ZarrWriter.open(phase_zarr_path, skip_empty=True)
     y_step = max(cs, ((1024 + cs - 1) // cs) * cs)
     x_step = y_step
@@ -949,52 +1019,11 @@ def _worker_step5_write_zchunk(cz: int) -> int:
             if not sub_tiles:
                 continue
             dh, dw = y1_s - y0_s, x1_s - x0_s
-            pb = np.zeros((db, dh, dw), dtype=np.float32)
-            wb = np.zeros((db, dh, dw), dtype=np.float32)
-            # Load intersecting tile crops once into local list for both passes
-            loaded = []
-            for tm in sub_tiles:
-                tid, oz, oy, ox, vd, vh, vw, tf, iz0, iz1, iy0, iy1, ix0, ix1, off, _ = tm
-                oz0, oz1 = max(iz0, za_b), min(iz1, zb_b)
-                oy0, oy1 = max(iy0, y0_s), min(iy1, y1_s)
-                ox0, ox1 = max(ix0, x0_s), min(ix1, x1_s)
-                if oz0 >= oz1 or oy0 >= oy1 or ox0 >= ox1:
-                    continue
-                u_t, q_t, n_t = _load_cache_tile(cache_tiles_dir / f"t{tid:07d}.sgt")
-                sl_t = (slice(oz0 - iz0, oz1 - iz0), slice(oy0 - iy0, oy1 - iy0), slice(ox0 - ix0, ox1 - ix0))
-                n1 = n_t[sl_t]
-                m = n1 >= 0
-                if not m.any():
-                    continue
-                u1 = u_t[sl_t]
-                q1 = q_t[sl_t]
-                gnid = np.maximum(n1.astype(np.int32) + off, 0)
-                pt = np.where(m, W_n[gnid].astype(np.float32) + (u1 - np.rint(u1)), 0.0)
-                wt_z = axis_taper(vd, tf[0], tf[1], b_trim, ov_half)[oz0 - oz : oz1 - oz]
-                wt_y = axis_taper(vh, tf[2], tf[3], b_trim, ov_half)[oy0 - oy : oy1 - oy]
-                wt_x = axis_taper(vw, tf[4], tf[5], b_trim, ov_half)[ox0 - ox : ox1 - ox]
-                w1 = wt_z[:, None, None] * wt_y[None, :, None] * wt_x[None, None, :]
-                sc = np.where(m, (w1 + 1e-4) * (q1 * q1) * np.maximum(n_trust[gnid], 0.02), 0.0)
-                sl_b = (slice(oz0 - za_b, oz1 - za_b), slice(oy0 - y0_s, oy1 - y0_s), slice(ox0 - x0_s, ox1 - x0_s))
-                cur = wb[sl_b]
-                bt = sc > cur
-                wb[sl_b] = np.where(bt, sc, cur)
-                pb[sl_b] = np.where(bt, pt, pb[sl_b])
-                loaded.append((sl_b, m, pt, sc))
-
-            if not loaded:
-                continue
-            pn = np.zeros((db, dh, dw), dtype=np.float32)
-            wd = np.zeros((db, dh, dw), dtype=np.float32)
-            for sl_b, m, pt, sc in loaded:
-                inl = m & (np.abs(pt - pb[sl_b]) < 0.35)
-                sc_in = np.where(inl, sc, 0.0)
-                pn[sl_b] += pt * sc_in
-                wd[sl_b] += sc_in
-
-            out = np.where(wd > 0.0, pn / np.maximum(wd, 1e-8), 0.0).astype(
-                np.float16 if phase_dtype == "float16" else np.float32
-            )
+            bounds = za_b, zb_b, y0_s, y1_s, x0_s, x1_s
+            tiles = _phase_tiles(sub_tiles, bounds, load, cache_tiles_dir, b_trim, ov_half)
+            out = blend(tiles, (db, dh, dw), W_n, n_trust)
+            if phase_dtype == "float16":
+                out = out.astype(np.float16)
             # Write chunk-aligned (cs, cs, cs) sub-chunks cleanly
             for cy0 in range(0, dh, cs):
                 cy1 = min(dh, cy0 + cs)
@@ -1004,6 +1033,7 @@ def _worker_step5_write_zchunk(cz: int) -> int:
                     if np.any(chunk != 0):
                         z_phase[za_b:zb_b, y0_s + cy0 : y0_s + cy1, x0_s + cx0 : x0_s + cx1] = chunk
                         n_written += 1
+            del chunk, out
     return n_written
 
 
