@@ -2293,6 +2293,54 @@ class PreprocessCosOmezarrTests(unittest.TestCase):
 			old_raw = json.loads(backups[0].read_text(encoding="utf-8"))
 			self.assertIn("pred_dt", old_raw["groups"])
 
+	def test_pred_dt_writer_drains_last_batch_at_shutdown(self):
+		from collections import deque
+		from multiprocessing.shared_memory import SharedMemory
+		from queue import Queue
+
+		# A writer that first runs during join must still see the entire batch.
+		pending, free = deque(), Queue()
+		# A missing sentinel should fail immediately instead of blocking the test.
+		writes = types.SimpleNamespace(put=pending.append, get=pending.popleft)
+		shape = (2, 2, 2)
+		work = [(0, 2, 0, 2, x, x + 2) for x in (0, 2)]
+		with tempfile.TemporaryDirectory() as td:
+			path = Path(td) / "0"
+			ZarrWriter.create(path, shape=(2, 2, 4), chunks=shape, dtype="uint8")
+			slots = []
+			for i in range(2):
+				shm = SharedMemory(create=True, size=8)
+				self.addCleanup(shm.unlink)
+				self.addCleanup(shm.close)
+				shm.buf[:8] = bytes([80 + i]) * 8
+				slots.append(shm.name)
+				writes.put((i, i, shape))
+
+			def drain():
+				preprocess_wrapper._edt_writer_proc(
+					td, 0, work, overlap=0, pZ=2, pY=2, pX=4,
+					pred_z0=0, pred_y0=0, pred_x0=0, out_z0=0, out_y0=0, out_x0=0,
+					scaledown=1, shm_out_names=slots, shm_out_shapes=[shape, shape],
+					write_q=writes, free_q=free,
+				)
+
+			writer = mock.Mock(exitcode=0)
+			writer.join.side_effect = drain
+			preprocess_wrapper._finish_edt_writers(writes, [writer])
+			self.assertEqual([free.get_nowait(), free.get_nowait()], [0, 1])
+			result = open_zarr(path)[:]
+			np.testing.assert_array_equal(result[:, :, :2], 80)
+			np.testing.assert_array_equal(result[:, :, 2:], 81)
+
+	def test_pred_dt_joins_all_writers_before_reporting_failure(self):
+		writes = mock.Mock()
+		writers = [mock.Mock(pid=123, exitcode=23), mock.Mock(exitcode=0)]
+		with self.assertRaisesRegex(RuntimeError, "pred_dt writer 123 exited with code 23"):
+			preprocess_wrapper._finish_edt_writers(writes, writers)
+		self.assertEqual(writes.put.call_args_list, [mock.call(None), mock.call(None)])
+		for writer in writers:
+			writer.join.assert_called_once_with()
+
 	def test_predict3d_later_pred_dt_run_readds_manifest_group_and_reuses_output(self):
 		with tempfile.TemporaryDirectory() as td:
 			root = Path(td)
