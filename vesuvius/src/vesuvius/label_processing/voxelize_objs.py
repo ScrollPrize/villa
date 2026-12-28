@@ -1064,7 +1064,7 @@ def main():
                 target.rename(previous)
             try:
                 store.rename(target)
-            except OSError:
+            except BaseException:
                 if os.path.lexists(previous):
                     previous.rename(target)
                 raise
@@ -1282,8 +1282,8 @@ def _voxelize(args, parser, stage):
                 chunks[axis] = shape[axis]
         return tuple(chunks)
 
-    # A degenerate normal can fail sampling even in the last slab.
-    if args.output_normals or args.output_surface_frame:
+    # Sampling can fail or be interrupted even in the last slab.
+    if args.format == "zarr" or args.output_normals or args.output_surface_frame:
         out_path, normals_out_path, surface_frame_out_path = stage(out_path, normals_out_path, surface_frame_out_path)
 
     label_datasets = []

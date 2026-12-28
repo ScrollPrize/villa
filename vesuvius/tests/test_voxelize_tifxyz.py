@@ -499,6 +499,29 @@ def test_an_unreadable_surface_leaves_the_existing_output(tmp_path, monkeypatch)
     assert before == {path: path.read_bytes() for path in output.rglob('*') if path.is_file()}
 
 
+@pytest.mark.parametrize('during', ['sampling', 'swap'])
+def test_an_interrupted_labels_export_leaves_the_existing_output(tmp_path, monkeypatch, during):
+    write_surface(tmp_path / 'in' / 'a')
+    output = tmp_path / 'out'
+    monkeypatch.setattr(sys, 'argv', ['voxelize', str(tmp_path / 'in'), '--spatial-shape', '10', '10', '10',
+                                      '--output_path', str(output), '--num_workers', '1'])
+    voxelizer.main()
+    before = {path: path.read_bytes() for path in output.rglob('*') if path.is_file()}
+
+    def interrupt(*args, **kwargs):
+        raise KeyboardInterrupt
+
+    rename = voxelizer.Path.rename
+    if during == 'sampling':
+        monkeypatch.setattr(voxelizer, '_paint', interrupt)
+    else:
+        monkeypatch.setattr(voxelizer.Path, 'rename', lambda a, b: interrupt() if a.name == 'store' else rename(a, b))
+    with pytest.raises(KeyboardInterrupt):
+        voxelizer.main()
+    assert before == {path: path.read_bytes() for path in output.rglob('*') if path.is_file()}
+    assert sorted(path.name for path in tmp_path.iterdir()) == ['in', 'out']
+
+
 def test_failed_sampling_in_later_slab_preserves_outputs(tmp_path, monkeypatch):
     write_surface(tmp_path / 'in' / 'a')
     row, col = np.mgrid[:2, :2].astype(np.float32)
