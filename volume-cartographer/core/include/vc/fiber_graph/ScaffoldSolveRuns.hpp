@@ -184,14 +184,6 @@ std::vector<ScaffoldCycle> scaffoldContradictoryCycles(std::span<const ScaffoldS
                                                        const ScaffoldCycleOptions&, std::size_t workers,
                                                        ScaffoldCycleReport&, std::vector<std::string>& fibers);
 
-// The strip normals a run used for one fiber (XYZ per annotated line point),
-// by the run's own reference to its normals row - never a search among a
-// fiber's rows. Throws std::runtime_error with the reason when the run
-// references none, the row is gone, or it does not cover exactly
-// `linePoints` points (the fiber was edited since).
-std::vector<double> readScaffoldRunFiberNormals(const objects::StoreReader&, const std::string& runUuid,
-                                                const std::string& fiberUuid, std::size_t linePoints);
-
 // Per-fiber windings of one run, by fiber UUID.
 struct ScaffoldStoredWinding {
     std::int64_t winding = 0, component = 0;

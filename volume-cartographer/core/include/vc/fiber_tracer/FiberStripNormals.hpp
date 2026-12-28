@@ -75,7 +75,7 @@ struct FiberStripAxisTarget {
     // A fixed target whose facing is not known: the node's normal lies on
     // `axis` and does not move, but which of its two directions it takes is
     // decided by continuity with the nodes before it, and it has no say in
-    // the fiber's facing (an approved or manually set normal: the annotator
+    // the fiber's facing (a manually set normal: the annotator
     // sees a cross-section, not which side is outward).
     bool axisOnly = false;
     // A second sign-free axis from the geometry of crossing fibers (own tangent x

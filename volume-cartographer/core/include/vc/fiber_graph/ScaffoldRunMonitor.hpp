@@ -35,9 +35,9 @@ public:
         // units (fibers, components, constraints). A zero total means the
         // stage cannot say in advance.
         std::int64_t done = 0, total = 0;
-        // Which stage of how many: the coarse progress. `stageCount` is what
-        // the caller announced with expectStages(); 0 when it announced
-        // nothing, and `stageIndex` counts from 1 once a stage is entered.
+        // Which stage of how many: the coarse progress. `stageCount` is the
+        // highest stage entered so far, and `stageIndex` counts from 1 once
+        // a stage is entered.
         std::int64_t stageIndex = 0, stageCount = 0;
     };
 
@@ -54,7 +54,6 @@ public:
     // How many stages this run will enter, so the caller can be told which
     // one it is in. Stated before the first stage; a run that enters more
     // than it announced reports the larger count.
-    void expectStages(std::int64_t count) { _stageCount.store(count, std::memory_order_relaxed); }
 
     // Enter a stage: the name it reports under and the units of work it is
     // about to do (0 when it cannot say).

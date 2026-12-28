@@ -782,22 +782,6 @@ std::vector<ScaffoldStoredResidual> readResidualRows(const objects::StoreReader&
 }
 } // namespace
 
-std::vector<double> readScaffoldRunFiberNormals(const objects::StoreReader& reader, const std::string& runUuid,
-                                                const std::string& fiberUuid, std::size_t linePoints)
-{
-    if (runUuid.empty() || fiberUuid.empty())
-        throw std::invalid_argument("scaffold run: a run and a fiber UUID are required");
-    const auto row = objects::readFiberScaffoldRunNormals(reader, runUuid, fiberUuid);
-    if (row.normals.size() != linePoints * 3 * sizeof(double))
-        throw std::runtime_error("the run's normals cover " + std::to_string(row.normals.size() / (3 * sizeof(double))) +
-                                 " line points of fiber " + fiberUuid + " at version " +
-                                 std::to_string(row.fiberVersion) + ", the fiber now has " +
-                                 std::to_string(linePoints) + ": it was edited since the run; solve again");
-    std::vector<double> normals(linePoints * 3);
-    std::memcpy(normals.data(), row.normals.data(), row.normals.size());
-    return normals;
-}
-
 ScaffoldStoredUv readScaffoldUv(const objects::StoreReader& reader, const std::string& runUuid)
 {
     if (runUuid.empty()) throw std::invalid_argument("scaffold run: a run UUID is required");

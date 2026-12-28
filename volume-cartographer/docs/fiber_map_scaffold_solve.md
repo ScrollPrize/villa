@@ -548,12 +548,8 @@ VC3D writes them through its own checked request.
 
 A run that solved normals references, per fiber, the normals row it used
 (`ext_fiber_scaffold_run_normals`: run, fiber, fiber version, normals row).
-`readScaffoldRunFiberNormals` follows that reference and nothing else: when
-the reference does not resolve - a run saved before runs referenced their
-normals, a row that is gone, a fiber edited since - it fails and the reason is
-stated. There is no search for a fiber's "current" normals, and no other
-normals stand in. The same holds in the annotation views: solve normals whose
-line lies elsewhere than the open one (another volume or scale) are an error.
+A reader follows that reference and nothing else: there is no search for a
+fiber's "current" normals, and no other normals stand in.
 
 `readScaffoldRuns`, `readScaffoldResiduals` and `readScaffoldWindings` read
 them back through any StoreReader; Python reads the same rows through

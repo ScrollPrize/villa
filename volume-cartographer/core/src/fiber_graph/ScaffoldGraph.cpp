@@ -284,19 +284,6 @@ ScaffoldGraph loadScaffoldGraph(const objects::StoreReader& reader, const Scaffo
     return graph;
 }
 
-objects::FiberPieceContent scaffoldFiberContent(const ScaffoldGraph& graph, std::size_t fiber)
-{
-    const auto& entry = graph.fibers.at(fiber);
-    auto content = entry.content;
-    content.linePoints.resize(std::size_t(entry.pointCount));
-    for (std::int64_t j = 0; j < entry.pointCount; ++j) {
-        const auto at = std::size_t(3 * (entry.pointFirst + j));
-        content.linePoints[std::size_t(j)] = {graph.linePoints[at], graph.linePoints[at + 1],
-                                              graph.linePoints[at + 2]};
-    }
-    return content;
-}
-
 ScaffoldGeometry::ScaffoldGeometry(const ScaffoldGraph& graph, std::size_t workers)
     : graph_(&graph)
     , columns_(geometry::packWindingGeometry(graph.offsets, graph.linePoints,
