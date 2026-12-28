@@ -34,11 +34,13 @@ std::int64_t familyIndex(ScaffoldFamily family) { return std::int64_t(family); }
 namespace {
 // Each perpendicular crossing followed through its two fibers' normal
 // surfaces. Computed on every run: the findings depend on the run's normals,
-// not only on the geometry the cache keys the crossings by.
+// not only on the geometry the cache keys the crossings by. With `changed`
+// (one flag per fiber) only the crossings of those fibers are followed again
+// and the others keep the findings they carry.
 void crossingFindings(const ScaffoldGraph& graph, const ScaffoldGeometry& geometry,
                       const std::function<std::optional<geometry::Point>(std::size_t, double)>& normalOf,
                       const ScaffoldEventOptions& options, std::vector<ScaffoldEvent>& events,
-                      ScaffoldEventReport& report)
+                      ScaffoldEventReport& report, const std::vector<char>* changed = nullptr)
 {
     if (!options.crossingFindings) return;
     if (!(options.crossingSampleSpacing > 0))
@@ -52,6 +54,7 @@ void crossingFindings(const ScaffoldGraph& graph, const ScaffoldGeometry& geomet
     for (std::size_t i = 0; i < events.size(); ++i) {
         const auto& event = events[i];
         if (!asks(event)) continue;
+        if (changed && !(*changed)[std::size_t(event.a)] && !(*changed)[std::size_t(event.b)]) continue;
         order.push_back(i);
     }
     std::sort(order.begin(), order.end(), [&](std::size_t x, std::size_t y) {
@@ -420,6 +423,197 @@ std::vector<ScaffoldEvent> scaffoldEvents(const ScaffoldGraph& graph, const Scaf
     return events;
 }
 
+void scaffoldRefreshEventNormals(const ScaffoldGraph& graph, const ScaffoldGeometry& geometry,
+                                 const ScaffoldNormals& normals, const ScaffoldEventOptions& options,
+                                 std::vector<ScaffoldEvent>& events, ScaffoldEventReport& report,
+                                 const std::vector<char>* changed)
+{
+    if (changed && changed->size() != graph.fibers.size())
+        throw std::invalid_argument("scaffold constraints: the changed fibers cover a different fiber set");
+    const std::function<std::optional<geometry::Point>(std::size_t, double)> normalOf =
+        [&](std::size_t fiber, double arc) {
+            return options.normalAt ? options.normalAt(fiber, arc) : normals.at(fiber, arc);
+        };
+    report.withoutNormals = 0;
+    for (auto& event : events) {
+        const bool touched = !changed || (*changed)[std::size_t(event.a)] || (*changed)[std::size_t(event.b)];
+        if (touched) {
+            const auto normalA = normalOf(std::size_t(event.a), event.arcA);
+            const auto normalB = normalOf(std::size_t(event.b), event.arcB);
+            event.validA = normalA.has_value();
+            event.validB = normalB.has_value();
+            event.normalA = normalA.value_or(geometry::Point{});
+            event.normalB = normalB.value_or(geometry::Point{});
+            event.crossingFindings = 0;
+            event.crossingAlternative = 0;
+        }
+        if (!event.validA || !event.validB) ++report.withoutNormals;
+    }
+    crossingFindings(graph, geometry, normalOf, options, events, report, changed);
+}
+
+std::vector<ScaffoldApprovedFacing> scaffoldApprovedFacing(const ScaffoldGraph& graph, const ScaffoldGeometry& geometry,
+                                                           const ScaffoldNormals& normals,
+                                                           std::span<const ScaffoldEvent> events,
+                                                           const ScaffoldNormalOptions& normalOptions,
+                                                           const ScaffoldSignOptions& signs,
+                                                           ScaffoldFacingReport& report)
+{
+    report = ScaffoldFacingReport{};
+    // The stretches approved for normals, per fiber in arc order.
+    std::vector<ScaffoldApprovedFacing> stretches;
+    std::vector<std::pair<std::size_t, std::size_t>> ofFiber(graph.fibers.size(), {0, 0});
+    for (std::size_t i = 0; i < graph.fibers.size(); ++i) {
+        ofFiber[i].first = stretches.size();
+        if (normals.solved(i)) {
+            std::vector<std::pair<double, double>> ranges;
+            for (const auto& [from, to] : graph.fibers[i].approval.approvedNormals)
+                ranges.emplace_back(geometry.arcAtLineIndex(i, from), geometry.arcAtLineIndex(i, to));
+            for (const auto& [from, to] : scaffoldMergeApprovedRanges(std::move(ranges)))
+                stretches.push_back({std::int64_t(i), from, to, 1});
+        }
+        ofFiber[i].second = stretches.size();
+    }
+    report.stretches = std::int64_t(stretches.size());
+    if (stretches.empty()) return stretches;
+    const auto stretchAt = [&](std::int64_t fiber, double arc) -> std::int64_t {
+        for (auto at = ofFiber[std::size_t(fiber)].first; at < ofFiber[std::size_t(fiber)].second; ++at)
+            if (arc >= stretches[at].arcFrom && arc <= stretches[at].arcTo) return std::int64_t(at);
+        return -1;
+    };
+    // Union-find with the facing of each stretch relative to its root.
+    std::vector<std::size_t> parent(stretches.size());
+    std::vector<int> flip(stretches.size(), 1);
+    for (std::size_t i = 0; i < parent.size(); ++i) parent[i] = i;
+    const auto facingOf = [&](std::size_t x) {
+        int sign = 1;
+        while (parent[x] != x) {
+            sign *= flip[x];
+            x = parent[x];
+        }
+        return std::pair{x, sign};
+    };
+    const auto place = [&](std::int64_t fiber, double arc) {
+        const auto& entry = graph.fibers[std::size_t(fiber)];
+        char buffer[64];
+        std::snprintf(buffer, sizeof buffer, " at %.0f vx", arc);
+        return "'" + (entry.name.empty() ? entry.uuid : entry.name) + "'" + buffer;
+    };
+    for (const auto& event : events) {
+        if (event.parallel || !event.validA || !event.validB || event.a == event.b) continue;
+        const auto a = stretchAt(event.a, event.arcA), b = stretchAt(event.b, event.arcB);
+        if (a < 0 || b < 0) continue;
+        const double dot = event.normalA[0] * event.normalB[0] + event.normalA[1] * event.normalB[1] +
+                           event.normalA[2] * event.normalB[2];
+        if (dot == 0.) continue;
+        if (signs.crossingFilter &&
+            !geometry::fiberCrossingUse(event.crossingFindings, event.crossingAlternative, dot, 0).used)
+            continue;
+        ++report.crossings;
+        const int relation = dot > 0 ? 1 : -1;
+        const auto [rootA, signA] = facingOf(std::size_t(a));
+        const auto [rootB, signB] = facingOf(std::size_t(b));
+        if (rootA == rootB) {
+            if (signA * signB != relation)
+                throw std::runtime_error(
+                    "Approved normals contradict each other: at the crossing of " + place(event.a, event.arcA) +
+                    " and " + place(event.b, event.arcB) + " the two normals face " +
+                    (relation > 0 ? "the same way" : "opposite ways") +
+                    ", the other crossings of the approved stretches say the reverse. One normals approval on that "
+                    "loop is wrong: correct it or revoke it.");
+            continue;
+        }
+        parent[rootB] = rootA;
+        flip[rootB] = signA * signB * relation;
+    }
+    // The sign of each object: against the signed normals around it.
+    struct Score { double agree = 0, against = 0; bool neighbours = false; };
+    std::map<std::size_t, Score> scores;
+    const auto* field = stretches.empty() ? nullptr : normalOptions.neighbours.resolve();
+    const double spacing = normalOptions.neighbours.sampleSpacing > 0 ? normalOptions.neighbours.sampleSpacing : 16.;
+    for (const bool radial : {false, true}) {
+        for (std::size_t at = 0; at < stretches.size(); ++at) {
+            const auto [root, sign] = facingOf(at);
+            auto& score = scores[root];
+            if (radial ? score.neighbours : field == nullptr) continue;
+            const auto fiber = std::size_t(stretches[at].fiber);
+            std::vector<fiber_tracer::FiberStripSample> query;
+            std::vector<geometry::Point> gauge;
+            for (double arc = stretches[at].arcFrom; arc <= stretches[at].arcTo; arc += spacing) {
+                const auto normal = normals.at(fiber, arc);
+                if (!normal) continue;
+                const auto point = geometry.packed().sample(std::int64_t(fiber), arc).point;
+                fiber_tracer::FiberStripSample sample;
+                sample.arc = arc;
+                sample.point = {point[0], point[1], point[2]};
+                query.push_back(sample);
+                gauge.push_back(*normal);
+            }
+            if (query.empty()) continue;
+            const auto vote = [&](double cosine) {
+                // Cosine times its magnitude: a cos^2 weight with the side it takes.
+                (cosine * double(sign) >= 0 ? score.agree : score.against) += cosine * cosine;
+            };
+            if (radial) {
+                for (std::size_t k = 0; k < query.size(); ++k) {
+                    const auto relative = geometry.seam().relative(
+                        geometry::Point{query[k].point[0], query[k].point[1], query[k].point[2]});
+                    const double radius = std::sqrt(relative[0] * relative[0] + relative[1] * relative[1]);
+                    // Signed normals point inward: toward the umbilicus.
+                    if (radius > 0) vote(-(gauge[k][0] * relative[0] + gauge[k][1] * relative[1]) / radius);
+                }
+                continue;
+            }
+            const auto estimates = field->infer(
+                query, std::span<const fiber_tracer::FiberNeighbourVariant>(&normalOptions.neighbours.variant, 1));
+            for (std::size_t k = 0; k < query.size(); ++k) {
+                if (!(estimates[k].count > 0)) continue;
+                ++report.samples;
+                vote(gauge[k][0] * estimates[k].axis[0] + gauge[k][1] * estimates[k].axis[1] +
+                     gauge[k][2] * estimates[k].axis[2]);
+            }
+        }
+        if (!radial)
+            for (auto& [root, score] : scores) score.neighbours = score.agree + score.against > 0;
+    }
+    report.objects = std::int64_t(scores.size());
+    for (const auto& [root, score] : scores) {
+        if (score.neighbours) ++report.facedByNeighbours;
+        const double total = score.agree + score.against;
+        if (total > 0) report.weakestAgreement = std::min(report.weakestAgreement, std::max(score.agree, score.against) / total);
+    }
+    for (std::size_t at = 0; at < stretches.size(); ++at) {
+        const auto [root, sign] = facingOf(at);
+        const auto& score = scores[root];
+        stretches[at].sign = sign * (score.agree >= score.against ? 1 : -1);
+    }
+    return stretches;
+}
+
+ScaffoldFacingReport scaffoldFaceApprovedNormals(const ScaffoldGraph& graph, const ScaffoldGeometry& geometry,
+                                                 ScaffoldNormals& normals, std::vector<ScaffoldEvent>& events,
+                                                 const ScaffoldNormalOptions& normalOptions,
+                                                 const ScaffoldEventOptions& eventOptions,
+                                                 const ScaffoldSignOptions& signs, ScaffoldEventReport& eventReport)
+{
+    ScaffoldFacingReport report;
+    if (!normalOptions.approvedNormalPieces) return report;
+    const auto facing = scaffoldApprovedFacing(graph, geometry, normals, events, normalOptions, signs, report);
+    if (facing.empty()) return report;
+    if (normalOptions.monitor) {
+        normalOptions.monitor->enter("approved normals");
+        normalOptions.monitor->checkpoint();
+    }
+    normals.face(facing, normalOptions);
+    // Facing a stretch the way it already faces changes nothing: only the
+    // fibers with a turned stretch have new normals.
+    std::vector<char> changed(graph.fibers.size(), 0);
+    for (const auto& entry : facing)
+        if (entry.sign < 0) changed[std::size_t(entry.fiber)] = 1;
+    scaffoldRefreshEventNormals(graph, geometry, normals, eventOptions, events, eventReport, &changed);
+    return report;
+}
+
 ScaffoldSignResult scaffoldNormalSigns(const ScaffoldGraph& graph, const ScaffoldNormals& normals,
                                        std::span<const ScaffoldEvent> events, const ScaffoldSignOptions& options)
 {
@@ -655,11 +849,15 @@ std::vector<ScaffoldConstraint> scaffoldMeasuredConstraints(const ScaffoldGraph&
                                                            std::span<const std::int64_t> normalSign,
                                                            const ScaffoldMeasuredOptions& options,
                                                            ScaffoldMeasuredReport& report,
+                                                           std::span<const ScaffoldNeighbour> stated,
                                                            std::vector<ScaffoldCrossing>* crossings)
 {
+    if (!stated.empty() && stated.size() != events.size())
+        throw std::invalid_argument("scaffold constraints: the reviewed crossings cover a different event set");
     if (crossings) crossings->clear();
     for (const auto weight :
-         {options.perpendicularWeight, options.parallelWeight, options.enclosureWeight, options.signWeight})
+         {options.perpendicularWeight, options.parallelWeight, options.enclosureWeight, options.signWeight,
+          options.approvedSignFactor, options.reviewedWeight})
         if (!std::isfinite(weight) || weight < 0)
             throw std::invalid_argument("scaffold constraints: a measured weight is negative or nonfinite");
     if (!std::isfinite(options.perpendicularOffset) || !std::isfinite(options.windingScale) || options.windingScale < 0)
@@ -682,15 +880,60 @@ std::vector<ScaffoldConstraint> scaffoldMeasuredConstraints(const ScaffoldGraph&
     std::vector<Bound> bounds;
 
     const auto shared = sharedConstraintOptions(options);
+    // What a reviewer stated is not read through the learned step costs.
+    auto stated_ = shared;
+    stated_.stepCosts.reset();
+    stated_.fartherApartFactor = 1.0;
+    stated_.calibrationVOutside = stated_.calibrationHOutside = {};
+    const auto normalsApproved = [&](std::int64_t fiber, double arc) {
+        const auto line = geometry.lineIndexAt(std::size_t(fiber), arc);
+        return line >= 0 &&
+               ScaffoldApproval::touches(graph.fibers[std::size_t(fiber)].approval.approvedNormals, double(line));
+    };
     for (std::size_t index = 0; index < events.size(); ++index) {
-        const auto& event = events[index];
+        auto event = events[index];
         if (!eventStatesRelation(graph, event, &report)) continue;
-        const auto built = eventConstraints(graph, geometry, event, normalSign[std::size_t(event.a)],
-                                            normalSign[std::size_t(event.b)], shared);
+        const auto review = stated.empty() || event.parallel ? ScaffoldNeighbour::Undecided : stated[index];
+        const auto estimate = scaffoldCrossingEstimateHalves(event.distance, options);
+        // A direct neighbour is a separation of the perpendicular offset,
+        // whatever was measured.
+        if (review == ScaffoldNeighbour::Direct && options.windingScale > 0)
+            event.distance = options.perpendicularOffset / options.windingScale;
+        auto built = eventConstraints(graph, geometry, event, normalSign[std::size_t(event.a)],
+                                      normalSign[std::size_t(event.b)],
+                                      review != ScaffoldNeighbour::Undecided ? stated_ : shared);
         if (built.filtered) { ++report.crossingFiltered; continue; }
+        if (review == ScaffoldNeighbour::Distant) {
+            // Farther than a direct neighbour: the bound moves one winding
+            // out, and a measurement that says "direct" (or none) states no
+            // separation, since how far is not known.
+            if (built.hasSign) built.sign.target += built.sign.side;
+            if (built.relation.hasEnclosure) built.relation.enclosure.bound += built.relation.enclosure.sign;
+            if (estimate <= 1) {
+                built.relation.usable = false;
+                ++report.statedDistantDropped;
+            } else {
+                ++report.statedDistantKept;
+            }
+        } else if (review == ScaffoldNeighbour::Direct) {
+            ++report.statedDirect;
+            if (built.relation.sign == 0) ++report.statedWithoutSign;
+        }
+        if (built.hasSign && (normalsApproved(event.a, event.arcA) || normalsApproved(event.b, event.arcB))) {
+            built.sign.weight *= options.approvedSignFactor;
+            ++report.signOnApprovedNormals;
+        }
         if (built.relation.hasEnclosure && shared.enclosures)
             bounds.push_back({built.relation.enclosure, std::int64_t(index), built.relation.transport});
+        const auto first = constraints.size();
         appendEventConstraints(constraints, built, event, std::int64_t(index), options, &report);
+        if (review == ScaffoldNeighbour::Direct) {
+            // A direct neighbour is an exact separation: heavy, whatever the
+            // crossing's confidence. A distant one keeps its measurement as
+            // measured - an approximate separation is not made heavier.
+            for (auto at = first; at < constraints.size(); ++at)
+                if (scaffoldConstraintSide(constraints[at].kind) == 0) constraints[at].weight = options.reviewedWeight;
+        }
         if (crossings && !event.parallel) {
             ScaffoldCrossing crossing;
             crossing.event = std::int64_t(index);
@@ -698,9 +941,10 @@ std::vector<ScaffoldConstraint> scaffoldMeasuredConstraints(const ScaffoldGraph&
             crossing.b = event.b;
             crossing.arcA = event.arcA;
             crossing.arcB = event.arcB;
-            crossing.distance = event.distance;
-            crossing.estimateHalves = scaffoldCrossingEstimateHalves(event.distance, options);
+            crossing.distance = events[index].distance;
+            crossing.estimateHalves = estimate;
             crossing.signKnown = built.relation.sign != 0;
+            crossing.stated = review;
             crossing.separation = built.relation.usable;
             crossings->push_back(crossing);
         }
@@ -779,6 +1023,294 @@ std::size_t overrideScaffoldEventDistances(std::span<ScaffoldEvent> events,
         replaced += found != distances.end();
     }
     return replaced;
+}
+
+std::vector<ScaffoldNeighbour> scaffoldCrossingApprovals(std::span<const ScaffoldEvent> events,
+                                                         std::span<const objects::FiberConstraintApproval> rows,
+                                                         ScaffoldApprovalReport& report)
+{
+    report = ScaffoldApprovalReport{};
+    report.rows = std::int64_t(rows.size());
+    std::vector<ScaffoldNeighbour> stated(events.size(), ScaffoldNeighbour::Undecided);
+    const auto live = objects::liveFiberConstraintApprovals(rows);
+    report.live = std::int64_t(live.size());
+    std::map<std::string, const objects::FiberConstraintApproval*> byCrossing;
+    for (const auto& row : live) byCrossing.emplace(row.crossingUuid, &row);
+    std::set<std::string> matched;
+    for (std::size_t at = 0; at < events.size(); ++at) {
+        const auto& event = events[at];
+        if (event.parallel || event.crossing.empty()) continue;
+        const auto found = byCrossing.find(event.crossing);
+        if (found == byCrossing.end()) continue;
+        matched.insert(event.crossing);
+        stated[at] = found->second->distance == objects::FiberConstraintDistance::Distant ? ScaffoldNeighbour::Distant
+                                                                                         : ScaffoldNeighbour::Direct;
+    }
+    report.approved = std::int64_t(matched.size());
+    report.unmatched = report.live - report.approved;
+    return stated;
+}
+
+std::vector<ScaffoldStretch> scaffoldStretches(std::span<const ScaffoldStretchFiber> fibers,
+                                               std::span<const ScaffoldStretchPlace> places,
+                                               std::span<const ScaffoldStretchViolation> violations,
+                                               const ScaffoldStretchOptions& options, ScaffoldStretchReport& report)
+{
+    if (!(options.joinVx >= 0) || !(options.marginVx >= 0) || !(options.minStretchVx >= 0) ||
+        !(options.maxStretchVx >= options.minStretchVx) || !(options.maxStretchVx > 0))
+        throw std::invalid_argument("scaffold stretches: invalid stretch lengths");
+    report = ScaffoldStretchReport{};
+    const auto known = [&](std::int64_t fiber) { return fiber >= 0 && std::size_t(fiber) < fibers.size(); };
+    // A fiber is a row of zones, and a stretch stays in one: its parts
+    // between broken geometry, and within a part every stretch that is
+    // already approved as it stands. An approved stretch is never cut up or
+    // offset: it is offered whole, and new stretches lie in the fiber between
+    // the approved ones.
+    struct Zone {
+        double from = 0, to = 0;
+        bool fixed = false, broken = false;
+    };
+    std::vector<std::vector<Zone>> zones(fibers.size());
+    for (std::size_t i = 0; i < fibers.size(); ++i) {
+        // Ranges that overlap are one stretch; ranges that only touch stay two.
+        const auto fixed = scaffoldMergeApprovedRanges(fibers[i].approved);
+        const auto broken = scaffoldMergeApprovedRanges(fibers[i].broken);
+        const double length = fibers[i].length;
+        // Every place the fiber's kind can change at, then one zone per run
+        // of the same kind: broken, one approved range, or free fiber. A cut
+        // always ends a zone.
+        std::vector<double> bounds{0., length};
+        for (const double cut : fibers[i].cuts) bounds.push_back(cut);
+        for (const auto* ranges : {&fixed, &broken})
+            for (const auto& [from, to] : *ranges) {
+                bounds.push_back(from);
+                bounds.push_back(to);
+            }
+        for (auto& bound : bounds) bound = std::clamp(bound, 0., length);
+        std::sort(bounds.begin(), bounds.end());
+        bounds.erase(std::unique(bounds.begin(), bounds.end()), bounds.end());
+        const auto rangeAt = [](const std::vector<std::pair<double, double>>& ranges, double arc) {
+            for (std::size_t at = 0; at < ranges.size(); ++at)
+                if (arc > ranges[at].first && arc < ranges[at].second) return std::int64_t(at);
+            return std::int64_t(-1);
+        };
+        const auto isCut = [&](double arc) {
+            return std::find(fibers[i].cuts.begin(), fibers[i].cuts.end(), arc) != fibers[i].cuts.end();
+        };
+        std::int64_t lastKind = -3;
+        for (std::size_t at = 0; at + 1 < bounds.size(); ++at) {
+            const double middle = (bounds[at] + bounds[at + 1]) / 2.;
+            const bool isBroken = rangeAt(broken, middle) >= 0;
+            const auto approvedRange = isBroken ? -1 : rangeAt(fixed, middle);
+            // -2 broken, -1 free, otherwise the approved range.
+            const std::int64_t kind = isBroken ? -2 : approvedRange;
+            if (!zones[i].empty() && kind == lastKind && !isCut(bounds[at]))
+                zones[i].back().to = bounds[at + 1];
+            else
+                zones[i].push_back({bounds[at], bounds[at + 1], approvedRange >= 0, isBroken});
+            lastKind = kind;
+        }
+        if (zones[i].empty()) zones[i].push_back({0., length, false, false});
+    }
+    const auto zoneAt = [&](std::int64_t fiber, double arc) {
+        const auto& list = zones[std::size_t(fiber)];
+        // The last zone starting at or before the arc.
+        std::int64_t at = 0;
+        while (at + 1 < std::int64_t(list.size()) && list[std::size_t(at) + 1].from <= arc) ++at;
+        return at;
+    };
+    using Key = std::pair<std::int64_t, std::int64_t>;  // fiber, zone
+    // Every place of every zone where a constraint is anchored, and the
+    // constraints anchored there.
+    std::map<Key, std::vector<double>> crossings;
+    std::map<Key, std::vector<std::pair<double, std::int64_t>>> anchored;
+    const auto onBroken = [&](std::int64_t fiber, double arc) {
+        return zones[std::size_t(fiber)][std::size_t(zoneAt(fiber, arc))].broken;
+    };
+    for (const auto& place : places) {
+        if (!known(place.fiber) || onBroken(place.fiber, place.arc)) continue;
+        const Key key{place.fiber, zoneAt(place.fiber, place.arc)};
+        crossings[key].push_back(place.arc);
+        anchored[key].emplace_back(place.arc, place.constraints);
+    }
+    std::map<Key, std::vector<const ScaffoldStretchViolation*>> violated;
+    for (const auto& violation : violations) {
+        if (!known(violation.fiber) || onBroken(violation.fiber, violation.arc)) continue;
+        const Key key{violation.fiber, zoneAt(violation.fiber, violation.arc)};
+        crossings[key].push_back(violation.arc);
+        violated[key].push_back(&violation);
+    }
+    // Places less than a voxel apart are one place of the fiber.
+    for (auto& [key, arcs] : crossings) {
+        std::sort(arcs.begin(), arcs.end());
+        std::vector<double> distinct;
+        for (const double arc : arcs)
+            if (distinct.empty() || arc - distinct.back() >= 1.) distinct.push_back(arc);
+        arcs = std::move(distinct);
+    }
+    struct Stretch {
+        std::size_t from = 0, to = 0;  // indices into the zone's places
+    };
+    std::map<Key, std::vector<Stretch>> stretches;
+    for (const auto& violation : violations) {
+        ++report.violations;
+        if (!known(violation.fiber)) { ++report.withoutCrossing; continue; }
+        // Nothing on a broken range is listed.
+        if (onBroken(violation.fiber, violation.arc)) continue;
+        const double arc = violation.arc;
+        const Key key{violation.fiber, zoneAt(violation.fiber, arc)};
+        const auto& arcs = crossings[key];
+        const auto& zoneList = zones[std::size_t(violation.fiber)];
+        const auto zone = std::size_t(key.second);
+        if (zoneList[zone].fixed) {
+            // An approved stretch is the stretch, whole.
+            stretches[key].push_back({0, arcs.size() - 1});
+            continue;
+        }
+        // The violation's own place among the zone's places.
+        auto at = std::size_t(std::lower_bound(arcs.begin(), arcs.end(), arc) - arcs.begin());
+        if (at >= arcs.size() || (at > 0 && arc - arcs[at - 1] < arcs[at] - arc)) --at;
+        if (arcs.size() < 2) {
+            // Alone between approved stretches, it is tied by them.
+            const bool beside = (zone > 0 && zoneList[zone - 1].fixed) ||
+                                (zone + 1 < zoneList.size() && zoneList[zone + 1].fixed);
+            if (!beside) { ++report.withoutCrossing; continue; }
+            stretches[key].push_back({at, at});
+            continue;
+        }
+        // Another place is mandatory: the nearer neighbour, whatever its
+        // distance.
+        std::size_t from = at, to = at;
+        if (at == 0) to = 1;
+        else if (at + 1 == arcs.size()) from = at - 1;
+        else if (arcs[at] - arcs[at - 1] <= arcs[at + 1] - arcs[at]) from = at - 1;
+        else to = at + 1;
+        // Up to the minimum length: the nearer next place on either side,
+        // whatever its distance (the minimum outranks the maximum).
+        while (arcs[to] - arcs[from] < options.minStretchVx) {
+            const double before = from > 0 ? arcs[from] - arcs[from - 1] : -1.;
+            const double after = to + 1 < arcs.size() ? arcs[to + 1] - arcs[to] : -1.;
+            const bool takeBefore = before >= 0 && (after < 0 || before <= after);
+            if ((takeBefore ? before : after) < 0) break;
+            if (takeBefore) --from; else ++to;
+        }
+        // Further ones join while they are close.
+        for (bool grown = true; grown;) {
+            grown = false;
+            if (from > 0 && arcs[from] - arcs[from - 1] <= options.joinVx &&
+                arcs[to] - arcs[from - 1] <= options.maxStretchVx) { --from; grown = true; }
+            if (to + 1 < arcs.size() && arcs[to + 1] - arcs[to] <= options.joinVx &&
+                arcs[to + 1] - arcs[from] <= options.maxStretchVx) { ++to; grown = true; }
+        }
+        stretches[key].push_back({from, to});
+    }
+    std::vector<ScaffoldStretch> out;
+    for (auto& [key, list] : stretches) {
+        const auto fiber = std::size_t(key.first);
+        const auto& arcs = crossings[key];
+        const auto& zoneList = zones[fiber];
+        const auto zone = std::size_t(key.second);
+        // Overlapping stretches are one while that stays within the maximum
+        // length; a stretch inside the last one is that one.
+        std::stable_sort(list.begin(), list.end(), [](const Stretch& x, const Stretch& y) {
+            return x.from != y.from ? x.from < y.from : x.to > y.to;
+        });
+        std::vector<Stretch> merged;
+        for (const auto& stretch : list) {
+            if (!merged.empty() && stretch.from <= merged.back().to &&
+                (stretch.to <= merged.back().to ||
+                 arcs[stretch.to] - arcs[merged.back().from] <= options.maxStretchVx))
+                merged.back().to = std::max(merged.back().to, stretch.to);
+            else
+                merged.push_back(stretch);
+        }
+        for (const auto& stretch : merged) {
+            ScaffoldStretch entry;
+            entry.fiber = key.first;
+            // An approved stretch stands exactly as it was approved. A new
+            // one reaches past its outer places by the margin and is at
+            // least the minimum length, within its zone - the margin into an
+            // approved neighbour, never farther.
+            double arcFrom = zoneList[zone].from, arcTo = zoneList[zone].to;
+            double holdFrom = arcFrom, holdTo = arcTo;  // what counts as "on the stretch"
+            if (!zoneList[zone].fixed) {
+                const double lower =
+                    zoneList[zone].from - (zone > 0 && zoneList[zone - 1].fixed ? options.marginVx : 0.);
+                const double upper = zoneList[zone].to +
+                                     (zone + 1 < zoneList.size() && zoneList[zone + 1].fixed ? options.marginVx : 0.);
+                arcFrom = arcs[stretch.from] - options.marginVx;
+                arcTo = arcs[stretch.to] + options.marginVx;
+                if (arcTo - arcFrom < options.minStretchVx) {
+                    const double pad = (options.minStretchVx - (arcTo - arcFrom)) / 2.;
+                    arcFrom -= pad;
+                    arcTo += pad;
+                }
+                // What one end cannot take, the other does.
+                if (arcFrom < lower) { arcTo += lower - arcFrom; arcFrom = lower; }
+                if (arcTo > upper) { arcFrom -= arcTo - upper; arcTo = upper; }
+                arcFrom = std::max(arcFrom, lower);
+                holdFrom = arcs[stretch.from] - 1.;
+                holdTo = arcs[stretch.to] + 1.;
+            }
+            // The cost: every violated constraint anchored on the stretch,
+            // each once; the worst of them names the row.
+            double worst = -1;
+            for (const auto* violation : violated[key]) {
+                if (violation->arc < holdFrom || violation->arc > holdTo) continue;
+                entry.cost += violation->cost;
+                ++entry.violations;
+                if (violation->cost > worst) {
+                    worst = violation->cost;
+                    entry.arc = violation->arc;
+                    entry.other = violation->other;
+                    entry.otherArc = violation->otherArc;
+                }
+            }
+            for (const auto& [arc, count] : anchored[key])
+                if (arc >= holdFrom && arc <= holdTo) entry.constraints += count;
+            entry.constraints = std::max(entry.constraints, entry.violations);
+            for (const double arc : arcs)
+                if (arc >= holdFrom && arc <= holdTo) ++entry.crossings;
+            entry.piece.fiber = key.first;
+            entry.piece.arcFrom = arcFrom;
+            entry.piece.arcTo = arcTo;
+            out.push_back(entry);
+        }
+    }
+    std::stable_sort(out.begin(), out.end(),
+                     [](const ScaffoldStretch& x, const ScaffoldStretch& y) { return x.cost > y.cost; });
+    report.suspects = std::int64_t(out.size());
+    return out;
+}
+
+std::vector<ScaffoldStretch> scaffoldStretches(const ScaffoldGraph& graph, const ScaffoldGeometry& geometry,
+                                               const ScaffoldSolveResult& result,
+                                               const ScaffoldStretchOptions& options, ScaffoldStretchReport& report)
+{
+    std::vector<ScaffoldStretchFiber> fibers(graph.fibers.size());
+    for (std::size_t i = 0; i < fibers.size(); ++i) {
+        fibers[i].length = geometry.arcAtLineIndex(i, double(graph.fibers[i].pointCount - 1));
+        fibers[i].cuts = geometry.splitArcs(i);
+        fibers[i].approved = scaffoldApprovedArcRanges(graph, geometry, i);
+        for (const auto* ranges : {&graph.fibers[i].approval.brokenGeometry, &graph.fibers[i].approval.brokenNormals})
+            for (const auto& [from, to] : *ranges)
+                fibers[i].broken.emplace_back(geometry.arcAtLineIndex(i, from), geometry.arcAtLineIndex(i, to));
+    }
+    std::vector<ScaffoldStretchPlace> places;
+    for (const auto& constraint : result.constraints) {
+        places.push_back({constraint.a, constraint.arcA, 1});
+        places.push_back({constraint.b, constraint.arcB, 1});
+    }
+    std::vector<ScaffoldStretchViolation> violations;
+    for (const auto& residual : result.residuals) {
+        const auto& constraint = result.constraints.at(std::size_t(residual.constraint));
+        violations.push_back({constraint.a, constraint.arcA, residual.cost, constraint.b, constraint.arcB});
+        violations.push_back({constraint.b, constraint.arcB, residual.cost, constraint.a, constraint.arcA});
+    }
+    auto out = scaffoldStretches(fibers, places, violations, options, report);
+    report.violations = std::int64_t(result.residuals.size());
+    for (auto& stretch : out) scaffoldPieceControls(graph, geometry, stretch.piece);
+    return out;
 }
 
 std::vector<ScaffoldNormalFlip> scaffoldLinkNormalFlips(const ScaffoldGraph& graph, const ScaffoldGeometry& geometry,

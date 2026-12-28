@@ -136,6 +136,21 @@ struct Scaffold {
                                                 {"display_normal_source", "manual"}};
     }
 
+    // A normals approval as the loader hands it over: the approved normal at
+    // the given line points (zero elsewhere), one approved stretch.
+    void approveNormals(std::size_t fiber, std::size_t firstPoint, std::size_t lastPoint,
+                        const std::function<Point(std::size_t point, const Point& at)>& normal)
+    {
+        auto& entry = graph.fibers[fiber];
+        entry.approvedLineNormals.assign(std::size_t(entry.pointCount), Point{0., 0., 0.});
+        for (std::size_t j = firstPoint; j <= lastPoint; ++j) {
+            const auto at = std::size_t(3 * (entry.pointFirst + std::int64_t(j)));
+            entry.approvedLineNormals[j] = normal(j, Point{graph.linePoints[at], graph.linePoints[at + 1], graph.linePoints[at + 2]});
+        }
+        entry.approval.generation = 1;
+        entry.approval.approvedNormals = {{double(firstPoint), double(lastPoint)}};
+    }
+
     // The test's way to give fibers their facing, as a run gets it from a
     // traced volume: neighbour normals right beside the named fibers' own
     // lines (8 voxels inside and outside, facing inward as a volume's signed
@@ -417,6 +432,161 @@ Point tilted(const Point& at)
     return {c * radial[0], c * radial[1], s};
 }
 } // namespace
+
+TEST_CASE("an approved stretch comes out with its stored normals, and the fiber's facing stays open")
+{
+    Scaffold scaffold;
+    const auto horizontal = scaffold.fiber(ScaffoldFamily::Horizontal, arcLine(300., 20., 70., 0., 40));
+    // Stored as axes: every other point faces the other way.
+    scaffold.approveNormals(horizontal, 10, 30, [](std::size_t point, const Point& at) {
+        const auto normal = tilted(at);
+        return point % 2 ? Point{-normal[0], -normal[1], -normal[2]} : normal;
+    });
+    // A manual normal inside the stretch is part of what was approved, not an anchor of its own.
+    scaffold.manualOutwardNormal(horizontal, 2);
+    const ScaffoldGeometry geometry(scaffold.graph);
+    const ScaffoldNormals normals(scaffold.graph, geometry);
+    CHECK(normals.report().approvedNormalPoints == 21);
+    CHECK(normals.report().approvedPieceAnchors > 0);
+    CHECK(normals.report().manualAnchors == 0);
+    CHECK(normals.report().staleNormalApprovals == 0);
+    CHECK(normals.signSources()[horizontal] == ScaffoldSignSource::None);
+    CHECK(normals.fixedSigns()[horizontal] == 0);
+    const auto& fiber = scaffold.graph.fibers[horizontal];
+    const auto solved = normals.normals();
+    const auto at = [&](std::size_t j) {
+        const auto first = std::size_t(3 * (fiber.pointFirst + std::int64_t(j)));
+        return Point{solved[first], solved[first + 1], solved[first + 2]};
+    };
+    const auto point = [&](std::size_t j) {
+        const auto first = std::size_t(3 * (fiber.pointFirst + std::int64_t(j)));
+        return Point{scaffold.graph.linePoints[first], scaffold.graph.linePoints[first + 1], scaffold.graph.linePoints[first + 2]};
+    };
+    // Exactly the approved axis at every approved point ...
+    for (std::size_t j = 10; j <= 30; ++j) CHECK(std::abs(dot(at(j), tilted(point(j)))) == doctest::Approx(1.).epsilon(1e-9));
+    // ... and one facing along the whole fiber, the unapproved ends included.
+    for (std::size_t j = 0; j + 1 < std::size_t(fiber.pointCount); ++j) CHECK(dot(at(j), at(j + 1)) > 0.8);
+}
+
+TEST_CASE("approved normals are faced together before anything is solved")
+{
+    Scaffold scaffold;
+    const auto horizontal = scaffold.fiber(ScaffoldFamily::Horizontal, arcLine(300., 20., 70., 0., 40));
+    const auto vertical = scaffold.fiber(ScaffoldFamily::Vertical, verticalLine(260., 45., -150., 150., 30));
+    // Both approved around their crossing; what was stored faces outward on
+    // one and inward on the other, which an approval does not state.
+    scaffold.approveNormals(horizontal, 5, 35, [](std::size_t, const Point& at) { return outward(at); });
+    scaffold.approveNormals(vertical, 5, 25, [](std::size_t, const Point& at) {
+        const auto normal = outward(at);
+        return Point{-normal[0], -normal[1], -normal[2]};
+    });
+    const ScaffoldGeometry geometry(scaffold.graph);
+    const ScaffoldNormalOptions normalOptions;
+    ScaffoldNormals normals(scaffold.graph, geometry, normalOptions);
+    CHECK(normals.fixedSigns()[horizontal] == 0);
+    ScaffoldEventReport eventReport;
+    ScaffoldEventOptions eventOptions;
+    auto events = scaffoldEvents(scaffold.graph, geometry, normals, eventOptions, constantDistance(0.5), eventReport);
+    REQUIRE_FALSE(events.empty());
+    const auto report = scaffoldFaceApprovedNormals(scaffold.graph, geometry, normals, events, normalOptions,
+                                                    eventOptions, {}, eventReport);
+    CHECK(report.stretches == 2);
+    // The crossing ties the two stretches into one object with one sign.
+    CHECK(report.crossings >= 1);
+    CHECK(report.objects == 1);
+    CHECK(report.facedByNeighbours == 0);
+    for (const auto fiber : {horizontal, vertical}) {
+        CHECK(normals.signSources()[fiber] == ScaffoldSignSource::ApprovedPiece);
+        CHECK(normals.fixedSigns()[fiber] == 1);
+        const auto& entry = scaffold.graph.fibers[fiber];
+        for (std::int64_t j = 0; j < entry.pointCount; ++j) {
+            const auto at = std::size_t(3 * (entry.pointFirst + j));
+            const Point point{scaffold.graph.linePoints[at], scaffold.graph.linePoints[at + 1], scaffold.graph.linePoints[at + 2]};
+            const Point normal{normals.normals()[at], normals.normals()[at + 1], normals.normals()[at + 2]};
+            // Faced inward, as every signed normal.
+            CHECK(dot(normal, outward(point)) < -0.7);
+        }
+    }
+    // The events carry the faced normals.
+    for (const auto& event : events)
+        if (!event.parallel) CHECK(dot(event.normalA, event.normalB) > 0.7);
+    // Only the turned fibers' events were refreshed; refreshing all of them says the same.
+    auto all = events;
+    ScaffoldEventReport allReport = eventReport;
+    scaffoldRefreshEventNormals(scaffold.graph, geometry, normals, eventOptions, all, allReport);
+    REQUIRE(all.size() == events.size());
+    for (std::size_t i = 0; i < events.size(); ++i) {
+        CHECK(all[i].normalA == events[i].normalA);
+        CHECK(all[i].normalB == events[i].normalB);
+        CHECK(all[i].crossingFindings == events[i].crossingFindings);
+        CHECK(all[i].crossingAlternative == events[i].crossingAlternative);
+    }
+    CHECK(allReport.crossingsAsked == eventReport.crossingsAsked);
+    CHECK(allReport.crossingsWithFindings == eventReport.crossingsWithFindings);
+    CHECK(allReport.withoutNormals == eventReport.withoutNormals);
+}
+
+TEST_CASE("two stretches of one fiber that face opposite ways are joined by an even half turn")
+{
+    Scaffold scaffold;
+    const auto horizontal = scaffold.fiber(ScaffoldFamily::Horizontal, arcLine(300., 20., 70., 0., 40));
+    const ScaffoldGeometry geometry(scaffold.graph);
+    const ScaffoldNormalOptions options;
+    ScaffoldNormals normals(scaffold.graph, geometry, options);
+    const std::vector<double> gauge(normals.normals().begin(), normals.normals().end());
+    const double length = geometry.arcLength(horizontal);
+    const std::vector<ScaffoldApprovedFacing> facing{{std::int64_t(horizontal), 0., 0.25 * length, 1},
+                                                     {std::int64_t(horizontal), 0.75 * length, length, -1}};
+    normals.face(facing, options);
+    CHECK(normals.report().unrolledGaps == 1);
+    CHECK(normals.report().facedStretches == 2);
+    const auto& entry = scaffold.graph.fibers[horizontal];
+    const auto at = [&](std::span<const double> values, std::int64_t j) {
+        const auto first = std::size_t(3 * (entry.pointFirst + j));
+        return Point{values[first], values[first + 1], values[first + 2]};
+    };
+    CHECK(dot(at(normals.normals(), 2), at(gauge, 2)) == doctest::Approx(1.));
+    CHECK(dot(at(normals.normals(), 38), at(gauge, 38)) == doctest::Approx(-1.));
+    // Half a turn over 20 line points: about 9 degrees a step, nowhere a jump.
+    for (std::int64_t j = 0; j + 1 < entry.pointCount; ++j)
+        CHECK(dot(at(normals.normals(), j), at(normals.normals(), j + 1)) > 0.95);
+}
+
+TEST_CASE("approved normals that contradict each other around a loop stop the run")
+{
+    Scaffold scaffold;
+    const auto h1 = scaffold.fiber(ScaffoldFamily::Horizontal, arcLine(300., 20., 70., 0., 40));
+    const auto h2 = scaffold.fiber(ScaffoldFamily::Horizontal, arcLine(300., 20., 70., 120., 40));
+    const auto v1 = scaffold.fiber(ScaffoldFamily::Vertical, verticalLine(260., 30., -150., 270., 42));
+    const auto v2 = scaffold.fiber(ScaffoldFamily::Vertical, verticalLine(260., 60., -150., 270., 42));
+    const auto whole = [&](std::size_t fiber) { return std::size_t(scaffold.graph.fibers[fiber].pointCount - 1); };
+    for (const auto fiber : {h2, v1, v2})
+        scaffold.approveNormals(fiber, 0, whole(fiber), [](std::size_t, const Point& at) { return outward(at); });
+    // The first fiber's approved normal turns half a turn along it: a strip
+    // cannot do that between two crossings of sheets that face one way.
+    const auto twisted = [&](bool twist) {
+        scaffold.approveNormals(h1, 0, whole(h1), [&](std::size_t point, const Point& at) {
+            const double angle = twist ? std::numbers::pi * double(point) / 40. : 0.;
+            const auto normal = outward(at);
+            return Point{std::cos(angle) * normal[0], std::cos(angle) * normal[1], std::sin(angle)};
+        });
+        const ScaffoldGeometry geometry(scaffold.graph);
+        const ScaffoldNormalOptions normalOptions;
+        ScaffoldNormals normals(scaffold.graph, geometry, normalOptions);
+        ScaffoldEventReport eventReport;
+        ScaffoldEventOptions eventOptions;
+        auto events = scaffoldEvents(scaffold.graph, geometry, normals, eventOptions, constantDistance(0.5), eventReport);
+        ScaffoldSignOptions signs;
+        signs.crossingFilter = false;
+        return scaffoldFaceApprovedNormals(scaffold.graph, geometry, normals, events, normalOptions, eventOptions,
+                                           signs, eventReport);
+    };
+    const auto plain = twisted(false);
+    CHECK(plain.stretches == 4);
+    CHECK(plain.crossings == 4);
+    CHECK(plain.objects == 1);
+    CHECK_THROWS_AS(twisted(true), std::runtime_error);
+}
 
 TEST_CASE("an unanchored fiber keeps no sign of its own")
 {
@@ -977,6 +1147,124 @@ TEST_CASE("a scaffold's measured relations are the ones the bulk assembly builds
     CHECK(measuredReport.used == std::int64_t(columns.used));
 }
 
+TEST_CASE("a reviewed crossing states its distance, never its side")
+{
+    Scaffold scaffold;
+    const auto horizontal = scaffold.fiber(ScaffoldFamily::Horizontal, arcLine(300., 20., 70., 0., 40));
+    const auto vertical = scaffold.fiber(ScaffoldFamily::Vertical, verticalLine(260., 45., -150., 150., 30));
+    scaffold.faceInward(horizontal);
+    scaffold.faceInward(vertical);
+    const ScaffoldGeometry geometry(scaffold.graph);
+    const ScaffoldNormals normals(scaffold.graph, geometry, scaffold.facing());
+    auto options = unitWeights();
+    options.signWeight = 100.;
+    options.separations = ScaffoldSeparationMode::Rounded;
+    struct Stated {
+        std::optional<ScaffoldConstraint> separation, sign;
+        ScaffoldMeasuredReport report;
+        std::vector<ScaffoldCrossing> crossings;
+    };
+    const auto state = [&](double distance, ScaffoldNeighbour review) {
+        ScaffoldEventReport report;
+        const auto events = scaffoldEvents(scaffold.graph, geometry, normals, {}, constantDistance(distance), report);
+        REQUIRE_FALSE(events.empty());
+        const std::vector<ScaffoldNeighbour> stated(events.size(), review);
+        Stated out;
+        for (const auto& constraint : scaffoldMeasuredConstraints(scaffold.graph, geometry, events, kInwardSigns,
+                                                                  options, out.report, stated, &out.crossings)) {
+            if (constraint.event != 0) continue;
+            (scaffoldConstraintSide(constraint.kind) != 0 ? out.sign : out.separation) = constraint;
+        }
+        return out;
+    };
+    // Measured one sheet over (1.6 turns rounds to 1.5).
+    const auto measured = state(1.6, ScaffoldNeighbour::Undecided);
+    REQUIRE(measured.separation);
+    REQUIRE(measured.sign);
+    REQUIRE_FALSE(measured.crossings.empty());
+    CHECK(measured.crossings.front().estimateHalves == 3);
+    CHECK(measured.crossings.front().signKnown);
+    const auto side = scaffoldConstraintSide(measured.sign->kind);
+
+    // Direct: the separation sits on the sign bound, whatever was measured.
+    const auto direct = state(1.6, ScaffoldNeighbour::Direct);
+    REQUIRE(direct.separation);
+    REQUIRE(direct.sign);
+    CHECK(direct.separation->target == direct.sign->target);
+    CHECK(direct.sign->target == measured.sign->target);
+    CHECK(direct.sign->kind == measured.sign->kind);
+    CHECK(direct.report.statedDirect >= 1);
+    // A reviewed separation is heavy, not exact.
+    CHECK(direct.separation->weight == doctest::Approx(10.));
+
+    // Distant, and the measurement says so too: the measurement is kept and
+    // the bound moves one winding out.
+    const auto distant = state(1.6, ScaffoldNeighbour::Distant);
+    REQUIRE(distant.separation);
+    REQUIRE(distant.sign);
+    CHECK(distant.separation->target == measured.separation->target);
+    CHECK(distant.sign->target == measured.sign->target + side);
+    CHECK(distant.report.statedDistantKept >= 1);
+    // An approximate separation is not made heavier: it keeps the weight it
+    // was measured with.
+    CHECK(distant.separation->weight == doctest::Approx(measured.separation->weight));
+
+    // Distant against a measurement of a direct neighbour: how far is not
+    // known, so only the moved bound is left.
+    const auto near = state(0.5, ScaffoldNeighbour::Undecided);
+    REQUIRE(near.sign);
+    CHECK(near.crossings.front().estimateHalves == 1);
+    const auto dropped = state(0.5, ScaffoldNeighbour::Distant);
+    CHECK_FALSE(dropped.separation);
+    REQUIRE(dropped.sign);
+    CHECK(dropped.sign->target == near.sign->target + side);
+    CHECK(dropped.report.statedDistantDropped >= 1);
+    CHECK_FALSE(dropped.crossings.front().separation);
+
+    // A sign constraint on a stretch approved for normals counts ten times.
+    {
+        auto& entry = scaffold.graph.fibers[std::size_t(measured.sign->a)];
+        entry.approval.approvedNormals = {{0., double(entry.pointCount - 1)}};
+        const auto heavy = state(1.6, ScaffoldNeighbour::Undecided);
+        REQUIRE(heavy.sign);
+        CHECK(heavy.sign->weight == doctest::Approx(10. * measured.sign->weight));
+        CHECK(heavy.report.signOnApprovedNormals >= 1);
+        entry.approval.approvedNormals.clear();
+    }
+
+    // The store row names the crossing by its identity: what it states per
+    // event, a revocation, and a crossing that is none of the run's.
+    ScaffoldEventReport report;
+    const auto events = scaffoldEvents(scaffold.graph, geometry, normals, {}, constantDistance(1.6), report);
+    REQUIRE(measured.separation->event >= 0);
+    const auto& crossing = events.at(std::size_t(measured.separation->event)).crossing;
+    REQUIRE_FALSE(crossing.empty());
+    const auto row = vc::objects::approveFiberConstraint(crossing, vc::objects::FiberConstraintDistance::Distant,
+                                                         "alice", "2026-11-17T10:00:00Z", "host-a");
+    ScaffoldApprovalReport approvals;
+    auto stated = scaffoldCrossingApprovals(events, {&row, 1}, approvals);
+    CHECK(approvals.live == 1);
+    CHECK(approvals.approved == 1);
+    CHECK(approvals.unmatched == 0);
+    CHECK(stated.at(std::size_t(measured.separation->event)) == ScaffoldNeighbour::Distant);
+
+    const auto revoked = vc::objects::revokeFiberConstraintApproval(row, "bob", "2026-11-17T11:00:00Z");
+    const std::vector<vc::objects::FiberConstraintApproval> both{row, revoked};
+    stated = scaffoldCrossingApprovals(events, both, approvals);
+    CHECK(approvals.rows == 2);
+    CHECK(approvals.live == 0);
+    CHECK(stated.at(std::size_t(measured.separation->event)) == ScaffoldNeighbour::Undecided);
+
+    // A crossing extracted again (an edited fiber) is another crossing: the
+    // approval of the earlier one states nothing about it.
+    const auto again = scaffoldEvents(scaffold.graph, geometry, normals, {}, constantDistance(1.6), report);
+    stated = scaffoldCrossingApprovals(again, {&row, 1}, approvals);
+    CHECK(approvals.live == 1);
+    CHECK(approvals.approved == 0);
+    CHECK(approvals.unmatched == 1);
+    for (const auto neighbour : stated) CHECK(neighbour == ScaffoldNeighbour::Undecided);
+}
+
 TEST_CASE("a prediction's sheet axis pulls the strip normals")
 {
     // A V fiber running straight along z has no geometry preference for its
@@ -1018,6 +1306,234 @@ TEST_CASE("a prediction's sheet axis pulls the strip normals")
     const ScaffoldNormals none(scaffold.graph, geometry, options, weightless);
     CHECK(none.report().verticesWithAxis == 0);
     CHECK(none.report().nodesWithAxis == 0);
+}
+
+TEST_CASE("the neighbour normals face a fiber whose normals are approved, and an adjacent link does")
+{
+    for (const double facing : {1., -1.}) {
+        Scaffold scaffold;
+        const auto horizontal = scaffold.fiber(ScaffoldFamily::Horizontal, arcLine(300., 20., 70., 0., 40));
+        scaffold.approveNormals(horizontal, 0, 40, [](std::size_t, const Point& at) { return tilted(at); });
+        const ScaffoldGeometry geometry(scaffold.graph);
+        ScaffoldNormalOptions options;
+        options.neighbours.identity = "test field";
+        options.neighbours.volume = "test-volume";
+        const auto field = radialField(facing);
+        options.neighbours.field = &field;
+        const ScaffoldNormals normals(scaffold.graph, geometry, options);
+        CHECK(normals.signSources()[horizontal] == ScaffoldSignSource::Neighbours);
+        const auto solved = normals.at(horizontal, geometry.controlArc(horizontal, 2));
+        REQUIRE(solved);
+        // The approved axis, faced the way the neighbours face.
+        const auto expected = tilted(scaffold.graph.fibers[horizontal].content.controlPoints[2]);
+        CHECK(facing * dot(*solved, expected) > 0.999);
+    }
+}
+
+TEST_CASE("no stretch lies on a broken range or reaches into one")
+{
+    std::vector<ScaffoldStretchFiber> fibers(2);
+    fibers[0].length = 3000.;
+    fibers[1].length = 500.;
+    // Constraints at 1000 and 1400, the second violated and right beside a
+    // broken range that starts at 1450.
+    const std::vector<ScaffoldStretchPlace> places{{0, 1000., 1}, {0, 1400., 1}};
+    std::vector<ScaffoldStretchViolation> violations{{0, 1400., 7., 1, 250.}};
+    ScaffoldStretchOptions options;
+    options.joinVx = 0.;
+    ScaffoldStretchReport report;
+    auto listed = scaffoldStretches(fibers, places, violations, options, report);
+    REQUIRE(listed.size() == 1);
+    CHECK(listed[0].piece.arcTo == doctest::Approx(1500.));
+    fibers[0].broken = {{1450., 2500.}};
+    fibers[0].cuts = {1975.};
+    listed = scaffoldStretches(fibers, places, violations, options, report);
+    REQUIRE(listed.size() == 1);
+    // It ends at the broken range and takes its length on the other side.
+    CHECK(listed[0].piece.arcTo == doctest::Approx(1450.));
+    CHECK(listed[0].piece.arcFrom == doctest::Approx(850.));
+    CHECK(listed[0].cost == doctest::Approx(7.));
+    // A violation on the broken range itself lists nothing.
+    violations = {{0, 2000., 7., 1, 250.}};
+    CHECK(scaffoldStretches(fibers, places, violations, options, report).empty());
+}
+
+TEST_CASE("stretches follow the approvals without a new solve")
+{
+    // One fiber of 3000 voxels with constraints anchored at 1000, 1400 and
+    // 2200; the one at 1400 is violated. Nothing here is a solve: the same
+    // violation is listed differently as the approvals change.
+    std::vector<ScaffoldStretchFiber> fibers(2);
+    fibers[0].length = 3000.;
+    fibers[1].length = 500.;
+    const std::vector<ScaffoldStretchPlace> places{{0, 1000., 2}, {0, 1400., 2}, {0, 2200., 1}};
+    const std::vector<ScaffoldStretchViolation> violations{{0, 1400., 7., 1, 250.}};
+    ScaffoldStretchOptions options;
+    options.minStretchVx = 500.;
+    options.joinVx = 0.;
+    options.marginVx = 100.;
+    ScaffoldStretchReport report;
+    auto listed = scaffoldStretches(fibers, places, violations, options, report);
+    REQUIRE(listed.size() == 1);
+    // 1000 to 1400 is 400 long: the next place is taken to reach 500.
+    CHECK(listed[0].piece.arcFrom == doctest::Approx(900.));
+    CHECK(listed[0].piece.arcTo == doctest::Approx(2300.));
+    CHECK(listed[0].cost == doctest::Approx(7.));
+    CHECK(listed[0].violations == 1);
+    CHECK(listed[0].constraints == 5);
+    CHECK(listed[0].other == 1);
+
+    // Approved around the violation: that stretch is listed, exactly.
+    fibers[0].approved = {{1210., 1650.}};
+    listed = scaffoldStretches(fibers, places, violations, options, report);
+    REQUIRE(listed.size() == 1);
+    CHECK(listed[0].piece.arcFrom == doctest::Approx(1210.));
+    CHECK(listed[0].piece.arcTo == doctest::Approx(1650.));
+    CHECK(listed[0].cost == doctest::Approx(7.));
+
+    // Approved beside it instead: the new stretch lies outside the approved
+    // one and no longer takes the place inside it.
+    fibers[0].approved = {{0., 1200.}};
+    listed = scaffoldStretches(fibers, places, violations, options, report);
+    REQUIRE(listed.size() == 1);
+    CHECK(listed[0].piece.arcFrom == doctest::Approx(1300.));
+    CHECK(listed[0].piece.arcTo == doctest::Approx(2300.));
+    CHECK(listed[0].constraints == 3);
+    // Approved up to just before the violation: at most the margin into it.
+    fibers[0].approved = {{0., 1390.}};
+    listed = scaffoldStretches(fibers, places, violations, options, report);
+    REQUIRE(listed.size() == 1);
+    CHECK(listed[0].piece.arcFrom == doctest::Approx(1300.));
+    fibers[0].approved = {{0., 1399.}};
+    options.marginVx = 20.;
+    listed = scaffoldStretches(fibers, places, violations, options, report);
+    REQUIRE(listed.size() == 1);
+    CHECK(listed[0].piece.arcFrom == doctest::Approx(1380.));
+}
+
+TEST_CASE("a stretch ties a violated constraint to other crossings of its fiber")
+{
+    Scaffold scaffold;
+    const auto horizontal = scaffold.fiber(ScaffoldFamily::Horizontal, arcLine(300., 20., 110., 0., 90));
+    std::vector<std::size_t> verticals;
+    for (const double degrees : {35., 65., 95.})
+        verticals.push_back(scaffold.fiber(ScaffoldFamily::Vertical, verticalLine(260., degrees, -150., 150., 30)));
+    const ScaffoldGeometry geometry(scaffold.graph);
+    std::vector<double> arcs;
+    for (const double degrees : {35., 65., 95.}) arcs.push_back(geometry.project(horizontal, polar(300., degrees, 0.)).arc);
+    // The H fiber crosses three V fibers; the first two crossings are close.
+    REQUIRE(arcs[1] - arcs[0] < arcs[2] - arcs[1] + 1.);
+    ScaffoldSolveResult result;
+    for (std::size_t i = 0; i < 3; ++i) {
+        ScaffoldConstraint constraint;
+        constraint.kind = i == 2 ? ScaffoldConstraintKind::SignAtLeast : ScaffoldConstraintKind::Perpendicular;
+        constraint.a = std::int64_t(horizontal);
+        constraint.b = std::int64_t(verticals[i]);
+        constraint.arcA = arcs[i];
+        constraint.arcB = 150.;
+        constraint.weight = 50.;
+        result.constraints.push_back(constraint);
+    }
+    // The sign constraint of the third crossing is violated.
+    ScaffoldResidual residual;
+    residual.constraint = 2;
+    residual.residual = 1;
+    residual.cost = 50.;
+    result.residuals.push_back(residual);
+
+    ScaffoldStretchOptions narrow;
+    narrow.joinVx = 0.;
+    narrow.minStretchVx = 0.;
+    narrow.marginVx = 0.;
+    ScaffoldStretchReport report;
+    auto suspects = scaffoldStretches(scaffold.graph, geometry, result, narrow, report);
+    CHECK(report.violations == 1);
+    // The V fiber has no other crossing: nothing ties its normal there.
+    CHECK(report.withoutCrossing == 1);
+    REQUIRE(suspects.size() == 1);
+    CHECK(suspects[0].fiber == std::int64_t(horizontal));
+    CHECK(suspects[0].other == std::int64_t(verticals[2]));
+    CHECK(suspects[0].cost == doctest::Approx(50.));
+    CHECK(suspects[0].arc == doctest::Approx(arcs[2]));
+    // The nearest other crossing is taken however far it is.
+    CHECK(suspects[0].piece.arcFrom == doctest::Approx(arcs[1]));
+    CHECK(suspects[0].piece.arcTo == doctest::Approx(arcs[2]));
+    CHECK(suspects[0].crossings == 2);
+    CHECK(suspects[0].piece.controlTo > suspects[0].piece.controlFrom);
+
+    // Close crossings join the stretch.
+    ScaffoldStretchOptions wide;
+    wide.joinVx = 1000.;
+    wide.marginVx = 0.;
+    wide.minStretchVx = 0.;
+    wide.maxStretchVx = 5000.;
+    suspects = scaffoldStretches(scaffold.graph, geometry, result, wide, report);
+    REQUIRE(suspects.size() == 1);
+    CHECK(suspects[0].piece.arcFrom == doctest::Approx(arcs[0]));
+    CHECK(suspects[0].crossings == 3);
+
+    // The minimum length takes further crossings in, whatever their distance.
+    ScaffoldStretchOptions longer = narrow;
+    longer.minStretchVx = arcs[2] - arcs[1] + 1.;
+    longer.maxStretchVx = 5000.;
+    suspects = scaffoldStretches(scaffold.graph, geometry, result, longer, report);
+    REQUIRE(suspects.size() == 1);
+    CHECK(suspects[0].piece.arcFrom == doctest::Approx(arcs[0]));
+    CHECK(suspects[0].crossings == 3);
+
+    // A stretch reaches past its outer crossings, within the fiber.
+    ScaffoldStretchOptions padded = narrow;
+    padded.marginVx = 10.;
+    suspects = scaffoldStretches(scaffold.graph, geometry, result, padded, report);
+    REQUIRE(suspects.size() == 1);
+    CHECK(suspects[0].piece.arcFrom == doctest::Approx(arcs[1] - 10.));
+    CHECK(suspects[0].piece.arcTo == doctest::Approx(arcs[2] + 10.));
+    padded.marginVx = 1e6;
+    suspects = scaffoldStretches(scaffold.graph, geometry, result, padded, report);
+    REQUIRE(suspects.size() == 1);
+    CHECK(suspects[0].piece.arcFrom == doctest::Approx(0.));
+
+    // A violated separation on the stretch adds its cost.
+    ScaffoldResidual separation;
+    separation.constraint = 1;
+    separation.residual = 1;
+    separation.cost = 7.;
+    result.residuals.push_back(separation);
+    suspects = scaffoldStretches(scaffold.graph, geometry, result, wide, report);
+    REQUIRE(suspects.size() == 1);
+    CHECK(suspects[0].cost == doctest::Approx(57.));
+    CHECK(suspects[0].violations == 2);
+    result.residuals.pop_back();
+
+    // An approved stretch is fixed: the violated constraint on it lists it
+    // exactly as approved, whatever the lengths asked for.
+    {
+        Scaffold approved = scaffold;
+        const double lineFrom = double(geometry.lineIndexAt(horizontal, arcs[1])) + 2.;
+        const double lineTo = double(geometry.lineIndexAt(horizontal, arcs[2])) + 2.;
+        approved.graph.fibers[horizontal].approval.approvedNormals = {{lineFrom, lineTo}};
+        const ScaffoldGeometry approvedGeometry(approved.graph);
+        const auto fixed = scaffoldStretches(approved.graph, approvedGeometry, result, wide, report);
+        REQUIRE(fixed.size() == 1);
+        CHECK(fixed[0].piece.arcFrom == doctest::Approx(approvedGeometry.arcAtLineIndex(horizontal, lineFrom)));
+        CHECK(fixed[0].piece.arcTo == doctest::Approx(approvedGeometry.arcAtLineIndex(horizontal, lineTo)));
+        CHECK(fixed[0].cost == doctest::Approx(50.));
+        // Approved beside the violated crossing instead: the new stretch
+        // stays outside it but for the margin.
+        const double besideTo = double(geometry.lineIndexAt(horizontal, arcs[1])) + 2.;
+        approved.graph.fibers[horizontal].approval.approvedNormals = {{0., besideTo}};
+        ScaffoldStretchOptions margin = wide;
+        margin.marginVx = 5.;
+        const auto beside = scaffoldStretches(approved.graph, approvedGeometry, result, margin, report);
+        REQUIRE(beside.size() == 1);
+        CHECK(beside[0].piece.arcFrom >= approvedGeometry.arcAtLineIndex(horizontal, besideTo) - 5. - 1e-6);
+        CHECK(beside[0].piece.arcTo > arcs[2]);
+    }
+
+    // All three constraints of the fiber lie on the wide stretch.
+    suspects = scaffoldStretches(scaffold.graph, geometry, result, wide, report);
+    REQUIRE(suspects.size() == 1);
+    CHECK(suspects[0].constraints == 3);
 }
 
 TEST_CASE("a distance override replaces the separations, and the crossings it does not name keep none")

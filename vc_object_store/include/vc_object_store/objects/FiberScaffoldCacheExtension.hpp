@@ -21,7 +21,7 @@
 //   object versions, the extraction parameters as `inputs`, and the
 //   identities of the two normals rows the extraction read. Every crossing
 //   has an identity of its own, `crossingUuid`, given when it is extracted:
-//   what a run's constraints name.
+//   what a run's constraints and a reviewer's approval of the crossing name.
 //
 // A fiber edit advances its object version, so its own normals row and every
 // crossing row naming it stop matching, and only those are recomputed. A

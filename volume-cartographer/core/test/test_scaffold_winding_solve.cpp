@@ -69,6 +69,14 @@ struct Builder {
         return graph.fibers.size() - 1;
     }
 
+    // The whole fiber approved for geometry: the condition a link or a
+    // measured constraint has to meet to be held rigid.
+    void approveGeometry(std::size_t fiber)
+    {
+        auto& entry = graph.fibers[fiber];
+        entry.approval.approvedGeometry = {{0., double(entry.pointCount - 1)}};
+    }
+
     // Anchors on the polylines at height `height`, so their projection
     // distance is zero.
     void link(std::size_t a, std::size_t b, bool adjacent = false, const std::string& state = "approved",
@@ -304,6 +312,8 @@ TEST_CASE("nothing is held rigid: approved links are ordinary constraints")
     const auto b = builder.fiber(ScaffoldFamily::Vertical, 110.);
     builder.link(a, b, false, "approved");
     builder.link(a, b, true, "approved"); // the same pair, one winding apart
+    builder.approveGeometry(a);
+    builder.approveGeometry(b);
     const ScaffoldGeometry geometry(builder.graph);
     // Two approved links that contradict each other cost one winding; the
     // run does not stop.
@@ -312,25 +322,29 @@ TEST_CASE("nothing is held rigid: approved links are ordinary constraints")
     CHECK(result.residuals.size() == 1);
 }
 
-TEST_CASE("continuation links: a fiber may break at regular intervals")
+TEST_CASE("continuation links: a fiber may break between its approved stretches and at regular intervals")
 {
-    // The cuts: about every interval, each moved to the middle between the
-    // constraints around it.
+    // The cuts: both ends of an approved range, and the rest about every
+    // interval, each moved to the middle between the constraints around it.
+    const std::vector<std::pair<double, double>> approved{{1000., 1500.}};
     const std::vector<double> anchors{100., 3400., 3700., 5200.};
-    const auto cuts = scaffoldContinuationArcs(6000., anchors, 2000.);
-    // Three pieces of 2000: nominal 2000 moves between the constraints at 100
-    // and 3400, nominal 4000 between those at 3700 and 5200.
-    REQUIRE(cuts.size() == 2);
-    CHECK(cuts[0] == doctest::Approx(1750.));
-    CHECK(cuts[1] == doctest::Approx(4450.));
-    // A fiber no longer than the interval is not cut.
-    CHECK(scaffoldContinuationArcs(2000., {}, 2000.).empty());
+    const auto cuts = scaffoldContinuationArcs(6000., {}, approved, anchors, 2000.);
+    // 0-1000 is one piece; 1500-6000 (4500 vx) is three of 1500: nominal
+    // 3000 has no constraint after 1500 before it and stays, nominal 4500
+    // moves between the constraints at 3700 and 5200.
+    REQUIRE(cuts.size() == 4);
+    CHECK(cuts[0] == doctest::Approx(1000.));
+    CHECK(cuts[1] == doctest::Approx(1500.));
+    CHECK(cuts[2] == doctest::Approx(3000.));
+    CHECK(cuts[3] == doctest::Approx(4450.));
+    // An approved range is never cut, however long.
+    CHECK(scaffoldContinuationArcs(6000., {}, std::vector<std::pair<double, double>>{{0., 6000.}}, {}, 2000.).empty());
 
     Builder builder;
     const auto a = builder.fiber(ScaffoldFamily::Horizontal, 100.);
     const auto b = builder.fiber(ScaffoldFamily::Vertical, 110.);
     // Crossings of one pair that disagree by one winding, three against one
-    // at each end of `a`.
+    // at each end of `a`, with an approved stretch of `a` between them.
     std::vector<ScaffoldConstraint> measured;
     for (std::size_t i = 0; i < 2; ++i)
         for (std::size_t copy = 0; copy < 3; ++copy) {
@@ -344,33 +358,25 @@ TEST_CASE("continuation links: a fiber may break at regular intervals")
             constraint.weight = 1.;
             measured.push_back(constraint);
         }
+    builder.graph.fibers[a].approval.approvedGeometry = {{30., 50.}}; // arc 150 to 250
     const ScaffoldGeometry geometry(builder.graph);
     ScaffoldSolveOptions options;
     options.links.useLinks = false;
-    // Both fibers are 400 voxels long: one cut each, in the middle.
-    options.continuation.intervalVx = 250.;
-    const auto windingsOf = [&](const ScaffoldSolveResult& result, std::size_t fiber) {
-        std::vector<std::int64_t> windings;
-        for (const auto& part : result.parts)
-            if (part.fiber == std::int64_t(fiber)) windings.push_back(part.winding);
-        return windings;
-    };
     {
-        // Weak links: `a` breaks in the middle rather than leave three
-        // crossings violated.
+        // Weak links: `a` breaks at one end of its approved stretch rather
+        // than leave three crossings violated.
         options.continuation.weight = 1.;
         const auto result = solveScaffoldWinding(builder.graph, geometry, options, measured);
         CHECK(result.continuationLinks == 2);
         CHECK(result.brokenContinuations == 1);
         CHECK(result.objective == doctest::Approx(1.));
-        const auto windings = windingsOf(result, a);
-        REQUIRE(windings.size() == 2);
-        CHECK(std::abs(windings[1] - windings[0]) == 1);
+        REQUIRE(result.parts.size() == 3);
+        CHECK(result.parts[1].continues);
+        CHECK(std::abs(result.parts[2].winding - result.parts[0].winding) == 1);
         REQUIRE(result.residuals.size() == 1);
         const auto& broken = result.constraints[std::size_t(result.residuals.front().constraint)];
         CHECK(broken.kind == ScaffoldConstraintKind::Continuation);
-        CHECK(broken.a == std::int64_t(a));
-        CHECK(broken.b == std::int64_t(a));
+        CHECK(broken.a == broken.b);
     }
     {
         // Strong links: the fiber stays whole and the crossings pay.
@@ -378,9 +384,7 @@ TEST_CASE("continuation links: a fiber may break at regular intervals")
         const auto result = solveScaffoldWinding(builder.graph, geometry, options, measured);
         CHECK(result.brokenContinuations == 0);
         CHECK(result.objective == doctest::Approx(3.));
-        const auto windings = windingsOf(result, a);
-        REQUIRE(windings.size() == 2);
-        CHECK(windings[0] == windings[1]);
+        for (const auto& part : result.parts) CHECK(part.winding == result.parts.front().winding);
     }
     {
         options.continuation.enabled = false;
@@ -736,6 +740,50 @@ TEST_CASE("flat cycles: as the relations state them, and as the solve laid them 
         search.goal = ScaffoldCycleGoal::SolvedFlat;
         CHECK(scaffoldContradictoryCycles(result, search, 1, report).empty());
     }
+}
+
+TEST_CASE("broken geometry splits a fiber: its parts take their own winding")
+{
+    Builder builder;
+    const auto a = builder.fiber(ScaffoldFamily::Horizontal, 100.);
+    const auto b = builder.fiber(ScaffoldFamily::Vertical, 110.);
+    // Two crossings of the same pair that disagree by one winding: `a` left
+    // its sheet somewhere between them.
+    std::vector<ScaffoldConstraint> measured(2);
+    for (std::size_t i = 0; i < 2; ++i) {
+        measured[i].kind = ScaffoldConstraintKind::Perpendicular;
+        measured[i].a = std::int64_t(a);
+        measured[i].b = std::int64_t(b);
+        measured[i].arcA = i == 0 ? 50. : 350.;
+        measured[i].arcB = 200.;
+        measured[i].target = std::int64_t(i);
+        measured[i].weight = 1.;
+    }
+    ScaffoldSolveOptions options;
+    options.links.useLinks = false;
+    {
+        const ScaffoldGeometry geometry(builder.graph);
+        const auto whole = solveScaffoldWinding(builder.graph, geometry, options, measured);
+        CHECK(whole.objective == doctest::Approx(1.));
+        CHECK(whole.parts.empty());
+    }
+    // Line points 30 to 50 (arc 150 to 250) are marked broken.
+    builder.graph.fibers[a].approval.brokenGeometry = {{30., 50.}};
+    const ScaffoldGeometry geometry(builder.graph);
+    CHECK(geometry.nearGap(a, 200., 0.));
+    CHECK_FALSE(geometry.nearGap(a, 100., 0.));
+    const auto result = solveScaffoldWinding(builder.graph, geometry, options, measured);
+    CHECK(result.objective == doctest::Approx(0.));
+    CHECK(result.splitFibers == 1);
+    REQUIRE(result.parts.size() == 2);
+    REQUIRE(result.winding.size() == 2);
+    CHECK(result.parts[0].arcTo == doctest::Approx(200.));
+    // The part at the second crossing lies one winding from the first.
+    CHECK(std::abs(result.parts[1].winding - result.parts[0].winding) == 1);
+    CHECK(result.parts[0].main != result.parts[1].main);
+    const auto& main = result.parts[0].main ? result.parts[0] : result.parts[1];
+    CHECK(result.winding[a] == main.winding);
+    CHECK(result.violatedConstraints == 0);
 }
 
 TEST_CASE("links switched off solve on the measured constraints alone")

@@ -20,9 +20,17 @@
 // (geometry::WindingSeam).
 //
 // The annotation fixes the normal where it states one, as an axis: the
-// annotator sees the cross-section, and cannot know which of its two sides
-// faces outward. A control point's `display_normal` with source `manual`
-// holds the one chain node at that control point on its axis.
+// annotator approves the cross-section they see, and cannot know which of its
+// two sides faces outward.
+//
+//   1. a stretch approved for the normals aspect: the normals shown at its
+//      line points when it was approved are stored with the approval
+//      (FiberApprovalLayer::lineNormals). Every chain node on the stretch is
+//      held on that axis, and the stretch's line points come out with the
+//      stored normals themselves;
+//   2. a control point's `display_normal` with source `manual` outside an
+//      approved stretch: the one chain node at that control point is held on
+//      its axis - without an approval nothing says how far it reaches.
 //
 // The strip solve faces those nodes by continuity along the fiber, so a fiber
 // has one facing. Nothing in the annotation states which way it faces: a link
@@ -57,13 +65,13 @@
 namespace vc::fiber_graph {
 
 // What fixed a fiber's gauge, in precedence order: a smaller value wins.
-// `Manual` names an anchor's kind only: it fixes an axis, never a fiber's
-// gauge.
+// `Manual` and `ApprovedPiece` name an anchor's kind only: they fix an axis,
+// never a fiber's gauge.
 // `Crossings` is not set here - it is what the sign solve
 // (ScaffoldConstraints.hpp) reports for the fibers it decided itself.
 // `Neighbours` is a fiber no anchor fixed, faced by the neighbour normals.
 enum class ScaffoldSignSource : int {
-    None = 0, Manual = 1, Crossings = 4, Neighbours = 5
+    None = 0, Manual = 1, ApprovedPiece = 2, Crossings = 4, Neighbours = 5
 };
 
 const char* scaffoldSignSourceName(ScaffoldSignSource);
@@ -76,7 +84,8 @@ struct ScaffoldNormalAnchor {
     double arc = 0;
     geometry::Point axis{};
     ScaffoldSignSource source = ScaffoldSignSource::None;
-    // The control point a display normal came from.
+    // The control point a display normal came from; -1 for an approved
+    // stretch's node.
     std::int64_t control = -1;
     double weight = 1;
 };
@@ -175,6 +184,7 @@ struct ScaffoldNormalOptions {
     double presenceFloor = 0.0, presenceFull = 128.0;
     ScaffoldNeighbourOptions neighbours;
     bool manualDisplayNormals = true;
+    bool approvedNormalPieces = true;
     // Weight every anchor enters the strip solve's orientation vote with.
     double anchorWeight = 1.0;
     std::size_t workers = 1;
@@ -202,14 +212,28 @@ struct ScaffoldNormalOptions {
     ScaffoldRunMonitor* monitor = nullptr;
 };
 
+// The facing of one stretch approved for normals: `sign` times the solved
+// (gauge) normal is the inward normal on it. Decided for all approved
+// stretches together (scaffoldApprovedFacing, ScaffoldConstraints.hpp).
+struct ScaffoldApprovedFacing {
+    std::int64_t fiber = 0;
+    double arcFrom = 0, arcTo = 0;
+    int sign = 1;
+};
+
 struct ScaffoldNormalReport {
     // Fibers whose normals came from the cache, and those this run solved
     // and wrote back.
     std::int64_t reused = 0, cached = 0;
     std::int64_t fibers = 0, solved = 0, degenerate = 0, converged = 0;
     std::int64_t anchoredFibers = 0, unanchoredFibers = 0;
-    // Manual control-point normals that fix a node.
-    std::int64_t manualAnchors = 0;
+    // Manual control-point normals that fix a node, and chain nodes an
+    // approved stretch fixes.
+    std::int64_t manualAnchors = 0, approvedPieceAnchors = 0;
+    // Line points that carry an approved normal, and live normals approvals
+    // that approve nothing as they stand (the fiber changed since, or the
+    // approval predates stored normals): those need approving again.
+    std::int64_t approvedNormalPoints = 0, staleNormalApprovals = 0;
     // Anchors dropped because the stored display normal is parallel to the
     // fiber there.
     std::int64_t degenerateAnchors = 0;
@@ -226,6 +250,10 @@ struct ScaffoldNormalReport {
     std::int64_t fieldCrossings = 0, scaffoldCrossings = 0, crossedNodes = 0;
     double neighbourSeconds = 0;
     double seconds = 0;
+    // face(): the fibers and approved stretches that were faced, and the
+    // gaps between two stretches of one fiber that face opposite ways in the
+    // solved normals, where the half turn was spread over the gap.
+    std::int64_t facedFibers = 0, facedStretches = 0, unrolledGaps = 0;
 };
 
 class ScaffoldNormals {
@@ -257,6 +285,17 @@ public:
     // a fiber whose sign the sign solve decides.
     const std::vector<int>& fixedSigns() const { return fixedSigns_; }
     const ScaffoldNormalReport& report() const { return report_; }
+    // Turns the normals of every fiber with a faced stretch into inward
+    // normals, traced out from its approved stretches: each stretch takes its
+    // facing, the fiber before the first and after the last follows the
+    // nearest one, and between two stretches the solved normal is kept where
+    // they agree. Where they do not, the solved normals hold a half turn
+    // between them that the facings do not have: it is taken out evenly over
+    // the gap, in the direction that leaves the least turning. Such a fiber
+    // is faced (sign source ApprovedPiece) and the sign solve holds it. The
+    // result is cached under the fiber's inputs plus the facing; `options`
+    // are the ones the normals were solved with.
+    void face(std::span<const ScaffoldApprovedFacing>, const ScaffoldNormalOptions& options);
     // Per fiber: the identity of the cache row its normals are (read from it,
     // or written by this run), which the crossings extracted with them name.
     // Empty for a fiber whose normals cannot be cached.
@@ -272,6 +311,9 @@ private:
     std::vector<double> radialAgreement_;
     std::vector<int> fixedSigns_;
     std::vector<std::string> cacheRows_;
+    // Per fiber: what its normals were solved from (the cache key), empty for
+    // a fiber that is not cached.
+    std::vector<std::string> inputs_;
     ScaffoldNormalReport report_;
 };
 

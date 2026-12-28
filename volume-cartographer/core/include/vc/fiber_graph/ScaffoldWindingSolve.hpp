@@ -1,5 +1,6 @@
 #pragma once
-// Integer winding assignment for a loaded scaffold, and its residual analysis.
+// Integer winding assignment for a loaded scaffold, and the residual analysis
+// the approval workflow ranks by.
 //
 // Every constraint asserts an integer winding step between two fibers at two
 // anchor positions. The whole-fiber step adds the seam and connector
@@ -17,8 +18,8 @@
 // winding is overdetermined only along cycles. For each violated constraint
 // the analysis therefore finds the shortest cycle through it over satisfied
 // constraints, the fiber stretches ("pieces") that cycle runs along, and how
-// many edge-disjoint alternatives exist. The residuals are ordered by that:
-// smallest cycle first, then cost.
+// many edge-disjoint alternatives exist. That is what the approval dock
+// orders by: smallest cycle first, then cost.
 #include "vc/fiber_graph/CrossingPlanes.hpp"
 #include "vc/fiber_graph/ScaffoldGraph.hpp"
 #include "vc/fiber_graph/ScaffoldRunMonitor.hpp"
@@ -358,19 +359,31 @@ struct ScaffoldPieceScore {
     std::int64_t constraints = 0;
 };
 
-// A fiber is not one node of the solve: it may break. It is cut about every
-// `intervalVx`, each cut moved to the middle between the two constraints
-// around it. Every cut is a continuation link: the two parts lie on the same
-// winding, at `weight`.
+// A fiber is not one node of the solve: it may break where nobody approved it.
+// It is cut at the ends of its approved stretches (an approved stretch is one
+// node, never cut) and, in the fiber between them, about every `intervalVx`,
+// each of those cuts moved to the middle between the two constraints around
+// it. Every cut is a continuation link: the two parts lie on the same winding,
+// at `weight`. Broken geometry cuts a fiber without a link, as before.
 struct ScaffoldContinuationOptions {
     bool enabled = true;
     double weight = 10.0;
     double intervalVx = 2000.0;
 };
 
-// Where one fiber's continuation links lie, ascending. `anchors` are the arcs
-// its constraints are anchored at (ascending).
-std::vector<double> scaffoldContinuationArcs(double length, std::span<const double> anchors, double intervalVx);
+// Approved ranges of one fiber as the stretches use them: sorted, ranges that
+// overlap by more than a voxel are one, ranges that only touch stay two.
+std::vector<std::pair<double, double>> scaffoldMergeApprovedRanges(std::vector<std::pair<double, double>>);
+// The arc ranges of a loaded fiber approved for geometry or for normals, merged.
+std::vector<std::pair<double, double>> scaffoldApprovedArcRanges(const ScaffoldGraph&, const ScaffoldGeometry&,
+                                                                 std::size_t fiber);
+// Where one fiber's continuation links lie, ascending: the ends of its
+// approved ranges and the regular cuts between them. `hardCuts` are the arcs
+// broken geometry splits it at, `anchors` the arcs its constraints are
+// anchored at (ascending).
+std::vector<double> scaffoldContinuationArcs(double length, std::span<const double> hardCuts,
+                                             std::span<const std::pair<double, double>> approved,
+                                             std::span<const double> anchors, double intervalVx);
 
 struct ScaffoldSolveOptions {
     ScaffoldLinkArcOptions links;
@@ -400,7 +413,8 @@ struct ScaffoldSolveResult {
     // from one side is not placed by them and solves as a component of its own (placeableArcs).
     std::size_t detachedSignArcs = 0;
     // A fiber is solved as its parts: the stretches of arc between its
-    // continuation links, each with a winding of its own. `winding` and `component` hold the longest part; the parts of
+    // broken geometry and its continuation links, each with a winding of its
+    // own. `winding` and `component` hold the longest part; the parts of
     // every fiber that has more than one are listed here. Components and
     // isolated fibers count parts.
     struct Part {
@@ -408,10 +422,13 @@ struct ScaffoldSolveResult {
         double arcFrom = 0, arcTo = 0;
         std::int64_t winding = 0, component = 0;
         bool main = false;
+        // A continuation link ties this part to the one before it.
+        bool continues = false;
     };
     std::vector<Part> parts;
-    // Continuation links, and those of them the solve broke.
-    std::int64_t continuationLinks = 0, brokenContinuations = 0;
+    // Fibers broken geometry splits, continuation links, and those of them
+    // the solve broke.
+    std::int64_t splitFibers = 0, continuationLinks = 0, brokenContinuations = 0;
     std::vector<ScaffoldResidual> residuals; // violated constraints, worst cost first
     std::vector<ScaffoldPieceScore> pieces;  // highest score first
     // Per constraint: what the solve left of it, in windings (0: satisfied),
@@ -431,7 +448,8 @@ struct ScaffoldSolveResult {
 // Throws std::runtime_error when the library was built without LEMON.
 // `measured` holds the constraints of the measured crossings
 // (ScaffoldConstraints.hpp), which the solve treats exactly like the links:
-// same aggregation, same residual analysis. Nothing is held rigid.
+// same aggregation, same residual analysis. Nothing is held rigid: an
+// approval makes a constraint heavier, never exact.
 ScaffoldSolveResult solveScaffoldWinding(const ScaffoldGraph&, const ScaffoldGeometry&,
                                          const ScaffoldSolveOptions& = {},
                                          std::span<const ScaffoldConstraint> measured = {});

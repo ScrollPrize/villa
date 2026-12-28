@@ -1,8 +1,8 @@
 // Scaffold winding solve from the command line.
 //
-// Reads a store's annotated fibers, their links and umbilicus, assembles the
-// integer winding arcs, solves them exactly with LEMON and writes the
-// residual ranking. The
+// Reads a store's annotated fibers, their links, approval layers and
+// umbilicus, assembles the integer winding arcs, solves them exactly with
+// LEMON and writes the residual ranking the approval workflow orders by. The
 // same library backs the fiber map's solver dock, so a run here and a run in
 // VC3D are the same solve.
 //
@@ -145,6 +145,8 @@ ScaffoldLoadOptions loadOptionsFrom(const Json& cfg)
     else if (source == "automatic") options.familySource = ScaffoldFamilySource::Automatic;
     else throw std::invalid_argument("family_source must be any, manual or automatic");
     options.includeUntagged = cfg.value("include_untagged", false);
+    // approvals: false solves as if nothing had been approved, marked broken or reviewed.
+    options.readApprovals = cfg.value("approvals", true);
     // A restricted run: only these fibers are loaded (the GUI's scope
     // selector states the map's selected network here).
     for (const auto& uuid : cfg.value("fibers", Json::array()))
@@ -192,6 +194,7 @@ ScaffoldNormalOptions normalOptionsFrom(const Json& cfg)
     options.strip.maxIterations = section.value("max_iterations", options.strip.maxIterations);
     options.predictionChunkPoints = section.value("prediction_chunk", options.predictionChunkPoints);
     options.manualDisplayNormals = section.value("manual_display_normals", options.manualDisplayNormals);
+    options.approvedNormalPieces = section.value("approved_pieces", options.approvedNormalPieces);
     options.anchorWeight = section.value("anchor_weight", options.anchorWeight);
     options.strip.axisWeight = section.value("axis_weight", options.strip.axisWeight);
     options.presenceFloor = section.value("presence_floor", options.presenceFloor);
@@ -230,6 +233,8 @@ ScaffoldMeasuredOptions measuredOptionsFrom(const Json& cfg)
     options.parallelWeight = weights.value("parallel", options.parallelWeight);
     options.enclosureWeight = weights.value("enclosure", options.enclosureWeight);
     options.signWeight = weights.value("sign", options.signWeight);
+    options.approvedSignFactor = weights.value("sign_approved_factor", options.approvedSignFactor);
+    options.reviewedWeight = weights.value("reviewed", options.reviewedWeight);
     options.crossingConfidence = weights.value("crossing_confidence", options.crossingConfidence);
     options.perpendicularOffset = section.value("perpendicular_offset", options.perpendicularOffset);
     options.windingScale = section.value("winding_scale", options.windingScale);
@@ -423,10 +428,11 @@ int run(const std::string& configPath)
     ScaffoldCacheSink cacheSink;
     cacheSink.author = storeOptions.author;
     cacheSink.computedAt = isoTimestampNow();
+    std::vector<vc::objects::FiberConstraintApproval> constraintApprovals;
     // When the annotation itself last changed, so a log says whether a later
     // run read the same fibers (the Solves dock's stale verdict).
     std::int64_t annotationCommit = 0;
-    double datasetSeconds = 0, openSeconds = 0, graphSeconds = 0, cacheSeconds = 0, neighbourSeconds = 0,
+    double datasetSeconds = 0, openSeconds = 0, graphSeconds = 0, approvalSeconds = 0, cacheSeconds = 0, neighbourSeconds = 0,
            windingSeconds = 0, persistSeconds = 0;
     // The two reads that need nothing of each other run side by side: the
     // fibers (below) and the derived rows through a reader of their own. The
@@ -447,8 +453,11 @@ int run(const std::string& configPath)
         const vc::objects::LocalStoreReader reader(store, txn);
         auto started = Clock::now();
         graph = loadScaffoldGraph(reader, loadOptionsFrom(cfg));
-        annotationCommit = scaffoldAnnotationCommit(reader);
         graphSeconds = seconds(started);
+        started = Clock::now();
+        if (cfg.value("approvals", true)) constraintApprovals = vc::objects::readFiberConstraintApprovals(reader);
+        annotationCommit = scaffoldAnnotationCommit(reader);
+        approvalSeconds = seconds(started);
     }
     derivedCache = cacheReading.get();
     const double readSeconds = seconds(readStarted);
@@ -469,6 +478,8 @@ int run(const std::string& configPath)
     ScaffoldEventReport eventReport;
     ScaffoldMeasuredReport measuredReport;
     ScaffoldSignResult signs;
+    ScaffoldApprovalReport approvalReport;
+    vc::fiber_graph::ScaffoldFacingReport facingReport;
     std::vector<ScaffoldCrossing> crossings;
     std::vector<ScaffoldConstraint> measured;
     double normalSeconds = 0, eventSeconds = 0, signSeconds = 0, measuredSeconds = 0;
@@ -635,11 +646,14 @@ int run(const std::string& configPath)
         }
         eventSeconds = seconds(started);
         started = Clock::now();
+        facingReport = vc::fiber_graph::scaffoldFaceApprovedNormals(graph, geometry, *normals, events, *normalOptions,
+                                                                    *eventOptions, *signOptions, eventReport);
         signs = scaffoldNormalSigns(graph, *normals, events, *signOptions);
         signSeconds = seconds(started);
         started = Clock::now();
+        const auto stated = scaffoldCrossingApprovals(events, constraintApprovals, approvalReport);
         measured = scaffoldMeasuredConstraints(graph, geometry, events, signs.sign, *measuredOptions, measuredReport,
-                                               &crossings);
+                                               stated, &crossings);
         measuredSeconds = seconds(started);
     }
     const auto windingStarted = Clock::now();
@@ -825,6 +839,12 @@ int run(const std::string& configPath)
     const auto flipsStarted = Clock::now();
     if (normals) flips = scaffoldLinkNormalFlips(graph, geometry, *normals, signs.sign, result.constraints, flipReport);
     const double flipSeconds = seconds(flipsStarted);
+    // The stretches to approve, for the report: derived from this solve and the approvals read
+    // with the graph. They are not stored with the run.
+    ScaffoldStretchReport stretchReport;
+    const auto stretchesStarted = Clock::now();
+    const auto stretches = scaffoldStretches(graph, geometry, result, {}, stretchReport);
+    const double stretchSeconds = seconds(stretchesStarted);
     const auto reportStarted = Clock::now();
 
     Json summary{
@@ -840,6 +860,10 @@ int run(const std::string& configPath)
                        {"filtered_subset", graph.report.filteredSubset},
                        {"short_fibers", graph.report.shortFibers},
                        {"links", graph.report.links},
+                       {"approval_layers", graph.report.approvalLayers},
+                       {"approved_stretches", graph.report.approvedStretches},
+                       {"broken_stretches", graph.report.brokenStretches},
+                       {"stale_approval_items", graph.report.staleApprovalItems},
                        {"line_points", std::int64_t(graph.linePoints.size() / 3)},
                        {"umbilicus_points", std::int64_t(graph.umbilicus.size())},
                        {"commit_sequence", graph.source.commitSequence},
@@ -868,6 +892,7 @@ int run(const std::string& configPath)
                        {"continuation_links_broken", result.brokenContinuations},
                        {"weighted_l1_turns", result.objective},
                        {"max_residual_turns", result.maxResidual},
+                       {"split_fibers", result.splitFibers},
                        {"split_parts", std::int64_t(result.parts.size())},
                        {"violated_constraints", result.violatedConstraints},
                        {"violated_arcs", result.violatedArcs},
@@ -918,6 +943,7 @@ int run(const std::string& configPath)
         {"timings", Json{{"store_read_seconds", readSeconds},
                          {"store_open_seconds", openSeconds},
                          {"graph_read_seconds", graphSeconds},
+                         {"approvals_read_seconds", approvalSeconds},
                          {"cache_read_seconds", cacheSeconds},
                          {"neighbour_open_seconds", neighbourSeconds},
                          {"neighbour_pieces_read", neighbourPieces},
@@ -952,6 +978,9 @@ int run(const std::string& configPath)
                                   {"anchored_fibers", normalReport.anchoredFibers},
                                   {"unanchored_fibers", normalReport.unanchoredFibers},
                                   {"manual_anchors", normalReport.manualAnchors},
+                                  {"approved_piece_anchors", normalReport.approvedPieceAnchors},
+                                  {"approved_normal_points", normalReport.approvedNormalPoints},
+                                  {"stale_normal_approvals", normalReport.staleNormalApprovals},
                                   {"degenerate_anchors", normalReport.degenerateAnchors},
                                   {"source", normalSourceFrom(cfg)},
                                   {"predicted_vertices", normalReport.predictedVertices},
@@ -1024,6 +1053,24 @@ int run(const std::string& configPath)
                                    {"enclosure_nonunique", measuredReport.enclosureNonunique}};
         summary["measured"]["distance_overrides"] = distanceOverrides;
         summary["measured"]["farther_overrides"] = fartherOverrides;
+        summary["constraint_approvals"] = Json{{"rows", approvalReport.rows},
+                                               {"live", approvalReport.live},
+                                               {"approved", approvalReport.approved},
+                                               {"unmatched", approvalReport.unmatched},
+                                               {"direct", measuredReport.statedDirect},
+                                               {"distant_kept", measuredReport.statedDistantKept},
+                                               {"distant_dropped", measuredReport.statedDistantDropped},
+                                               {"without_sign", measuredReport.statedWithoutSign}};
+        summary["approved_normals"] = Json{{"stretches", facingReport.stretches},
+                                           {"objects", facingReport.objects},
+                                           {"crossings", facingReport.crossings},
+                                           {"objects_faced_by_neighbours", facingReport.facedByNeighbours},
+                                           {"neighbour_samples", facingReport.samples},
+                                           {"weakest_agreement_share", facingReport.weakestAgreement},
+                                           {"faced_fibers", normals->report().facedFibers},
+                                           {"gaps_unrolled", normals->report().unrolledGaps},
+                                           {"sign_constraints_on_approved_normals",
+                                            measuredReport.signOnApprovedNormals}};
     }
 
     // The derived rows this run computed, cached for the next one: every run writes them.
@@ -1065,6 +1112,8 @@ int run(const std::string& configPath)
             stages.measured = &measuredReport;
             stages.signOptions = &*signOptions;
             stages.signs = &signs;
+            stages.approvals = &approvalReport;
+            stages.facing = &facingReport;
             stages.crossings = &crossings;
             stages.eventList = events;
             stages.flips = &flips;
@@ -1119,7 +1168,7 @@ int run(const std::string& configPath)
     }
     summary["pieces"] = pieces;
     // The contradictory cycles of the solve's relations: an analysis run on
-    // the solve.
+    // the solve, as the approval dock runs it.
     if (cfg.contains("cycles")) {
         const auto& section = cfg.at("cycles");
         vc::fiber_graph::ScaffoldCycleOptions cycleOptions;
@@ -1178,12 +1227,45 @@ int run(const std::string& configPath)
                             {"control_from", flip.piece.controlFrom},
                             {"control_to", flip.piece.controlTo}});
         }
+        Json suspectRows = Json::array();
+        for (const auto& suspect : stretches)
+            suspectRows.push_back({{"fiber", graph.fibers[std::size_t(suspect.fiber)].uuid},
+                                   {"other", graph.fibers[std::size_t(suspect.other)].uuid},
+                                   {"arc", suspect.arc},
+                                   {"cost", suspect.cost},
+                                   {"violations", suspect.violations},
+                                   {"crossings", suspect.crossings},
+                                   {"arc_from", suspect.piece.arcFrom},
+                                   {"arc_to", suspect.piece.arcTo},
+                                   {"control_from", suspect.piece.controlFrom},
+                                   {"control_to", suspect.piece.controlTo}});
+        summary["stretches"] = Json{{"violations", stretchReport.violations},
+                                        {"without_crossing", stretchReport.withoutCrossing},
+                                        {"suspects", std::move(suspectRows)}};
         summary["normal_flips"] = Json{{"links_checked", flipReport.checked},
                                        {"agreed", flipReport.agreed},
                                        {"disagreed", flipReport.disagreed},
                                        {"undetermined", flipReport.undetermined},
                                        {"opposed_normals", flipReport.opposed},
                                        {"suspects", std::move(rows)}};
+    }
+    // The approval layers the run read, as arc ranges of their fibers.
+    {
+        Json rows = Json::array();
+        for (std::size_t i = 0; i < graph.fibers.size(); ++i) {
+            const auto& approval = graph.fibers[i].approval;
+            const auto add = [&](const ScaffoldApproval::Ranges& ranges, const char* aspect, const char* state) {
+                for (const auto& [from, to] : ranges)
+                    rows.push_back({{"fiber", graph.fibers[i].uuid}, {"aspect", aspect}, {"state", state},
+                                    {"arc_from", geometry.arcAtLineIndex(i, from)},
+                                    {"arc_to", geometry.arcAtLineIndex(i, to)}});
+            };
+            add(approval.approvedGeometry, "geometry", "approved");
+            add(approval.approvedNormals, "normals", "approved");
+            add(approval.brokenGeometry, "geometry", "broken");
+            add(approval.brokenNormals, "normals", "broken");
+        }
+        summary["approval_stretches"] = std::move(rows);
     }
     const double reportSeconds = seconds(reportStarted) - persistSeconds;
     const auto filesStarted = Clock::now();
@@ -1524,7 +1606,7 @@ int run(const std::string& configPath)
             for (const auto& part : result.parts)
                 if (part.fiber == std::int64_t(i)) parts.push_back(part);
             if (parts.empty())
-                parts.push_back({std::int64_t(i), 0., length, result.winding[i], result.component[i], true});
+                parts.push_back({std::int64_t(i), 0., length, result.winding[i], result.component[i], true, false});
             for (const auto& part : parts) {
                 Json u = Json::array(), v = Json::array(), xyz = Json::array();
                 for (double arc = part.arcFrom;; arc += spacing) {
@@ -1543,6 +1625,7 @@ int run(const std::string& configPath)
         writeJson(cfg.at("layout_output").get<std::string>(), Json{{"parts", std::move(rows)}});
     }
     summary["timings"]["normal_flips_seconds"] = flipSeconds;
+    summary["timings"]["stretches_seconds"] = stretchSeconds;
     summary["timings"]["report_seconds"] = reportSeconds;
     summary["timings"]["extra_outputs_seconds"] = seconds(filesStarted);
     summary["timings"]["persist_seconds"] = persistSeconds;

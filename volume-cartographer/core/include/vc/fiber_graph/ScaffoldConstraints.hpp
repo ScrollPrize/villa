@@ -25,6 +25,7 @@
 #include "vc/fiber_tracer/FiberRibbonCrossings.hpp"
 #include "vc/fiber_tracer/FiberTraceConstraints.hpp"
 #include "vc_object_store/geometry/FiberWindingGraph.hpp"
+#include "vc_object_store/objects/FiberConstraintApprovalExtension.hpp"
 
 #include <cstdint>
 #include <functional>
@@ -43,7 +44,7 @@ namespace vc::fiber_graph {
 struct ScaffoldEvent {
     // The crossing's identity (FiberScaffoldCrossingRow::crossingUuid): given
     // when the pair is extracted and kept while the cache serves the pair.
-    // What a run's constraints name the crossing by.
+    // What a run's constraints and an approval name the crossing by.
     std::string crossing;
     std::int64_t a = 0, b = 0; // fiber indices in graph order
     double arcA = 0, arcB = 0;
@@ -146,6 +147,15 @@ std::vector<ScaffoldEvent> scaffoldEvents(const ScaffoldGraph&, const ScaffoldGe
                                           const ScaffoldEventOptions&, const ScaffoldWindingDistances&,
                                           ScaffoldEventReport&);
 
+// The normals of `events` looked up again and their crossing findings
+// followed again: after the normals changed (ScaffoldNormals::face), the
+// crossings themselves being a matter of the geometry alone. With `changed`
+// (one flag per fiber: its normals changed) only the events of those fibers
+// are refreshed; the others keep what they carry.
+void scaffoldRefreshEventNormals(const ScaffoldGraph&, const ScaffoldGeometry&, const ScaffoldNormals&,
+                                 const ScaffoldEventOptions&, std::vector<ScaffoldEvent>&, ScaffoldEventReport&,
+                                 const std::vector<char>* changed = nullptr);
+
 struct ScaffoldSignOptions {
     fiber_tracer::FiberSignOptions sign;
     // Decide the gauge of the fibers no anchor fixed, from the perpendicular
@@ -180,6 +190,45 @@ struct ScaffoldSignResult {
 ScaffoldSignResult scaffoldNormalSigns(const ScaffoldGraph&, const ScaffoldNormals&, std::span<const ScaffoldEvent>,
                                        const ScaffoldSignOptions& = {});
 
+// The facing of the stretches approved for normals, decided before any
+// winding is solved.
+//
+// A normals approval states an axis along a stretch, not which way it faces.
+// Every perpendicular crossing whose two anchors lie on approved stretches
+// carries the facing from one to the other (their two normals point the same
+// way through the sheets), so the stretches the crossings connect are one
+// object with one free sign. Crossings that contradict each other there are
+// an annotation error and fail the run: one of the approvals on that loop is
+// wrong. The object's sign is the one that agrees best with the signed
+// normals of the resolved fiber volume around its stretches (the neighbour
+// normals), each sample weighted by the cosine of its angle, so a sample
+// counts with cos^2; without neighbour normals it is the radial prior the sign
+// solve uses.
+struct ScaffoldFacingReport {
+    std::int64_t stretches = 0, objects = 0;
+    // Crossings that carried a facing, and objects faced by the neighbour
+    // normals (the others by the radial prior).
+    std::int64_t crossings = 0, facedByNeighbours = 0;
+    // Samples of the neighbour normals read along the stretches.
+    std::int64_t samples = 0;
+    // The weakest object: the share of its weighted samples that agree with
+    // the facing it got, 1 without any object.
+    double weakestAgreement = 1;
+};
+// Throws std::runtime_error naming the crossing where two approved normals
+// contradict the others. `signs` supplies the crossing rule and `normals`
+// the neighbour field (ScaffoldNormalOptions::neighbours).
+std::vector<ScaffoldApprovedFacing> scaffoldApprovedFacing(const ScaffoldGraph&, const ScaffoldGeometry&,
+                                                           const ScaffoldNormals&, std::span<const ScaffoldEvent>,
+                                                           const ScaffoldNormalOptions& normals,
+                                                           const ScaffoldSignOptions& signs, ScaffoldFacingReport&);
+// The whole step: the facing, applied to the normals, and the events' normals
+// refreshed. Nothing happens where no stretch is approved for normals.
+ScaffoldFacingReport scaffoldFaceApprovedNormals(const ScaffoldGraph&, const ScaffoldGeometry&, ScaffoldNormals&,
+                                                 std::vector<ScaffoldEvent>&, const ScaffoldNormalOptions&,
+                                                 const ScaffoldEventOptions&, const ScaffoldSignOptions&,
+                                                 ScaffoldEventReport&);
+
 // How a fractional measured separation becomes integer constraints. Both
 // modes exist in the Python reference stage, so both are kept here.
 enum class ScaffoldSeparationMode {
@@ -190,17 +239,17 @@ enum class ScaffoldSeparationMode {
     Split,
     // One constraint at the nearer integer with the event's whole weight (a
     // separation of exactly one half rounds down, the tie the split's own
-    // weights make). What the scaffold workflow uses: a fractional winding
-    // is not something an annotation can be edited to satisfy, and a split
-    // pair would be reported as a two-constraint cycle over a zero-length
-    // stretch.
+    // weights make). What the scaffold approval workflow uses: a fractional
+    // winding is not something an annotation can be edited to satisfy or an
+    // approval can assert, and a split pair would be reported as a
+    // two-constraint cycle over a zero-length stretch.
     Rounded,
 };
 
 struct ScaffoldMeasuredOptions {
     // Experiment: the learned cost of a perpendicular crossing's steps
     // (vc_object_store geometry/FiberWindingGraph.hpp), stated with all its
-    // terms under either separation mode.
+    // terms under either separation mode. A reviewed crossing does not use it.
     std::shared_ptr<const geometry::WindingStepCostTable> stepCosts;
     // Experiment: scale and offset of the measured separation per class.
     geometry::WindingDistanceCalibration calibrationVOutside, calibrationHOutside;
@@ -220,6 +269,13 @@ struct ScaffoldMeasuredOptions {
     // The defaults - perpendicular 1, sign 3, parallel and enclosure 0 -
     // are the scaffold workflow's.
     double signWeight = 3.0;
+    // A sign constraint with an anchor on a stretch approved for normals
+    // counts this many times: the normal there was looked at.
+    double approvedSignFactor = 10.0;
+    // The weight of a separation a reviewer stated (direct, or distant with
+    // a measurement that agrees). It is not scaled by the crossing's
+    // confidence, and it is not exact: nothing is held rigid.
+    double reviewedWeight = 10.0;
     // The confidence of one crossing, exactly as the sign stage weights it
     // (fiber_tracer::fiberSignEventWeight: |dot|^power of its two normal axes
     // times the winding-distance factor, min(1, 1/d^2) by default). It scales
@@ -238,8 +294,14 @@ struct ScaffoldMeasuredOptions {
     bool enclosures = true;
 };
 
-// One perpendicular crossing of a run: what was measured and what the crossing
-// states in this run.
+// What a reviewer stated about one perpendicular crossing (vc_object_store
+// FiberConstraintApprovalExtension.hpp): its two fibers lie on neighbouring
+// sheets, or farther apart. It is a statement about the separation only; which
+// of the two lies outside stays the normals' statement.
+enum class ScaffoldNeighbour : std::uint8_t { Undecided = 0, Direct = 1, Distant = 2 };
+
+// One perpendicular crossing as the approval window offers it: what was
+// measured, what a reviewer stated and what the crossing states in this run.
 struct ScaffoldCrossing {
     std::int64_t event = 0; // an index into the events given
     std::int64_t a = 0, b = 0;
@@ -253,6 +315,7 @@ struct ScaffoldCrossing {
     // The two normals state which fiber lies outside. Without it a
     // separation cannot be stated as a winding step.
     bool signKnown = false;
+    ScaffoldNeighbour stated = ScaffoldNeighbour::Undecided;
     // The crossing states a separation in this run (not only a sign bound).
     bool separation = false;
 };
@@ -274,17 +337,32 @@ struct ScaffoldMeasuredReport {
     std::int64_t skippedInvalid = 0, skippedUntagged = 0, skippedSelf = 0, skippedFamilyMismatch = 0;
     std::int64_t enclosurePairs = 0, enclosureArcs = 0, enclosureOneSided = 0, enclosureContradictory = 0,
                  enclosureNonunique = 0;
+    // Reviewed crossings: stated direct, stated distant with a measurement
+    // that agrees (kept), and stated distant against a measurement of a
+    // direct neighbour or none (the separation is dropped: how far is not
+    // known). Every distant one moves its sign bound one winding out.
+    std::int64_t statedDirect = 0, statedDistantKept = 0, statedDistantDropped = 0;
+    // Stated direct where the normals do not say which fiber lies outside:
+    // nothing can be stated there until they do.
+    std::int64_t statedWithoutSign = 0;
+    // Sign constraints with an anchor on a stretch approved for normals.
+    std::int64_t signOnApprovedNormals = 0;
 };
 
 // The measured constraints of a scaffold, one per asserted relation (a
 // fractional separation asserts the two integers around it, with the
 // weight split between them). `normalSign` holds one +-1 per fiber.
-// `crossings` receives the perpendicular crossings that passed the crossing
-// rule, in event order.
+// `stated` holds what a reviewer stated per event (scaffoldCrossingApprovals),
+// or is empty: a direct neighbour replaces the measured separation with the
+// direct one at the reviewed weight; a distant one keeps a measurement that
+// agrees, as measured and weighted, and otherwise leaves only the sign bound,
+// moved one winding out. `crossings` receives the perpendicular
+// crossings that passed the crossing rule, in event order.
 std::vector<ScaffoldConstraint> scaffoldMeasuredConstraints(const ScaffoldGraph&, const ScaffoldGeometry&,
                                                            std::span<const ScaffoldEvent>,
                                                            std::span<const std::int64_t> normalSign,
                                                            const ScaffoldMeasuredOptions&, ScaffoldMeasuredReport&,
+                                                           std::span<const ScaffoldNeighbour> stated = {},
                                                            std::vector<ScaffoldCrossing>* crossings = nullptr);
 
 // What one crossing states before any calibration, for a readout that fits
@@ -309,12 +387,25 @@ std::vector<ScaffoldEventReadout> scaffoldEventReadouts(const ScaffoldGraph&, co
 // does not name keeps no separation (NaN: no distance constraint, its sign
 // still counts), so a solve never mixes two sources of separations - except
 // one in `farther` (classed farther): it keeps its measured separation, floored
-// at its class. The
+// at its class (the approved use of the measured distance). The
 // fiber outside still comes from the normals. Returns the crossings replaced;
 // throws std::invalid_argument for a distance that is not finite and >= 0.
 std::size_t overrideScaffoldEventDistances(std::span<ScaffoldEvent>,
                                            const std::unordered_map<std::string, double>& distances,
                                            const std::unordered_set<std::string>& farther = {});
+
+struct ScaffoldApprovalReport {
+    std::int64_t rows = 0, live = 0, approved = 0;
+    // Live rows whose crossing is none of this run's: a crossing of fiber
+    // versions since edited, or of a pair the run did not read.
+    std::int64_t unmatched = 0;
+};
+
+// What the live approval rows state per event, by the crossing each names;
+// Undecided where none does. Only perpendicular crossings are reviewed.
+std::vector<ScaffoldNeighbour> scaffoldCrossingApprovals(std::span<const ScaffoldEvent>,
+                                                         std::span<const objects::FiberConstraintApproval>,
+                                                         ScaffoldApprovalReport&);
 
 // A map link states which of its two fibers lies inside the other (an
 // ordinary H-V link: the V fiber outside the H fiber; an adjacent one: inside;
@@ -344,6 +435,87 @@ struct ScaffoldNormalFlipReport {
     // across the connector, which is a flip whatever the link states.
     std::int64_t opposed = 0;
 };
+// The stretches to approve: the one list the approval workflow works through.
+//
+// A stretch is not part of a solve. It is derived from two things: what a
+// solve left violated, and what is approved right now. Whoever lists stretches
+// (the approval dock, the command line's report) computes them from those,
+// so an approval moves the list at once and a solve only changes the costs.
+//
+// An annotation states a normal without a facing and a crossing's distance
+// without a side, so approving at one constraint alone says nothing: a
+// stretch has to tie constraints together. Per violated constraint (of any
+// kind, a broken continuation link included: it counts on both sides of its
+// cut) and per fiber of it: the stretch from its anchor to the nearest other
+// place of that fiber where a constraint is anchored (always), grown over the
+// next places until it is `minStretchVx` long (whatever their distance), then
+// over further places no farther than `joinVx` from it while it stays within
+// `maxStretchVx`. Stretches of one fiber that overlap are one while that stays
+// within `maxStretchVx`. A stretch does not end on its outer places: it
+// reaches `marginVx` past them and is padded to `minStretchVx`. The cost of a
+// stretch is the summed cost of every violated constraint anchored on it.
+//
+// A stretch that is already approved is fixed: it is offered exactly as it
+// was approved, with the violated constraints anchored on it, and never cut
+// up or shifted. New stretches lie in the fiber between the approved ones and
+// reach at most `marginVx` into one. A broken range holds no stretch and no
+// stretch reaches into it. A fiber part with no other place and no approved
+// neighbour has no stretch, which is counted.
+struct ScaffoldStretchFiber {
+    double length = 0;                                // of the annotated line, voxels
+    std::vector<double> cuts;                         // arcs where broken geometry splits the fiber
+    std::vector<std::pair<double, double>> approved;  // arc ranges approved for geometry or normals
+    // Arc ranges marked broken (geometry or normals). The solve drops them, so
+    // the list does too: no stretch lies on a broken range or reaches into one.
+    std::vector<std::pair<double, double>> broken;
+};
+// A place of a fiber where constraints are anchored, and how many.
+struct ScaffoldStretchPlace {
+    std::int64_t fiber = 0;
+    double arc = 0;
+    std::int64_t constraints = 1;
+};
+// One fiber side of a violated constraint.
+struct ScaffoldStretchViolation {
+    std::int64_t fiber = 0;
+    double arc = 0, cost = 0;
+    std::int64_t other = 0;
+    double otherArc = 0;
+};
+struct ScaffoldStretch {
+    std::int64_t fiber = 0;
+    // The violated constraints anchored on the stretch and their summed
+    // cost, and all constraints anchored on it.
+    std::int64_t violations = 0, constraints = 0;
+    double cost = 0;
+    // The worst of them: its anchor on this fiber, and the other fiber.
+    double arc = 0, otherArc = 0;
+    std::int64_t other = 0;
+    // The fiber's places on the stretch.
+    std::int64_t crossings = 0;
+    ScaffoldPiece piece;
+};
+struct ScaffoldStretchOptions {
+    double minStretchVx = 500.0, joinVx = 300.0, maxStretchVx = 2000.0;
+    // How far a stretch reaches past its outer places.
+    double marginVx = 100.0;
+};
+struct ScaffoldStretchReport {
+    std::int64_t violations = 0, suspects = 0;
+    // Fiber sides of a violation without another place to tie it to.
+    std::int64_t withoutCrossing = 0;
+};
+// Highest cost first. Fiber indices are into `fibers`.
+std::vector<ScaffoldStretch> scaffoldStretches(std::span<const ScaffoldStretchFiber> fibers,
+                                               std::span<const ScaffoldStretchPlace>,
+                                               std::span<const ScaffoldStretchViolation>,
+                                               const ScaffoldStretchOptions&, ScaffoldStretchReport&);
+// The same from a solve in memory and the approvals its graph was read with;
+// the pieces also name their control range.
+std::vector<ScaffoldStretch> scaffoldStretches(const ScaffoldGraph&, const ScaffoldGeometry&,
+                                               const ScaffoldSolveResult&, const ScaffoldStretchOptions&,
+                                               ScaffoldStretchReport&);
+
 // `constraints` are a solve's; only its map links are compared. Ordered with
 // the bracketed stretches first, the shortest before the longer.
 std::vector<ScaffoldNormalFlip> scaffoldLinkNormalFlips(const ScaffoldGraph&, const ScaffoldGeometry&,

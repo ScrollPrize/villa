@@ -123,6 +123,7 @@ ScaffoldRunRows scaffoldSolveRunRows(const ScaffoldGraph& graph, const ScaffoldS
         settings.emplace("normals_smoothing_sigma", stages.normalOptions->strip.smoothingSigma);
         settings.emplace("normals_resample_spacing", stages.normalOptions->strip.resampleSpacing);
         settings.emplace("normals_manual_display", stages.normalOptions->manualDisplayNormals);
+        settings.emplace("normals_approved_pieces", stages.normalOptions->approvedNormalPieces);
         settings.emplace("normals_anchor_weight", stages.normalOptions->anchorWeight);
         settings.emplace("normals_prediction_chunk", std::int64_t(stages.normalOptions->predictionChunkPoints));
     }
@@ -141,6 +142,8 @@ ScaffoldRunRows scaffoldSolveRunRows(const ScaffoldGraph& graph, const ScaffoldS
         settings.emplace("weight_parallel", stages.measuredOptions->parallelWeight);
         settings.emplace("weight_enclosure", stages.measuredOptions->enclosureWeight);
         settings.emplace("weight_sign", stages.measuredOptions->signWeight);
+        settings.emplace("weight_sign_approved_factor", stages.measuredOptions->approvedSignFactor);
+        settings.emplace("weight_reviewed", stages.measuredOptions->reviewedWeight);
         settings.emplace("weight_crossing_confidence", stages.measuredOptions->crossingConfidence);
         settings.emplace("crossing_filter", stages.measuredOptions->crossingFilter);
         settings.emplace("perpendicular_offset", stages.measuredOptions->perpendicularOffset);
@@ -257,6 +260,11 @@ ScaffoldRunRows scaffoldSolveRunRows(const ScaffoldGraph& graph, const ScaffoldS
     count("violated_constraints", result.violatedConstraints, "constraints");
     count("continuation_links", result.continuationLinks, "links");
     count("continuation_links_broken", result.brokenContinuations, "links");
+    count("approval_layers", graph.report.approvalLayers, "fibers");
+    count("approved_stretches", graph.report.approvedStretches, "stretches");
+    count("broken_stretches", graph.report.brokenStretches, "stretches");
+    count("stale_approval_items", graph.report.staleApprovalItems, "items");
+    count("split_fibers", result.splitFibers, "fibers");
     count("split_parts", std::int64_t(result.parts.size()), "parts");
     // The map links, refined onto their encounters: how many assert a
     // relation, how many the refinement rejected and why, and how many
@@ -308,6 +316,9 @@ ScaffoldRunRows scaffoldSolveRunRows(const ScaffoldGraph& graph, const ScaffoldS
         count("normal_fibers_degenerate", stages.normals->degenerate, "fibers");
         count("normal_fibers_anchored", stages.normals->anchoredFibers, "fibers");
         count("normal_anchors_manual", stages.normals->manualAnchors, "anchors");
+        count("normal_anchors_approved_piece", stages.normals->approvedPieceAnchors, "anchors");
+        count("normal_points_approved", stages.normals->approvedNormalPoints, "points");
+        count("normal_approvals_stale", stages.normals->staleNormalApprovals, "approvals");
         if (stages.normalOptions && stages.normalOptions->neighbours.enabled()) {
             count("neighbour_samples", stages.normals->neighbourSamples, "samples");
             count("neighbour_samples_answered", stages.normals->neighbourSamplesAnswered, "samples");
@@ -348,6 +359,11 @@ ScaffoldRunRows scaffoldSolveRunRows(const ScaffoldGraph& graph, const ScaffoldS
         count("enclosure_one_sided", stages.measured->enclosureOneSided, "fiber_pairs");
         count("enclosure_contradictory", stages.measured->enclosureContradictory, "fiber_pairs");
         count("enclosure_nonunique", stages.measured->enclosureNonunique, "fiber_pairs");
+        count("crossings_stated_direct", stages.measured->statedDirect, "crossings");
+        count("crossings_stated_distant_kept", stages.measured->statedDistantKept, "crossings");
+        count("crossings_stated_distant_dropped", stages.measured->statedDistantDropped, "crossings");
+        count("crossings_stated_without_sign", stages.measured->statedWithoutSign, "crossings");
+        count("sign_constraints_on_approved_normals", stages.measured->signOnApprovedNormals, "constraints");
     }
     if (stages.signs) {
         count("sign_events", stages.signs->events, "events");
@@ -365,6 +381,19 @@ ScaffoldRunRows scaffoldSolveRunRows(const ScaffoldGraph& graph, const ScaffoldS
             metric("sign_strict_disagreement_percent", stages.signs->solve.metrics.strictDisagreementPercent,
                    "percent");
         }
+    }
+    if (stages.facing) {
+        count("approved_normal_stretches", stages.facing->stretches, "stretches");
+        count("approved_normal_objects", stages.facing->objects, "objects");
+        count("approved_normal_crossings", stages.facing->crossings, "crossings");
+        count("approved_normal_objects_faced_by_neighbours", stages.facing->facedByNeighbours, "objects");
+        metric("approved_normal_weakest_agreement", stages.facing->weakestAgreement, "share");
+        if (stages.normals) count("approved_normal_gaps_unrolled", stages.normals->unrolledGaps, "gaps");
+    }
+    if (stages.approvals) {
+        count("constraint_approval_rows", stages.approvals->live, "rows");
+        count("constraint_approvals_applied", stages.approvals->approved, "constraints");
+        count("constraint_approvals_unmatched", stages.approvals->unmatched, "rows");
     }
     add(FiberGraphTable::Metrics, std::move(metrics));
 

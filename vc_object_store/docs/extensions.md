@@ -332,7 +332,7 @@ was computed from and states its parameters as readable `name=value;` text.
 | `normals_a`, `normals_b` | BLOB, 16 bytes | The normals rows of the two fibers the extraction read |
 | `inputs` | TEXT | The extraction parameters |
 | `event_index` | INTEGER | The crossing within this pair, or -1: the pair has none |
-| `crossing_uuid` | BLOB, 16 bytes, NULL | The crossing's identity, given when it is extracted; what a run's constraints name it by. NULL only on the -1 row |
+| `crossing_uuid` | BLOB, 16 bytes, NULL | The crossing's identity, given when it is extracted; what a run's constraints and an approval name it by. NULL only on the -1 row |
 | `arc_a`, `arc_b` | REAL | The anchors' arclengths on each fiber |
 | `point_a_x/y/z`, `point_b_x/y/z` | REAL | The two anchor points, base voxels |
 | `parallel_score`, `perpendicular_score` | REAL | The extraction's own verdict |
@@ -345,6 +345,42 @@ its normals row and every crossing row naming it stop matching; a parameter
 change moves the digest, so nothing matches. A pair with no crossing is cached
 as the `event_index = -1` marker, because an empty answer is an answer and
 re-extracting it costs the same as any other pair.
+
+## Measured constraint approval
+
+A link between two fibers carries its approval state on its edge record. A
+*measured* constraint - a crossing an extraction found rather than an
+annotation - has no record of its own to carry one, so its approval is a row of
+`ext_fiber_constraint_approval` (extension `fiber-constraint-approval`, format
+3, `keySpace="objects"`, immutable). The row names the crossing by its identity,
+`ext_fiber_pair_crossings.crossing_uuid`, and holds what the reviewer stated;
+nothing of the crossing is copied. Revoking appends a superseding row, and so
+does changing the stated distance (an approved row that supersedes the previous
+one); live rows of one crossing never overlap.
+
+| Column | Type | Value |
+| --- | --- | --- |
+| `crossing_uuid` | BLOB, 16 bytes | The crossing approved |
+| `row_uuid` | BLOB, 16 bytes | This row; with the crossing the primary key |
+| `approval_uuid` | BLOB, 16 bytes | The approval event, shared by the rows derived from it |
+| `state` | INTEGER | approved=1, revoked=2 |
+| `distance` | INTEGER | What the approval states: direct=1 (the two fibers lie on neighbouring sheets), distant=2 (farther apart than that). Neither says which fiber lies outside |
+| `supersedes` | BLOB, 16 bytes, NULL | The row this one replaces; required on a revocation |
+| `author`, `approved_at`, `host` | TEXT | Who approved it, when (ISO-8601 UTC) and where |
+| `changed_by`, `changed_at` | TEXT, NULL | Who wrote a superseding row, and when |
+
+A crossing belongs to the fiber versions it was extracted from. An edit of
+either fiber extracts the pair again, as new crossings with identities of their
+own, so an approval applies exactly while the crossing it names is the one the
+fibers have; afterwards it names a crossing no run reads.
+
+These rows record a reviewer's decision about one measured crossing. A solver
+reads them to decide which separation a crossing states.
+
+Python has the same definitions and constructors:
+`fiber_constraint_approval_table()`, `fiber_constraint_approval_to_row(row)`,
+`fiber_constraint_approval_from_row(values)` and
+`revoke_fiber_constraint_approval(row, changed_by, now)`.
 
 ## Track crossing cache
 
