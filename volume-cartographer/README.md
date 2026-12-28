@@ -231,7 +231,7 @@ QT_QPA_PLATFORM=offscreen build/bin/test_manual_add_extend
 
 ### Surface-to-sheet graph-cut snapping (`vc_snap_surface`)
 
-`vc_snap_surface` refines a `.tifxyz` surface along its consistent normal field by solving the exact optimal-surface s-t min-cut (Li–Wu–Chen–Sonka / Ishikawa) with hard Lipschitz step bounds (`--max-delta`), soft L1 smoothness (`--smooth-weight`), and clamped parabolic sub-voxel peak refinement:
+`vc_snap_surface` moves `.tifxyz` vertices along their normals using a graph cut (Li–Wu–Chen–Sonka / Ishikawa) with L1 smoothness. Use a new output directory or specify the input directory to edit in place.
 
 ```bash
 build/bin/vc_snap_surface \
@@ -241,7 +241,11 @@ build/bin/vc_snap_surface \
     --report metrics.json
 ```
 
-Supported signal modes are `prediction` (default, for surface-prediction Zarrs at any pyramid level — `--volume-base-level` auto-detects `source.resolution` for `-L2` prediction stores), `ct-peak`, and `ct-recto` (for raw CT volumes). Pass `--signal-sigma` to control normal-axis smoothing (default `1.5` layers to center thick prediction bands), `--tile-size 0` for an exact single-graph global solve, `--dry-run` to evaluate without writing, or `--greedy-baseline` for per-vertex argmin comparison.
+Use `prediction` for surface predictions or `ct-peak` and `ct-recto` for raw CT. For reduced predictions such as `-L2`, the tool reads `source.resolution` unless you set `--volume-base-level`. The default `--signal-sigma 1.5` smooths along the normal to center thick bands. Use `--dry-run` to evaluate without saving or `--greedy-baseline` to compare independent vertex choices.
+
+The default 192 × 192 tiles give an approximate solution on large grids. Use `--tile-size 0` for a single graph that exactly minimizes the discrete costs rounded to 0.0001. Tiling limits graph memory, but sampling still covers the entire grid.
+
+`--max-delta` bounds differences between four-connected neighbors’ integer labels (`max_neighbor_step_layers`). Subvoxel refinement can add half a step per vertex, so final signed offsets can differ by up to `(max_delta + 1) * step` voxels. The report gives the measured maximum in `max_neighbor_step_voxels`. Use `--no-subvoxel` to keep the discrete offsets. Inspect ambiguous regions for gradual transitions to another winding.
 
 ### Basic introduction to VC3D 
 The document below is a basic introduction to the ui and keybindings available in VC3D, more detailed documentation is available in the [segmentation tutorial](https://scrollprize.org/segmentation) on the scrollprize website.

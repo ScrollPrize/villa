@@ -17,6 +17,7 @@
 #include <iomanip>
 #include <iostream>
 #include <memory>
+#include <stdexcept>
 #include <string>
 
 namespace po = boost::program_options;
@@ -93,13 +94,13 @@ int main(int argc, char* argv[])
     bool greedy_baseline = false;
 
     po::options_description desc(
-        "vc_snap_surface: Globally optimal 3D surface-to-sheet graph-cut snapper\n\nOptions");
+        "vc_snap_surface: 3D surface-to-sheet graph-cut snapper\n\nOptions");
     desc.add_options()
         ("help,h", "Show this help message")
         ("input,i", po::value<std::string>(&input_path)->required(),
             "Input .tifxyz surface directory")
         ("output,o", po::value<std::string>(&output_path),
-            "Output .tifxyz surface directory (required unless --dry-run)")
+            "New .tifxyz directory or the input directory for an in-place edit")
         ("volume,v", po::value<std::string>(&volume_path)->required(),
             "Volume Zarr path or URL (local, s3://, https://)")
         ("level", po::value<int>(&level_idx)->default_value(0),
@@ -115,7 +116,7 @@ int main(int argc, char* argv[])
         ("step", po::value<float>(&step)->default_value(1.0f),
             "Normal sampling step in level-0 voxels (default: 1.0)")
         ("max-delta", po::value<int>(&max_delta)->default_value(1),
-            "Hard Lipschitz step limit in layer units between 4-neighbors (default: 1)")
+            "Limit on neighboring integer layer differences before subvoxel refinement")
         ("smooth-weight", po::value<float>(&smooth_weight)->default_value(0.08f),
             "Soft L1 smoothness penalty weight (default: 0.08)")
         ("anchor-weight", po::value<float>(&anchor_weight)->default_value(0.15f),
@@ -128,7 +129,7 @@ int main(int argc, char* argv[])
         ("no-subvoxel", po::bool_switch(&no_subvoxel),
             "Disable 3-point parabolic sub-voxel peak refinement")
         ("tile-size", po::value<int>(&tile_size)->default_value(192),
-            "Tile core size in vertices (0 = exact global solve, default: 192)")
+            "Tile size for approximate solving (0 = exact global minimum of quantized discrete costs)")
         ("tile-overlap", po::value<int>(&tile_overlap)->default_value(32),
             "Tile overlap halo in vertices (default: 32)")
         ("threads", po::value<int>(&threads)->default_value(0),
@@ -185,10 +186,10 @@ int main(int argc, char* argv[])
         constexpr std::size_t kCacheBytes = 2ull * 1024ull * 1024ull * 1024ull;
         vcr::cache::configureProcessCaches({.memoryBytes = kCacheBytes});
 
-        std::unique_ptr<QuadSurface> surface = load_quad_from_tifxyz(input_path);
-        if (!surface) {
-            std::cerr << "Error: failed to load surface from " << input_path << "\n";
-            return EXIT_FAILURE;
+        QuadSurface surface(input_path);
+        const bool in_place = !dry_run && std::filesystem::exists(output_path);
+        if (in_place && !std::filesystem::equivalent(input_path, output_path)) {
+            throw std::runtime_error("Output directory already exists: " + output_path);
         }
 
         std::shared_ptr<Volume> volume = Volume::Open(volume_path);
@@ -201,7 +202,7 @@ int main(int argc, char* argv[])
         std::cout << "Volume: " << volume_path << " level " << level_idx << " (volume base level "
                   << volume_base_level << ", dtype " << source.meta.dtype << ")\n";
 
-        const vc::snap::SnapReport report = vc::snap::snapSurface(*surface, source, working, options);
+        const vc::snap::SnapReport report = vc::snap::snapSurface(surface, source, working, options);
 
         std::cout << std::fixed << std::setprecision(4)
                   << "vc_snap_surface (" << vc::snap::snapModeName(options.mode)
@@ -216,7 +217,12 @@ int main(int argc, char* argv[])
                   << "  p95_abs_shift_voxels:     " << report.p95_abs_shift_voxels << "\n"
                   << "  max_abs_shift_voxels:     " << report.max_abs_shift_voxels << "\n"
                   << "  max_neighbor_step_layers: " << report.max_neighbor_step_layers << "\n"
+                  << "  max_neighbor_step_voxels: " << report.max_neighbor_step_voxels << "\n"
                   << "  elapsed_seconds:          " << report.elapsed_seconds << "\n";
+
+        if (!dry_run && !in_place) {
+            surface.saveAsNew(output_path);
+        }
 
         if (!report_path.empty()) {
             const std::filesystem::path rp(report_path);
@@ -248,12 +254,8 @@ int main(int argc, char* argv[])
             ofs << j.dump(2) << "\n";
         }
 
-        if (!dry_run) {
-            const std::filesystem::path out_fs(output_path);
-            if (!out_fs.parent_path().empty()) {
-                std::filesystem::create_directories(out_fs.parent_path());
-            }
-            surface->saveEdited(std::filesystem::path(input_path), out_fs, true);
+        if (in_place) {
+            surface.save(output_path, true);
         }
     } catch (const std::exception& e) {
         std::cerr << "Error: " << e.what() << "\n";

@@ -14,6 +14,7 @@
 #include <fstream>
 #include <limits>
 #include <random>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -216,6 +217,24 @@ TEST_CASE("1. Brute-force global optimality on 3x3 and 4x3 grids")
             }
         }
     }
+}
+
+TEST_CASE("A single hard edge outweighs the cost of moving the smaller region")
+{
+    constexpr int W = 141;
+    std::vector<uint8_t> valid(W, 1);
+    std::vector<float> costs(W * 2, 0.0f);
+    for (int i = 0; i < W; ++i) {
+        costs[2 * i + (i < 70 ? 0 : 1)] = -800.0f;
+    }
+    GridSolveOptions opts;
+    opts.max_step_delta = 0;
+    opts.tile_size = 0;
+    const auto layers = solveOptimalSurfaceGrid(1, W, 2, costs.data(), valid.data(), opts);
+    CHECK(layers == std::vector<int32_t>(W, 1));
+
+    const int32_t pins[] = {0, 1};
+    CHECK_THROWS_AS(solveOptimalSurfaceGrid(1, 2, 2, costs.data(), valid.data(), opts, pins), std::invalid_argument);
 }
 
 TEST_CASE("2. Multi-sheet trap: stays locked on true sheet across hole while greedy jumps")
@@ -517,6 +536,14 @@ TEST_CASE("5. Edge cases: invalid vertices, disconnected components, flipped nor
         const SnapReport rep = snapSurface(surf, opened, {}, opts);
         CHECK(rep.valid_vertices == 36);
         CHECK(rep.max_abs_shift_voxels == doctest::Approx(0.0).epsilon(1e-5));
+    }
+
+    SUBCASE("Subvoxel signal agrees with a fresh sample at the refined coordinates")
+    {
+        auto surf = makeFlatSurface(6, 6, 13.55f);
+        const auto report = snapSurface(surf, opened);
+        const auto check = snapSurface(surf, opened, {}, SnapOptions{.search_radius = 0.0f});
+        CHECK(report.after_mean_signal == doctest::Approx(check.before_mean_signal));
     }
 
     SUBCASE("search_radius = 0 produces zero movement")

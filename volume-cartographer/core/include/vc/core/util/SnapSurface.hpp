@@ -26,7 +26,7 @@ enum class SnapMode {
 struct GridSolveOptions {
     int max_step_delta = 1;       // Hard Lipschitz constraint |k*(u) - k*(v)| <= max_step_delta
     float smooth_weight = 0.08f;  // Soft L1 smoothness weight per 4-connected neighbor edge
-    int tile_size = 192;          // Tile core size (0 = exact global solve)
+    int tile_size = 192;          // Approximate tiling (0 = single graph)
     int tile_overlap = 32;        // Halo width when tiled solve is active
     bool greedy_baseline = false; // If true, bypass graph-cut and pick per-vertex argmin unary cost
 };
@@ -35,14 +35,14 @@ struct SnapOptions {
     SnapMode mode = SnapMode::Prediction;
     float search_radius = 10.0f;       // Half-width along normal in level-0 voxels
     float step = 1.0f;                 // Sampling spacing along normal in level-0 voxels
-    int max_step_delta = 1;            // Hard Lipschitz constraint in layer units
+    int max_step_delta = 1;            // Integer layer limit before subvoxel refinement
     float smooth_weight = 0.08f;       // Soft L1 smoothness penalty
     float anchor_weight = 0.15f;       // Quadratic anchor penalty: anchor_weight * (t_k / search_radius)^2
     float signal_sigma = 1.5f;         // Gaussian smoothing of s(v, k) along the normal, in layers (0 = off);
                                        // centres thick plateaus (thresholded predictions). Metrics use raw s.
     float on_sheet_threshold = 0.20f;  // Signal threshold for before/after on-sheet fraction
     bool subvoxel = true;              // Clamped 3-point parabolic sub-voxel peak refinement
-    int tile_size = 192;               // Tile core size (0 = exact global solve)
+    int tile_size = 192;               // Approximate tiling (0 = single graph)
     int tile_overlap = 32;             // Tile overlap halo
     bool greedy_baseline = false;      // Per-vertex argmin baseline for A/B comparisons
     int sample_order = 1;              // 0 = nearest, 1 = trilinear
@@ -58,7 +58,8 @@ struct SnapReport {
     double mean_abs_shift_voxels = 0.0;
     double p95_abs_shift_voxels = 0.0;
     double max_abs_shift_voxels = 0.0;
-    int max_neighbor_step_layers = 0;
+    int max_neighbor_step_layers = 0;      // Discrete labels before refinement
+    double max_neighbor_step_voxels = 0.0; // Largest difference in final signed shifts
     double elapsed_seconds = 0.0;
 
     [[nodiscard]] nlohmann::json toJson() const;
@@ -69,20 +70,19 @@ struct ConsistentNormalField {
     cv::Mat_<uint8_t> valid;      // 1 for valid vertices with a unit normal, 0 otherwise
 };
 
-// Extract unit surface normals from a QuadSurface (using vcr::grid::Surface with
-// patchNormalFallback = true) and run a deterministic BFS per 4-connected component
-// so N(u) . N(v) >= 0 across every adjacent valid vertex pair.
+// Orient normals along a BFS tree within each connected component.
 [[nodiscard]] ConsistentNormalField computeConsistentNormals(const QuadSurface& surface);
 
-// Solve the exact Li-Wu-Chen-Sonka (2006) / Ishikawa (2003) optimal-surface s-t min-cut
-// over an H x W x K unary cost grid (row-major: (r * width + c) * num_layers + k).
+// Solve an H x W x K unary cost grid indexed by (r * width + c) * num_layers + k.
+// A single graph minimizes costs rounded to 0.0001. Tiling is approximate.
+// Graph cuts reject infeasible pins and costs outside the fixed-point range.
 //
 // - valid_mask: H * W bytes (nonzero = valid vertex).
 // - pinned_layer: optional H * W int32_t (>= 0 pins vertex to that exact layer, < 0 unpinned).
 // - component_ranges: optional column ranges [first, last) of disconnected surface pieces
 //   (no neighbor edges are added across piece boundaries).
 //
-// Returns H * W optimal layer indices (-1 for invalid vertices).
+// Returns H * W layer indices (-1 for invalid vertices).
 [[nodiscard]] std::vector<int32_t> solveOptimalSurfaceGrid(
     int height,
     int width,
@@ -99,8 +99,8 @@ struct ConsistentNormalField {
 // N = 0 is the identity.
 [[nodiscard]] vcr::zarr::LevelPlacement surfaceFramePlacement(int volume_base_level);
 
-// Snap `surface` in place along its consistent normal field to the optimal sheet
-// in `volume_level` (mapped from `working_placement` via vcr::zarr::gridLevel).
+// Snap along input normals in the working frame. Throws before modifying the
+// surface if any proposed vertex would be missing on reload.
 // Optional `pinned_mask` (H x W uint8_t, nonzero = pinned at t = 0) locks selected vertices.
 // Optional `shifts_out` receives the per-vertex signed normal shift in level-0 voxels (0 for invalid).
 [[nodiscard]] SnapReport snapSurface(

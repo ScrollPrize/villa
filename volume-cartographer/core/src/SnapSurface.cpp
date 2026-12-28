@@ -19,7 +19,8 @@ namespace vc::snap {
 namespace {
 
 constexpr int32_t kCostScale = 10000;
-constexpr int32_t kInfCap = std::numeric_limits<int32_t>::max() / 4;
+// Both the residual edge count and each finite capacity fit in signed 32 bits.
+constexpr int64_t kInfCap = int64_t{1} << 62;
 
 inline bool isFiniteVec3(const cv::Vec3f& v)
 {
@@ -65,20 +66,19 @@ inline bool sameComponent(int c1, int c2, const std::vector<std::pair<int, int>>
     return id1 >= 0 && id1 == columnComponent(c2, component_ranges);
 }
 
-// Compact CSR Dinic max-flow solver (int32_t capacities, int64_t total flow).
 class CsrDinic {
 public:
     struct RawEdge {
         int32_t u;
         int32_t v;
-        int32_t cap_uv;
-        int32_t cap_vu;
+        int64_t cap_uv;
+        int64_t cap_vu;
     };
 
     struct Edge {
         int32_t to;
         int32_t rev;
-        int32_t cap;
+        int64_t cap;
     };
 
     explicit CsrDinic(int32_t num_nodes) : n_(num_nodes) {}
@@ -88,7 +88,7 @@ public:
         raw_.reserve(count);
     }
 
-    void addDirected(int32_t u, int32_t v, int32_t cap)
+    void addDirected(int32_t u, int32_t v, int64_t cap)
     {
         if (cap <= 0) {
             return;
@@ -96,7 +96,7 @@ public:
         raw_.push_back({u, v, cap, 0});
     }
 
-    void addSymmetric(int32_t u, int32_t v, int32_t cap)
+    void addSymmetric(int32_t u, int32_t v, int64_t cap)
     {
         if (cap <= 0) {
             return;
@@ -106,6 +106,9 @@ public:
 
     void build()
     {
+        if (raw_.size() > std::numeric_limits<int32_t>::max() / 2) {
+            throw std::length_error("Too many graph edges, reduce tile size or search radius");
+        }
         head_.assign(static_cast<std::size_t>(n_) + 1, 0);
         for (const auto& e : raw_) {
             ++head_[static_cast<std::size_t>(e.u) + 1];
@@ -138,17 +141,19 @@ public:
                 iter_[static_cast<std::size_t>(i)] = head_[static_cast<std::size_t>(i)];
             }
             while (true) {
-                const int32_t pushed = dfs(s, t, std::numeric_limits<int32_t>::max());
+                const int64_t pushed = dfs(s, t, kInfCap - total_flow);
                 if (pushed == 0) {
                     break;
                 }
                 total_flow += pushed;
+                if (total_flow == kInfCap) {
+                    return total_flow;
+                }
             }
         }
         return total_flow;
     }
 
-    // Valid after maxFlow(s, t): returns true iff node is reachable from s in residual graph.
     [[nodiscard]] bool inSourceSet(int32_t node) const
     {
         return level_[static_cast<std::size_t>(node)] >= 0;
@@ -178,7 +183,7 @@ private:
         return level_[static_cast<std::size_t>(t)] >= 0;
     }
 
-    int32_t dfs(int32_t u, int32_t t, int32_t pushed)
+    int64_t dfs(int32_t u, int32_t t, int64_t pushed)
     {
         if (u == t || pushed == 0) {
             return pushed;
@@ -188,7 +193,7 @@ private:
         for (int32_t& ei = iter_[static_cast<std::size_t>(u)]; ei < end; ++ei) {
             Edge& e = edges_[static_cast<std::size_t>(ei)];
             if (e.cap > 0 && level_[static_cast<std::size_t>(e.to)] == target_lvl) {
-                const int32_t tr = dfs(e.to, t, std::min(pushed, e.cap));
+                const int64_t tr = dfs(e.to, t, std::min(pushed, e.cap));
                 if (tr > 0) {
                     e.cap -= tr;
                     edges_[static_cast<std::size_t>(e.rev)].cap += tr;
@@ -210,16 +215,9 @@ private:
 
 inline int32_t scaleCost(double value)
 {
-    if (!std::isfinite(value)) {
-        return 0;
-    }
     const double scaled = std::round(value * double(kCostScale));
-    constexpr double kMaxUnary = double(kInfCap) / 64.0;
-    if (scaled >= kMaxUnary) {
-        return static_cast<int32_t>(kMaxUnary);
-    }
-    if (scaled <= -kMaxUnary) {
-        return -static_cast<int32_t>(kMaxUnary);
+    if (!std::isfinite(scaled) || std::abs(scaled) > std::numeric_limits<int32_t>::max() / 2) {
+        throw std::invalid_argument("Cost outside the supported fixed-point range");
     }
     return static_cast<int32_t>(scaled);
 }
@@ -253,10 +251,10 @@ SubgridResult solveSubgridExact(
         return res;
     }
 
-    // Assign compact IDs to valid vertices in row-major order.
     std::vector<int32_t> vid(static_cast<std::size_t>(sh) * static_cast<std::size_t>(sw), -1);
     std::vector<std::pair<int, int>> id_to_rc;
     id_to_rc.reserve(static_cast<std::size_t>(sh) * static_cast<std::size_t>(sw));
+    const std::size_t max_vertices = (std::numeric_limits<int32_t>::max() - 2) / num_layers;
 
     for (int lr = 0; lr < sh; ++lr) {
         const int r = r0 + lr;
@@ -264,6 +262,9 @@ SubgridResult solveSubgridExact(
             const int c = c0 + lc;
             const std::size_t gidx = static_cast<std::size_t>(r) * full_width + c;
             if (valid_mask[gidx] != 0) {
+                if (id_to_rc.size() >= max_vertices) {
+                    throw std::length_error("Too many graph nodes, reduce tile size or search radius");
+                }
                 const int32_t id = static_cast<int32_t>(id_to_rc.size());
                 vid[static_cast<std::size_t>(lr) * sw + lc] = id;
                 id_to_rc.emplace_back(lr, lc);
@@ -288,7 +289,10 @@ SubgridResult solveSubgridExact(
     const int32_t S = num_valid * K;
     const int32_t T = S + 1;
     const int32_t delta = std::max(0, max_step_delta);
-    const int32_t smooth_cap = smooth_weight > 0.0f ? std::max<int32_t>(0, scaleCost(smooth_weight)) : 0;
+    if (smooth_weight < 0.0f) {
+        throw std::invalid_argument("Graph cut requires a nonnegative smoothness weight");
+    }
+    const int32_t smooth_cap = scaleCost(smooth_weight);
 
     CsrDinic dinic(T + 1);
     // Estimate edge count: ~2K unary/mono + ~6K neighbor edges per valid vertex.
@@ -298,7 +302,6 @@ SubgridResult solveSubgridExact(
         return v * K + k;
     };
 
-    // Unary, monotonicity, and pin edges.
     for (int32_t id = 0; id < num_valid; ++id) {
         const auto [lr, lc] = id_to_rc[static_cast<std::size_t>(id)];
         const int r = r0 + lr;
@@ -314,12 +317,11 @@ SubgridResult solveSubgridExact(
             dinic.addDirected(node(id, k), node(id, k - 1), kInfCap);
         }
 
-        // Check pin (global or local seam pin).
         int32_t pin = -1;
         if (pinned_global != nullptr && pinned_global[gidx] >= 0) {
-            pin = std::clamp(pinned_global[gidx], 0, K - 1);
+            pin = pinned_global[gidx];
         } else if (pinned_local != nullptr && (*pinned_local)[lidx] >= 0) {
-            pin = std::clamp((*pinned_local)[lidx], 0, K - 1);
+            pin = (*pinned_local)[lidx];
         }
 
         if (pin >= 0) {
@@ -389,6 +391,12 @@ SubgridResult solveSubgridExact(
 
     dinic.build();
     res.flow = dinic.maxFlow(S, T);
+    if (res.flow == kInfCap) {
+        if (!pinned_local) {
+            throw std::invalid_argument("Pinned layers violate the neighbor step limit");
+        }
+        return res;
+    }
 
     for (int32_t id = 0; id < num_valid; ++id) {
         const auto [lr, lc] = id_to_rc[static_cast<std::size_t>(id)];
@@ -405,68 +413,7 @@ SubgridResult solveSubgridExact(
     return res;
 }
 
-// Whether a subgrid labeling honours every pin (global or local) and the hard Lipschitz
-// bound on every 4-connected valid pair inside the subgrid. Used instead of inspecting the
-// flow value, so an infeasible pin set is detected even when the finite capacities of a
-// large graph add up past kInfCap.
-bool subgridLabelingFeasible(
-    const SubgridResult& sub,
-    int full_width,
-    int num_layers,
-    const uint8_t* valid_mask,
-    int r0,
-    int r1,
-    int c0,
-    int c1,
-    int max_step_delta,
-    const int32_t* pinned_global,
-    const std::vector<int32_t>* pinned_local,
-    const std::vector<std::pair<int, int>>& component_ranges)
-{
-    const int sh = r1 - r0;
-    const int sw = c1 - c0;
-    const int32_t delta = std::max(0, max_step_delta);
-    for (int lr = 0; lr < sh; ++lr) {
-        for (int lc = 0; lc < sw; ++lc) {
-            const int r = r0 + lr;
-            const int c = c0 + lc;
-            const std::size_t gidx = static_cast<std::size_t>(r) * full_width + c;
-            const std::size_t lidx = static_cast<std::size_t>(lr) * sw + lc;
-            if (valid_mask[gidx] == 0) {
-                continue;
-            }
-            const int32_t k = sub.layers[lidx];
-            if (k < 0 || k >= num_layers) {
-                return false;
-            }
-            if (pinned_global != nullptr && pinned_global[gidx] >= 0 &&
-                k != std::clamp(pinned_global[gidx], 0, num_layers - 1)) {
-                return false;
-            }
-            if ((pinned_global == nullptr || pinned_global[gidx] < 0) && pinned_local != nullptr &&
-                (*pinned_local)[lidx] >= 0 && k != std::clamp((*pinned_local)[lidx], 0, num_layers - 1)) {
-                return false;
-            }
-            if (delta >= num_layers) {
-                continue;
-            }
-            if (lc + 1 < sw && valid_mask[gidx + 1] != 0 && sameComponent(c, c + 1, component_ranges) &&
-                std::abs(k - sub.layers[lidx + 1]) > delta) {
-                return false;
-            }
-            if (lr + 1 < sh && valid_mask[gidx + full_width] != 0 &&
-                std::abs(k - sub.layers[lidx + sw]) > delta) {
-                return false;
-            }
-        }
-    }
-    return true;
-}
-
-// Exact O(V + E + K) symmetric McShane-Whitney Lipschitz envelope projection that
-// restores |k(u) - k(v)| <= delta on every 4-connected valid pair while preserving all
-// mutually feasible pins. Only used as a last-resort repair when a seam pin set (or
-// contradictory caller pins) made the exact graph-cut infeasible.
+// Repair incompatible tile seams with the midpoint of the two Lipschitz envelopes.
 void enforceLipschitz(
     std::vector<int32_t>& result,
     int height,
@@ -569,7 +516,6 @@ void enforceLipschitz(
         return env;
     };
 
-    // First clamp base values into the feasible envelope induced by any pinned vertices.
     std::vector<int32_t> base = result;
     if (pinned_layer != nullptr) {
         bool has_pin = false;
@@ -577,7 +523,7 @@ void enforceLipschitz(
         std::vector<int32_t> pin_lo_init(total, 0);
         for (std::size_t idx = 0; idx < total; ++idx) {
             if (result[idx] >= 0 && pinned_layer[idx] >= 0) {
-                const int32_t p = std::clamp(pinned_layer[idx], 0, num_layers - 1);
+                const int32_t p = pinned_layer[idx];
                 pin_hi_init[idx] = p;
                 pin_lo_init[idx] = p;
                 has_pin = true;
@@ -590,11 +536,10 @@ void enforceLipschitz(
                 if (result[idx] < 0) {
                     continue;
                 }
-                if (l_pin[idx] <= u_pin[idx]) {
-                    base[idx] = std::clamp(base[idx], l_pin[idx], u_pin[idx]);
-                } else {
-                    base[idx] = (l_pin[idx] + u_pin[idx]) / 2;
+                if (l_pin[idx] > u_pin[idx]) {
+                    throw std::invalid_argument("Pinned layers violate the neighbor step limit");
                 }
+                base[idx] = std::clamp(base[idx], l_pin[idx], u_pin[idx]);
             }
         }
     }
@@ -703,6 +648,7 @@ nlohmann::json SnapReport::toJson() const
         {"p95_abs_shift_voxels", p95_abs_shift_voxels},
         {"max_abs_shift_voxels", max_abs_shift_voxels},
         {"max_neighbor_step_layers", max_neighbor_step_layers},
+        {"max_neighbor_step_voxels", max_neighbor_step_voxels},
         {"elapsed_seconds", elapsed_seconds},
     };
 }
@@ -804,8 +750,6 @@ ConsistentNormalField computeConsistentNormals(const QuadSurface& surface)
         }
     }
 
-    // Deterministic BFS per 4-connected component to enforce N(u) . N(v) >= 0 across
-    // adjacent valid vertices, and propagate normals to any valid corner lacking one.
     std::vector<uint8_t> visited(static_cast<std::size_t>(H) * W, 0);
     std::queue<std::pair<int, int>> q;
     constexpr std::array<std::pair<int, int>, 4> kDirs = {{{-1, 0}, {1, 0}, {0, -1}, {0, 1}}};
@@ -899,6 +843,9 @@ std::vector<int32_t> solveOptimalSurfaceGrid(
     std::size_t valid_count = 0;
     for (std::size_t i = 0; i < total_px; ++i) {
         if (valid_mask[i] != 0) {
+            if (pinned_layer && pinned_layer[i] >= num_layers) {
+                throw std::invalid_argument("Pinned layer outside the search range");
+            }
             ++valid_count;
         }
     }
@@ -917,12 +864,6 @@ std::vector<int32_t> solveOptimalSurfaceGrid(
             0, height, 0, width,
             options.max_step_delta, options.smooth_weight,
             pinned_layer, nullptr, component_ranges);
-        if (!subgridLabelingFeasible(sub, width, num_layers, valid_mask, 0, height, 0, width,
-                                     options.max_step_delta, pinned_layer, nullptr, component_ranges)) {
-            // Only reachable when the caller's pins contradict the Lipschitz bound.
-            enforceLipschitz(sub.layers, height, width, num_layers, options.max_step_delta, pinned_layer,
-                             component_ranges);
-        }
         return sub.layers;
     }
 
@@ -978,10 +919,7 @@ std::vector<int32_t> solveOptimalSurfaceGrid(
                 options.max_step_delta, options.smooth_weight,
                 pinned_layer, &seam_pins, component_ranges);
 
-            // Guard against pathological U-shaped holes making seam pins infeasible.
-            if (!subgridLabelingFeasible(sub, width, num_layers, valid_mask, hr0, hr1, hc0, hc1,
-                                         options.max_step_delta, pinned_layer, &seam_pins,
-                                         component_ranges)) {
+            if (sub.flow == kInfCap) {
                 had_unpinned_fallback = true;
                 const int fr0 = std::max(0, r0 - overlap);
                 const int fc0 = std::max(0, c0 - overlap);
@@ -1012,8 +950,6 @@ std::vector<int32_t> solveOptimalSurfaceGrid(
         }
     }
 
-    // If any tile hit the U-shaped-hole unpinned fallback, restore the hard Lipschitz
-    // bound globally so the invariant always holds.
     if (had_unpinned_fallback) {
         enforceLipschitz(result, height, width, num_layers, options.max_step_delta, pinned_layer,
                          component_ranges);
@@ -1077,8 +1013,9 @@ SnapReport snapSurface(
     const int W = pts->cols;
     const std::size_t total_px = static_cast<std::size_t>(H) * static_cast<std::size_t>(W);
 
+    cv::Mat_<float> shifts(H, W, 0.0f);
     if (shifts_out != nullptr) {
-        *shifts_out = cv::Mat_<float>(H, W, 0.0f);
+        *shifts_out = shifts;
     }
 
     SnapReport report;
@@ -1087,38 +1024,14 @@ SnapReport snapSurface(
         return report;
     }
 
-    // 1. Consistent unit normal field across each 4-connected component.
     const ConsistentNormalField nf = computeConsistentNormals(surface);
-
-    // Build contiguous XYZ, normals, and validity mask for vcr::grid::sample.
-    std::vector<float> xyz_buf(total_px * 3, NAN);
-    std::vector<float> nrm_buf(total_px * 3, NAN);
-    std::vector<uint8_t> valid_mask(total_px, 0);
-
-    for (int r = 0; r < H; ++r) {
-        for (int c = 0; c < W; ++c) {
-            const std::size_t idx = static_cast<std::size_t>(r) * W + c;
-            if (nf.valid(r, c) != 0) {
-                const cv::Vec3f& p = (*pts)(r, c);
-                const cv::Vec3f& n = nf.normals(r, c);
-                xyz_buf[idx * 3 + 0] = p[0];
-                xyz_buf[idx * 3 + 1] = p[1];
-                xyz_buf[idx * 3 + 2] = p[2];
-                nrm_buf[idx * 3 + 0] = n[0];
-                nrm_buf[idx * 3 + 1] = n[1];
-                nrm_buf[idx * 3 + 2] = n[2];
-                valid_mask[idx] = 1;
-                ++report.valid_vertices;
-            }
-        }
-    }
-
+    const uint8_t* valid_mask = nf.valid.ptr();
+    report.valid_vertices = cv::countNonZero(nf.valid);
     if (report.valid_vertices == 0) {
         report.elapsed_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
         return report;
     }
 
-    // 2. Build normal offset stack t_k = (k - k0) * step.
     const int half_steps = (options.search_radius > 0.0f)
         ? static_cast<int>(std::floor(double(options.search_radius) / double(options.step) + 1e-5))
         : 0;
@@ -1129,10 +1042,10 @@ SnapReport snapSurface(
         offsets[static_cast<std::size_t>(k)] = static_cast<float>(k - k0) * options.step;
     }
 
-    // Sample volume via vc_reader::grid::sample.
+    cv::Mat_<cv::Vec3f> snapped = pts->clone();
     vcr::grid::Points grid_pts;
-    grid_pts.xyz = xyz_buf.data();
-    grid_pts.normals = nrm_buf.data();
+    grid_pts.xyz = snapped.ptr<float>();
+    grid_pts.normals = nf.normals.ptr<float>();
     grid_pts.width = W;
     grid_pts.height = H;
 
@@ -1140,12 +1053,10 @@ SnapReport snapSurface(
     req.levels = {level};
     req.order = options.sample_order;
     req.offsets = offsets;
-    req.pixels = valid_mask.data();
+    req.pixels = valid_mask;
 
     const vcr::grid::Result sampled = vcr::grid::sample(grid_pts, req);
 
-    // 3. Convert sampled values into normalized signal s(v, k) in [0, 1] and unary costs E_data(v, k).
-    std::vector<float> signals(total_px * static_cast<std::size_t>(K), 0.0f);
     std::vector<float> unary_costs(total_px * static_cast<std::size_t>(K), 0.0f);
     std::vector<float> scores(total_px * static_cast<std::size_t>(K), 0.0f);
     std::vector<double> kernel{1.0};
@@ -1165,45 +1076,32 @@ SnapReport snapSurface(
     }
     const float ct_inv_span = 1.0f / std::max(1e-5f, ct_hi - ct_lo);
 
-    std::vector<float> col_norm(static_cast<std::size_t>(K), 0.0f);
+    auto signal = [&](const vcr::grid::Result& samples, std::size_t idx, int k) {
+        auto intensity = [&](int layer) {
+            const float raw = samples.values[static_cast<std::size_t>(layer) * total_px + idx];
+            if (options.mode == SnapMode::Prediction) {
+                return normalizeByDtype(raw, level.type);
+            }
+            return std::isfinite(raw) ? std::clamp((raw - ct_lo) * ct_inv_span, 0.0f, 1.0f) : 0.0f;
+        };
+        const float value = intensity(k);
+        if (options.mode != SnapMode::CtRecto) {
+            return value;
+        }
+        const float gradient = intensity(std::min(k + 1, samples.layers - 1)) - intensity(std::max(k - 1, 0));
+        return 0.6f * std::clamp(2.0f * gradient, 0.0f, 1.0f) + 0.4f * value;
+    };
+
+    std::vector<float> sig_row(K);
     for (std::size_t idx = 0; idx < total_px; ++idx) {
         if (valid_mask[idx] == 0) {
             continue;
         }
-        float* sig_row = signals.data() + idx * static_cast<std::size_t>(K);
         float* cost_row = unary_costs.data() + idx * static_cast<std::size_t>(K);
-
-        if (options.mode == SnapMode::Prediction) {
-            for (int k = 0; k < K; ++k) {
-                const float raw = sampled.values[static_cast<std::size_t>(k) * total_px + idx];
-                sig_row[k] = normalizeByDtype(raw, level.type);
-            }
-        } else {
-            for (int k = 0; k < K; ++k) {
-                const float raw = sampled.values[static_cast<std::size_t>(k) * total_px + idx];
-                col_norm[static_cast<std::size_t>(k)] = std::isfinite(raw)
-                    ? std::clamp((raw - ct_lo) * ct_inv_span, 0.0f, 1.0f)
-                    : 0.0f;
-            }
-            if (options.mode == SnapMode::CtPeak) {
-                for (int k = 0; k < K; ++k) {
-                    sig_row[k] = col_norm[static_cast<std::size_t>(k)];
-                }
-            } else {
-                // CtRecto: positive normal-directed gradient + bright papyrus response.
-                for (int k = 0; k < K; ++k) {
-                    const float i_prev = col_norm[static_cast<std::size_t>(std::max(0, k - 1))];
-                    const float i_cur = col_norm[static_cast<std::size_t>(k)];
-                    const float i_next = col_norm[static_cast<std::size_t>(std::min(K - 1, k + 1))];
-                    const float grad_pos = std::max(0.0f, i_next - i_prev);
-                    sig_row[k] = std::clamp(0.6f * std::min(1.0f, grad_pos * 2.0f) + 0.4f * i_cur, 0.0f, 1.0f);
-                }
-            }
+        for (int k = 0; k < K; ++k) {
+            sig_row[k] = signal(sampled, idx, k);
         }
 
-        // Score: the signal smoothed along the normal (Gaussian, signal_sigma layers, weights
-        // renormalized at the column ends). A thick plateau (thresholded predictions) then has
-        // one maximum at its centre instead of a tie resolved toward the nearest edge.
         float* score_row = scores.data() + idx * static_cast<std::size_t>(K);
         if (kernel.size() > 1) {
             const int rad = static_cast<int>(kernel.size() / 2);
@@ -1222,7 +1120,7 @@ SnapReport snapSurface(
                 score_row[k] = static_cast<float>(acc / wsum);
             }
         } else {
-            std::copy(sig_row, sig_row + K, score_row);
+            std::copy(sig_row.begin(), sig_row.end(), score_row);
         }
 
         for (int k = 0; k < K; ++k) {
@@ -1233,7 +1131,6 @@ SnapReport snapSurface(
         }
     }
 
-    // Optional pinned mask -> pin to k0 (t = 0).
     std::vector<int32_t> pinned_layers;
     const int32_t* pinned_ptr = nullptr;
     if (pinned_mask != nullptr && pinned_mask->rows == H && pinned_mask->cols == W) {
@@ -1248,7 +1145,6 @@ SnapReport snapSurface(
         pinned_ptr = pinned_layers.data();
     }
 
-    // 4. Solve optimal surface min-cut (or greedy baseline).
     GridSolveOptions solve_opts;
     solve_opts.max_step_delta = options.max_step_delta;
     solve_opts.smooth_weight = options.smooth_weight;
@@ -1257,13 +1153,8 @@ SnapReport snapSurface(
     solve_opts.greedy_baseline = options.greedy_baseline;
 
     const std::vector<int32_t> best_layers = solveOptimalSurfaceGrid(
-        H, W, K, unary_costs.data(), valid_mask.data(), solve_opts, pinned_ptr, surface.components());
+        H, W, K, unary_costs.data(), valid_mask, solve_opts, pinned_ptr, surface.components());
 
-    // 5. Sub-voxel parabolic refinement, vertex update, and metrics.
-    double sum_before_sig = 0.0;
-    double sum_after_sig = 0.0;
-    std::size_t before_on_sheet = 0;
-    std::size_t after_on_sheet = 0;
     std::vector<float> abs_shifts;
     abs_shifts.reserve(report.valid_vertices);
 
@@ -1277,10 +1168,7 @@ SnapReport snapSurface(
             if (k_star < 0 || k_star >= K) {
                 continue;
             }
-            const float* sig_row = signals.data() + idx * static_cast<std::size_t>(K);
             const float* score_row = scores.data() + idx * static_cast<std::size_t>(K);
-            const float s_before = sig_row[k0];
-            float s_after = sig_row[k_star];
 
             float t_star = offsets[static_cast<std::size_t>(k_star)];
             const bool is_pinned = (pinned_ptr != nullptr && pinned_ptr[idx] >= 0);
@@ -1296,53 +1184,59 @@ SnapReport snapSurface(
                             t_star + delta * options.step,
                             -options.search_radius,
                             options.search_radius);
-                        // Raw signal at the refined offset (linear between layers).
-                        const int kn = delta >= 0.0f ? k_star + 1 : k_star - 1;
-                        const float w = std::abs(delta);
-                        s_after = (1.0f - w) * sig_row[k_star] + w * sig_row[kn];
                     }
                 }
             }
 
-            const cv::Vec3f& n = nf.normals(r, c);
-            (*pts)(r, c) += t_star * n;
-            if (shifts_out != nullptr) {
-                (*shifts_out)(r, c) = t_star;
+            snapped(r, c) += t_star * nf.normals(r, c);
+            if (!vc::geometry::validSurfacePoint(snapped(r, c))) {
+                throw std::runtime_error("Snap would produce an invalid surface point at row " +
+                                         std::to_string(r) + ", column " + std::to_string(c));
             }
-
-            ++report.snapped_vertices;
-            sum_before_sig += s_before;
-            sum_after_sig += s_after;
-            if (s_before >= options.on_sheet_threshold) {
-                ++before_on_sheet;
-            }
-            if (s_after >= options.on_sheet_threshold) {
-                ++after_on_sheet;
-            }
+            shifts(r, c) = t_star;
             abs_shifts.push_back(std::abs(t_star));
+            ++report.snapped_vertices;
         }
     }
 
-    // Measure max neighbor layer step across all 4-connected valid pairs.
-    int max_step = 0;
+    req.offsets = {0.0f};
+    if (options.mode == SnapMode::CtRecto && K > 1) {
+        req.offsets = {-options.step, 0.0f, options.step};
+    }
+    const auto after = vcr::grid::sample(grid_pts, req);
+    double sum_before_sig = 0.0;
+    double sum_after_sig = 0.0;
+    std::size_t before_on_sheet = 0;
+    std::size_t after_on_sheet = 0;
     const auto& comps = surface.components();
     for (int r = 0; r < H; ++r) {
         for (int c = 0; c < W; ++c) {
-            const int32_t ku = best_layers[static_cast<std::size_t>(r) * W + c];
-            if (ku < 0) {
+            const std::size_t idx = static_cast<std::size_t>(r) * W + c;
+            if (!valid_mask[idx]) {
                 continue;
             }
-            if (c + 1 < W && sameComponent(c, c + 1, comps)) {
-                const int32_t kv = best_layers[static_cast<std::size_t>(r) * W + (c + 1)];
-                if (kv >= 0) {
-                    max_step = std::max(max_step, std::abs(ku - kv));
+            const float s_before = signal(sampled, idx, k0);
+            const float s_after = signal(after, idx, after.layers / 2);
+            sum_before_sig += s_before;
+            sum_after_sig += s_after;
+            before_on_sheet += s_before >= options.on_sheet_threshold;
+            after_on_sheet += s_after >= options.on_sheet_threshold;
+
+            auto measure = [&](int nr, int nc) {
+                if (!nf.valid(nr, nc)) {
+                    return;
                 }
+                const int32_t other = best_layers[static_cast<std::size_t>(nr) * W + nc];
+                report.max_neighbor_step_layers = std::max(report.max_neighbor_step_layers,
+                                                           std::abs(best_layers[idx] - other));
+                report.max_neighbor_step_voxels = std::max(report.max_neighbor_step_voxels,
+                                                           std::abs(double(shifts(r, c)) - shifts(nr, nc)));
+            };
+            if (c + 1 < W && sameComponent(c, c + 1, comps)) {
+                measure(r, c + 1);
             }
             if (r + 1 < H) {
-                const int32_t kv = best_layers[static_cast<std::size_t>(r + 1) * W + c];
-                if (kv >= 0) {
-                    max_step = std::max(max_step, std::abs(ku - kv));
-                }
+                measure(r + 1, c);
             }
         }
     }
@@ -1373,7 +1267,7 @@ SnapReport snapSurface(
         report.p95_abs_shift_voxels = abs_shifts[p95_idx];
     }
 
-    report.max_neighbor_step_layers = max_step;
+    snapped.copyTo(*pts);
     surface.invalidateCache();
     report.elapsed_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
     return report;
