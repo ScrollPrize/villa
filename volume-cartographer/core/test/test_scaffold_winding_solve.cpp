@@ -1,4 +1,4 @@
-// Scaffold winding solve: link assembly, exact LEMON solve,
+// Scaffold winding solve: link assembly, exact LEMON solve, approved-subgraph
 // contraction and the residual cycle analysis.
 //
 // The graphs here are built by hand rather than read from a store: the fibers
@@ -944,7 +944,8 @@ TEST_CASE("a solve round-trips through the store's extension tables")
     CHECK(runs.front().metrics.at("weighted_l1") == doctest::Approx(result.objective));
     CHECK(runs.front().residuals == 1);
     CHECK(runs.front().settingsJson.find("\"continuation_links\":true") != std::string::npos);
-    // The store state the run read comes back.
+    // The store state the run read comes back, so a dock can tell a run that
+    // is behind the store from a current one.
     CHECK(runs.front().input == record.input);
 
     const auto stored = readScaffoldResiduals(reader, record.runUuid);
