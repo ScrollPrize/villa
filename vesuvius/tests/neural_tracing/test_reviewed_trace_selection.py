@@ -35,7 +35,8 @@ def _snapshot(path: Path, *, step: int, samples: int, value: float,
 
 
 def _attempt(tmp_path: Path, name: str, *, step: int, restarts: int,
-             identity_salt: str = "same", weights: str = 'raw') -> Path:
+             identity_salt: str = "same", weights: str = 'raw',
+             retained_percent: float | None = None) -> Path:
     output = tmp_path / name
     output.mkdir()
     source = tmp_path / f"source-{name}.pt"
@@ -80,6 +81,8 @@ def _attempt(tmp_path: Path, name: str, *, step: int, restarts: int,
         "restarts_combined": restarts,
         "samples_seen": step * 128,
     }
+    if retained_percent is not None:
+        metrics["retained_percent"] = retained_percent
     (output / "job.json").write_text(json.dumps(job))
     (output / "workload.json").write_text(json.dumps(workload))
     (output / "training_metrics.json").write_text(json.dumps(metrics))
@@ -331,3 +334,21 @@ def test_benchmark_identity_ignores_checkpoint_and_output_but_not_workload(tmp_p
     assert benchmark_identity(job, workload) == original
     workload["evaluation"]["mode"] = "changed"
     assert benchmark_identity(job, workload) != original
+
+
+def test_selection_scales_restarts_by_retained_length(tmp_path):
+    snapshots = tmp_path / "snapshots"
+    snapshots.mkdir()
+    # Keeps almost nothing, so it cannot restart: score 1 / 0.01 = 100.
+    empty = select_attempt(_attempt(tmp_path, "empty", step=1, restarts=0, retained_percent=1.0), snapshots)
+    assert empty["updated"] and empty["candidate_selection_score"] == pytest.approx(100.0)
+    # Three restarts with 80 % retained scores 4 / 0.8 = 5 and replaces it.
+    real = select_attempt(_attempt(tmp_path, "real", step=2, restarts=3, retained_percent=80.0), snapshots)
+    assert real["updated"] and real["best_step"] == 2
+    assert real["best_selection_score"] == pytest.approx(5.0) and real["best_restarts_combined"] == 3
+    # Fewer restarts but far less retained (1 / 0.1 = 10) does not.
+    thin = select_attempt(_attempt(tmp_path, "thin", step=3, restarts=0, retained_percent=10.0), snapshots)
+    assert not thin["updated"] and thin["best_step"] == 2
+    nothing = select_attempt(_attempt(tmp_path, "nothing", step=4, restarts=0, retained_percent=0.0), snapshots)
+    assert not nothing["updated"] and nothing["candidate_selection_score"] == float("inf")
+

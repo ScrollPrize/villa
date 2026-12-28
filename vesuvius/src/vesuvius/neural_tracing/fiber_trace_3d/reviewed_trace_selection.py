@@ -164,6 +164,27 @@ def _restart_count(metrics: Mapping[str, Any]) -> int:
     return int(numeric)
 
 
+def selection_score(metrics: Mapping[str, Any]) -> float:
+    """Lower is better: (combined restarts + 1) / retained length fraction.
+
+    A trace that keeps almost nothing cannot restart, so the restart count alone
+    would select it. Benchmarks without retained metrics score restarts + 1.
+    """
+    restarts = _restart_count(metrics)
+    retained = metrics.get("retained_percent")
+    if retained is None:
+        return float(restarts + 1)
+    if (isinstance(retained, bool) or not isinstance(retained, (int, float))
+            or not math.isfinite(retained) or not 0 <= retained <= 100):
+        raise ValueError("reviewed trace retained_percent must be between 0 and 100")
+    return math.inf if retained == 0 else (restarts + 1) * 100.0 / float(retained)
+
+
+def _best_score(payload: Mapping[str, Any]) -> float:
+    return selection_score(payload.get("reviewed_trace_metrics")
+                           or {"restarts_combined": payload["metric"]})
+
+
 def write_completion(output: Path, *, metrics: Mapping[str, Any],
                      checkpoint_sha256: str,
                      identity: Mapping[str, Any]) -> None:
@@ -292,13 +313,14 @@ def select_attempt(output: Path, snapshot_dir: Path) -> dict[str, Any]:
                     or result.get("best_samples_seen") != best_selection.get("samples_seen")
                     or result.get("best_restarts_combined") != best.get("metric")):
                 raise ValueError("reviewed-trace selection record disagrees with best checkpoint")
-        elif int(best["metric"]) > result["candidate_restarts_combined"]:
+        elif _best_score(best) > selection_score(metrics):
             raise ValueError("reviewed-trace best checkpoint regressed after recorded selection")
         return result
     job, metrics, identity, checkpoint, digest, restarts, samples = _validated_attempt(output)
     destination = snapshot_dir / BEST_FILENAME
     previous = _load_existing_best(destination)
-    previous_restarts = math.inf if previous is None else int(previous["metric"])
+    score = selection_score(metrics)
+    previous_score = math.inf if previous is None else _best_score(previous)
     if previous is not None:
         previous_identity = previous["reviewed_trace_selection"].get("benchmark_identity_sha256")
         if previous_identity != identity["sha256"]:
@@ -308,13 +330,14 @@ def select_attempt(output: Path, snapshot_dir: Path) -> dict[str, Any]:
             )
     same_candidate = bool(previous is not None and previous["reviewed_trace_selection"].get(
         "evaluated_checkpoint_sha256") == digest)
-    updated = restarts < previous_restarts
-    selected = updated or (restarts == previous_restarts and same_candidate)
+    updated = score < previous_score
+    selected = updated or (score == previous_score and same_candidate)
     latest = _load_existing_best(latest_path)
     if latest is not None and latest['reviewed_trace_selection'].get('benchmark_identity_sha256') != identity['sha256']:
         raise ValueError('reviewed trace latest-best benchmark identity changed')
-    update_latest = (latest is None or restarts < int(latest['metric'])
-                     or (restarts == int(latest['metric'])
+    latest_score = math.inf if latest is None else _best_score(latest)
+    update_latest = (latest is None or score < latest_score
+                     or (score == latest_score
                          and samples > int(latest['reviewed_trace_selection']['samples_seen'])))
     if updated or update_latest:
         payload = torch.load(checkpoint, map_location="cpu", weights_only=False, mmap=True)
@@ -341,6 +364,7 @@ def select_attempt(output: Path, snapshot_dir: Path) -> dict[str, Any]:
         "candidate_step": int(job["step"]),
         "candidate_samples_seen": samples,
         "candidate_restarts_combined": restarts,
+        "candidate_selection_score": score,
         "candidate_checkpoint_sha256": digest,
         "benchmark_identity_sha256": identity["sha256"],
         "selected": selected,
@@ -348,6 +372,7 @@ def select_attempt(output: Path, snapshot_dir: Path) -> dict[str, Any]:
         "best_step": int(best["reviewed_trace_selection"]["step"]),
         "best_samples_seen": int(best["reviewed_trace_selection"]["samples_seen"]),
         "best_restarts_combined": int(best["metric"]),
+        "best_selection_score": _best_score(best),
         "best_checkpoint": str(destination),
         "latest_updated": update_latest,
         "latest_best_checkpoint": str(latest_path),
