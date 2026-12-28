@@ -111,12 +111,10 @@ add_library(vc_objects ${_vc_store_library_type}
     imports/FiberGraphSolveExtension.cpp
     imports/FiberStripSamples.cpp
     imports/FiberGraphRegion.cpp
-    imports/FiberConstraintApprovalExtension.cpp
     imports/FiberScaffoldCacheExtension.cpp
     imports/EdgeTableStore.cpp
     imports/FieldCrossingStore.cpp
     imports/FiberContent.cpp
-    imports/FiberApprovalExtension.cpp
     imports/FiberUvExport.cpp
     imports/TrackCrossingStore.cpp
     VolumeTransforms.cpp

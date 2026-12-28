@@ -58,9 +58,6 @@ struct ScaffoldRunStages {
     const ScaffoldMeasuredReport* measured = nullptr;
     const ScaffoldSignOptions* signOptions = nullptr;
     const ScaffoldSignResult* signs = nullptr;
-    const ScaffoldApprovalReport* approvals = nullptr;
-    // The facing of the stretches approved for normals (scaffoldFaceApprovedNormals).
-    const ScaffoldFacingReport* facing = nullptr;
     // The normal flips the map links accuse (scaffoldLinkNormalFlips), over
     // the solve's own constraints.
     const std::vector<ScaffoldNormalFlip>* flips = nullptr;
@@ -86,8 +83,7 @@ inline constexpr std::int64_t kScaffoldNormalFlipRowKind = 16;
 // fibers and anchors, `target` the separation the measurement rounds to in
 // half windings (0 for none), `residual` the measured separation in turns
 // (-1 for none), and `weight` two flags: 1 when the normals state which fiber
-// lies outside (a sign constraint), 2 when the crossing states a separation. It is what the approval window lists; the state a reviewer gave it
-// is the constraint approval row, not this.
+// lies outside (a sign constraint), 2 when the crossing states a separation.
 inline constexpr std::int64_t kScaffoldCrossingRowKind = 18;
 // A continuation link of the run, stored after the crossings: fiber_a and
 // fiber_b the fiber, arc_a and arc_b the place it may break at, `weight` the

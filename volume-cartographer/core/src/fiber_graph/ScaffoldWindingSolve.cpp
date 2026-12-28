@@ -703,71 +703,20 @@ std::vector<ScaffoldConstraint> scaffoldLinkConstraints(const ScaffoldGraph& gra
     return constraints;
 }
 
-std::vector<std::pair<double, double>> scaffoldMergeApprovedRanges(std::vector<std::pair<double, double>> approved)
-{
-    std::sort(approved.begin(), approved.end());
-    std::vector<std::pair<double, double>> merged;
-    for (const auto& range : approved) {
-        if (!(range.second > range.first)) continue;
-        if (!merged.empty() && range.first < merged.back().second - 1.)
-            merged.back().second = std::max(merged.back().second, range.second);
-        else
-            merged.push_back(range);
-    }
-    return merged;
-}
-
-std::vector<std::pair<double, double>> scaffoldApprovedArcRanges(const ScaffoldGraph& graph,
-                                                                 const ScaffoldGeometry& geometry, std::size_t fiber)
-{
-    std::vector<std::pair<double, double>> ranges;
-    const auto& approval = graph.fibers.at(fiber).approval;
-    for (const auto* list : {&approval.approvedGeometry, &approval.approvedNormals})
-        for (const auto& [from, to] : *list)
-            ranges.emplace_back(geometry.arcAtLineIndex(fiber, from), geometry.arcAtLineIndex(fiber, to));
-    return scaffoldMergeApprovedRanges(std::move(ranges));
-}
-
-std::vector<double> scaffoldContinuationArcs(double length, std::span<const double> hardCuts,
-                                             std::span<const std::pair<double, double>> approved,
-                                             std::span<const double> anchors, double intervalVx)
+std::vector<double> scaffoldContinuationArcs(double length, std::span<const double> anchors, double intervalVx)
 {
     if (!(intervalVx > 0)) throw std::invalid_argument("scaffold winding: the continuation interval must be positive");
     std::vector<double> cuts;
-    // A link lies strictly inside the fiber and is not a hard cut.
-    const auto add = [&](double arc) {
-        if (!(arc > 1.) || !(arc < length - 1.)) return;
-        for (const double hard : hardCuts)
-            if (std::abs(hard - arc) < 1.) return;
-        cuts.push_back(arc);
-    };
-    // The fiber between the approved ranges and the hard cuts, piece by piece.
-    std::vector<double> bounds{0., length};
-    for (const double hard : hardCuts) bounds.push_back(hard);
-    for (const auto& [from, to] : approved) {
-        add(from);
-        add(to);
-        bounds.push_back(std::clamp(from, 0., length));
-        bounds.push_back(std::clamp(to, 0., length));
-    }
-    std::sort(bounds.begin(), bounds.end());
-    const auto inApproved = [&](double arc) {
-        for (const auto& [from, to] : approved)
-            if (arc > from && arc < to) return true;
-        return false;
-    };
-    for (std::size_t at = 0; at + 1 < bounds.size(); ++at) {
-        const double from = bounds[at], to = bounds[at + 1], span = to - from;
-        if (!(span > intervalVx) || inApproved((from + to) / 2.)) continue;
-        const auto pieces = std::int64_t(std::ceil(span / intervalVx));
-        for (std::int64_t piece = 1; piece < pieces; ++piece) {
-            double arc = from + span * double(piece) / double(pieces);
-            // Between the two constraints around it, so none sits on the cut.
-            const auto next = std::upper_bound(anchors.begin(), anchors.end(), arc);
-            if (next != anchors.end() && next != anchors.begin() && *std::prev(next) > from && *next < to)
-                arc = (*std::prev(next) + *next) / 2.;
-            add(arc);
-        }
+    if (!(length > intervalVx)) return cuts;
+    const auto pieces = std::int64_t(std::ceil(length / intervalVx));
+    for (std::int64_t piece = 1; piece < pieces; ++piece) {
+        double arc = length * double(piece) / double(pieces);
+        // Between the two constraints around it, so none sits on the cut.
+        const auto next = std::upper_bound(anchors.begin(), anchors.end(), arc);
+        if (next != anchors.end() && next != anchors.begin() && *std::prev(next) > 0. && *next < length)
+            arc = (*std::prev(next) + *next) / 2.;
+        // A link lies strictly inside the fiber.
+        if (arc > 1. && arc < length - 1.) cuts.push_back(arc);
     }
     std::sort(cuts.begin(), cuts.end());
     // Two links less than a voxel apart are one.
@@ -809,14 +758,11 @@ ScaffoldSolveResult solveScaffoldWinding(const ScaffoldGraph& graph, const Scaff
         if (constraint.kind == ScaffoldConstraintKind::Continuation)
             throw std::invalid_argument("scaffold winding: continuation links are the solve's own");
 
-    // A fiber is solved as its parts. Broken geometry splits it: the parts
-    // have nothing to do with each other. A continuation link splits it too,
-    // and ties the two parts to the same winding at a weight, so the fiber
-    // can break there when the evidence asks for it. The longest part is the
-    // fiber's node; the others are extra nodes after the fibers.
+    // A fiber is solved as its parts. A continuation link splits it and ties
+    // the two parts to the same winding at a weight, so the fiber can break
+    // there when the evidence asks for it. The longest part is the fiber's
+    // node; the others are extra nodes after the fibers.
     std::vector<std::vector<double>> cuts(fibers);
-    // Per cut: whether a continuation link bridges it.
-    std::vector<std::vector<char>> linked(fibers);
     std::vector<std::size_t> mainPart(fibers, 0), extraFirst(fibers, 0);
     std::size_t nodes = fibers;
     std::vector<std::vector<double>> anchors(fibers);
@@ -826,21 +772,9 @@ ScaffoldSolveResult solveScaffoldWinding(const ScaffoldGraph& graph, const Scaff
             anchors.at(std::size_t(constraint.b)).push_back(constraint.arcB);
         }
     for (std::size_t i = 0; i < fibers; ++i) {
-        const auto hard = geometry.splitArcs(i);
-        std::vector<double> soft;
         if (options.continuation.enabled) {
             std::sort(anchors[i].begin(), anchors[i].end());
-            soft = scaffoldContinuationArcs(geometry.arcLength(i), hard, scaffoldApprovedArcRanges(graph, geometry, i),
-                                            anchors[i], options.continuation.intervalVx);
-        }
-        if (!hard.empty()) ++result.splitFibers;
-        std::vector<std::pair<double, char>> all;
-        for (const double arc : hard) all.emplace_back(arc, char(0));
-        for (const double arc : soft) all.emplace_back(arc, char(1));
-        std::sort(all.begin(), all.end());
-        for (const auto& [arc, bridged] : all) {
-            cuts[i].push_back(arc);
-            linked[i].push_back(bridged);
+            cuts[i] = scaffoldContinuationArcs(geometry.arcLength(i), anchors[i], options.continuation.intervalVx);
         }
         if (cuts[i].empty()) continue;
         double best = -1;
@@ -863,11 +797,10 @@ ScaffoldSolveResult solveScaffoldWinding(const ScaffoldGraph& graph, const Scaff
     const auto nodeOf = [&](std::int64_t fiber, double arc) {
         return nodeOfPart(std::size_t(fiber), partOf(fiber, arc));
     };
-    // The continuation links, after everything else: one per bridged cut,
-    // anchored just below it and at it, so each end lies on its own part.
+    // The continuation links, after everything else: one per cut, anchored
+    // just below it and at it, so each end lies on its own part.
     for (std::size_t i = 0; i < fibers; ++i)
         for (std::size_t cut = 0; cut < cuts[i].size(); ++cut) {
-            if (!linked[i][cut]) continue;
             ScaffoldConstraint link;
             link.kind = ScaffoldConstraintKind::Continuation;
             link.a = link.b = std::int64_t(i);
@@ -1036,8 +969,7 @@ ScaffoldSolveResult solveScaffoldWinding(const ScaffoldGraph& graph, const Scaff
             const auto node = std::size_t(nodeOfPart(i, part));
             result.parts.push_back({std::int64_t(i), part == 0 ? 0. : cuts[i][part - 1],
                                     part == cuts[i].size() ? geometry.arcLength(i) : cuts[i][part],
-                                    result.winding[node], result.component[node], part == mainPart[i],
-                                    part > 0 && linked[i][part - 1] != 0});
+                                    result.winding[node], result.component[node], part == mainPart[i]});
         }
     }
     for (const auto& entry : result.residuals)

@@ -1,7 +1,6 @@
 #include "vc/fiber_graph/ScaffoldGraph.hpp"
 
 #include "vc_object_store/geometry/Geometry.hpp"
-#include "vc_object_store/objects/FiberConstraintApprovalExtension.hpp"
 #include "vc_object_store/objects/GeometryCoordinates.hpp"
 #include "vc_object_store/objects/VolumeUmbilicus.hpp"
 #include "vc_object_store/store/GeometryViews.hpp"
@@ -206,8 +205,6 @@ ScaffoldGraph loadScaffoldGraph(const objects::StoreReader& reader, const Scaffo
             // normal, crossing, anchor or enclosure ever sees a tail.
             const auto raw = view.points("line_points", 0, entry.record.fiber->linePointCount);
             const auto annotated = geometry::annotatedLine(controls, raw);
-            fresh->rawPoints = raw.size();
-            fresh->shift = std::size_t(annotated.data() - raw.data());
             fresh->content.controlPoints = controls;
             fresh->content.controlIds =
                 std::get<objects::FiberView>(view.canonical()).controlPointIds(0, entry.record.fiber->controlPointCount);
@@ -220,10 +217,6 @@ ScaffoldGraph loadScaffoldGraph(const objects::StoreReader& reader, const Scaffo
                 for (std::size_t k = 0; k < std::min(annotations.size(), fresh->content.annotations.size()); ++k)
                     if (annotations[k].is_object()) fresh->content.annotations[k] = annotations[k];
             fresh->content.resolveLineIndices();
-            // The fiber as the store holds it: the approval layer is over its
-            // own frame, tails included.
-            const auto stored = objects::fiberPieceContent(snapshot.fiber(revision).load(), annotations);
-            fresh->storedLinePoints = stored.linePoints;
             if (options.reads) options.reads->keep(key, fresh);
             read = std::move(fresh);
         }
@@ -241,50 +234,6 @@ ScaffoldGraph loadScaffoldGraph(const objects::StoreReader& reader, const Scaffo
         fiber.pointCount = std::int64_t(read->content.linePoints.size());
         fiber.content = read->content;
         mappingOf.insert_or_assign(fiber.uuid, read->mapping);
-        if (options.readApprovals) {
-            if (const auto layer = objects::readFiberApproval(reader, fiber.uuid); layer && !layer->empty()) {
-                // The layer is over the stored line points, tails included and
-                // as stored; the run reads the annotated part, mapped.
-                const auto& stored = read->storedLinePoints;
-                if (stored.size() != read->rawPoints)
-                    throw std::runtime_error("scaffold graph: fiber " + fiber.uuid + " reads " +
-                                             std::to_string(read->rawPoints) + " line points mapped and " +
-                                             std::to_string(stored.size()) + " stored");
-                const auto status = objects::fiberApprovalStatus(*layer, stored);
-                const double shift = double(read->shift), last = double(fiber.pointCount - 1);
-                const auto ranges = [&](objects::FiberApprovalAspect aspect, objects::FiberStretchState state) {
-                    ScaffoldApproval::Ranges out;
-                    for (auto [from, to] : objects::fiberStretchRanges(*layer, status, aspect, state)) {
-                        from = std::clamp(from - shift, 0.0, last);
-                        to = std::clamp(to - shift, 0.0, last);
-                        if (to > from) out.emplace_back(from, to);
-                    }
-                    return out;
-                };
-                using Aspect = objects::FiberApprovalAspect;
-                using State = objects::FiberStretchState;
-                auto& approval = fiber.approval;
-                approval.generation = layer->generation;
-                approval.approvedGeometry = ranges(Aspect::Geometry, State::Approved);
-                approval.approvedNormals = ranges(Aspect::Normals, State::Approved);
-                approval.brokenGeometry = ranges(Aspect::Geometry, State::Broken);
-                approval.brokenNormals = ranges(Aspect::Normals, State::Broken);
-                approval.staleStretches = status.staleStretches;
-                approval.staleNormalPoints = status.staleNormalPoints;
-                approval.normalPoints = std::int64_t(layer->normalPoints.size()) - status.staleNormalPoints;
-                const auto normals = objects::approvedFiberLineNormals(*layer, status, stored.size());
-                if (!normals.empty())
-                    fiber.approvedLineNormals.assign(normals.begin() + std::ptrdiff_t(read->shift),
-                                                     normals.begin() + std::ptrdiff_t(read->shift) +
-                                                         std::ptrdiff_t(fiber.pointCount));
-                ++graph.report.approvalLayers;
-                graph.report.approvedStretches +=
-                    std::int64_t(approval.approvedGeometry.size() + approval.approvedNormals.size());
-                graph.report.brokenStretches +=
-                    std::int64_t(approval.brokenGeometry.size() + approval.brokenNormals.size());
-                graph.report.staleApprovalItems += status.staleStretches + status.staleNormalPoints;
-            }
-        }
         // The polylines live once, packed for seam transport; the per-fiber
         // copy would double a scaffold's largest allocation.
         for (const auto& point : fiber.content.linePoints)
@@ -380,11 +329,6 @@ ScaffoldGeometry::ScaffoldGeometry(const ScaffoldGraph& graph, std::size_t worke
             const double from = controlArc(fiber, control), to = controlArc(fiber, control + 1);
             gaps_[fiber].emplace_back(std::min(from, to), std::max(from, to));
         }
-        // A broken stretch is removed like a gap: nothing is measured on it.
-        const auto& entry = graph.fibers[fiber];
-        for (const auto* ranges : {&entry.approval.brokenGeometry, &entry.approval.brokenNormals})
-            for (const auto& [from, to] : *ranges)
-                gaps_[fiber].emplace_back(arcAtLineIndex(fiber, from), arcAtLineIndex(fiber, to));
     }
 }
 
@@ -425,15 +369,6 @@ double ScaffoldGeometry::arcAtLineIndex(std::size_t fiber, double index) const
     const auto lower = std::size_t(index), upper = std::min(lower + 1, std::size_t(entry.pointCount - 1));
     const auto first = std::size_t(entry.pointFirst);
     return columns_.arc[first + lower] + (index - double(lower)) * (columns_.arc[first + upper] - columns_.arc[first + lower]);
-}
-
-std::vector<double> ScaffoldGeometry::splitArcs(std::size_t fiber) const
-{
-    std::vector<double> cuts;
-    for (const auto& [from, to] : graph_->fibers.at(fiber).approval.brokenGeometry)
-        cuts.push_back(arcAtLineIndex(fiber, 0.5 * (from + to)));
-    std::sort(cuts.begin(), cuts.end());
-    return cuts;
 }
 
 std::int64_t ScaffoldGeometry::lineIndexAt(std::size_t fiber, double arc) const
