@@ -394,8 +394,13 @@ def write_cells(
     shape = tuple(-(-int(v) // stride) for v in volume_shape[-3:])
     chunk = 128
     n = data_u8_CDHW.shape[1]
-    lo_3 = cells_C3.min(axis=0) * n // chunk
-    hi_3 = (np.minimum((cells_C3.max(axis=0) + 1) * n, shape) - 1) // chunk + 1
+    # The chunks that cells reach. Cells can be far apart, so the space between them is never visited.
+    first_C3 = cells_C3 * n // chunk
+    last_C3 = (np.minimum((cells_C3 + 1) * n, shape) - 1) // chunk
+    occupied = {
+        index_3 for first_3, last_3 in zip(first_C3.tolist(), last_C3.tolist())
+        for index_3 in itertools.product(*(range(a, b + 1) for a, b in zip(first_3, last_3)))
+    }
     arrays = []
     for level in range(levels):
         array = group.create_array(
@@ -406,20 +411,18 @@ def write_cells(
         arrays.append(array)
         shape = tuple((s + 1) // 2 for s in shape)
     # One region of chunks at a time: a cell may straddle chunks when 128 is not a multiple of n.
-    for index_3 in itertools.product(*(range(a, b) for a, b in zip(lo_3, hi_3))):
+    for index_3 in sorted(occupied):
         start_3 = np.array(index_3) * chunk
         size_3 = np.minimum(chunk, np.array(arrays[0].shape) - start_3)
         hit_C = ((cells_C3 * n < start_3 + size_3) & ((cells_C3 + 1) * n > start_3)).all(axis=1)
-        if not hit_C.any():
-            continue
         block_DHW = np.zeros(size_3, dtype=np.uint8)
         for cell_3, data_DHW in zip(cells_C3[hit_C] * n - start_3, data_u8_CDHW[hit_C]):
             a, b = np.maximum(cell_3, 0), np.minimum(cell_3 + n, size_3)
             block_DHW[tuple(map(slice, a, b))] = data_DHW[tuple(map(slice, a - cell_3, b - cell_3))]
         arrays[0][tuple(map(slice, start_3, start_3 + size_3))] = block_DHW
     for below, array in zip(arrays, arrays[1:]):
-        lo_3, hi_3 = lo_3 // 2, (hi_3 + 1) // 2
-        for index_3 in itertools.product(*(range(a, b) for a, b in zip(lo_3, hi_3))):
+        occupied = {tuple(v // 2 for v in index_3) for index_3 in occupied}
+        for index_3 in sorted(occupied):
             start_3 = np.array(index_3) * chunk
             stop_3 = np.minimum(start_3 + chunk, array.shape)
             fine_DHW = np.asarray(below[tuple(map(slice, 2 * start_3, np.minimum(2 * stop_3, below.shape)))])

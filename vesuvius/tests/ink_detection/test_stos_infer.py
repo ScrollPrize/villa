@@ -384,6 +384,24 @@ def test_write_cells_at_the_volume_edge_with_series_transforms(tmp_path: Path) -
     np.testing.assert_allclose(transforms[1]["translation"], [0, -2.4, 4.8])
 
 
+def test_write_cells_does_not_visit_the_space_between_distant_cells(tmp_path: Path, monkeypatch) -> None:
+    from vc_reader.reader import open_node
+    from vesuvius.ink_detection.stos import infer
+
+    halved = []
+    halve = infer._halve_logits
+    monkeypatch.setattr(infer, "_halve_logits", lambda fine: halved.append(1) or halve(fine))
+    cells_C3 = np.array([[0, 0, 0], [1990, 1990, 1990]])  # opposite corners of 32000^3 voxels
+    write_cells(
+        tmp_path / "ink.zarr", cells_C3, np.full((2, 4, 4, 4), 200, np.uint8), volume_shape=(32000,) * 3, stride=4,
+        ct_root=None, resolution=0, overwrite=False,
+    )
+    assert len(halved) == 6  # two chunks for each of the three coarser levels
+    root = open_node(str(tmp_path / "ink.zarr"))
+    assert (root["0"][7960:7964, 7960:7964, 7960:7964] == 200).all()
+    assert (root["3"][995, 995, 995]) > 0 and (root["3"][0, 0, 0]) > 0
+
+
 def test_near_surface_ct_transforms(tmp_path: Path, monkeypatch, capsys) -> None:
     from types import SimpleNamespace
     from unittest.mock import Mock
