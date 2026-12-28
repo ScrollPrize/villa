@@ -620,12 +620,12 @@ int runFiberConstraintExtraction(int argc, char** argv)
                     // The window: `along`, or the smallest reach whose summed weight is min_support.
                     double window=variant.along;
                     if(variant.minSupport>0.&&variant.along>0.){
-                        std::vector<std::pair<double,double>> near;
+                        std::vector<std::pair<double,double>> nearby;
                         for(size_t m=0;m<nodes.size();++m)if(nodes[m].fiber==nodes[n].fiber&&std::abs(nodes[m].arc-nodes[n].arc)<=variant.along)
-                            near.push_back({std::abs(nodes[m].arc-nodes[n].arc),own[m].weight});
-                        std::sort(near.begin(),near.end());
+                            nearby.push_back({std::abs(nodes[m].arc-nodes[n].arc),own[m].weight});
+                        std::sort(nearby.begin(),nearby.end());
                         double sum=0.;window=variant.along;
-                        for(const auto& [distance,weight]:near){sum+=weight;if(sum>=variant.minSupport){window=distance;break;}}
+                        for(const auto& [distance,weight]:nearby){sum+=weight;if(sum>=variant.minSupport){window=distance;break;}}
                     }
                     const auto gather=[&](const cv::Vec3d* agree){
                         Scatter sum;

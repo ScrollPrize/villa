@@ -294,8 +294,8 @@ std::vector<std::vector<vc::fiber_tracer::FiberStripSample>> extractionStripSamp
                 cv::Vec3d prediction{0,0,0};
                 if(targets&&!chain.arc.empty()&&chain.arc.size()==(*targets)[i].size()){
                     const auto k=size_t(std::lower_bound(chain.arc.begin(),chain.arc.end(),arc)-chain.arc.begin());
-                    const size_t near=k==0?0:k>=chain.arc.size()?chain.arc.size()-1:(arc-chain.arc[k-1]<chain.arc[k]-arc?k-1:k);
-                    const auto& t=(*targets)[i][near];
+                    const size_t nearest=k==0?0:k>=chain.arc.size()?chain.arc.size()-1:(arc-chain.arc[k-1]<chain.arc[k]-arc?k-1:k);
+                    const auto& t=(*targets)[i][nearest];
                     if(t.weight>0.&&cv::norm(t.axis)>0.)prediction=t.axis/cv::norm(t.axis);
                 }
                 samples[i].push_back({arc,vc::fiber_tracer::samplePolylineArc(g,arc).point,n.normal,prediction});

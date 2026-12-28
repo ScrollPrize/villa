@@ -40,10 +40,14 @@ using Cell=std::array<int64_t,3>;
 double elapsed(Clock::time_point a){return std::chrono::duration<double>(Clock::now()-a).count();}
 // The process's current resident set (Linux /proc; 0 elsewhere).
 uint64_t residentBytes(){
+#ifdef __linux__
     long pages=0,resident=0;
     std::ifstream statm("/proc/self/statm");
     if(!(statm>>pages>>resident))return 0;
     return uint64_t(resident)*uint64_t(sysconf(_SC_PAGESIZE));
+#else
+    return 0;
+#endif
 }
 std::optional<double> threadCpu() {
 #ifdef CLOCK_THREAD_CPUTIME_ID
