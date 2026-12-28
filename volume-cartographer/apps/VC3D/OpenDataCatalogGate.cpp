@@ -4,6 +4,7 @@
 #include "vc/core/util/RemoteCacheSettings.hpp"
 
 #include <QApplication>
+#include <QEventLoop>
 #include <QFutureWatcher>
 #include <QMessageBox>
 #include <QObject>
@@ -14,6 +15,7 @@
 #include <algorithm>
 #include <exception>
 #include <stdexcept>
+#include <type_traits>
 #include <utility>
 
 namespace vc3d::opendata {
@@ -23,6 +25,26 @@ namespace {
 CatalogPtr cachedCatalog()
 {
     return vcr::catalog::cachedManifest(vcr::catalog::catalogCacheFile(std::string(vcr::catalog::kDefaultManifestUrl)));
+}
+
+// The cached catalog when it is already parsed: for the GUI thread.
+CatalogPtr loadedCatalog()
+{
+    return vcr::catalog::loadedManifest(vcr::catalog::catalogCacheFile(std::string(vcr::catalog::kDefaultManifestUrl)));
+}
+
+// `task`'s result, run in a worker while this thread's event loop keeps the
+// window painted. User input waits, so nothing is started from the window meanwhile.
+template <typename Task>
+auto runInWorker(Task task)
+{
+    using Result = std::invoke_result_t<Task>;
+    QFutureWatcher<Result> watcher;
+    QEventLoop loop;
+    QObject::connect(&watcher, &QFutureWatcher<Result>::finished, &loop, &QEventLoop::quit);
+    watcher.setFuture(QtConcurrent::run(std::move(task)));
+    loop.exec(QEventLoop::ExcludeUserInputEvents);
+    return watcher.result();
 }
 
 // The catalog, downloaded into its cache; throws when it cannot be loaded.
@@ -151,7 +173,7 @@ CatalogPtr chooseCatalog(CatalogPtr project, CatalogPtr cached, const std::vecto
 
 CatalogPtr knownCatalogFor(const VolumePkg* pkg, const std::vector<std::string>& locations)
 {
-    return chooseCatalog(pkg ? pkg->catalog() : nullptr, cachedCatalog(), locations);
+    return chooseCatalog(pkg ? pkg->catalog() : nullptr, loadedCatalog(), locations);
 }
 
 CatalogPtr catalogFor(CatalogPtr project, const std::vector<std::string>& locations, QString* error)
@@ -167,10 +189,29 @@ CatalogPtr newerCatalog(CatalogPtr current, QString* error)
     return current ? nullptr : tryDownload(error);
 }
 
+CatalogPtr cachedCatalogInWorker()
+{
+    if (auto loaded = loadedCatalog()) return loaded;
+    return runInWorker(cachedCatalog);
+}
+
 CatalogPtr loadOpenDataCatalog(QString* error)
 {
     if (auto cached = cachedCatalog()) return cached;
     return tryDownload(error);
+}
+
+ProjectOpenResult openProjectWithCatalog(const std::filesystem::path& project, CatalogPtr catalog)
+{
+    ProjectOpenResult result;
+    if (!catalog) catalog = loadOpenDataCatalog(&result.catalogLoadError);
+    auto pkg = VolumePkg::open(project, {.catalog = catalog});
+    const auto needing = pkg->openDataVolumeLocations();
+    if (catalog || needing.empty())
+        result.pkg = std::move(pkg);
+    else
+        result.catalogUnavailableLocation = QString::fromStdString(needing.front());
+    return result;
 }
 
 void requestOpenDataCatalog(QObject* context, QWidget* parent, const QString& title,
@@ -179,8 +220,11 @@ void requestOpenDataCatalog(QObject* context, QWidget* parent, const QString& ti
 {
     const auto* needing = firstOpenDataLocation(locations);
     if (!needing) return done(project);
+    // At once when a catalog in memory names them. Otherwise the worker reads the
+    // cached file, which may be newer, before it falls back to the project's.
     if (initialError.isEmpty())
-        if (auto known = chooseCatalog(project, cachedCatalog(), locations)) return done(known);
+        if (auto known = chooseCatalog(project, loadedCatalog(), locations); namesAll(known, locations))
+            return done(known);
     std::string location = *needing;
     auto* request = new CatalogRequest(context, parent, title, std::move(locations), std::move(project),
                                        std::move(location), std::move(done));
@@ -196,11 +240,14 @@ std::optional<CatalogPtr> catalogForOpenDataLocations(
 {
     const auto* needing = firstOpenDataLocation(locations);
     if (!needing) return current;
-    if (auto known = chooseCatalog(current, cachedCatalog(), locations)) return known;
+    if (auto known = chooseCatalog(current, loadedCatalog(), locations); namesAll(known, locations)) return known;
     for (;;) {
-        QString reason;
         if (interactive) QApplication::setOverrideCursor(Qt::WaitCursor);
-        auto catalog = tryDownload(&reason);
+        auto [catalog, reason] = runInWorker([&current, &locations] {
+            QString why;
+            auto loaded = catalogFor(current, locations, &why);
+            return std::pair{std::move(loaded), std::move(why)};
+        });
         if (interactive) QApplication::restoreOverrideCursor();
         if (catalog) return catalog;
         if (!interactive) {

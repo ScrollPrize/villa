@@ -815,15 +815,45 @@ std::optional<OpenDataVolumeMetadata> OpenDataManifest::volumeMetadataAt(const s
     return out;
 }
 
-std::shared_ptr<const OpenDataManifest> cachedManifest(const std::filesystem::path& cacheFile)
-{
+namespace {
+
+// The manifests cachedManifest parsed, one per cache file.
+struct ParsedManifests {
     struct Entry {
         std::uintmax_t size = 0;
         std::filesystem::file_time_type mtime;
         std::shared_ptr<const OpenDataManifest> manifest;
     };
-    static std::mutex mutex;
-    static std::map<std::filesystem::path, Entry> entries;
+    std::mutex mutex;
+    std::map<std::filesystem::path, Entry> entries;
+};
+
+ParsedManifests& parsedManifests()
+{
+    static ParsedManifests parsed;
+    return parsed;
+}
+
+}  // namespace
+
+std::shared_ptr<const OpenDataManifest> loadedManifest(const std::filesystem::path& cacheFile)
+{
+    std::error_code error;
+    const auto size = std::filesystem::file_size(cacheFile, error);
+    if (error) return nullptr;
+    const auto mtime = std::filesystem::last_write_time(cacheFile, error);
+    if (error) return nullptr;
+    auto& [mutex, entries] = parsedManifests();
+    const std::unique_lock lock(mutex, std::try_to_lock);
+    if (!lock) return nullptr;
+    const auto found = entries.find(cacheFile);
+    if (found == entries.end() || found->second.size != size || found->second.mtime != mtime) return nullptr;
+    return found->second.manifest;
+}
+
+std::shared_ptr<const OpenDataManifest> cachedManifest(const std::filesystem::path& cacheFile)
+{
+    auto& [mutex, entries] = parsedManifests();
     std::error_code error;
     const auto size = std::filesystem::file_size(cacheFile, error);
     if (error) return nullptr;

@@ -195,6 +195,8 @@ private:
 
     void setWidgetsEnabled(bool state);
 
+    // Loads the project before it switches: a failed load leaves the open one active.
+    // False while another call is still loading (the load runs an event loop).
     bool OpenVolume(const QString& path,
                     bool interactive = true,
                     QString* errorMessage = nullptr,
@@ -396,6 +398,8 @@ private:
 
     QAction* fFocusedViewShortcut;
     bool _focusedViewActive{false};
+    // OpenVolume is loading a project.
+    bool _openingProject{false};
     struct SavedDockState {
         bool visible;
         bool floating;

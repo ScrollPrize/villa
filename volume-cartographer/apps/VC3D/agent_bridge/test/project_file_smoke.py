@@ -73,6 +73,21 @@ def main() -> None:
                 pass
             assert call("state.get")["project"]["path"] == str(project)
 
+            # The same when the entries, resolved after the file is read, fail: a
+            # volume path that is a symbolic link to itself.
+            loop = root / "loop.zarr"
+            loop.symlink_to(loop)
+            broken = root / "broken.vcproj"
+            broken_document = json.loads(project.read_text())
+            entry = next(e for e in broken_document["volumes"] if Path(e["location"]).name == "scan")
+            broken_document["volumes"] = [dict(entry, location=str(loop))]
+            broken.write_text(json.dumps(broken_document))
+            before = call("state.get")
+            expect_error(call, "volume.open", {"path": str(broken)}, -32005)
+            after = call("state.get")
+            assert after["project"] == before["project"], after["project"]
+            assert after["volume"]["id"] == "scan", after["volume"]
+
             # Reusing a store does not import resources or settings from another project.
             shared = root / "shared.vcproj"
             call("project.create", {"path": str(shared), "volume": str(volume), "store": str(store_path)})

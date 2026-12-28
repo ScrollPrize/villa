@@ -4,6 +4,7 @@
 
 #include <QString>
 
+#include <filesystem>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -26,7 +27,9 @@ using CatalogPtr = std::shared_ptr<const vcr::catalog::OpenDataManifest>;
 [[nodiscard]] CatalogPtr chooseCatalog(CatalogPtr project, CatalogPtr cached,
                                        const std::vector<std::string>& locations);
 
-// chooseCatalog with the package's catalog and the cached one. No download.
+// chooseCatalog with the package's catalog and the cached one when that is already
+// in memory. Reads and downloads nothing, so it may miss a cached file: workers
+// follow it with newerCatalog.
 [[nodiscard]] CatalogPtr knownCatalogFor(const VolumePkg* pkg, const std::vector<std::string>& locations);
 
 // chooseCatalog with the cached catalog, else a download when there is none.
@@ -39,9 +42,24 @@ using CatalogPtr = std::shared_ptr<const vcr::catalog::OpenDataManifest>;
 // nothing newer to try, with the reason a load failed in `error`. Blocks.
 [[nodiscard]] CatalogPtr newerCatalog(CatalogPtr current, QString* error = nullptr);
 
+// The cached catalog, read by a worker unless it is in memory; nullptr when there is
+// none. Returns when it is read, with this thread's event loop running. No download.
+[[nodiscard]] CatalogPtr cachedCatalogInWorker();
+
 // The cached catalog, else a download into the cache; nullptr when it cannot be
 // loaded, with the reason in `error`. Blocks: for workers.
 [[nodiscard]] CatalogPtr loadOpenDataCatalog(QString* error = nullptr);
+
+// A project opened with `catalog`, or with loadOpenDataCatalog when it is null.
+// Without a catalog, `pkg` is null when the project has Open Data volumes: the first
+// is named, with the reason the load failed. Throws what VolumePkg::open throws.
+// Blocks: for workers.
+struct ProjectOpenResult {
+    std::shared_ptr<VolumePkg> pkg;
+    QString catalogUnavailableLocation;
+    QString catalogLoadError;
+};
+[[nodiscard]] ProjectOpenResult openProjectWithCatalog(const std::filesystem::path& project, CatalogPtr catalog);
 
 // Calls `done` with the catalog that names `locations` (chooseCatalog), loading it
 // in the background when needed (catalogFor). When it cannot be loaded, an error
@@ -54,10 +72,11 @@ void requestOpenDataCatalog(QObject* context, QWidget* parent, const QString& ti
                             std::vector<std::string> locations, CatalogPtr project, QString initialError,
                             std::function<void(std::optional<CatalogPtr>)> done);
 
-// requestOpenDataCatalog on the calling thread, for callers that already block
-// (opening a project): `current` (the project's catalog) when it names `locations`,
-// else the cached catalog, else a download, with Retry when that fails (interactive)
-// or the reason in `error`. nullopt when nothing may be opened.
+// requestOpenDataCatalog for callers that need the answer before they go on (opening
+// a project): `current` (the project's catalog) when it names `locations`, else the
+// cached catalog, else a download, with Retry when that fails (interactive) or the
+// reason in `error`. A worker reads and downloads while this thread's event loop
+// runs without user input. nullopt when nothing may be opened.
 [[nodiscard]] std::optional<CatalogPtr> catalogForOpenDataLocations(
     QWidget* parent, const QString& title, const std::vector<std::string>& locations, CatalogPtr current,
     bool interactive, QString* error = nullptr);

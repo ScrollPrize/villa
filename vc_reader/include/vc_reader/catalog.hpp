@@ -422,6 +422,9 @@ struct OpenDataManifest {
 // The manifest in a cache file (loadCatalog's cacheFile), parsed once per file
 // version and shared; nullptr when the file is missing or invalid.
 [[nodiscard]] std::shared_ptr<const OpenDataManifest> cachedManifest(const std::filesystem::path& cacheFile);
+// The manifest cachedManifest already parsed for this version of the file; nullptr
+// when it has not, or while another thread is parsing. Never parses or waits.
+[[nodiscard]] std::shared_ptr<const OpenDataManifest> loadedManifest(const std::filesystem::path& cacheFile);
 
 [[nodiscard]] OpenDataManifest parseOpenDataManifest(
     std::string_view jsonText,

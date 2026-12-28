@@ -118,6 +118,9 @@ struct MenuActionController::OpenDataOpenTaskResult {
     QString sampleId;
     bool freshProject{false};
     bool reopened{false};
+    // The first Open Data volume that needs the catalog, and why that could not be loaded.
+    QString catalogUnavailableLocation;
+    QString catalogLoadError;
 };
 
 struct MenuActionController::LasagnaAttachTaskResult {
@@ -796,7 +799,8 @@ void MenuActionController::beginOpenDataSampleOpenTask(
     const vc3d::opendata::OpenDataResourceSelection* selection,
     std::function<void(const OpenDataSampleOpenOutcome&)> onFinished,
     std::function<void(const vc3d::opendata::OpenDataSampleDownloadProgress&)> onProgress,
-    const vc3d::opendata::OpenDataNewProject* newProject)
+    const vc3d::opendata::OpenDataNewProject* newProject,
+    vc3d::opendata::CatalogPtr catalog)
 {
     const QString cacheDir = vc3d::remoteCachePath();
     const vcr::catalog::OpenDataSample sampleCopy = sample;
@@ -932,15 +936,41 @@ void MenuActionController::beginOpenDataSampleOpenTask(
     connect(watcher,
             &QFutureWatcher<OpenDataOpenTaskResult>::finished,
             this,
-            [this, watcher, progressDialog, interactive,
+            [this, watcher, progressDialog, interactive, sampleCopy, onProgress,
+             openProject = _window ? _window->_state->vpkg() : nullptr,
              onFinished = std::move(onFinished)]() mutable {
                 OpenDataOpenTaskResult task = watcher->result();
                 if (progressDialog) {
                     progressDialog->close();
                     progressDialog->deleteLater();
                 }
-                _openDataSampleOpenInFlight = false;
                 watcher->deleteLater();
+                if (interactive && !task.catalogUnavailableLocation.isEmpty()) {
+                    // Nothing was switched yet. Retry loads the catalog and opens the
+                    // project again; Cancel keeps the open one. In flight until answered.
+                    vc3d::opendata::requestOpenDataCatalog(
+                        this, _window, QObject::tr("Open Data Sample"),
+                        {task.catalogUnavailableLocation.toStdString()}, nullptr, task.catalogLoadError,
+                        [this, sampleCopy, onProgress, openProject, error = task.error,
+                         onFinished = std::move(onFinished)](std::optional<vc3d::opendata::CatalogPtr> loaded) mutable {
+                            _openDataSampleOpenInFlight = false;
+                            const bool replaced = !_window || _window->_state->vpkg() != openProject;
+                            if (loaded && *loaded && !replaced) {
+                                beginOpenDataSampleOpenTask(sampleCopy, true, nullptr, std::move(onFinished),
+                                                            onProgress, nullptr, *loaded);
+                                return;
+                            }
+                            OpenDataSampleOpenOutcome outcome;
+                            outcome.success = false;
+                            outcome.error = loaded && replaced
+                                ? QObject::tr("The open project changed while the catalog was loading.") : error;
+                            if (loaded && replaced)
+                                QMessageBox::warning(_window, QObject::tr("Open Data Sample"), outcome.error);
+                            if (onFinished) onFinished(outcome);
+                        });
+                    return;
+                }
+                _openDataSampleOpenInFlight = false;
 
                 OpenDataSampleOpenOutcome outcome;
                 finishOpenDataSampleOpen(std::move(task), interactive, &outcome);
@@ -951,7 +981,7 @@ void MenuActionController::beginOpenDataSampleOpenTask(
 
     _openDataSampleOpenInFlight = true;
     watcher->setFuture(QtConcurrent::run(
-        [sampleCopy, cacheDir, progressCallback, hasSelection, selectionCopy, projectCopy, projectPath, populateProject,
+        [sampleCopy, cacheDir, progressCallback, hasSelection, selectionCopy, projectCopy, projectPath, populateProject, catalog = std::move(catalog),
          options = CState::storeOpenOptions(author, false)]() mutable {
             OpenDataOpenTaskResult taskResult;
             taskResult.freshProject = projectCopy.has_value();
@@ -971,9 +1001,16 @@ void MenuActionController::beginOpenDataSampleOpenTask(
                         session, projectPath, attachment, sampleCopy, cacheDir.toStdString(),
                         &taskResult.result, progressCallback, hasSelection ? &selectionCopy : nullptr);
                 } else {
-                    // Open Data volumes open once the catalog names them: the cached one,
-                    // else a download; the ones it cannot name stay unopened and are reported.
-                    taskResult.pkg = VolumePkg::open(projectPath, {.catalog = vc3d::opendata::loadOpenDataCatalog()});
+                    // Open Data volumes open once the catalog names them: the given one, else
+                    // the cached one, else a download. The ones a loaded catalog cannot name
+                    // stay unopened and are reported; without a catalog the project is not opened.
+                    auto opened = vc3d::opendata::openProjectWithCatalog(projectPath, std::move(catalog));
+                    taskResult.pkg = std::move(opened.pkg);
+                    taskResult.catalogUnavailableLocation = opened.catalogUnavailableLocation;
+                    taskResult.catalogLoadError = opened.catalogLoadError;
+                    if (!taskResult.pkg)
+                        taskResult.error = QObject::tr("The Open Data catalog could not be loaded: %1")
+                                               .arg(opened.catalogLoadError);
                 }
             } catch (const std::exception& e) {
                 taskResult.error = QString::fromUtf8(e.what());

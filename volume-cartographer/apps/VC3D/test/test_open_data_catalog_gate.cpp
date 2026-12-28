@@ -16,6 +16,10 @@
 
 #include <vc_reader/catalog.hpp>
 
+#include "vc/core/types/VolumePkg.hpp"
+
+#include "support/TestProject.hpp"
+
 #include <nlohmann/json.hpp>
 
 #include <chrono>
@@ -250,6 +254,77 @@ private slots:
         QVERIFY(newerCatalog(nullptr) == cached);
         QVERIFY(!newerCatalog(cached));
         removeCache();
+    }
+
+    void theCachedFileIsReadInAWorker()
+    {
+        MessageBoxAnswerer answerer({QMessageBox::Cancel});
+        const auto listing = pherc0332Catalog(true);
+        writeCache(listing->raw);
+        // Not read yet: the GUI thread's lookup finds nothing and reads nothing.
+        QVERIFY(!vcr::catalog::loadedManifest(catalogCache()));
+        QVERIFY(!knownCatalogFor(nullptr, {kPrediction}));
+        QVERIFY(!vcr::catalog::loadedManifest(catalogCache()));
+
+        // Opening a project waits for the worker with the event loop running.
+        bool eventsRan = false;
+        QTimer::singleShot(0, this, [&] { eventsRan = true; });
+        const auto opened = catalogForOpenDataLocations(
+            nullptr, QStringLiteral("Open Project"), {kPrediction}, pherc0332Catalog(false), true);
+        QVERIFY(eventsRan);
+        QVERIFY(opened && *opened);
+        // The cached file names the volume and the project's catalog did not.
+        QVERIFY(vc::project::catalogNames(opened->get(), kPrediction));
+        // In memory from now on, one copy for every reader.
+        QVERIFY(vcr::catalog::loadedManifest(catalogCache()) == *opened);
+        QVERIFY(knownCatalogFor(nullptr, {kPrediction}) == *opened);
+        QVERIFY(cachedCatalogInWorker() == *opened);
+        removeCache();
+        QVERIFY(!vcr::catalog::loadedManifest(catalogCache()));
+        QVERIFY(!cachedCatalogInWorker());
+        QCoreApplication::processEvents();
+        QVERIFY(answerer.texts.isEmpty());
+    }
+
+    void aRequestReadsARefreshedCacheBeforeTheProjectsCatalogIsUsed()
+    {
+        MessageBoxAnswerer answerer({QMessageBox::Cancel});
+        // Other bytes than the test above wrote, so this version is not in memory.
+        auto refreshed = pherc0332Catalog(true)->raw;
+        refreshed["test"] = "refreshed";
+        writeCache(refreshed);
+        QObject context;
+        const auto older = pherc0332Catalog(false);
+        std::optional<CatalogPtr> result;
+        requestOpenDataCatalog(&context, nullptr, QStringLiteral("Attach Volume"), {kPrediction}, older, {},
+                               [&](std::optional<CatalogPtr> catalog) { result = std::move(catalog); });
+        QVERIFY(!result.has_value());
+        QTRY_VERIFY_WITH_TIMEOUT(result.has_value(), 10000);
+        QVERIFY(vc::project::catalogNames(result->get(), kPrediction));
+        removeCache();
+        QVERIFY(answerer.texts.isEmpty());
+    }
+
+    void aProjectThatNeedsAnUnloadableCatalogIsNotOpened()
+    {
+        const auto project = vc::test::createTestProject();
+        // Nothing in the bucket: opens without a catalog.
+        QVERIFY(openProjectWithCatalog(project.path, nullptr).pkg);
+
+        QVERIFY(project.open({.deferResolution = true})
+                    ->addVolumeEntry(kPrediction, {std::string(vc::project::kAnonymousRemoteAuthTag)}));
+        const auto refused = openProjectWithCatalog(project.path, nullptr);
+        QVERIFY(!refused.pkg);
+        QVERIFY(refused.catalogUnavailableLocation.contains(QStringLiteral("20251211183505-surface")));
+        QCOMPARE(refused.catalogLoadError, QStringLiteral("VC3D is set to work offline."));
+
+        // A loaded catalog that omits the volume opens the project and names the volume.
+        const auto omitted = openProjectWithCatalog(project.path, pherc0332Catalog(false));
+        QVERIFY(omitted.pkg);
+        QVERIFY(omitted.catalogUnavailableLocation.isEmpty());
+        QCOMPARE(omitted.pkg->unopenedOpenDataVolumes().size(), std::size_t(1));
+        QVERIFY(omitted.pkg->unopenedOpenDataVolumes().front().failure
+                == vc::project::CatalogLookupFailure::NotInCatalog);
     }
 
     void aRequestedCatalogLoadsInTheBackgroundAndRetriesUntilCancelled()

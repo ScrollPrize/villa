@@ -209,7 +209,8 @@ private:
         const vc3d::opendata::OpenDataResourceSelection* selection,
         std::function<void(const OpenDataSampleOpenOutcome&)> onFinished,
         std::function<void(const vc3d::opendata::OpenDataSampleDownloadProgress&)> onProgress,
-        const vc3d::opendata::OpenDataNewProject* newProject = nullptr);
+        const vc3d::opendata::OpenDataNewProject* newProject = nullptr,
+        std::shared_ptr<const vcr::catalog::OpenDataManifest> catalog = nullptr);
     // Epilogue run on the GUI thread once the open task finishes: setVpkg, UI
     // refresh, prefill, status message, and (interactive-only) message boxes.
     void finishOpenDataSampleOpen(OpenDataOpenTaskResult task,
