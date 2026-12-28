@@ -235,6 +235,18 @@ def test_samples_that_round_up_to_the_volume_edge_are_dropped():
     assert ids.tolist() == [4] and rows.tolist() == [1]
 
 
+def test_equal_distance_across_tile_groups_keeps_first_tile_row(tmp_path):
+    xyz = np.full((66, 1026, 3), -1, dtype=np.float32)
+    xyz[:2, -2:] = [[[3, 3, 3], [4, 3, 3]], [[3, 4, 3], [4, 4, 3]]]
+    xyz[-2:, :2] = [3, 3, 3]
+    path = tmp_path / 'wide'
+    tifxyz.write(path, tifxyz.Surface(xyz), tile=16)
+    ids, normals, frames = sample(path)
+    index = ids.tolist().index(333)
+    np.testing.assert_array_equal(normals[index], [0, 0, 1])
+    np.testing.assert_array_equal(frames[index], np.eye(3))
+
+
 def test_merging_in_ranges_changes_nothing(tmp_path, monkeypatch):
     path = write_plane_with_gap(tmp_path / 'gap', 200)
     whole = sample(path, shape=(5, 25, 260))
@@ -485,6 +497,26 @@ def test_an_unreadable_surface_leaves_the_existing_output(tmp_path, monkeypatch)
     with pytest.raises(Exception):
         voxelizer.main()
     assert before == {path: path.read_bytes() for path in output.rglob('*') if path.is_file()}
+
+
+def test_failed_sampling_in_later_slab_preserves_outputs(tmp_path, monkeypatch):
+    write_surface(tmp_path / 'in' / 'a')
+    row, col = np.mgrid[:2, :2].astype(np.float32)
+    xyz = np.stack((col + 2, row + 2, np.full_like(row, 40)), axis=-1)
+    tifxyz.write(tmp_path / 'in' / 'b', tifxyz.Surface(xyz), tile=16)
+    output = tmp_path / 'out'
+    monkeypatch.setattr(voxelizer, 'SLAB_VOXELS', 1)
+    monkeypatch.setattr(sys, 'argv', [
+        'voxelize', str(tmp_path / 'in'), '--spatial-shape', '48', '10', '10', '--num_workers', '2',
+        '--output_path', str(output / 'labels'), '--output_normals', '--normals_output_path', str(output / 'normals'),
+        '--output_surface_frame', '--surface_frame_output_path', str(output / 'frames')])
+    voxelizer.main()
+    before = {p: p.read_bytes() for p in output.rglob('*') if p.is_file()}
+    xyz[:] = [3, 3, 40]
+    tifxyz.write(tmp_path / 'in' / 'c', tifxyz.Surface(xyz), tile=16)
+    with pytest.raises(ValueError, match='Degenerate surface normal'):
+        voxelizer.main()
+    assert before == {p: p.read_bytes() for p in output.rglob('*') if p.is_file()}
 
 
 def test_surfaces_outside_the_volume_are_reported(tmp_path, monkeypatch, capsys):

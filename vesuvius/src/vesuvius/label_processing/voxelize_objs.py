@@ -3,7 +3,9 @@ import math
 import numpy as np
 import os
 import shutil
+from contextlib import ExitStack
 from pathlib import Path
+from tempfile import TemporaryDirectory
 import logging
 from functools import partial
 from itertools import repeat, product
@@ -19,6 +21,7 @@ from vc_reader.affine import Affine
 from vc_reader.geometry import transform_points
 from vc_reader.resident import GridField
 from vc_reader.reader import set_output_pool_bytes
+from vc_reader.reader.auth import is_remote
 from vc_reader import tifxyz
 
 # Determine default number of workers: half of CPU count (at least 1)
@@ -523,13 +526,15 @@ def process_surface(surface_path, include_normals, include_surface_frame,
     def tile_starts():
         for block in blocks:
             row, col, rows, cols, row_steps, col_steps = block
-            # Groups of tiles first: most of a large surface can lie outside.
             for group_row in range(0, rows * row_steps + 1, 4096):
+                # Equal distances must keep the first tile in row-major order.
+                group_cols = []
                 for group_col in range(0, cols * col_steps + 1, 4096):
-                    if outside(row + group_row / row_steps, row + min(rows, (group_row + 4095) / row_steps),
-                               col + group_col / col_steps, col + min(cols, (group_col + 4095) / col_steps)):
-                        continue
-                    for row_start in range(group_row, min(group_row + 4096, rows * row_steps + 1), 256):
+                    if not outside(row + group_row / row_steps, row + min(rows, (group_row + 4095) / row_steps),
+                                   col + group_col / col_steps, col + min(cols, (group_col + 4095) / col_steps)):
+                        group_cols.append(group_col)
+                for row_start in range(group_row, min(group_row + 4096, rows * row_steps + 1), 256):
+                    for group_col in group_cols:
                         for col_start in range(group_col, min(group_col + 4096, cols * col_steps + 1), 256):
                             yield block, row_start, col_start
 
@@ -974,7 +979,6 @@ def process_slice(zslice, state):
 
 
 def main():
-    # Parse command-line arguments.
     parser = argparse.ArgumentParser(
         description="Voxelize tifxyz surfaces using bicubic interpolation into OME-Zarr volumes or TIFF stacks."
     )
@@ -1032,6 +1036,46 @@ def main():
                         help="Floating point dtype for the surface frame pyramid (must be <= float16)")
     args = parser.parse_args()
 
+    with ExitStack() as stack:
+        staged = {}
+
+        def stage(*paths):
+            targets = {}
+            for path in paths:
+                if path and not is_remote(path):
+                    target = Path(path)
+                    targets[path] = target.parent.resolve() / target.name
+            outputs = {}
+            for path, target in sorted(targets.items(), key=lambda item: len(item[1].parts)):
+                for root, store in staged.items():
+                    if target.is_relative_to(root):
+                        outputs[path] = store / target.relative_to(root)
+                        break
+                else:
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    directory = stack.enter_context(TemporaryDirectory(dir=target.parent))
+                    outputs[path] = staged[target] = Path(directory) / "store"
+            return tuple(outputs.get(path, path) for path in paths)
+
+        _voxelize(args, parser, stage)
+        for target, store in staged.items():
+            previous = store.parent / "previous"
+            if os.path.lexists(target):
+                target.rename(previous)
+            try:
+                store.rename(target)
+            except OSError:
+                if os.path.lexists(previous):
+                    previous.rename(target)
+                raise
+
+    if args.format == "zarr":
+        print("Completed OME-Zarr export.")
+    else:
+        print("Completed TIFF slice export.")
+
+
+def _voxelize(args, parser, stage):
     label_dtype = np.dtype(args.label_dtype)
     if label_dtype.kind != "u":
         print("ERROR: label dtype must be an unsigned integer type.")
@@ -1237,6 +1281,10 @@ def main():
             for axis in range(3, len(chunks)):
                 chunks[axis] = shape[axis]
         return tuple(chunks)
+
+    # A degenerate normal can fail sampling even in the last slab.
+    if args.output_normals or args.output_surface_frame:
+        out_path, normals_out_path, surface_frame_out_path = stage(out_path, normals_out_path, surface_frame_out_path)
 
     label_datasets = []
     if args.format == "zarr":
@@ -1560,11 +1608,6 @@ def main():
                 write_pyramid_level(out_path, level, reduction="nearest", threads=threads)
         else:  # chunks too large for that
             populate_downsampled_levels(label_datasets, out_path, axes=(0, 1, 2), desc="Labels")
-
-    if args.format == "zarr":
-        print("Completed OME-Zarr export.")
-    else:
-        print("Completed TIFF slice export.")
 
 
 if __name__ == "__main__":
