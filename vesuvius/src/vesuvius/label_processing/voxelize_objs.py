@@ -3,9 +3,11 @@ import math
 import numpy as np
 import os
 import shutil
+import signal
+import threading
 from contextlib import ExitStack
 from pathlib import Path
-from tempfile import TemporaryDirectory
+from tempfile import TemporaryDirectory, mkdtemp
 import logging
 from functools import partial
 from itertools import repeat, product
@@ -20,7 +22,7 @@ from tqdm import tqdm  # Progress bar
 from vc_reader.affine import Affine
 from vc_reader.geometry import transform_points
 from vc_reader.resident import GridField
-from vc_reader.reader import set_output_pool_bytes
+from vc_reader.reader import output_pool_stats, set_output_pool_bytes
 from vc_reader.reader.auth import is_remote
 from vc_reader import tifxyz
 
@@ -1037,6 +1039,7 @@ def main():
     args = parser.parse_args()
 
     with ExitStack() as stack:
+        stack.callback(set_output_pool_bytes, output_pool_stats()["max_bytes"])  # _voxelize can turn the pool off
         staged = {}
 
         def stage(*paths):
@@ -1058,21 +1061,54 @@ def main():
             return tuple(outputs.get(path, path) for path in paths)
 
         _voxelize(args, parser, stage)
-        for target, store in staged.items():
-            previous = store.parent / "previous"
-            if os.path.lexists(target):
-                target.rename(previous)
-            try:
-                store.rename(target)
-            except BaseException:
-                if os.path.lexists(previous):
-                    previous.rename(target)
-                raise
+        _publish(staged)
 
     if args.format == "zarr":
         print("Completed OME-Zarr export.")
     else:
         print("Completed TIFF slice export.")
+
+
+def _publish(staged):
+    """Move every finished store onto its target, or leave all the previous outputs in place."""
+    # Ctrl+C waits for the renames to end, or it could come between a rename and the record of it.
+    handler = signal.getsignal(signal.SIGINT)
+    defer = callable(handler) and threading.current_thread() is threading.main_thread()
+    interrupts = []
+    if defer:
+        signal.signal(signal.SIGINT, lambda *call: interrupts.append(call))
+    backups = {}
+    try:
+        try:
+            for target in staged:
+                if os.path.lexists(target):
+                    # Not in the temporary directory of the store, which is deleted whatever happens.
+                    backups[target] = Path(mkdtemp(prefix=f"{target.name}-previous-", dir=target.parent)) / target.name
+                    target.rename(backups[target])
+            for target, store in staged.items():
+                store.rename(target)
+            if interrupts:
+                handler(*interrupts[0])
+        except BaseException:
+            for target, store in staged.items():
+                try:
+                    if not os.path.lexists(store):
+                        target.rename(store)
+                    if target in backups and os.path.lexists(backups[target]):
+                        backups[target].rename(target)
+                except OSError as exc:
+                    print(f"ERROR: could not restore {target}: {exc}")
+            raise
+        for target, backup in backups.items():
+            backup.rename(staged[target].parent / "previous")  # deleted with the temporary directory
+    finally:
+        for target, backup in backups.items():
+            if os.path.lexists(backup):
+                print(f"WARNING: the previous {target} is in {backup}")
+            else:
+                backup.parent.rmdir()
+        if defer:
+            signal.signal(signal.SIGINT, handler)
 
 
 def _voxelize(args, parser, stage):

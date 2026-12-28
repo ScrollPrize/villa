@@ -1,12 +1,13 @@
 """Bicubic tifxyz voxelization, including the existing output formats."""
 import json
+import signal
 import sys
 import weakref
 
 import numpy as np
 import pytest
 from vc_reader import tifxyz
-from vc_reader.reader import ZarrWriter, open_zarr
+from vc_reader.reader import ZarrWriter, open_zarr, output_pool_stats
 
 from vesuvius.label_processing import voxelize_objs as voxelizer
 
@@ -392,11 +393,22 @@ def test_a_single_surface_keeps_its_patches_and_read_buffers(tmp_path, monkeypat
 
     monkeypatch.setattr(voxelizer, '_patches', lambda *args: calls.append(args[1].start) or patches(*args))
     monkeypatch.setattr(voxelizer, '_load_surface', loaded)
-    monkeypatch.setattr(voxelizer, 'set_output_pool_bytes', lambda size: pytest.fail('one surface leaves the pool alone'))
+    monkeypatch.setattr(voxelizer, 'set_output_pool_bytes', lambda size: size or pytest.fail('one surface leaves the pool alone'))
     monkeypatch.setattr(sys, 'argv', ['voxelize', str(tmp_path / 'in'), '--spatial-shape', '45', '50', '50', '--num_workers', '1',
                                       '--chunk_size', '16', '--output_path', str(tmp_path / 'out')])
     voxelizer.main()
     assert len(calls) == 2  # once for each slab of 32 slices
+
+
+def test_the_pool_of_read_buffers_is_back_after_an_export(tmp_path, monkeypatch):
+    for name in 'ab':
+        write_surface(tmp_path / 'in' / name)
+    before, sizes, resize = output_pool_stats()['max_bytes'], [], voxelizer.set_output_pool_bytes
+    monkeypatch.setattr(voxelizer, 'set_output_pool_bytes', lambda size: sizes.append(size) or resize(size))
+    monkeypatch.setattr(sys, 'argv', ['voxelize', str(tmp_path / 'in'), '--spatial-shape', '10', '10', '10',
+                                      '--output_path', str(tmp_path / 'out')])
+    voxelizer.main()
+    assert sizes == [0, before] and output_pool_stats()['max_bytes'] == before
 
 
 def whole_surface(path):
@@ -520,6 +532,77 @@ def test_an_interrupted_labels_export_leaves_the_existing_output(tmp_path, monke
         voxelizer.main()
     assert before == {path: path.read_bytes() for path in output.rglob('*') if path.is_file()}
     assert sorted(path.name for path in tmp_path.iterdir()) == ['in', 'out']
+
+
+def export_three_outputs(tmp_path, monkeypatch):
+    """Labels, normals and frames in directories of their own, and an input that would change them all."""
+    write_surface(tmp_path / 'in' / 'a')
+    outputs = [tmp_path / name / 'store' for name in ('labels', 'normals', 'frames')]
+    monkeypatch.setattr(sys, 'argv', [
+        'voxelize', str(tmp_path / 'in'), '--spatial-shape', '10', '10', '10', '--num_workers', '1',
+        '--output_path', str(outputs[0]), '--output_normals', '--normals_output_path', str(outputs[1]),
+        '--output_surface_frame', '--surface_frame_output_path', str(outputs[2])])
+    voxelizer.main()
+    write_surface(tmp_path / 'in' / 'b', curved=True)
+    return outputs
+
+
+def contents(path):
+    return {p.relative_to(path): p.read_bytes() for p in path.rglob('*') if p.is_file()}
+
+
+@pytest.mark.parametrize('how', ['before', 'after', 'signal'])
+def test_related_outputs_are_replaced_together_or_not_at_all(tmp_path, monkeypatch, how):
+    outputs = export_three_outputs(tmp_path, monkeypatch)
+    old = [contents(output) for output in outputs]
+    rename = voxelizer.Path.rename
+    kept = 0
+    for stop in range(1, 20):  # interrupted at every rename in turn
+        calls = 0
+
+        def interrupted(source, target):
+            nonlocal calls
+            calls += 1
+            if calls == stop and how == 'before':
+                raise KeyboardInterrupt
+            rename(source, target)
+            if calls == stop:
+                if how == 'after':
+                    raise KeyboardInterrupt
+                signal.raise_signal(signal.SIGINT)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(voxelizer.Path, 'rename', interrupted)
+            try:
+                voxelizer.main()
+            except KeyboardInterrupt:
+                pass
+        assert signal.getsignal(signal.SIGINT) is signal.default_int_handler
+        if [contents(output) for output in outputs] != old:
+            break
+        kept += 1
+        assert all(list(output.parent.iterdir()) == [output] for output in outputs)
+    assert kept == 6  # three outputs put aside, three put in place
+    assert all(contents(output) != before for output, before in zip(outputs, old))
+
+
+def test_an_output_that_cannot_be_restored_is_kept_aside(tmp_path, monkeypatch, capsys):
+    outputs = export_three_outputs(tmp_path, monkeypatch)
+    old = [contents(output) for output in outputs]
+    rename = voxelizer.Path.rename
+
+    def locked(source, target):
+        if source.name == 'store' and target == outputs[1]:  # neither the new normals nor the old ones
+            raise PermissionError('locked')
+        return rename(source, target)
+
+    monkeypatch.setattr(voxelizer.Path, 'rename', locked)
+    with pytest.raises(PermissionError):
+        voxelizer.main()
+    assert contents(outputs[0]) == old[0] and contents(outputs[2]) == old[2]
+    backup, = outputs[1].parent.iterdir()
+    assert contents(backup / 'store') == old[1]
+    assert f'the previous {outputs[1]} is in {backup / "store"}' in capsys.readouterr().out
 
 
 def test_failed_sampling_in_later_slab_preserves_outputs(tmp_path, monkeypatch):
