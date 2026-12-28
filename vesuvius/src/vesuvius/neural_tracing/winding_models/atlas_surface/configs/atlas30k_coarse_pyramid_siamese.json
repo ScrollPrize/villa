@@ -49,6 +49,8 @@
   "coarse_delta_24_max_turns": 2.0,
   "coarse_delta_48_max_turns": 1.0,
   "coarse_deep_sup_weight": 0.25,
+  "context_label_weight": 0.5,
+  "context_signed_loss": true,
   "coarse_random_origin": true,
   "coarse_origin_margin_cells": 1,
   "coarse_lr": 0.0001,

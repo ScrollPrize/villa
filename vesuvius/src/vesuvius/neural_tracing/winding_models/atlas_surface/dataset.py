@@ -18,7 +18,7 @@ from torch.utils.data import Dataset
 
 from vc_reader import tifxyz
 from vc_reader.reader import MemoryCache, open_group, open_zarr
-from vesuvius.neural_tracing.winding_models.atlas_surface._exact_quad_sdf import (
+from vesuvius.neural_tracing.winding_models.kernels.quad_sdf import (
     compute_exact_quad_sdf_native,
 )
 from vesuvius.neural_tracing.winding_models.atlas_surface.fiber_labels import FiberLabelStore, MISSING as FIBER_MISSING, oh_code_np
@@ -843,7 +843,7 @@ def _dense_targets(ct, sheets, enable_code3, enable_pseudo_code3, scale=1.):
 
 def materialize_quad_targets(batch, device, scale=1.):
     """Complete a deferred batch in its training rank before the student forward."""
-    from ._quad_cuda import quad_distances
+    from ..kernels.quad_cuda import quad_distances
     side = batch["ct"].shape[-1]
     bands, codes, normals = [], [], []
     for packed, flags, flips, perm in batch.pop("quad_inputs"):
@@ -982,7 +982,7 @@ def build_v9_crop_targets(
         })
 
     if defer_quads:
-        from ._quad_cuda import pack_quads
+        from ..kernels.quad_cuda import pack_quads
         if any(sh["is_pseudo"] for sh in sheets):
             raise ValueError("Deferred quad targets require human sheets")
         packed = pack_quads(side, sheets, shell=SHELL * scale, half=HALF * scale)
@@ -1221,15 +1221,39 @@ def _extract_npz_sheet_records(
     return records
 
 
-def context_wrap_components(scrolls, windows):
-    """Reconcile training windows only through shared patches, retaining separate offsets per component."""
+def context_wrap_components(scrolls, windows, *, train_patch_graph=None):
+    """Reconcile training windows (and optional scroll-wide `train_patch_graph`) through shared patches,
+    retaining separate `(component, k)` offsets per connected component.
+
+    Separate `tifxyz` surfaces belonging to the same sheet (`delta == 0`) are connected into the same
+    `(component, k)` bucket; disconnected components remain independent so separate `tifxyz` fragments
+    without a proven bridge are never forced onto distinct wraps."""
     graphs = [{} for _ in scrolls]
+    if train_patch_graph:
+        for s_key, pmap in train_patch_graph.items():
+            s = int(s_key)
+            if not (0 <= s < len(scrolls)):
+                continue
+            by_comp: dict[int, list[tuple[int, int]]] = {}
+            for p_key, rec in pmap.items():
+                j = int(p_key)
+                if not (0 <= j < len(scrolls[s]["patches"])) or scrolls[s]["patches"][j].get("held_out"):
+                    continue
+                comp_id, k = int(rec[0]), int(rec[1])
+                by_comp.setdefault(comp_id, []).append((j, k))
+            for members in by_comp.values():
+                if len(members) < 2:
+                    continue
+                root, base = members[0]
+                for j, k in members[1:]:
+                    graphs[s].setdefault(root, set()).add((j, k - base))
+                    graphs[s].setdefault(j, set()).add((root, base - k))
     for win in windows:
         s = win["scroll_idx"]
         ignore = set(map(int, win.get("ignored_patches") or ()))
         members = [(int(j), int(k)) for j, k in (win.get("wrap_ids") or {}).items()
                    if k >= 0 and int(j) not in ignore and not scrolls[s]["patches"][int(j)].get("held_out")]
-        if len({k for _, k in members}) < 2:
+        if len(members) < 2:
             continue
         root, base = members[0]
         for j, k in members[1:]:
@@ -1252,6 +1276,49 @@ def context_wrap_components(scrolls, windows):
                 stack.extend((neighbor, k + delta) for neighbor, delta in graph[j])
         assignments.append(assigned)
     return assignments
+
+
+def _sample_balanced_wrap_points(
+    patch_arrays: list[np.ndarray], budget: int, rng: np.random.Generator
+) -> tuple[np.ndarray, np.ndarray]:
+    """Sample up to `budget` points balanced across separate `tifxyz` fragments of the same sheet `k`.
+
+    Returns `(pts, weights)` with `weights.sum() == 1.0` where every separate `tifxyz` fragment
+    contributes equal total weight (`1 / len(active_fragments)`), preventing a large patch from
+    drowning out smaller same-sheet `tifxyz` fragments."""
+    active = [p for p in patch_arrays if len(p) > 0]
+    if not active or budget <= 0:
+        return np.zeros((0, 3), dtype=np.float32), np.zeros((0,), dtype=np.float32)
+    n_frags = len(active)
+    # Water-fill sample counts equally across fragments (smallest first so remainders redistribute cleanly).
+    order = sorted(range(n_frags), key=lambda i: len(active[i]))
+    counts = [0] * n_frags
+    rem = int(budget)
+    for pos, idx in enumerate(order):
+        left = n_frags - pos
+        share = max(1, rem // left) if rem > 0 else 0
+        take = min(len(active[idx]), share)
+        counts[idx] = take
+        rem -= take
+    # Distribute any leftover budget to fragments with spare vertices.
+    if rem > 0:
+        for idx in order:
+            spare = len(active[idx]) - counts[idx]
+            if spare > 0:
+                add = min(spare, rem)
+                counts[idx] += add
+                rem -= add
+                if rem == 0:
+                    break
+    pts_out, w_out = [], []
+    n_used = sum(1 for c in counts if c > 0)
+    for arr, take in zip(active, counts):
+        if take <= 0:
+            continue
+        chosen = arr if take >= len(arr) else arr[rng.choice(len(arr), take, replace=False)]
+        pts_out.append(chosen)
+        w_out.append(np.full(len(chosen), 1.0 / (n_used * len(chosen)), dtype=np.float32))
+    return np.concatenate(pts_out, axis=0), np.concatenate(w_out, axis=0)
 
 
 class AtlasV9Dataset(Dataset):
@@ -1291,6 +1358,8 @@ class AtlasV9Dataset(Dataset):
         face_diagonal_prob: float = 0.,
         context_labels: bool = False,
         context_signed_labels: bool = False,
+        context_border_margin: float = 15.5,
+        context_max_points: int = 256,
         defer_quads: bool = False,
         base_seed: int = 202609,
         rank: int = 0,
@@ -1378,9 +1447,16 @@ class AtlasV9Dataset(Dataset):
 
         windows = index_data["train_windows" if split == "train" else "val_windows"]
         self.windows = list(windows)
-        self.context_labels = (context_wrap_components(self.scrolls, self.windows)
-                               if context_labels and split == "train" else None)
+        self.context_labels = (
+            context_wrap_components(
+                self.scrolls, self.windows, train_patch_graph=index_data.get("train_patch_graph")
+            )
+            if context_labels and split == "train"
+            else None
+        )
         self.context_signed_labels = bool(context_signed_labels)
+        self.context_border_margin = float(context_border_margin)
+        self.context_max_points = int(context_max_points)
         if split == "train" and certified_window_prob is not None:
             self.primary_prob = certified_window_prob
             self.primary_windows, self.other_windows = [], []
@@ -1796,11 +1872,19 @@ class AtlasV9Dataset(Dataset):
         shape = (self.side,) * 3
         return _coerce_raw_ct(self._context_volumes[scroll_idx].read_region(start, shape))
 
-    def _context_pairs(self, idx, s, low, context, orientation, ignored, count=1024):
+    def _context_pairs(
+        self, idx, s, low, context, orientation, ignored, count=1024, *,
+        fine_origin_cells=None, border_margin: float | None = None,
+    ):
         """Sample sparse annotated vertices across the full 2× field, in native voxel units."""
         rng = np.random.default_rng([self.base_seed, self.rank, self.sample_offset + idx, 384])
         width = 2 * self.side
-        origin = low - self.side // 2
+        origin = (
+            low - 16 * np.asarray(fine_origin_cells, dtype=np.int64)
+            if fine_origin_cells is not None
+            else low - self.side // 2
+        )
+        margin = self.context_border_margin if border_margin is None else float(border_margin)
         lo, hi = self.scroll_boxes_zyx[s]
         near = np.flatnonzero(((lo < origin + width) & (hi >= origin)).all(axis=1))
         groups = {}
@@ -1811,9 +1895,8 @@ class AtlasV9Dataset(Dataset):
             component, k = label
             xyz, valid = self._get_surface(self.scrolls[s]["patches"][j]["path"])
             points = xyz[valid][:, ::-1] - origin.astype(np.float32)
-            # Token centers are 32 native voxels apart. Avoid extrapolating labels
-            # past the last center and exclude missing CT before augmentation.
-            points = points[((points >= 15.5) & (points <= width - 16.5)).all(axis=1)]
+            # Avoid extrapolating labels past outer coarse token centers and exclude missing CT before aug.
+            points = points[((points >= margin) & (points <= width - 1.0 - margin)).all(axis=1)]
             if not len(points):
                 continue
             points = points[context[tuple(((points + .5) / 2).astype(np.intp).T)] != 0]
@@ -1842,11 +1925,20 @@ class AtlasV9Dataset(Dataset):
                 result[:n, :6].reshape(n, 2, 3), True, width, *orientation).reshape(n, 6)
         return torch.from_numpy(result)
 
-    def _context_points(self, idx, s, low, context, orientation, ignored, max_components=4, max_points=256):
-        """Sample wrap-balanced per-component annotated vertices across the 2× field as `(C, P, 5)` `(z,y,x,k,w)`."""
+    def _context_points(
+        self, idx, s, low, context, orientation, ignored, max_components=4, max_points=None, *,
+        fine_origin_cells=None, border_margin: float | None = None,
+    ):
+        """Sample wrap- & fragment-balanced per-component annotated vertices across the 2× field as `(C, P, 5)`."""
         rng = np.random.default_rng([self.base_seed, self.rank, self.sample_offset + idx, 384])
         width = 2 * self.side
-        origin = low - self.side // 2
+        p_cap = self.context_max_points if max_points is None else int(max_points)
+        origin = (
+            low - 16 * np.asarray(fine_origin_cells, dtype=np.int64)
+            if fine_origin_cells is not None
+            else low - self.side // 2
+        )
+        margin = self.context_border_margin if border_margin is None else float(border_margin)
         lo, hi = self.scroll_boxes_zyx[s]
         near = np.flatnonzero(((lo < origin + width) & (hi >= origin)).all(axis=1))
         groups = {}
@@ -1857,7 +1949,7 @@ class AtlasV9Dataset(Dataset):
             component, k = label
             xyz, valid = self._get_surface(self.scrolls[s]["patches"][j]["path"])
             points = xyz[valid][:, ::-1] - origin.astype(np.float32)
-            points = points[((points >= 15.5) & (points <= width - 16.5)).all(axis=1)]
+            points = points[((points >= margin) & (points <= width - 1.0 - margin)).all(axis=1)]
             if not len(points):
                 continue
             points = points[context[tuple(((points + .5) / 2).astype(np.intp).T)] != 0]
@@ -1865,25 +1957,27 @@ class AtlasV9Dataset(Dataset):
                 continue
             groups.setdefault(component, {}).setdefault(int(k), []).append(points)
 
-        result = np.zeros((max_components, max_points, 5), np.float32)
+        result = np.zeros((max_components, p_cap, 5), np.float32)
         valid_comps = [by_k for by_k in groups.values() if len(by_k) >= 2]
         valid_comps.sort(key=lambda by_k: (len(by_k), sum(len(p) for ps in by_k.values() for p in ps)), reverse=True)
         for ci, by_k in enumerate(valid_comps[:max_components]):
             ks = sorted(by_k)
-            per_k = max(4, min(64, max_points // len(ks)))
+            per_k = max(4, min(64, p_cap // len(ks)))
             pts_list, k_list, w_list = [], [], []
             for k in ks:
-                pool = np.concatenate(by_k[k], axis=0)
-                if len(pool) > per_k:
-                    pool = pool[rng.choice(len(pool), per_k, replace=False)]
+                pool, w_frag = _sample_balanced_wrap_points(by_k[k], per_k, rng)
+                if not len(pool):
+                    continue
                 pts_list.append(pool)
                 k_list.append(np.full(len(pool), float(k), dtype=np.float32))
-                w_list.append(np.full(len(pool), 1.0 / (len(ks) * len(pool)), dtype=np.float32))
+                w_list.append(w_frag / float(len(ks)))
+            if not pts_list:
+                continue
             pts_all = np.concatenate(pts_list, axis=0)
             k_all = np.concatenate(k_list, axis=0)
             w_all = np.concatenate(w_list, axis=0)
-            n = min(max_points, len(pts_all))
-            if len(pts_all) > max_points:
+            n = min(p_cap, len(pts_all))
+            if len(pts_all) > p_cap:
                 sel = rng.choice(len(pts_all), n, replace=False)
                 pts_all, k_all, w_all = pts_all[sel], k_all[sel], w_all[sel]
                 w_all = w_all / max(float(w_all.sum()), 1e-8)
@@ -2373,10 +2467,12 @@ class AtlasV9Dataset(Dataset):
                 if self.context_labels is not None:
                     if self.context_signed_labels:
                         dense["context_points"] = self._context_points(
-                            idx, s_idx, low_zyx, context, (flips1, perm1), ignored_patches)
+                            idx, s_idx, low_zyx, context, (flips1, perm1), ignored_patches,
+                            fine_origin_cells=coarse_origin)
                     else:
                         dense["context_pairs"] = self._context_pairs(
-                            idx, s_idx, low_zyx, context, (flips1, perm1), ignored_patches)
+                            idx, s_idx, low_zyx, context, (flips1, perm1), ignored_patches,
+                            fine_origin_cells=coarse_origin)
                 if self.defer_ct_aug:
                     # After all label sampling, use independent view seeds from the rank/resume-safe stream.
                     seeds = rng.integers(0, 2**63, size=2, dtype=np.uint64).tolist()

@@ -608,3 +608,139 @@ def test_coarse_pyramid_2x_siamese_pair_target_and_config(tmp_path):
     assert resolved["siamese_overlap_weight"] == 0.5
     assert resolved["face_start_step"] == 5500
     assert resolved["triton_attention_48"] is True
+    assert resolved["context_label_weight"] == 0.5
+    assert resolved["context_signed_loss"] is True
+
+
+def test_full_box_phi_global_supervision_same_sheet_tifxyz_and_shifted_origin(monkeypatch):
+    # Side=64 -> full coarse box width=128 (8^3 cells of 16 vx, outer centers at 7.5 and 119.5).
+    # Shifted fine_origin_cells = (1, 3, 2) with fine low=(32, 64, 48) -> coarse_lo = (16, 16, 16).
+    # Inside coarse box [16..144)^3:
+    #   Comp 0, k=0: p0 (huge 40x40=1600 pts at z_rel=10, x_rel in [20..60])
+    #                + p1 (tiny 4x4=16 pts at z_rel=10, x_rel in [104..108], connected via same-sheet delta=0 window!)
+    #   Comp 0, k=2: p2 (20x20=400 pts at z_rel=74, x_rel in [20..40])
+    #   Comp 1 (disconnected, opposite sign): p3 (k=0 at z_rel=74) and p4 (k=2 at z_rel=10)
+    #   p5: held_out=True (must NEVER be sampled!)
+    patches = [
+        dict(path=str(i), bbox_min=[0, 0, 0], bbox_max=[200, 200, 200], held_out=(i == 5))
+        for i in range(6)
+    ]
+    scrolls = [dict(scroll="test", patches=patches, holdout_boxes=[], z_cut=256)]
+    windows = [
+        dict(scroll_idx=0, low_xyz=[48, 64, 32], n_patches=2, wrap_ids={"0": 0, "2": 2}),
+        # Same-sheet-only window bridging separate tifxyz p1 onto p0 with delta=0!
+        dict(scroll_idx=0, low_xyz=[48, 64, 32], n_patches=2, wrap_ids={"0": 0, "1": 0}),
+        # Disconnected component with opposite sign + held_out p5 (which must be ignored)
+        dict(scroll_idx=0, low_xyz=[48, 64, 32], n_patches=3, wrap_ids={"3": 0, "4": 2, "5": 4}),
+    ]
+    ds = dataset.AtlasV9Dataset(
+        dict(scrolls=scrolls, train_windows=windows), "train", side=64,
+        context_2x=True, coarse_random_origin=True, context_labels=True,
+        context_signed_labels=True, context_border_margin=7.5, context_max_points=128,
+        multiview_every_n_batches=0,
+    )
+    assert ds.context_labels[0][0] == ds.context_labels[0][1], "Same-sheet tifxyz p0 and p1 must share (comp, k)"
+    assert 5 not in ds.context_labels[0], "Held-out patch must not enter context_labels"
+
+    coarse_lo = np.array([16.0, 16.0, 16.0], dtype=np.float32)  # z, y, x
+
+    def _plane(z_rel, y0, y1, x0, x1):
+        yy, xx = np.mgrid[y0:y1, x0:x1]
+        zz = np.full_like(xx, z_rel, dtype=np.float32)
+        xyz = np.stack((xx + coarse_lo[2], yy + coarse_lo[1], zz + coarse_lo[0]), axis=-1).astype(np.float32)
+        return xyz, np.ones(xx.shape, dtype=bool)
+
+    surfs = {
+        "0": _plane(10.0, 20, 60, 20, 60),    # 1600 pts (huge) at z_rel=10 (near outer border!)
+        "1": _plane(10.0, 20, 24, 104, 108),  # 16 pts (tiny separate tifxyz, same sheet!) at x_rel=104..107
+        "2": _plane(74.0, 20, 40, 20, 40),    # 400 pts at z_rel=74 (dz=64 -> dk=2)
+        "3": _plane(74.0, 80, 90, 80, 90),    # Comp 1, k=0
+        "4": _plane(10.0, 80, 90, 80, 90),    # Comp 1, k=2 (opposite sign!)
+        "5": _plane(42.0, 40, 50, 40, 50),    # held_out
+    }
+    monkeypatch.setattr(ds, "_get_surface", lambda path: surfs[path])
+
+    low = np.array([32, 64, 48], dtype=np.int64)
+    origin_cells = np.array([1, 3, 2], dtype=np.int64)  # low - 16*origin = (16, 16, 16)
+    orient = ((True, False, True), (2, 0, 1))
+    ctx = np.ones((64, 64, 64), dtype=np.uint8)
+    pts = ds._context_points(3, 0, low, ctx, orient, set(), fine_origin_cells=origin_cells)
+    assert pts.shape == (4, 128, 5)
+    assert (pts[:2, :, 4].sum(dim=-1) - 1.0).abs().max() < 1e-5
+
+    # Verify BOTH huge p0 and tiny same-sheet p1 received equal total weight (~0.25 each = 0.50 for k=0)!
+    c0 = pts[0]
+    w_all = c0[:, 4].numpy()
+    k_all = c0[:, 3].numpy()
+    active = w_all > 0
+    # Un-transform coordinates back to unrotated coarse-box ZYX to distinguish p0 (x<70) vs p1 (x>90)
+    flips, perm = orient
+    inv_perm = [0, 0, 0]
+    for dst, src in enumerate(perm):
+        inv_perm[src] = dst
+    coords = c0[active, :3].numpy()
+    coords_unperm = coords[:, inv_perm]
+    for ax in range(3):
+        if flips[ax]:
+            coords_unperm[:, ax] = 127.0 - coords_unperm[:, ax]
+    k_act = k_all[active]
+    w_act = w_all[active]
+    w_p0 = w_act[(k_act == 0) & (coords_unperm[:, 2] < 70)].sum()
+    w_p1 = w_act[(k_act == 0) & (coords_unperm[:, 2] > 90)].sum()
+    assert abs(w_p0 - 0.25) < 1e-4 and abs(w_p1 - 0.25) < 1e-4, f"Expected balanced 0.25/0.25 weights, got {w_p0:.4f}/{w_p1:.4f}"
+
+    # Verify exact linear 8^3 phi_global field in O_h-rotated coarse box gives ~0 loss on BOTH opposite-sign components!
+    centers = torch.arange(8, dtype=torch.float32) * 16.0 + 7.5
+    zz, yy, xx = torch.meshgrid(centers, centers, centers, indexing="ij")
+    phi_unrot = (zz / 32.0)[None, None]  # slope 1/32 turns/vx -> dz=64 gives dk=2 exactly
+    phi_rot = atlas_model.apply_oh_to_vol(phi_unrot, *orient).requires_grad_(True)
+    loss0, cov0 = losses_v15.context_signed_label_loss(phi_rot, pts[None], 64)
+    assert float(cov0) == 1.0 and float(loss0.detach()) < 1e-5, f"Expected ~0 loss on exact linear field, got {float(loss0.detach())}"
+
+    # Inject a phantom +1 wrap error ONLY at p1's outer region (z_rel=10, x_rel>90) -> sharp loss & non-zero grad!
+    phi_bad_unrot = phi_unrot.clone()
+    phi_bad_unrot[:, :, :2, :, 5:] += 1.0
+    phi_bad = atlas_model.apply_oh_to_vol(phi_bad_unrot, *orient).detach().requires_grad_(True)
+    loss_bad, _ = losses_v15.context_signed_label_loss(phi_bad, pts[None], 64)
+    assert float(loss_bad.detach()) > 0.1
+    loss_bad.backward()
+    grad_unrot = atlas_model.invert_oh_to_vol(phi_bad.grad, *orient)
+    assert grad_unrot[:, :, :2, :, 5:].abs().sum() > 0, "Expected gradient directly on outer p1 cells"
+
+    # End-to-end _V9TrainStepModule check on coarse_pyramid_2x with standalone context_label_weight (NO face teacher!)
+    torch.manual_seed(77)
+    m = atlas_model.AtlasV9Model(
+        init_backbone="none", geometry_v15=True, coarse_pyramid_2x=True,
+        phase_head_res=True, pooled_phasor_grid=4, phase_snap_width=8, widths=(32, 24, 16, 16),
+    )
+    step_mod = train._V9TrainStepModule(m, compile_loss=False)
+    cfg = dict(losses_v15.DEFAULTS, architecture=atlas_model.V15, coarse_pyramid_2x=True,
+               coarse_deep_sup_weight=0.25, coarse_delta_24_max_turns=2.0, coarse_delta_48_max_turns=1.0,
+               context_label_weight=0.5, context_signed_loss=True)
+    ct = torch.randint(20, 220, (1, 32, 32, 32), dtype=torch.uint8)
+    ctx_t = torch.randint(20, 220, (1, 32, 32, 32), dtype=torch.uint8)
+    # Build simple 2-wrap context_points for side=32 (width=64)
+    cpts = torch.zeros((1, 4, 16, 5), dtype=torch.float32)
+    cpts[0, 0, :8, :3] = torch.tensor([10.0, 20.0, 20.0])
+    cpts[0, 0, 8:, :3] = torch.tensor([42.0, 20.0, 20.0])
+    cpts[0, 0, :8, 3] = 0.0
+    cpts[0, 0, 8:, 3] = 2.0
+    cpts[0, 0, :, 4] = 1.0 / 16.0
+    batch = dict(
+        ct=ct, context_ct=ctx_t, fine_origin_cells=torch.tensor([[1, 1, 1]]), context_points=cpts,
+        target_band=torch.zeros((1, 32, 32, 32), dtype=torch.uint8),
+        code=torch.ones((1, 32, 32, 32), dtype=torch.uint8),
+        target_normal=torch.zeros((1, 3, 32, 32, 32), dtype=torch.int8),
+        sheet_pts_zyx=torch.tensor([[[8.0, 16.0, 16.0]] * 8, [[20.0, 16.0, 16.0]] * 8]),
+        sheet_normals=torch.tensor([[[1.0, 0.0, 0.0]] * 8, [[1.0, 0.0, 0.0]] * 8]),
+        sheet_valid=torch.ones((2, 8), dtype=torch.bool),
+        sheet_cube_idx=torch.tensor([0, 0], dtype=torch.long),
+        sheet_wrap_id=torch.tensor([0, 2], dtype=torch.long),
+    )
+    total, metrics = step_mod(batch, torch.device("cpu"), cfg, context_supervision_scale=1.0)
+    assert torch.isfinite(total)
+    assert float(metrics["context_labeled"]) == 1.0
+    assert float(metrics["context_label_weight"]) == 0.5
+    assert float(metrics["context_label_loss"]) > 0.0
+    total.backward()
+    assert m.heads["phi_coarse"].linear.weight.grad.abs().sum() > 0

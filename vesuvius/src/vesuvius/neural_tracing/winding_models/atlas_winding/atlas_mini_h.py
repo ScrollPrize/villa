@@ -16,11 +16,11 @@ from torch.nn import functional as F
 
 from dinovol_2.model.backbone import build_backbone
 from dinovol_2.training.checkpoint import backbone_state
-from vesuvius.neural_tracing.winding_models.triton_kernels import (
+from vesuvius.neural_tracing.winding_models.kernels.channel_norm import patch_fused_rms_norm
+from vesuvius.neural_tracing.winding_models.kernels.group_norm import (
     ConvGNSiLU3d,
     ConvGNSiLUConv3d,
     group_norm_3d,
-    patch_fused_rms_norm,
 )
 
 BASE_REPO = "scrollprize/g256_compassrope_qknorm_step_781000"

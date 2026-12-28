@@ -14,11 +14,9 @@ import torch
 from torch.utils.checkpoint import CheckpointPolicy, create_selective_checkpoint_contexts
 
 from dinovol_2.model.dinov2_eva import EvaAttention, _save_attention_policy
-from vesuvius.neural_tracing.winding_models.triton_kernels import HAS_TRITON
+from ._triton import HAS_TRITON, tl, triton
 
 if HAS_TRITON:
-    import triton
-    import triton.language as tl
 
     @triton.jit
     def _attn48_forward(

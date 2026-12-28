@@ -82,7 +82,7 @@ from vesuvius.neural_tracing.winding_models.atlas_surface.tiled_stitch import (
     _weighted_huber_offset,
     extract_cube_sheet_surfaces,
 )
-from vesuvius.neural_tracing.winding_models.triton_kernels import trilinear_upsample_3d
+from vesuvius.neural_tracing.winding_models.kernels.upsample import trilinear_upsample_3d
 
 
 _SPILL_CODEC = {"id": "blosc", "cname": "zstd", "clevel": 1, "shuffle": 1}

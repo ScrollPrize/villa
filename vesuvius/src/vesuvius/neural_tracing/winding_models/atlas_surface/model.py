@@ -28,29 +28,30 @@ from torch.utils.checkpoint import CheckpointPolicy, checkpoint, create_selectiv
 from vc_reader import transforms as vc_transforms
 
 from dinovol_2.model.backbone import build_backbone
-from dinovol_2.model.dinov2_eva import _save_convolutions_context
-from vesuvius.neural_tracing.winding_models.atlas_surface._head_projection import HeadProjection3d
+from dinovol_2.model.dinov2_eva import _save_convolutions_policy
 from vesuvius.neural_tracing.winding_models.atlas_winding.atlas_mini_h import (
     BACKBONE,
     Block,
     base_backbone_weights,
 )
-from vesuvius.neural_tracing.winding_models.triton_kernels import (
-    ConvGNSiLU3d,
-    ConvGNSiLUConv3d,
-    can_pool_phasors,
+from vesuvius.neural_tracing.winding_models.kernels.channel_norm import (
+    patch_fast_channel_norm,
+    patch_fused_rms_norm,
+)
+from vesuvius.neural_tracing.winding_models.kernels.convolution import (
     conv333_cl,
     convert_conv3d_to_channels_last_3d,
     patch_decoder_grad,
     patch_encoder_grad,
-    patch_fast_channel_norm,
-    patch_fast_vit_attention,
-    patch_fused_rms_norm,
     patch_stem_grad,
-    phasor_demod_pool_3d,
-    sample_grouped_3d_fast,
-    trilinear_upsample_3d,
 )
+from vesuvius.neural_tracing.winding_models.kernels.group_norm import ConvGNSiLU3d, ConvGNSiLUConv3d
+from vesuvius.neural_tracing.winding_models.kernels.head_projection import HeadProjection3d
+from vesuvius.neural_tracing.winding_models.kernels.phasor import can_pool_phasors, phasor_demod_pool_3d
+from vesuvius.neural_tracing.winding_models.kernels.sampling import sample_grouped_3d_fast
+from vesuvius.neural_tracing.winding_models.kernels.upsample import trilinear_upsample_3d
+from vesuvius.neural_tracing.winding_models.kernels.vit_attention import patch_fast_vit_attention
+from vesuvius.neural_tracing.winding_models.kernels.winograd import patch_winograd
 
 DECODER_WIDTHS = (256, 128, 64, 32)
 CT_NORM_MODES = ("zscore_nonzero", "zscore", "zscore_masked", "robust", "robust_masked")
@@ -564,7 +565,18 @@ class PixelShuffle3dBandHead(nn.Module):
         return base + self.skip_refine(F.silu(h)).float()
 
 
+def _save_convolutions(ctx, op, *args, **kwargs):
+    if op is torch.ops.winding_atlas.winograd_conv.default:
+        return CheckpointPolicy.MUST_SAVE
+    return _save_convolutions_policy(ctx, op, *args, **kwargs)
+
+
+_save_convolutions_context = functools.partial(create_selective_checkpoint_contexts, _save_convolutions)
+
+
 def _save_spatial_convolutions(ctx, op, *args, **kwargs):
+    if op is torch.ops.winding_atlas.winograd_conv.default:
+        return CheckpointPolicy.MUST_SAVE
     # Keep the expensive 3³ convolutions but replay pointwise projections.
     if op is torch.ops.aten.convolution.default and args[1].shape[-3:] == (3, 3, 3):
         return CheckpointPolicy.MUST_SAVE
@@ -874,7 +886,7 @@ class SheetSnapHead(nn.Module):
     three 3³ convolutions (dilation 1, 2, 4: a 15-voxel window, about one sheet spacing), and returns a correction of at
     most `max_turns` wraps. Its last layer starts at zero, so a model gains the head without changing its outputs.
     `extra_dilations` appends further residual 3³ convolutions (e.g. (8, 16) widens the window to 63 voxels).
-    `triton` runs the 3³ convolutions through `triton_kernels.conv333_cl` on CUDA (same weights, ~1.7x faster than
+    `triton` runs the 3³ convolutions through `kernels.convolution.conv333_cl` on CUDA (same weights, ~1.7x faster than
     cuDNN at 192³ with 16 channels; results differ by bf16 rounding only).
     """
 
@@ -1242,6 +1254,7 @@ class AtlasV9Model(nn.Module):
         triton_stem_grad: bool = False,
         triton_encoder_grad: bool = False,
         triton_decoder_grad: bool = False,
+        cuda_winograd: bool = False,
         triton_head_projection: bool = False,
         compile_phasor: bool = False,
         decoder_grad_checkpointing: bool | Literal["selective", "spatial"] = True,
@@ -1328,12 +1341,12 @@ class AtlasV9Model(nn.Module):
         if triton_attention_48:
             if self.vit_attention_mode != "full":
                 raise ValueError("triton_attention_48 requires full attention")
-            from vesuvius.neural_tracing.winding_models.atlas_surface._attention import patch_attention48
+            from vesuvius.neural_tracing.winding_models.kernels.attention48 import patch_attention48
             patch_attention48(self.backbone)
         if self.vit_attention_mode != "full":
             patch_fast_vit_attention(self.backbone, mode=self.vit_attention_mode)
         if checkpoint_save_projections != "none":
-            from vesuvius.neural_tracing.winding_models.atlas_surface._attention import patch_projection_checkpointing
+            from vesuvius.neural_tracing.winding_models.kernels.attention48 import patch_projection_checkpointing
             patch_projection_checkpointing(self.backbone, checkpoint_save_projections)
         self.backbone.return_embed_skips = True
         self.backbone.embed_skip_grid_start = 0
@@ -1495,6 +1508,9 @@ class AtlasV9Model(nn.Module):
             else:
                 self.heads["phi_context"] = nn.Conv3d(c3, 1, 1, bias=False)
                 nn.init.normal_(self.heads["phi_context"].weight, mean=0.0, std=0.01)
+        if cuda_winograd:
+            patch_winograd(self)
+            self.backbone._down_projection_context = _save_convolutions_context
         self._channels_last_3d = False
         self._compiled_forward = None
 
@@ -2055,6 +2071,7 @@ def build_v9_model(cfg: dict, *, init_backbone: str, grad_checkpointing: bool) -
         coarse_grad_checkpointing=bool(cfg.get("coarse_grad_checkpointing", False)),
         triton_encoder_grad=bool(cfg.get("triton_encoder_grad", False)),
         triton_decoder_grad=bool(cfg.get("triton_decoder_grad", False)),
+        cuda_winograd=bool(cfg.get("cuda_winograd", False)),
         triton_head_projection=bool(cfg.get("triton_head_projection", False)),
         compile_phasor=bool(cfg.get("compile_phasor", False)),
         triton_stem_grad=bool(cfg.get("triton_stem_grad", False)),

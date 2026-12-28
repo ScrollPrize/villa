@@ -142,6 +142,18 @@ to the original operations when deterministic algorithms are requested or
 Triton is unavailable. Expect
 small numerical differences from convolution and attention rounding.
 
+`cuda_winograd` is off by default. Set `"cuda_winograd": true` for batch-one
+BF16 autocast training on Linux with an SM 12.0 GPU (e.g. RTX 5090). The
+first eligible call builds `kernels/winograd.cu` with `nvcc` from `CUDA_HOME`
+(default `/usr/local/cuda`) or `PATH`. Use a toolkit that supports `sm_120`.
+The kernel handles selected bias-free stride-one 3³ convolutions on 48³,
+96³ and 192³ cubes, including their input and weight gradients. See
+`kernels/winograd.py` for the supported channel counts and dilations.
+Unsupported cases, no-grad evaluation and deterministic mode keep the
+existing convolution path, including any enabled Triton gradient kernels.
+A build failure warns once and also falls back. BF16 rounding in the
+Winograd transforms can change the loss and gradients.
+
 With `compile_model`, `compile_phasor` lets PyTorch compile the full-resolution
 pooled phasor head together with the other heads during training. This lets the
 compiler combine feature gradients. It defaults to false. Keep it off with
@@ -499,7 +511,7 @@ learning rate. Keys (all off by default):
 - `band_ridge_int_weight`: integers of `phi_192` on the ridge of the predicted band (`band_ridge_integer_loss`).
 - `snap_slope_weight`, `snap_slope_ratio`: limits how much the correction changes the phase slope across sheets
   (`snap_slope_loss`; without it the correction flattens the phase at the sheets into a staircase).
-- `phase_snap_triton` (false): run the head's 3x3x3 convolutions through `triton_kernels.conv333_cl` (channels-last
+- `phase_snap_triton` (false): run the head's 3x3x3 convolutions through `kernels.convolution.conv333_cl` (channels-last
   Triton kernels, same weights and checkpoints) instead of cuDNN; about 1.7x faster for these 16-channel layers.
 
 `infer_volume` builds the head from the checkpoint's config; the stored 96³ phase includes the correction pooled 2×.

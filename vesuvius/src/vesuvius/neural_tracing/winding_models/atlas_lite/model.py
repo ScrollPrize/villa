@@ -20,7 +20,7 @@ from torch.nn import functional as F
 
 from vesuvius.neural_tracing.winding_models.atlas_surface.model import ConvGNSiLUConv3d, _proj1x1, normalize_ct
 from vesuvius.neural_tracing.winding_models.atlas_winding.atlas_mini_h import Block
-from vesuvius.neural_tracing.winding_models.triton_kernels import trilinear_upsample_3d
+from vesuvius.neural_tracing.winding_models.kernels.upsample import trilinear_upsample_3d
 
 N_LEVELS = 5  # 1, 1/2, 1/4, 1/8, 1/16 of the input side
 

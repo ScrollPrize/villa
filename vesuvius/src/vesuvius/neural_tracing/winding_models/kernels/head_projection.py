@@ -4,11 +4,9 @@ from __future__ import annotations
 import torch
 from torch import nn
 
-from vesuvius.neural_tracing.winding_models.triton_kernels import HAS_TRITON
+from ._triton import HAS_TRITON, tl, triton
 
 if HAS_TRITON:
-    import triton
-    import triton.language as tl
 
     @triton.jit
     def _project_head_kernel(

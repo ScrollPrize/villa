@@ -360,7 +360,7 @@ def thin_fiber_masks(
         line = _thin_core(p, axis, taps, float(half_width))
     n = line.shape[0]
     if min_voxels > 1:
-        from vesuvius.neural_tracing.winding_models.triton_kernels import filter_small_cc_3d
+        from vesuvius.neural_tracing.winding_models.kernels.components import filter_small_cc_3d
 
         lab = vt.ConnectedComponents(connectivity=26)(line.to(torch.uint8))  # labels restart per volume
         return filter_small_cc_3d(lab, int(min_voxels))

@@ -7,16 +7,12 @@ from __future__ import annotations
 
 import ctypes
 import functools
-import os
-from pathlib import Path
-import shutil
-import subprocess
-import tempfile
 
 import numpy as np
 import torch
 
-from ._exact_quad_sdf import _GEOMETRY, _load_native_lib
+from ._cuda import compile_cuda
+from .quad_sdf import _GEOMETRY, _load_native_lib
 
 
 def pack_quads(side, sheets, *, shell, half):
@@ -121,19 +117,7 @@ extern "C" int launch(cudaStream_t stream, int side, const Quad* packed, const i
 
 @functools.lru_cache(maxsize=None)
 def _kernel(capability):
-    home = os.environ.get("CUDA_HOME", "/usr/local/cuda")
-    nvcc = shutil.which(str(Path(home) / "bin/nvcc")) or shutil.which("nvcc")
-    if not nvcc:
-        raise RuntimeError("CUDA quad targets require nvcc. Set CUDA_HOME or use CPU targets.")
-    with tempfile.TemporaryDirectory(prefix="atlas-quads-") as tmp:
-        src, output = Path(tmp) / "quads.cu", Path(tmp) / "quads.so"
-        src.write_text(_SOURCE)
-        cmd = [nvcc, "-O3", "-std=c++17", f"-arch=sm_{capability[0]}{capability[1]}",
-               "--fmad=false", "--expt-relaxed-constexpr", "-shared", "-Xcompiler=-fPIC", str(src), "-o", str(output)]
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
-        if res.returncode:
-            raise RuntimeError(f"CUDA quad compilation failed: {res.stderr}")
-        launch = ctypes.CDLL(str(output)).launch
+    launch = compile_cuda("quads", _SOURCE, capability, "--fmad=false", "--expt-relaxed-constexpr").launch
     ptr = ctypes.c_void_p
     launch.argtypes = [ptr, ctypes.c_int] + [ptr] * 3 + [ctypes.c_float] * 4 + [ptr] * 6
     launch.restype = ctypes.c_int

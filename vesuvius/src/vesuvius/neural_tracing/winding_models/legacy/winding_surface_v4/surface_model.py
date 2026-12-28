@@ -15,11 +15,9 @@ from torch.utils.checkpoint import checkpoint
 
 from vesuvius.neural_tracing.winding_models.atlas_winding.atlas_mini_h import standardise
 from vesuvius.neural_tracing.winding_models.legacy.winding_surface_v4.winding_model import AtlasWindingModel
-from vesuvius.neural_tracing.winding_models.triton_kernels import (
-    ConvGNSiLU3d,
-    convert_conv3d_to_channels_last_3d,
-    trilinear_upsample_3d,
-)
+from vesuvius.neural_tracing.winding_models.kernels.convolution import convert_conv3d_to_channels_last_3d
+from vesuvius.neural_tracing.winding_models.kernels.group_norm import ConvGNSiLU3d
+from vesuvius.neural_tracing.winding_models.kernels.upsample import trilinear_upsample_3d
 from vesuvius.neural_tracing.winding_models.legacy.winding_surface_v4.geometry import (
     compute_cube_shared_frame,
     compute_stack_transported_frames,

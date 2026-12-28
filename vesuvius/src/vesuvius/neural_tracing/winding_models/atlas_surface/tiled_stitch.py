@@ -29,7 +29,7 @@ from vesuvius.neural_tracing.winding_models.atlas_surface.model import (
     eigendecomp_Q_3x3,
     sample_volume_points,
 )
-from vesuvius.neural_tracing.winding_models.triton_kernels import trilinear_upsample_3d
+from vesuvius.neural_tracing.winding_models.kernels.upsample import trilinear_upsample_3d
 
 
 # ---------------------------------------------------------------------------

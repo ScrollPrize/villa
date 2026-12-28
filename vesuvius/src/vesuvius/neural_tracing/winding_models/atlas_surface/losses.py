@@ -22,10 +22,8 @@ from vesuvius.neural_tracing.winding_models.atlas_surface.model import (
     normal_to_Q,
     sample_grouped_3d,
 )
-from vesuvius.neural_tracing.winding_models.triton_kernels import (
-    solve_huber_offset_masked_fast,
-    trilinear_upsample_3d,
-)
+from vesuvius.neural_tracing.winding_models.kernels.huber import solve_huber_offset_masked_fast
+from vesuvius.neural_tracing.winding_models.kernels.upsample import trilinear_upsample_3d
 
 
 # ---------------------------------------------------------------------------

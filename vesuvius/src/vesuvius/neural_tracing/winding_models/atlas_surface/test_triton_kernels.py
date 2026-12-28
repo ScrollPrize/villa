@@ -15,16 +15,14 @@ from vesuvius.neural_tracing.winding_models.atlas_surface.model import (
     sample_grouped_3d,
 )
 from vesuvius.neural_tracing.winding_models.atlas_surface.train import load_v9_config
-from vesuvius.neural_tracing.winding_models.triton_kernels import (
-    HAS_TRITON,
-    VALID_VIT_ATTENTION_MODES,
-    conv333_cl,
-    group_norm_3d,
-    phasor_demod_pool_3d,
-    sample_grouped_3d_fast,
-    solve_huber_offset_masked_fast,
-    trilinear_upsample_3d,
-)
+from vesuvius.neural_tracing.winding_models.kernels._triton import HAS_TRITON
+from vesuvius.neural_tracing.winding_models.kernels.convolution import conv333_cl
+from vesuvius.neural_tracing.winding_models.kernels.group_norm import group_norm_3d
+from vesuvius.neural_tracing.winding_models.kernels.huber import solve_huber_offset_masked_fast
+from vesuvius.neural_tracing.winding_models.kernels.phasor import phasor_demod_pool_3d
+from vesuvius.neural_tracing.winding_models.kernels.sampling import sample_grouped_3d_fast
+from vesuvius.neural_tracing.winding_models.kernels.upsample import trilinear_upsample_3d
+from vesuvius.neural_tracing.winding_models.kernels.vit_attention import VALID_VIT_ATTENTION_MODES
 
 
 def test_trilinear_upsample_2x_cpu_and_cuda():
@@ -121,7 +119,7 @@ def test_group_norm_3d_fwd_bwd():
 @pytest.mark.skipif(not (torch.cuda.is_available() and HAS_TRITON), reason="needs CUDA + Triton")
 def test_huber_variable_sheet_count():
     """The first four counts occur at steps 4, 5, 7 and 22 of the 192³ training probe."""
-    from vesuvius.neural_tracing.winding_models.triton_kernels import _huber_tile
+    from vesuvius.neural_tracing.winding_models.kernels.huber import _huber_tile
 
     torch.manual_seed(136)
     for k, tile in ((2, 16), (9, 16), (3, 16), (7, 16), (16, 16), (17, 32), (33, 64)):
@@ -250,7 +248,7 @@ def test_pkv2_exact_log8_prefix_and_compile():
 
 
 def test_huber_bisect_tensor_sign_no_graph_break():
-    from vesuvius.neural_tracing.winding_models.triton_kernels import solve_huber_offset_masked_fast
+    from vesuvius.neural_tracing.winding_models.kernels.huber import solve_huber_offset_masked_fast
 
     if not (torch.cuda.is_available() and HAS_TRITON):
         pytest.skip("CUDA + Triton required")
@@ -307,7 +305,7 @@ def test_conv333_cl_matches_conv3d(cin, cout, dil):
 @pytest.mark.parametrize("cin,dilation,height", [(16, 4, 12), (16, 16, 12), (32, 1, 24), (64, 1, 12),
                                                   (16, 4, 64), (16, 16, 192), (64, 1, 32)])
 def test_snap_weight_gradient_strips(cin, dilation, height):
-    from vesuvius.neural_tracing.winding_models.triton_kernels import _conv333_weight_grad
+    from vesuvius.neural_tracing.winding_models.kernels.convolution import _conv333_weight_grad
 
     torch.manual_seed(28)
     x, g = [torch.randn(2, 8, height, 64, c, device="cuda", dtype=torch.bfloat16).movedim(-1, 1)
@@ -413,12 +411,12 @@ def test_compiled_checkpoint_rope_grads_match_eager(use_triton_attention, projec
 
     ref = grads(lambda x: blk(x, rope_coords=coords))
     if use_triton_attention:
-        from vesuvius.neural_tracing.winding_models.atlas_surface._attention import patch_attention48
+        from vesuvius.neural_tracing.winding_models.kernels.attention48 import patch_attention48
 
         patch_attention48(bb)
     bb.checkpoint_save_attention = True
     if projections != "none":
-        from vesuvius.neural_tracing.winding_models.atlas_surface._attention import patch_projection_checkpointing
+        from vesuvius.neural_tracing.winding_models.kernels.attention48 import patch_projection_checkpointing
 
         patch_projection_checkpointing(bb, projections)
     compiled_fn = torch.compile(
@@ -438,7 +436,7 @@ def test_compiled_checkpoint_rope_grads_match_eager(use_triton_attention, projec
 @pytest.mark.parametrize("tokens", [63, 128, 389])
 def test_attention48_matches_sdpa(tokens):
     """Include prefix tails, batched heads, noncontiguous qkv slices and upstream gradient."""
-    from vesuvius.neural_tracing.winding_models.atlas_surface._attention import _attn48
+    from vesuvius.neural_tracing.winding_models.kernels.attention48 import _attn48
 
     torch.manual_seed(11)
     packed = torch.randn(2, tokens, 3, 4, 48, device="cuda", dtype=torch.bfloat16, requires_grad=True)
@@ -459,7 +457,7 @@ def test_attention48_matches_sdpa(tokens):
 @pytest.mark.skipif(not (torch.cuda.is_available() and HAS_TRITON), reason="needs CUDA + Triton")
 @pytest.mark.parametrize("fine", [False, True])
 def test_stem_weight_gradient(fine):
-    from vesuvius.neural_tracing.winding_models.triton_kernels import patch_stem_grad
+    from vesuvius.neural_tracing.winding_models.kernels.convolution import patch_stem_grad
 
     torch.manual_seed(17)
     if fine:
@@ -487,7 +485,7 @@ def test_stem_weight_gradient(fine):
                     reason="needs SM80 + Triton")
 @pytest.mark.parametrize("bias", [False, True])
 def test_ampere_ct_stem(bias):
-    from vesuvius.neural_tracing.winding_models.triton_kernels import patch_stem_grad
+    from vesuvius.neural_tracing.winding_models.kernels.convolution import patch_stem_grad
 
     torch.manual_seed(45)
     conv = torch.nn.Conv3d(1, 32, 3, padding=1, bias=bias).cuda()
@@ -513,7 +511,7 @@ def test_ampere_ct_stem(bias):
 @pytest.mark.parametrize("cin,cout,stride", [(32, 32, 1), (32, 64, 2), (64, 32, 1), (64, 64, 1), (128, 64, 1)])
 def test_spatial_convolution_gradients(cin, cout, stride):
     """Include batch boundaries, non-cubic inputs and all eight parities of the stride-two gradient."""
-    from vesuvius.neural_tracing.winding_models.triton_kernels import patch_decoder_grad, patch_encoder_grad
+    from vesuvius.neural_tracing.winding_models.kernels.convolution import patch_decoder_grad, patch_encoder_grad
 
     torch.manual_seed(93)
     conv = torch.nn.Conv3d(cin, cout, 3, padding=1, bias=False, stride=stride)
@@ -538,7 +536,7 @@ def test_spatial_convolution_gradients(cin, cout, stride):
 @pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(
     not (torch.cuda.is_available() and HAS_TRITON), reason="needs CUDA + Triton"))])
 def test_upsampled_decoder_skip(device):
-    from vesuvius.neural_tracing.winding_models.triton_kernels import ConvGNSiLU3d
+    from vesuvius.neural_tracing.winding_models.kernels.group_norm import ConvGNSiLU3d
 
     torch.manual_seed(91)
     proj = ConvGNSiLU3d(torch.nn.Conv3d(9, 16, 1), torch.nn.GroupNorm(4, 16), torch.nn.SiLU())
@@ -577,7 +575,7 @@ def test_compiled_phasor_gradients():
 
 @pytest.mark.parametrize("outputs", [1, 5])
 def test_head_projection_fallback(outputs):
-    from vesuvius.neural_tracing.winding_models.atlas_surface._head_projection import HeadProjection3d
+    from vesuvius.neural_tracing.winding_models.kernels.head_projection import HeadProjection3d
 
     torch.manual_seed(43)
     layer = HeadProjection3d(32, outputs, fp32_out=outputs == 5)
@@ -601,7 +599,7 @@ def test_head_projection_dispatch(sm):
     from unittest.mock import patch
 
     from torch._subclasses.fake_tensor import FakeTensorMode
-    from vesuvius.neural_tracing.winding_models.atlas_surface import _head_projection as hp
+    from vesuvius.neural_tracing.winding_models.kernels import head_projection as hp
 
     with FakeTensorMode(), torch.device("cuda:0"), patch.object(torch.cuda, "get_device_capability", return_value=sm):
         layer = hp.HeadProjection3d(32, 5, fp32_out=True)
@@ -615,7 +613,7 @@ def test_head_projection_dispatch(sm):
 @pytest.mark.skipif(not (torch.cuda.is_available() and HAS_TRITON), reason="needs CUDA + Triton")
 @pytest.mark.parametrize("channels,outputs", [(16, 1), (32, 1), (64, 1), (32, 5)])
 def test_head_projection_gradients(channels, outputs):
-    from vesuvius.neural_tracing.winding_models.atlas_surface._head_projection import _head_project
+    from vesuvius.neural_tracing.winding_models.kernels.head_projection import _head_project
 
     torch.manual_seed(44)
     dtype = torch.float32 if outputs == 5 else torch.bfloat16

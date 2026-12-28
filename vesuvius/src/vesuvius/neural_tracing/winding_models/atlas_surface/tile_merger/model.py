@@ -22,7 +22,7 @@ from torch.utils.checkpoint import checkpoint
 from vesuvius.neural_tracing.winding_models.atlas_surface.model import (
     convert_conv3d_to_channels_last_3d,
 )
-from vesuvius.neural_tracing.winding_models.triton_kernels import trilinear_upsample_3d
+from vesuvius.neural_tracing.winding_models.kernels.upsample import trilinear_upsample_3d
 from .ops import (
     MERGER_IN_CHANNELS,
     TILE_HALF_SIDE,

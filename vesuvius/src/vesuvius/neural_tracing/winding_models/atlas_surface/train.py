@@ -89,7 +89,7 @@ from vesuvius.neural_tracing.winding_models.atlas_surface.model import (
 from vesuvius.neural_tracing.winding_models.atlas_surface.tiled_stitch import (
     save_v9_flattened_sheets_figure,
 )
-from vesuvius.neural_tracing.winding_models.triton_kernels import trilinear_upsample_3d
+from vesuvius.neural_tracing.winding_models.kernels.upsample import trilinear_upsample_3d
 
 
 # ---------------------------------------------------------------------------
@@ -1065,7 +1065,10 @@ class _V9TrainStepModule(nn.Module):
                 torch.profiler.record_function("atlas/model_forward"):
             if cfg.get("architecture") == V15:
                 view = batch.get("face_teacher")
-                predict_context = bool(cfg.get("context_winding_weight") or cfg.get("context_label_weight"))
+                is_coarse_2x = bool(cfg.get("coarse_pyramid_2x") or cfg.get("coarse_unet_2x"))
+                predict_context = bool(
+                    not is_coarse_2x and (cfg.get("context_winding_weight") or cfg.get("context_label_weight"))
+                )
                 target = (losses_v15.face_target(ema_model, view, include_context=bool(cfg.get("context_winding_weight")))
                           if view is not None else None)
                 condition = neighbors.training_condition(batch, ct, ema_model)
@@ -1176,17 +1179,18 @@ class _V9TrainStepModule(nn.Module):
                                                context_direction_weight=total.new_tensor(dw),
                                                outer_pred=predicted.detach(), outer_ref=reference.detach(),
                                                face_diagonal=total.new_tensor(float(diagonal)))
-                    if cfg.get("context_label_weight"):
-                        lw = cfg["context_label_weight"] * context_supervision_scale
-                        if use_signed_ctx:
-                            label_loss, coverage = losses_v15.context_signed_label_loss(
-                                out["phi_context"], batch["context_points"].to(device, non_blocking=True), ct.shape[-1])
-                        else:
-                            label_loss, coverage = losses_v15.context_label_loss(
-                                out["phi_context"], batch["context_pairs"].to(device, non_blocking=True), ct.shape[-1])
-                        total = total + lw * label_loss
-                        metrics.update(context_label_loss=label_loss.detach(),
-                                       context_label_weight=total.new_tensor(lw), context_labeled=coverage)
+            if cfg.get("context_label_weight"):
+                phi_ctx_field = out["phi_global"] if "phi_global" in out else out["phi_context"]
+                lw = cfg["context_label_weight"] * context_supervision_scale
+                if bool(cfg.get("context_signed_loss", False)):
+                    label_loss, coverage = losses_v15.context_signed_label_loss(
+                        phi_ctx_field, batch["context_points"].to(device, non_blocking=True), ct.shape[-1])
+                else:
+                    label_loss, coverage = losses_v15.context_label_loss(
+                        phi_ctx_field, batch["context_pairs"].to(device, non_blocking=True), ct.shape[-1])
+                total = total + lw * label_loss
+                metrics.update(context_label_loss=label_loss.detach(),
+                               context_label_weight=total.new_tensor(lw), context_labeled=coverage)
             if out_b is not None:
                 siam_w = float(cfg["siamese_overlap_weight"]) * mv_scale
                 siam_loss, sm = losses_v15.siamese_overlap_loss(
@@ -1923,7 +1927,7 @@ def load_v9_config(cfg_path: Path | None, *, resume: str = "", extra_defaults: d
         "phase_snap_width": 0,          # >0: full-resolution SheetSnapHead of this width on top of the phasor refinement
         "phase_snap_max_turns": 0.3,
         "phase_snap_extra_dilations": [],  # further dilated layers of the snap head, e.g. [8, 16]
-        "phase_snap_triton": False,  # snap head 3³ convolutions through triton_kernels.conv333_cl (same weights)
+        "phase_snap_triton": False,  # snap head 3³ convolutions through kernels.convolution.conv333_cl (same weights)
         "snap_lr": 3.0e-4,
         "phase_gt_192_weight": 0.0,     # phase_gt_loss also on phi_192 (direct mode: known wrap ids with one integer offset)
         "sheet_int_192_weight": 0.0,    # every label point of a sheet on one integer of phi_192 (sheet_integer_loss)
@@ -2109,7 +2113,8 @@ def load_v9_config(cfg_path: Path | None, *, resume: str = "", extra_defaults: d
                         coarse_random_origin=True, coarse_origin_margin_cells=1, coarse_lr=1.e-4,
                         coarse_grad_checkpointing=False, siamese_max_shift_cells=6, checkpoint_save_attention=False,
                         checkpoint_save_projections="none", triton_attention_48=False, triton_stem_grad=False,
-                        triton_encoder_grad=False, triton_decoder_grad=False, triton_head_projection=False, compile_phasor=False,
+                        triton_encoder_grad=False, triton_decoder_grad=False, cuda_winograd=False,
+                        triton_head_projection=False, compile_phasor=False,
                         decoder_grad_checkpointing=True, distill_teacher_ckpt="",
                         distill_hold_steps=1500, distill_decay_steps=1500)
     if cfg_path is not None:
@@ -2217,15 +2222,22 @@ def load_v9_config(cfg_path: Path | None, *, resume: str = "", extra_defaults: d
         diag = defaults["face_diagonal_prob"]
         if type(diag) not in (int, float) or not 0 <= diag <= 1:
             raise ValueError("face_diagonal_prob must be in [0,1]")
-        if (defaults["context_direction_weight"] or defaults["context_label_weight"] or diag):
-            if not defaults["context_winding_weight"] or defaults["side"] < 64:
-                raise ValueError("Extended context supervision requires context_winding_weight and side >= 64")
         if type(defaults["context_2x"]) is not bool:
             raise ValueError("context_2x must be a boolean")
         if type(defaults["coarse_pyramid_2x"]) is not bool:
             raise ValueError("coarse_pyramid_2x must be a boolean")
         if type(defaults["coarse_unet_2x"]) is not bool:
             raise ValueError("coarse_unet_2x must be a boolean")
+        is_coarse_2x_cfg = bool(defaults["coarse_pyramid_2x"] or defaults["coarse_unet_2x"])
+        if defaults["context_direction_weight"] or diag:
+            if not defaults["context_winding_weight"] or defaults["side"] < 64:
+                raise ValueError("Extended context supervision requires context_winding_weight and side >= 64")
+        if defaults["context_label_weight"]:
+            if is_coarse_2x_cfg:
+                if defaults["side"] < 32:
+                    raise ValueError("Coarse full-box label supervision requires side >= 32")
+            elif not defaults["context_winding_weight"] or defaults["side"] < 64:
+                raise ValueError("Extended context supervision requires context_winding_weight and side >= 64")
         if sum(bool(defaults[k]) for k in ("context_2x", "coarse_pyramid_2x", "coarse_unet_2x")) > 1:
             raise ValueError("context_2x, coarse_pyramid_2x and coarse_unet_2x are mutually exclusive")
         if defaults["checkpoint_save_projections"] not in ("none", "outputs", "outputs_qkv", "mlp"):
@@ -2234,7 +2246,7 @@ def load_v9_config(cfg_path: Path | None, *, resume: str = "", extra_defaults: d
         if type(decoder_ckpt) is not bool and decoder_ckpt not in ("selective", "spatial"):
             raise ValueError("decoder_grad_checkpointing must be a boolean, 'selective' or 'spatial'")
         for key in ("checkpoint_save_attention", "triton_attention_48", "triton_stem_grad", "triton_encoder_grad",
-                    "triton_decoder_grad", "triton_head_projection", "compile_phasor"):
+                    "triton_decoder_grad", "cuda_winograd", "triton_head_projection", "compile_phasor"):
             if type(defaults[key]) is not bool:
                 raise ValueError(f"{key} must be a boolean")
         if defaults["coarse_pyramid_2x"] and defaults["context_2x"]:
@@ -2344,6 +2356,8 @@ def build_train_dataset(cfg: dict, index_data: dict, *, start_step: int = 0, ran
         face_diagonal_prob=cfg.get("face_diagonal_prob", 0.),
         context_labels=bool(cfg.get("context_label_weight")),
         context_signed_labels=bool(cfg.get("context_signed_loss", False)),
+        context_border_margin=7.5 if (cfg.get("coarse_pyramid_2x", False) or cfg.get("coarse_unet_2x", False)) else 15.5,
+        context_max_points=512 if (cfg.get("coarse_pyramid_2x", False) or cfg.get("coarse_unet_2x", False)) else 256,
         neighbor_stride=cfg.get("neighbor_stride", 0),
         defer_quads=cfg.get("quad_backend") == "cuda",
         base_seed=int(cfg["seed"]),
@@ -3065,6 +3079,7 @@ def main() -> None:
         t_cfg["triton_stem_grad"] = False
         t_cfg["triton_encoder_grad"] = False
         t_cfg["triton_decoder_grad"] = False
+        t_cfg["cuda_winograd"] = False
         distill_teacher = build_v9_model(t_cfg, init_backbone="none", grad_checkpointing=False).to(device).eval()
         t_sd = {k.replace("_orig_mod.", "").replace("module.", ""): v for k, v in t_ck["ema_model"].items()}
         distill_teacher.load_state_dict(t_sd, strict=True)

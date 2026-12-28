@@ -618,7 +618,7 @@ def test_sync_free_cc_and_compiled_192_losses():
         sheet_integer_loss,
         snap_slope_loss,
     )
-    from vesuvius.neural_tracing.winding_models.triton_kernels import filter_small_cc_3d
+    from vesuvius.neural_tracing.winding_models.kernels.components import filter_small_cc_3d
 
     # 1. filter_small_cc_3d CUDA vs CPU exact match
     lab = torch.zeros((3, 16, 16, 16), dtype=torch.int32)

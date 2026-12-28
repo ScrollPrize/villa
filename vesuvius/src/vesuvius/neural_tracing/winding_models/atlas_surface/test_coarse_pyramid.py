@@ -322,7 +322,7 @@ def test_checkpointed_coarse_attention_gradients(full_checkpoint, projections):
 
 def test_outputs_qkv_checkpoint_policy():
     from torch.utils.checkpoint import CheckpointPolicy
-    from ._attention import _projection_policy
+    from ..kernels.attention48 import _projection_policy
 
     x = torch.empty(7, 16)
     qkv = torch.empty(16, 48)
@@ -331,6 +331,18 @@ def test_outputs_qkv_checkpoint_policy():
         assert _projection_policy(None, op, *args, qkv, **kwargs) == CheckpointPolicy.MUST_SAVE
     gate = _projection_policy(None, torch.ops.aten.addmm.default, torch.empty(128), x, torch.empty(16, 128), **kwargs)
     assert gate == CheckpointPolicy.PREFER_RECOMPUTE
+
+
+def test_winograd_checkpoint_policy():
+    from torch.utils.checkpoint import CheckpointPolicy
+
+    op = torch.ops.winding_atlas.winograd_conv.default
+    pointwise = torch.empty(32, 32, 1, 1, 1)
+    for policy in (atlas_model._save_convolutions, atlas_model._save_spatial_convolutions):
+        assert policy(None, op) == CheckpointPolicy.MUST_SAVE
+    assert atlas_model._save_spatial_convolutions(
+        None, torch.ops.aten.convolution.default, None, pointwise
+    ) == CheckpointPolicy.PREFER_RECOMPUTE
 
 
 def test_resolve_config_coarse_pyramid(tmp_path):
@@ -347,19 +359,22 @@ def test_resolve_config_coarse_pyramid(tmp_path):
     assert resolved["triton_stem_grad"] is False
     assert resolved["triton_encoder_grad"] is False
     assert resolved["triton_decoder_grad"] is False
+    assert resolved["cuda_winograd"] is False
     assert resolved["triton_head_projection"] is False
     assert resolved["compile_phasor"] is False
     assert resolved["decoder_grad_checkpointing"] is True
     for key in ("checkpoint_save_attention", "checkpoint_save_projections", "decoder_grad_checkpointing",
                 "triton_attention_48", "triton_stem_grad", "triton_encoder_grad", "triton_decoder_grad",
-                "triton_head_projection", "compile_phasor"):
+                "cuda_winograd", "triton_head_projection", "compile_phasor"):
         cfg_path.write_text(json.dumps(dict(base_cfg, **{key: "false"})))
         with pytest.raises(ValueError, match=key):
             train.load_v9_config(cfg_path)
 
     cfg_path.write_text(json.dumps(dict(base_cfg, checkpoint_save_attention=True, decoder_grad_checkpointing=False,
-                                      checkpoint_save_projections="outputs_qkv", triton_head_projection=True)))
+                                      checkpoint_save_projections="outputs_qkv", triton_head_projection=True,
+                                      cuda_winograd=True)))
     model = train.build_v9_model(train.load_v9_config(cfg_path), init_backbone="none", grad_checkpointing=True)
+    assert any(hasattr(layer, "_winograd_fallback") for layer in model.backbone.modules())
     assert model.backbone.grad_checkpointing and model.backbone.checkpoint_save_attention
     assert not model.decoder_grad_checkpointing
     for layer in (model.heads["band"], model.heads["Q"][3], model.heads["snap"].out_proj):

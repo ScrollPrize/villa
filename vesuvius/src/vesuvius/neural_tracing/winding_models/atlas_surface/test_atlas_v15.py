@@ -400,7 +400,7 @@ def _quad_inputs():
 
 
 def test_quads_binned_in_input_order():
-    from . import _quad_cuda as cuda, _exact_quad_sdf as cpu
+    from ..kernels import quad_cuda as cuda, quad_sdf as cpu
     if cpu._load_native_lib() is None:
         pytest.skip("No C++ compiler")
     packed, offsets, ids = cuda.pack_quads(17, _quad_inputs(), shell=4.5, half=3.)
@@ -414,7 +414,8 @@ def test_quads_binned_in_input_order():
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @pytest.mark.parametrize("scale", [1., .5])
 def test_cuda_quad_parity_and_rank_device(scale):
-    from . import _quad_cuda as cuda, _exact_quad_sdf as cpu, dataset as ds
+    from . import dataset as ds
+    from ..kernels import quad_cuda as cuda, quad_sdf as cpu
     sheets = _quad_inputs()
     kwargs = dict(shell=ds.SHELL * scale, half=ds.HALF * scale, lateral=ds.LATERAL * scale,
                   near_normal=ds.NEAR_NORMAL * scale)

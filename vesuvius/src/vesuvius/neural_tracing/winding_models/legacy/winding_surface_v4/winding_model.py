@@ -24,13 +24,13 @@ from vesuvius.neural_tracing.winding_models.atlas_winding.atlas_mini_h import (
     WIDTHS,
     standardise,
 )
-from vesuvius.neural_tracing.winding_models.triton_kernels import (
+from vesuvius.neural_tracing.winding_models.kernels.convolution import convert_conv3d_to_channels_last_3d
+from vesuvius.neural_tracing.winding_models.kernels.group_norm import (
     ConvGNSiLU3d,
     ConvGNSiLUConv3d,
-    convert_conv3d_to_channels_last_3d,
     group_norm_3d,
-    trilinear_upsample_3d,
 )
+from vesuvius.neural_tracing.winding_models.kernels.upsample import trilinear_upsample_3d
 
 
 class _ZeroRes3dBlock(nn.Module):

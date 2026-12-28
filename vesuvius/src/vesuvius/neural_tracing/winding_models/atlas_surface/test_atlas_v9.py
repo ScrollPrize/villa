@@ -363,8 +363,9 @@ def test_Q_tensor_closed_form_eigen_and_oh_equivariance():
 def test_split_upsample_gradient_layout():
     """Decoder cat gradients have twice the spatial stride of dense NDHWC."""
     import torch
-    from vesuvius.neural_tracing.winding_models.triton_kernels import (
-        _contiguous_upsample_grad, _separable_trilinear_bwd,
+    from vesuvius.neural_tracing.winding_models.kernels.upsample import (
+        _contiguous_upsample_grad,
+        _separable_trilinear_bwd,
     )
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -393,7 +394,7 @@ def test_atlas_v9_model_architecture_fp32_pyramid_and_param_groups():
         align_phase_circular_3d,
         sample_volume_points,
     )
-    from vesuvius.neural_tracing.winding_models.triton_kernels import trilinear_upsample_3d
+    from vesuvius.neural_tracing.winding_models.kernels.upsample import trilinear_upsample_3d
 
     model = AtlasV9Model(init_backbone="none", grad_checkpointing=False)
     # Zero ConvTranspose3d modules anywhere in the clean decoder
@@ -1086,7 +1087,7 @@ def test_audit_figure_helpers_smoke(tmp_path):
 def test_native_cpp_quad_sdf_matches_numpy_fallback():
     """Verify the portable C++17 quad SDF matches the pure-NumPy analytical fallback."""
     from vesuvius.neural_tracing.winding_models.atlas_surface import dataset as ds_mod
-    from vesuvius.neural_tracing.winding_models.atlas_surface._exact_quad_sdf import _load_native_lib
+    from vesuvius.neural_tracing.winding_models.kernels.quad_sdf import _load_native_lib
 
     if _load_native_lib() is None:
         return
