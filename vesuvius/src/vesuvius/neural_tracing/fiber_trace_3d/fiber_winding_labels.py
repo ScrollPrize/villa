@@ -39,6 +39,9 @@ crossing filter, ordered by the scaffold's signed normals. ``--field-crossings``
 crossing's event index and ``crossing`` its identity. ``--scaffold-override`` turns a classifier's
 result for them into the scaffold solve's ``constraints.distance_override``.
 
+``--winding-override`` (``winding_distance_override``) turns a classifier's result for the sign-ordered crossings
+(perpendicular and parallel) into the winding solve's ``distance_override``.
+
 The work is native (``vc_object_store.fiber_crossing_export`` on the winding
 graph's events). The output is a directory (``write_crossings``, read with
 ``read_crossings``, memory-mapped): one ``.npy`` per column - ``row`` (graph
@@ -271,6 +274,50 @@ def scaffold_distance_override(crossings, inferred):
     return dict(crossing=names[stated].tolist(), distance=distance[stated].tolist(), farther=[])
 
 
+OFFSET = dict(perpendicular=0.5, parallel=0.0)  # turns between the two fibers of a distance-0 crossing
+CLOSE_VOXELS = 5.0  # anchors closer than this are one contact: distance 0, whatever the classifier says
+
+
+def winding_distance_override(pairs):
+    """A distance classifier's result (``infer_crossings``) for sign-ordered crossing sets, as the winding
+    solve's ``distance_override`` columns: ``row``, ``distance``, ``farther`` and ``at_least``, and a report per kind.
+
+    `pairs`: (crossing set, classifier result) per kind. The classes are integer winding distances with an open
+    last class ("k or more"). A class below it is a distance in the graph's convention (the class plus the kind's
+    offset: perpendicular half a turn, parallel none). The open class states no distance but a floor, ``at_least``
+    (k plus the offset), used with the stage's ``at_least_bounds``. A crossing whose anchors are closer than
+    ``CLOSE_VOXELS`` is distance 0. ``farther`` is all false: without the column the stage would read class 2 as
+    the three-class heads' "farther"."""
+    rows, distances, floors, report = [], [], [], {}
+    for crossings, inferred in pairs:
+        columns, _, meta = read_crossings(crossings)
+        kind, inferred = meta['kind'], np.load(inferred)
+        classes = [str(c) for c in inferred['classes']]
+        if not classes[-1].endswith('+'):
+            raise ValueError(f'{crossings}: the classifier has no open last class ("k+"): {classes}')
+        if not np.array_equal(inferred['row'], columns['row']):
+            raise ValueError(f'{crossings}: the classifier result is not of this crossing set')
+        distance, predicted = np.array(inferred['distance'], float), np.asarray(inferred['predicted'])
+        gap = np.asarray(columns['anchor_outer'], float) - np.asarray(columns['anchor_inner'], float)
+        close = np.linalg.norm(gap, axis=1) < CLOSE_VOXELS
+        unbounded = (predicted == len(classes) - 1) & ~close
+        distance[close] = OFFSET[kind]
+        if not (np.isnan(distance[unbounded]).all() and np.isfinite(distance[~unbounded]).all()):
+            raise ValueError(f'{crossings}: distances are stated for exactly the classes below the open one')
+        rows.append(np.asarray(inferred['row']))
+        distances.append(distance)
+        floors.append(np.where(unbounded, OFFSET[kind] + len(classes) - 1, np.nan))
+        report[kind] = dict(rows=int(len(distance)), close_percent=round(100 * float(close.mean()), 3),
+                            at_least_percent=round(100 * float(unbounded.mean()), 2),
+                            class_percent={c: round(100 * float((predicted == k).mean()), 2)
+                                           for k, c in enumerate(classes)})
+    row = np.concatenate(rows)
+    if len(np.unique(row)) != len(row):
+        raise ValueError('the crossing sets share graph rows')
+    return dict(row=row, distance=np.concatenate(distances), farther=np.zeros(len(row), bool),
+                at_least=np.concatenate(floors)), report
+
+
 def _positions(ids, names):
     order = np.argsort(ids, kind='stable')
     at = np.searchsorted(ids, names, sorter=order)
@@ -292,12 +339,20 @@ def main(argv=None):
     parser.add_argument('--scaffold-override', nargs=2, metavar=('CROSSINGS', 'INFERRED'),
                         help="write the scaffold solve's distance_override (JSON) from the --scaffold-crossings "
                              "result and a classifier's result for it (also for a field comparison's crossings)")
+    parser.add_argument('--winding-override', nargs=2, action='append', metavar=('CROSSINGS', 'INFERRED'),
+                        help="write the winding solve's distance_override (npz) from a sign-ordered crossing set "
+                             "and a distance classifier's result for it; once per kind")
     parser.add_argument('--kind', choices=tuple(CLASSES), default='perpendicular')
     parser.add_argument('--order', choices=('winding', 'sign'), default='winding',
                         help="winding: labels from the config's winding solve; sign: unlabelled, ordered by the sign solve")
-    parser.add_argument('--out', required=True, help='output directory (with --scaffold-override: a JSON file)')
+    parser.add_argument('--out', required=True, help='output directory (--scaffold-override: a JSON file, --winding-override: an npz)')
     parser.add_argument('--workers', type=int, default=32)
     args = parser.parse_args(argv)
+    if args.winding_override:
+        override, report = winding_distance_override(args.winding_override)
+        np.savez(args.out, **override)
+        print(json.dumps(report, indent=1))
+        return
     if args.scaffold_override:
         override = scaffold_distance_override(*args.scaffold_override)
         Path(args.out).write_text(json.dumps(override))

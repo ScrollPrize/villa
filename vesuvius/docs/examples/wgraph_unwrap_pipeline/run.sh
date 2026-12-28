@@ -38,7 +38,9 @@ for kind in perpendicular parallel; do
 done
 step infer-perpendicular infer "$HEAD_PERPENDICULAR" perpendicular
 step infer-parallel infer "$HEAD_PARALLEL" parallel
-step override $PYTHON $HERE/override.py $RUN $RUN/inference $RUN/override.npz
+step override $PYTHON -m vesuvius.neural_tracing.fiber_trace_3d.fiber_winding_labels --out $RUN/override.npz \
+  --winding-override $RUN/perpendicular $RUN/inference/perpendicular.npz \
+  --winding-override $RUN/parallel $RUN/inference/parallel.npz
 step winding $PYTHON -m vesuvius.wgraph winding $RUN/winding.json -i $RUN/pass2/signs.vcobj -o $RUN/winding.vcobj
 echo "pipeline done" >> "$RUN/times.log"
 [ "$INSPECT" = inspect ] || exit 0

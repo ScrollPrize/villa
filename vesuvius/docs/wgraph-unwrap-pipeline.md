@@ -1,7 +1,7 @@
 # Fiber winding pipeline: from a CT volume to solved windings
 
-Status: draft. The stages, commands and settings are those of the PHercParis4 run; the pipeline is still being
-tested and finalized.
+The stages, commands and settings are those of the PHercParis4 run. Stages 5-16 and the inspection part were run
+as written on the z slab; the commands of stages 1-4 are from the tools' documentation.
 
 This document describes the whole workflow in the order it runs, with the commands for a full scroll and for a
 small z slab that exercises every stage in under an hour. The pipeline ends with the winding solve: every traced
@@ -22,7 +22,6 @@ Configs and the run script are in [examples/wgraph_unwrap_pipeline](examples/wgr
 | `run.sh` | Runs stages 5-16 below from the settings file, with `inspect` also part 2; resumable. |
 | `trace.json` | Fiber tracer config (stage 2). |
 | `stream_import.json`, `pass1/`, `neighbours.json`, `pass2/`, `listing.json`, `winding.json` | Stage config templates; `${NAME}` is filled from the settings file. |
-| `override.py` | Builds the winding solve's distance override from the classifier output (stage 15). |
 | `slab/` | The two configs that differ for the z slab run: `trace.json`, `stream_import.json`. |
 | `inspection/` | Part 2: fiber cache, winding map, spiral fibers and section unwrap configs, `draw_spiral_fibers.py`. |
 
@@ -44,7 +43,7 @@ Configs and the run script are in [examples/wgraph_unwrap_pipeline](examples/wgr
 | 12 | Pass 2 normal signs | `vc_wgraph sign` | `pass2/signs.vcobj` |
 | 13 | Crossing listings | `fiber_winding_labels --order sign` | `perpendicular/`, `parallel/` |
 | 14 | Classifier inference | `dinovol_2.winding.infer_crossings` | `inference/<kind>.npz` |
-| 15 | Distance override | `override.py` | `override.npz` |
+| 15 | Distance override | `fiber_winding_labels --winding-override` | `override.npz` |
 | 16 | Winding solve | `vc_wgraph winding` | `winding.vcobj` |
 
 Inputs that this pipeline does not produce:
@@ -52,19 +51,34 @@ Inputs that this pipeline does not produce:
 | Input | Used by |
 |---|---|
 | CT volume (OME-Zarr, open-data catalog or local) | 1, 2, 3, 14, inspection |
-| Trained fiber model and Lasagna model snapshots | 1 |
 | Embedding backbone checkpoint | 3 |
 | Trained fold probe (`probe.pt`) | 4 |
 | Umbilicus (scroll axis, with the winding direction) | 6, 10, 16, inspection |
+| Fiber model snapshot `20261018133330` | 1 |
 | Trained winding-distance classifier heads (perpendicular, parallel) | 14 |
 
 Published models (Hugging Face, `hf download <repo> --local-dir <dir>`):
 
 | Model | Repository | Used by |
 |---|---|---|
+| Lasagna model `20260419180421` | [scrollprize/lasagna](https://huggingface.co/scrollprize/lasagna) (`model_current.pt`) | 1 |
 | Embedding backbone | [scrollprize/g256_compassrope_qknorm_step_781000](https://huggingface.co/scrollprize/g256_compassrope_qknorm_step_781000) | 3 |
 | Fold probe | [scrollprize/fold_probe](https://huggingface.co/scrollprize/fold_probe) | 4 |
 | Winding-distance classifier | [scrollprize/fiber_winding_distance_classifier](https://huggingface.co/scrollprize/fiber_winding_distance_classifier) (`perpendicular/`, `parallel/`) | 14 |
+
+Published data of PHercParis4 (`s3://vesuvius-challenge-open-data/PHercParis4/`), usable in place of stages 1-2 and
+as the umbilicus:
+
+| Data | Location |
+|---|---|
+| Umbilicus | `representations/umbilicus/20260411134726-umbilicus-20260524235033.json` |
+| Fiber prediction and its `inference.json` | `representations/predictions/fibers/20260411134726-fibers-20261018133330-L1/` |
+| Lasagna prediction and its `inference.json` | `representations/predictions/lasagna/20260411134726-lasagna-20260419180421-L2/` |
+
+`inference.json` is the provenance record the inference writes beside every prediction: model checkpoint and its
+hash, the input volume and level, tile settings and the code revision. The extraction (stages 6 and 10) takes the
+one of each prediction (`NORMAL_PROVENANCE`, `WINDING_PROVENANCE`) and stores it in the constraint store, so a
+store names the exact predictions it was built from.
 
 Remote data is read through the global VC3D cache root; the tools take no per-run cache directory.
 
@@ -173,7 +187,9 @@ python -m dinovol_2.winding.infer_crossings $HEAD_PERPENDICULAR --crossings $RUN
   --device cuda:$GPU --slab-chunk-rows 2 --workers 24 --reader-threads 16 --batch 8192 --gpu-pooling
 #   ... the same with $HEAD_PARALLEL and "parallel"
 # 15 distance override
-python vesuvius/docs/examples/wgraph_unwrap_pipeline/override.py $RUN $RUN/inference $RUN/override.npz
+python -m vesuvius.neural_tracing.fiber_trace_3d.fiber_winding_labels --out $RUN/override.npz \
+  --winding-override $RUN/perpendicular $RUN/inference/perpendicular.npz \
+  --winding-override $RUN/parallel $RUN/inference/parallel.npz
 # 16 winding solve
 vc_wgraph winding $RUN/winding.json -i $RUN/pass2/signs.vcobj -o $RUN/winding.vcobj
 ```
@@ -201,7 +217,7 @@ vc_wgraph winding $RUN/winding.json -i $RUN/pass2/signs.vcobj -o $RUN/winding.vc
   training (`dinovol_2.winding.train`) or, for a run trained before the weights carried their feature
   settings, by `python -m dinovol_2.winding.snapshot RUN OUT`. The five-class heads predict integer winding distances 0, 1, 2, 3 and "4 or more" for every
   crossing. The classifier reads the whole embedding once per process, so each listing is one process.
-- **Override.** Classes 0-3 become distances in the graph's convention (perpendicular d + 0.5 turns, parallel d).
+- **Override.** The classifier replaces the measured winding distances of the solve. Classes 0-3 become distances in the graph's convention (perpendicular d + 0.5 turns, parallel d).
   Class "4 or more" gives no distance but a lower bound (`at_least` 4.5 / 4, with `at_least_bounds`). Crossings
   whose anchors are closer than 5 voxels are direct / same. `farther` is all false.
 - **Winding solve.** IRLS with weights parallel 0.1, perpendicular 1, sign 3; `crossing_filter` on;

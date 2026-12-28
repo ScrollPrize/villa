@@ -146,6 +146,10 @@ or a winding classifier's. Every stage and input that uses a distance follows th
   crossing it does not name, or names with NaN, keeps no distance. It still gives its sign constraint, and its
   weight is not damped by a distance (`inverse_square` damps only crossings that have one). There is no fallback
   to the measured distance.
+- `python -m vesuvius.neural_tracing.fiber_trace_3d.fiber_winding_labels --winding-override CROSSINGS INFERRED`
+  (once per kind, `--out override.npz`) writes the winding stage's override from a distance classifier with an open
+  last class ("k or more"): the classes below it as distances, the open class as an `at_least` floor, crossings
+  with anchors closer than 5 voxels as distance 0.
 - A classifier states a distance for the classes that fix one: perpendicular direct 0.5 turns and one over 1.5;
   parallel same 0 and one over 1. A crossing classed "farther" keeps its measured (lasagna) distance - the one
   approved use of it besides sign-stage weighting (user, 2026-12-11) - floored in steps at its class: two steps
