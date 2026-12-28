@@ -302,6 +302,32 @@ def test_warm_start_coarse_unet_from_coarse_pyramid_and_v15():
     assert torch.equal(dst.coarse_scale_embed, src_cp.coarse_scale_embed)
     assert torch.equal(dst.coarse_token_features.tokens_proj[0].weight, src_cp.decoder.tokens_proj[0].weight)
     assert torch.equal(dst.heads["phi_coarse"].linear.weight, src_cp.heads["phi_coarse"].linear.weight)
+    assert torch.equal(dst.decoder.encoder.stem.convs[0].conv.weight, src_cp.backbone.down_projection.stem.convs[0].conv.weight)
+    assert torch.equal(dst.decoder.encoder.stages[3].blocks[0].conv1.conv.weight, src_cp.backbone.down_projection.stages[3].blocks[0].conv1.conv.weight)
+    assert torch.equal(dst.decoder.block_48.first.weight, src_cp.decoder.block_48.first.weight)
+    assert torch.equal(dst.heads["band"].weight, src_cp.heads["band"].weight)
+    assert torch.equal(dst.heads["Q"][0].weight, src_cp.heads["Q"][0].weight)
+    assert torch.equal(dst.heads["snap"].inp.weight, src_cp.heads["snap"].inp.weight)
+    # delta_phi_48 stays fresh (zero-init)
+    assert dst.heads["delta_phi_48"].linear.weight.abs().max() == 0.0
+    # Fine encoder must be an independent clone (mutating fine encoder does not touch coarse down_projection)
+    assert dst.decoder.encoder.stem.convs[0].conv.weight.data_ptr() != dst.backbone.down_projection.stem.convs[0].conv.weight.data_ptr()
+
+    # 1b) Verify widened 128/64 decoder (`block_96_ext`) also transfers 100% of decoder + band/Q/snap
+    src_w = atlas_model.AtlasV9Model(
+        init_backbone="none", geometry_v15=True, coarse_pyramid_2x=True,
+        phase_head_res=True, pooled_phasor_grid=4, phase_snap_width=8, widths=(256, 128, 128, 64),
+    )
+    dst_w = atlas_model.AtlasV9Model(
+        init_backbone="none", geometry_v15=True, coarse_unet_2x=True,
+        phase_head_res=True, pooled_phasor_grid=0, phase_snap_width=8, widths=(256, 128, 128, 64),
+    )
+    train._warm_start_from_ema(dst_w, {"ema_model": src_w.state_dict(), "cfg": {"coarse_pyramid_2x": True}})
+    assert torch.equal(dst_w.decoder.block_96_ext.first.weight, src_w.decoder.block_96_ext.first.weight)
+    assert torch.equal(dst_w.decoder.block_192.first.weight, src_w.decoder.block_192.first.weight)
+    assert torch.equal(dst_w.heads["band"].weight, src_w.heads["band"].weight)
+    assert torch.equal(dst_w.heads["Q"][0].weight, src_w.heads["Q"][0].weight)
+    assert torch.equal(dst_w.heads["snap"].inp.weight, src_w.heads["snap"].inp.weight)
 
     # 2) Warm-start from single-scale v15 (clones heads.phi_24 -> heads.phi_coarse)
     src_v15 = atlas_model.AtlasV9Model(
@@ -321,14 +347,264 @@ def test_resolve_config_coarse_unet_siamese(tmp_path):
     cfg_path.write_text(json.dumps(base_cfg))
     resolved = train.load_v9_config(cfg_path)
     assert resolved["coarse_unet_2x"] is True
-    assert resolved["pooled_phasor_grid"] == 0
+    assert resolved["coarse_band_q"] is True
+    assert resolved["coarse_band_q_weight"] == 0.5
+    assert resolved["pooled_phasor_grid"] == 16
     assert resolved["siamese_overlap_weight"] == 0.5
+
+    # Also allow pooled_phasor_grid == 0 on coarse_unet_2x
+    cfg_path.write_text(json.dumps(dict(base_cfg, pooled_phasor_grid=0)))
+    assert train.load_v9_config(cfg_path)["pooled_phasor_grid"] == 0
 
     # Mutual exclusion check
     cfg_path.write_text(json.dumps(dict(base_cfg, coarse_pyramid_2x=True)))
     with pytest.raises(ValueError, match="mutually exclusive"):
         train.load_v9_config(cfg_path)
-    # Reject pooled_phasor_grid > 0 on coarse_unet_2x
-    cfg_path.write_text(json.dumps(dict(base_cfg, pooled_phasor_grid=16)))
-    with pytest.raises(ValueError, match="PooledPhasorHead"):
-        train.load_v9_config(cfg_path)
+
+
+def test_distill_2vit_teacher_target_loss_and_anneal_schedule():
+    torch.manual_seed(23)
+    assert train.compute_distill_scale(1, 1500, 1500) == 1.0
+    assert train.compute_distill_scale(1500, 1500, 1500) == 1.0
+    assert abs(train.compute_distill_scale(2250, 1500, 1500) - 0.5) < 1e-6
+    assert train.compute_distill_scale(3000, 1500, 1500) == 0.0
+    assert train.compute_distill_scale(5000, 1500, 1500) == 0.0
+
+    teacher = atlas_model.AtlasV9Model(
+        init_backbone="none", geometry_v15=True, coarse_pyramid_2x=True,
+        phase_head_res=True, pooled_phasor_grid=4, phase_snap_width=8, widths=(32, 24, 16, 16),
+    ).eval()
+    student = _tiny_coarse_unet()
+
+    # Teacher must ONLY run its fine ViT (1 call), NEVER predict_coarse!
+    t_coarse_calls = [0]
+    orig_pc = teacher.predict_coarse
+    def _wrap_pc(*a, **kw):
+        t_coarse_calls[0] += 1
+        return orig_pc(*a, **kw)
+    teacher.predict_coarse = _wrap_pc
+
+    ct = torch.randint(20, 220, (2, 32, 32, 32), dtype=torch.uint8)
+    ctx = torch.randint(20, 220, (2, 32, 32, 32), dtype=torch.uint8)
+    ori = torch.tensor([[1, 1, 1], [1, 1, 1]], dtype=torch.long)
+
+    out_s = student(ct, context_ct=ctx, fine_origin_cells=ori, return_y24=True)
+    assert "y_24" in out_s
+    t_out = losses_v15.distill_teacher_target(teacher, ct, out_s["phi_global"], out_s["c_cube"], ori)
+    assert t_coarse_calls[0] == 0, "Teacher must reuse student phi_global without calling predict_coarse"
+    assert tuple(t_out["y_24"].shape) == tuple(out_s["y_24"].shape)
+
+    dloss, dm = losses_v15.distill_2vit_loss(out_s, t_out, ct)
+    assert torch.isfinite(dloss) and float(dloss.detach()) > 0.0
+    for k in ("distill_feat_loss", "distill_phase_loss", "distill_band_loss", "distill_q_loss"):
+        assert k in dm and torch.isfinite(dm[k])
+    dloss.backward()
+    for mod in (student.decoder.coarse_geom_proj, student.decoder.ctx_24_a.c1[0],
+                student.heads["delta_phi_48"].linear, student.heads["snap"].out_proj,
+                student.heads["band"], student.heads["Q"][0]):
+        assert mod.weight.grad is not None and torch.isfinite(mod.weight.grad).all() and mod.weight.grad.abs().sum() > 0
+    # Crucial: distillation MUST NOT push gradients into phi_global / coarse ViT (prevents runaway coarse drift).
+    assert student.heads["phi_coarse"].linear.weight.grad is None
+    assert student.backbone.blocks[0].attn.qkv.weight.grad is None
+
+
+def test_invert_oh_to_Q_all_48_elements():
+    import itertools
+    torch.manual_seed(42)
+    n = torch.randn(1, 3, 4, 4, 4)
+    n = n / n.norm(dim=1, keepdim=True).clamp_min(1e-6)
+    M = torch.einsum("bixyz,bjxyz->bxyzij", n, n) - torch.eye(3)[None, None, None, None] / 3.0
+    Q = atlas_model.matrix_to_Q(M, channel_dim=1)
+
+    for flips in itertools.product((False, True), repeat=3):
+        for perm in itertools.permutations((0, 1, 2)):
+            Q_rot = atlas_model.apply_oh_to_Q(Q, flips, perm)
+            Q_back = atlas_model.invert_oh_to_Q(Q_rot, flips, perm)
+            assert torch.allclose(Q_back, Q, atol=1e-5), f"invert(apply(Q)) failed for {flips}, {perm}"
+            Q_rt = atlas_model.apply_oh_to_Q(atlas_model.invert_oh_to_Q(Q, flips, perm), flips, perm)
+            assert torch.allclose(Q_rt, Q, atol=1e-5), f"apply(invert(Q)) failed for {flips}, {perm}"
+
+            # Verify exact normal-vector equivariance: Q(P n(x)) == apply_oh_to_Q(Q(n(x)))
+            n_sp = atlas_model.apply_oh_to_vol(n, flips, perm)
+            P = torch.zeros((3, 3), dtype=n.dtype)
+            for dst, src in enumerate(perm):
+                P[dst, src] = -1.0 if flips[src] else 1.0
+            n_rot = torch.einsum("ij,bjxyz->bixyz", P, n_sp)
+            M_exp = torch.einsum("bixyz,bjxyz->bxyzij", n_rot, n_rot) - torch.eye(3)[None, None, None, None] / 3.0
+            Q_exp = atlas_model.matrix_to_Q(M_exp, channel_dim=1)
+            assert torch.allclose(Q_rot, Q_exp, atol=1e-5), f"Normal equivariance mismatch for {flips}, {perm}"
+
+
+def test_coarse_band_q_forward_loss_siamese_and_zero_init_parity():
+    torch.manual_seed(91)
+    m_base = _tiny_coarse_unet(coarse_band_q=False, pooled_phasor_grid=4).eval()
+    m_cbq = _tiny_coarse_unet(coarse_band_q=True, pooled_phasor_grid=4).eval()
+
+    # 1) Exact zero-init transplant parity from coarse_band_q=False -> coarse_band_q=True
+    sd = {k: v.clone() for k, v in m_base.state_dict().items()}
+    old_w = sd["decoder.coarse_geom_proj.weight"]
+    new_w = torch.zeros((old_w.shape[0], 10, 1, 1, 1), dtype=old_w.dtype)
+    new_w[:, :4] = old_w
+    sd["decoder.coarse_geom_proj.weight"] = new_w
+    for k in ("heads.band_coarse.weight", "heads.band_coarse.bias",
+              "heads.Q_coarse.weight", "heads.Q_coarse.bias"):
+        sd[k] = torch.zeros_like(m_cbq.state_dict()[k])
+    m_cbq.load_state_dict(sd, strict=True)
+
+    ct = torch.randint(20, 220, (2, 32, 32, 32), dtype=torch.uint8)
+    ctx = torch.randint(20, 220, (2, 32, 32, 32), dtype=torch.uint8)
+    ori = torch.tensor([[1, 1, 1], [1, 1, 1]], dtype=torch.long)
+
+    with torch.no_grad():
+        out_base = m_base(ct, context_ct=ctx, fine_origin_cells=ori)
+        out_cbq = m_cbq(ct, context_ct=ctx, fine_origin_cells=ori)
+    for k in ("phi_global", "phi_96", "phi_192", "band", "Q"):
+        assert torch.allclose(out_base[k], out_cbq[k], atol=1e-5), f"Zero-init parity mismatch on {k}"
+    assert out_cbq["band_global"].shape == (2, 1, 4, 4, 4)
+    assert out_cbq["Q_global"].shape == (2, 5, 4, 4, 4)
+    assert out_cbq["band_coarse_24"].shape == (2, 1, 4, 4, 4)
+    assert out_cbq["Q_coarse_24"].shape == (2, 5, 4, 4, 4)
+
+    # Verify coarse band/Q heads are in coarse_pyramid parameter group
+    groups = {g["name"]: {id(p) for p in g["params"]} for g in m_cbq.parameter_groups(
+        coarse_lr=5e-5, decoder_lr=2e-4, head_lr=3e-4, snap_lr=3e-4)}
+    assert id(m_cbq.heads["band_coarse"].weight) in groups["coarse_pyramid"]
+    assert id(m_cbq.heads["Q_coarse"].weight) in groups["coarse_pyramid"]
+
+    # 2) Single ViT forward + 0 ViT calls on reuse + fine losses CANNOT leak grads into coarse heads!
+    m_cbq.train()
+    # Non-zero weights on coarse_geom_proj[:, 4:] to test detachment strictly
+    with torch.no_grad():
+        m_cbq.decoder.coarse_geom_proj.weight[:, 4:].normal_(0, 0.1)
+        m_cbq.heads["band_coarse"].weight.normal_(0, 0.1)
+        m_cbq.heads["Q_coarse"].weight.normal_(0, 0.1)
+    bb_calls = [0]
+    h = m_cbq.backbone.blocks[0].register_forward_hook(lambda *_: bb_calls.__setitem__(0, bb_calls[0] + 1))
+    out = m_cbq(ct, context_ct=ctx, fine_origin_cells=ori, return_y24=True)
+    assert bb_calls[0] == 1
+    fine_only_loss = out["band"].square().mean() + out["Q"].square().mean() + out["delta_phi_48"].square().mean()
+    fine_only_loss.backward()
+    assert m_cbq.heads["band_coarse"].weight.grad is None, "Fine loss leaked grad into band_coarse!"
+    assert m_cbq.heads["Q_coarse"].weight.grad is None, "Fine loss leaked grad into Q_coarse!"
+    assert m_cbq.heads["phi_coarse"].linear.weight.grad is None, "Fine loss leaked grad into phi_coarse!"
+    m_cbq.zero_grad()
+
+    # 3) Full backward including coarse_band_q_loss (both GT + distill) reaches EVERY trainable parameter!
+    out = m_cbq(ct, context_ct=ctx, fine_origin_cells=ori, return_y24=True)
+    pts = torch.tensor([
+        [[8.0, 16.0, 16.0]] * 12,
+        [[20.0, 16.0, 16.0]] * 12,
+        [[10.0, 16.0, 16.0]] * 12,
+        [[22.0, 16.0, 16.0]] * 12,
+    ], dtype=torch.float32) + torch.randn((4, 12, 3)) * 0.5
+    nrm = torch.zeros_like(pts); nrm[..., 0] = 1.0
+    val = torch.ones((4, 12), dtype=torch.bool)
+    cidx = torch.tensor([0, 0, 1, 1], dtype=torch.long)
+    wids = torch.tensor([0, 2, 0, 2], dtype=torch.long)
+    code = torch.ones((2, 32, 32, 32), dtype=torch.uint8)
+    target_band = torch.randint(0, 2, (2, 32, 32, 32)).float()
+    target_nrm = torch.zeros((2, 3, 32, 32, 32)); target_nrm[:, 0] = 1.0
+    t_distill = {"band": torch.randn(2, 1, 32, 32, 32), "Q": torch.randn(2, 5, 32, 32, 32)}
+    cfg = dict(losses_v15.DEFAULTS, coarse_deep_sup_weight=0.25, coarse_delta_48_max_turns=1.5)
+    geom, _ = losses_v15.geometry_loss(out, ct, code, (pts, nrm, val, cidx, wids), None, None, cfg)
+    cbq_loss, cbq_m = losses_v15.coarse_band_q_loss(
+        out, ct, target_band, code, target_nrm, t_distill=t_distill, distill_scale=0.5,
+    )
+    assert torch.isfinite(cbq_loss) and float(cbq_m["coarse_band_loss"]) > 0 and float(cbq_m["coarse_q_loss"]) > 0
+    total = geom + cbq_loss + out["band"].square().mean() + out["Q"].square().mean()
+    total.backward()
+    missing = [n for n, p in m_cbq.named_parameters() if p.requires_grad and p.grad is None]
+    assert not missing, f"Parameters without gradients: {missing}"
+    h.remove()
+
+    # 4) Siamese pair target with band_global_a & Q_global_a uses ZERO EMA ViT calls!
+    ema = _tiny_coarse_unet(coarse_band_q=True, pooled_phasor_grid=4).eval()
+    ema.load_state_dict(m_cbq.state_dict())
+    ema_calls = [0]
+    h2 = ema.backbone.blocks[0].register_forward_hook(lambda *_: ema_calls.__setitem__(0, ema_calls[0] + 1))
+    side = 32
+    fa, pa = (True, False, True), (2, 0, 1)
+    fb, pb = (False, True, False), (1, 2, 0)
+    batch = dict(
+        pair_valid=torch.tensor([True]),
+        pair_o_a_world=torch.tensor([[1, 1, 1]]),
+        pair_o_b_world=torch.tensor([[1, 0, 1]]),
+        pair_o_b_aug=torch.tensor([[1, 1, 1]]),
+        pair_flips_a=torch.tensor([fa]),
+        pair_perm_a=torch.tensor([pa]),
+        pair_flips_b=torch.tensor([fb]),
+        pair_perm_b=torch.tensor([pb]),
+        pair_ct=torch.randint(20, 220, (1, side, side, side), dtype=torch.uint8),
+    )
+    with torch.no_grad():
+        out_a = m_cbq.eval()(ct[:1], context_ct=ctx[:1], fine_origin_cells=ori[:1])
+        out_b = losses_v15.siamese_pair_target(
+            ema, out_a["phi_global"], out_a["c_cube"], batch, ct.device,
+            band_global_a=out_a["band_global"], Q_global_a=out_a["Q_global"],
+        )
+    assert ema_calls[0] == 0, f"EMA ViT must NOT run during Siamese target, got {ema_calls[0]}"
+    assert all(torch.isfinite(out_b[k]).all() for k in ("phi_96", "phi_192", "band"))
+    h2.remove()
+
+
+def test_coarse_pyramid_2x_siamese_pair_target_and_config(tmp_path):
+    torch.manual_seed(101)
+    student = atlas_model.AtlasV9Model(
+        init_backbone="none", geometry_v15=True, coarse_pyramid_2x=True,
+        phase_head_res=True, pooled_phasor_grid=4, phase_snap_width=8, widths=(32, 24, 16, 16),
+    )
+    ema = atlas_model.AtlasV9Model(
+        init_backbone="none", geometry_v15=True, coarse_pyramid_2x=True,
+        phase_head_res=True, pooled_phasor_grid=4, phase_snap_width=8, widths=(32, 24, 16, 16),
+    ).eval()
+    ema.load_state_dict(student.state_dict())
+
+    # EMA must NOT call predict_coarse during Siamese target (reuses student phi_global!)
+    coarse_calls = [0]
+    orig_pcf = ema.predict_coarse_fields
+    def _wrap(*a, **kw):
+        coarse_calls[0] += 1
+        return orig_pcf(*a, **kw)
+    ema.predict_coarse_fields = _wrap
+    q_calls = [0]
+    h_q = ema.heads["Q"].register_forward_pre_hook(lambda *_: q_calls.__setitem__(0, q_calls[0] + 1))
+
+    side = 32
+    ct1 = torch.randint(20, 220, (1, side, side, side), dtype=torch.uint8)
+    ctx1 = torch.randint(20, 220, (1, side, side, side), dtype=torch.uint8)
+    ct2 = torch.randint(20, 220, (1, side, side, side), dtype=torch.uint8)
+    fa, pa = (True, False, True), (2, 0, 1)
+    fb, pb = (False, True, False), (1, 2, 0)
+    batch = dict(
+        pair_valid=torch.tensor([True]),
+        pair_o_a_world=torch.tensor([[1, 1, 1]]),
+        pair_o_b_world=torch.tensor([[1, 0, 1]]),
+        pair_o_b_aug=torch.tensor([[1, 1, 1]]),
+        pair_flips_a=torch.tensor([fa]),
+        pair_perm_a=torch.tensor([pa]),
+        pair_flips_b=torch.tensor([fb]),
+        pair_perm_b=torch.tensor([pb]),
+        pair_ct=ct2,
+    )
+    out_a = student(ct1, context_ct=ctx1, fine_origin_cells=torch.tensor([[1, 1, 1]]))
+    out_b = losses_v15.siamese_pair_target(ema, out_a["phi_global"], out_a["c_cube"], batch, ct1.device)
+    assert coarse_calls[0] == 0, f"EMA coarse ViT must not run, got {coarse_calls[0]}"
+    assert q_calls[0] == 0, f"EMA Q head must be skipped via pair_target=True, got {q_calls[0]}"
+    h_q.remove()
+    sloss, sm = losses_v15.siamese_overlap_loss(out_a, out_b, ct1, ct2, batch)
+    assert torch.isfinite(sloss) and float(sm["siamese_paired"]) == 1.0
+    sloss.backward()
+    assert student.heads["delta_phi_24"].linear.weight.grad.abs().sum() > 0
+    assert student.heads["delta_phi_48"].linear.weight.grad.abs().sum() > 0
+    assert student.heads["snap"].out_proj.weight.grad.abs().sum() > 0
+
+    # Validate atlas30k_coarse_pyramid_siamese.json resolves cleanly with Siamese + speedups
+    base_cfg = json.loads((Path(__file__).parent / "configs/atlas30k_coarse_pyramid_siamese.json").read_text())
+    base_cfg["warm_start"] = ""
+    cfg_path = tmp_path / "cp.json"
+    cfg_path.write_text(json.dumps(base_cfg))
+    resolved = train.load_v9_config(cfg_path)
+    assert resolved["coarse_pyramid_2x"] is True
+    assert resolved["siamese_overlap_weight"] == 0.5
+    assert resolved["face_start_step"] == 5500
+    assert resolved["triton_attention_48"] is True

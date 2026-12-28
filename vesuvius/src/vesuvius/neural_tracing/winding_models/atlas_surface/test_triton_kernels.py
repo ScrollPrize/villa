@@ -573,3 +573,48 @@ def test_compiled_phasor_gradients():
     grad = torch.randn_like(ref)
     for a, b in zip(torch.autograd.grad(got, inputs, grad), torch.autograd.grad(ref, inputs, grad)):
         assert torch.isfinite(a).all() and (a.float() - b.float()).norm() < 0.01 * b.float().norm()
+
+
+@pytest.mark.parametrize("outputs", [1, 5])
+def test_head_projection_fallback(outputs):
+    from vesuvius.neural_tracing.winding_models.atlas_surface._head_projection import HeadProjection3d
+
+    torch.manual_seed(43)
+    layer = HeadProjection3d(32, outputs, fp32_out=outputs == 5)
+    ref = torch.nn.Conv3d(32, outputs, 1)
+    ref.load_state_dict(layer.state_dict())
+    x = torch.randn(2, 32, 3, 4, 5, dtype=torch.bfloat16 if outputs == 5 else torch.float32, requires_grad=True)
+    with torch.autocast("cpu", dtype=torch.bfloat16, enabled=outputs == 5):
+        y = layer(x)
+    expected = ref(x.float())
+    torch.testing.assert_close(y, expected)
+    grad = torch.randn_like(y)
+    for a, b in zip(torch.autograd.grad(y, (x, *layer.parameters()), grad),
+                    torch.autograd.grad(expected, (x, *ref.parameters()), grad)):
+        torch.testing.assert_close(a, b)
+
+
+@pytest.mark.skipif(not (torch.cuda.is_available() and HAS_TRITON), reason="needs CUDA + Triton")
+@pytest.mark.parametrize("channels,outputs", [(16, 1), (32, 1), (64, 1), (32, 5)])
+def test_head_projection_gradients(channels, outputs):
+    from vesuvius.neural_tracing.winding_models.atlas_surface._head_projection import _head_project
+
+    torch.manual_seed(44)
+    dtype = torch.float32 if outputs == 5 else torch.bfloat16
+    # Multiple passes per program, an incomplete final tile, and strided upstream gradients.
+    x = torch.randn(2, 33, 65, 67, channels, device="cuda", dtype=torch.bfloat16).movedim(-1, 1)
+    w = torch.randn(outputs, channels, 1, 1, 1, device="cuda", dtype=dtype)
+    bias = torch.randn(outputs, device="cuda", dtype=dtype)
+    inputs = tuple(t.requires_grad_() for t in (x, w, bias))
+    y = _head_project(*inputs)
+    assert y.dtype == dtype and y.is_contiguous(memory_format=torch.channels_last_3d)
+    grad = torch.randn(*y.shape, 2, device="cuda", dtype=dtype)[..., 0]
+    # Compare to a double-precision pointwise convolution, including the
+    # pre-bias rounding of the two scalar heads.
+    ref = (x.movedim(1, -1).double() @ w.flatten(1).double().T).to(dtype) + bias
+    expected = ref.movedim(-1, 1)
+    actual_grads = torch.autograd.grad(y, inputs, grad)
+    expected_grads = torch.autograd.grad(expected, inputs, grad)
+    for a, b in [(y, expected), *zip(actual_grads, expected_grads)]:
+        tol = 1.e-5 if b.dtype == torch.float32 else 1.e-3
+        assert (a.float() - b.float()).norm() < tol * b.float().norm()

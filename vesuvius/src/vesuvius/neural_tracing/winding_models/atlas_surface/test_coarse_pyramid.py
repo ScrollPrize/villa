@@ -334,18 +334,24 @@ def test_resolve_config_coarse_pyramid(tmp_path):
     assert resolved["triton_stem_grad"] is False
     assert resolved["triton_encoder_grad"] is False
     assert resolved["triton_decoder_grad"] is False
+    assert resolved["triton_head_projection"] is False
     assert resolved["compile_phasor"] is False
     assert resolved["decoder_grad_checkpointing"] is True
     for key in ("checkpoint_save_attention", "checkpoint_save_projections", "decoder_grad_checkpointing",
-                "triton_attention_48", "triton_stem_grad", "triton_encoder_grad", "triton_decoder_grad", "compile_phasor"):
+                "triton_attention_48", "triton_stem_grad", "triton_encoder_grad", "triton_decoder_grad",
+                "triton_head_projection", "compile_phasor"):
         cfg_path.write_text(json.dumps(dict(base_cfg, **{key: "false"})))
         with pytest.raises(ValueError, match=key):
             train.load_v9_config(cfg_path)
 
-    cfg_path.write_text(json.dumps(dict(base_cfg, checkpoint_save_attention=True, decoder_grad_checkpointing=False)))
+    cfg_path.write_text(json.dumps(dict(base_cfg, checkpoint_save_attention=True, decoder_grad_checkpointing=False,
+                                      triton_head_projection=True)))
     model = train.build_v9_model(train.load_v9_config(cfg_path), init_backbone="none", grad_checkpointing=True)
     assert model.backbone.grad_checkpointing and model.backbone.checkpoint_save_attention
     assert not model.decoder_grad_checkpointing
+    for layer in (model.heads["band"], model.heads["Q"][3], model.heads["snap"].out_proj):
+        assert isinstance(layer, atlas_model.HeadProjection3d)
+    assert model.heads["Q"][3].fp32_out
     cfg_path.write_text(json.dumps(dict(base_cfg, decoder_grad_checkpointing="selective")))
     assert train.load_v9_config(cfg_path)["decoder_grad_checkpointing"] == "selective"
 

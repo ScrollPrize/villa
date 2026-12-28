@@ -159,6 +159,16 @@ def compute_ramp_scale(step: int, start_step: int, ramp_steps: int) -> float:
     return min(1.0, float(step - int(start_step)) / float(ramp_steps))
 
 
+def compute_distill_scale(step: int, hold_steps: int, decay_steps: int) -> float:
+    """Annealed distillation schedule: 1.0 through `hold_steps`, linear decay to 0.0 over `decay_steps`."""
+    s, hold, dec = int(step), int(hold_steps), int(decay_steps)
+    if s <= hold:
+        return 1.0
+    if dec <= 0 or s >= hold + dec:
+        return 0.0
+    return max(0.0, 1.0 - float(s - hold) / float(dec))
+
+
 def zero_delayed_backbone_grads(opt: torch.optim.Optimizer) -> None:
     """Set `p.grad = None` (NOT `zero_()`) for any param group with `lr == 0.0`.
 
@@ -997,6 +1007,8 @@ class _V9TrainStepModule(nn.Module):
         context_supervision_scale: float = 1.0,
         fine_scale: float = 1.0,
         ema_model: AtlasV9Model | None = None,
+        distill_teacher: AtlasV9Model | None = None,
+        distill_scale: float = 0.0,
     ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
         if "ct_aug_plan" in batch:
             raise RuntimeError("Apply the deferred CT augmentation before passing the batch to the student")
@@ -1060,16 +1072,31 @@ class _V9TrainStepModule(nn.Module):
                 context = _context_kwargs(batch, device)
                 if predict_context:
                     context["predict_context"] = True
+                use_distill = (
+                    distill_teacher is not None
+                    and float(cfg.get("distill_weight", 0.)) * float(distill_scale) > 0.0
+                )
+                if use_distill:
+                    context["return_y24"] = True
                 out = self.model(ct, neighbor=condition, **context)
             else:
+                use_distill = False
                 out = self.model(ct)
 
-        # Run the no-grad teacher before the dense losses allocate their
-        # saved tensors. Only three predictions survive the paired forward.
+        # Run the no-grad teachers before the dense losses allocate their
+        # saved tensors. Only small detached target dicts survive.
         out_b = None
         if (cfg.get("architecture") == V15 and float(cfg.get("siamese_overlap_weight", 0.)) > 0.
                 and "pair_ct" in batch):
-            out_b = losses_v15.siamese_pair_target(ema_model, out["phi_global"], out["c_cube"], batch, device)
+            out_b = losses_v15.siamese_pair_target(
+                ema_model, out["phi_global"], out["c_cube"], batch, device,
+                band_global_a=out.get("band_global"), Q_global_a=out.get("Q_global"),
+            )
+        t_distill = None
+        if use_distill:
+            t_distill = losses_v15.distill_teacher_target(
+                distill_teacher, ct, out["phi_global"], out["c_cube"], context.get("fine_origin_cells")
+            )
 
         t_norm = batch["target_normal"].to(device, non_blocking=True)
         t_band = batch["target_band"].to(device, non_blocking=True)
@@ -1169,6 +1196,28 @@ class _V9TrainStepModule(nn.Module):
                 total = total + siam_w * siam_loss
                 metrics.update(sm)
                 metrics["siamese_overlap_weight"] = total.new_tensor(siam_w)
+            if t_distill is not None:
+                dist_w = float(cfg["distill_weight"]) * float(distill_scale)
+                dist_loss, dm = losses_v15.distill_2vit_loss(
+                    out, t_distill, ct,
+                    feat_weight=float(cfg.get("distill_feat_weight", 1.0)),
+                    phase_weight=float(cfg.get("distill_phase_weight", 1.0)),
+                    band_weight=float(cfg.get("distill_band_weight", 1.0)),
+                    q_weight=float(cfg.get("distill_q_weight", 0.5)),
+                )
+                total = total + dist_w * dist_loss
+                metrics.update(dm)
+                metrics["distill_weight"] = total.new_tensor(dist_w)
+            if bool(cfg.get("coarse_band_q", False)) and float(cfg.get("coarse_band_q_weight", 0.0)) > 0.0:
+                cbq_loss, cbqm = losses_v15.coarse_band_q_loss(
+                    out, ct, t_band, code, t_norm,
+                    t_distill=t_distill,
+                    distill_scale=(float(cfg.get("distill_weight", 0.0)) * float(distill_scale)),
+                )
+                total = total + float(cfg["coarse_band_q_weight"]) * cbq_loss
+                metrics.update(cbqm)
+            if t_distill is not None:
+                del t_distill
             seam = neighbors.overlap_loss(out["phi_192"], condition)
             metrics["overlap_loss"] = seam.detach()
             metrics["conditioned"] = condition[:, 2].flatten(1).amax(1).mean()
@@ -2055,13 +2104,14 @@ def load_v9_config(cfg_path: Path | None, *, resume: str = "", extra_defaults: d
                         context_supervision_start_step=0, context_supervision_ramp_steps=0, face_diagonal_prob=0.,
                         quad_backend="cpu", context_2x=False, context_phase_head=False,
                         context_lr=1.e-4, context_head_lr=None, native_ct_aug=None, context_val_cubes=0,
-                        coarse_pyramid_2x=False, coarse_unet_2x=False,
+                        coarse_pyramid_2x=False, coarse_unet_2x=False, coarse_band_q=False,
                         coarse_delta_24_max_turns=2.0, coarse_delta_48_max_turns=1.0,
                         coarse_random_origin=True, coarse_origin_margin_cells=1, coarse_lr=1.e-4,
                         coarse_grad_checkpointing=False, siamese_max_shift_cells=6, checkpoint_save_attention=False,
                         checkpoint_save_projections="none", triton_attention_48=False, triton_stem_grad=False,
-                        triton_encoder_grad=False, triton_decoder_grad=False, compile_phasor=False,
-                        decoder_grad_checkpointing=True)
+                        triton_encoder_grad=False, triton_decoder_grad=False, triton_head_projection=False, compile_phasor=False,
+                        decoder_grad_checkpointing=True, distill_teacher_ckpt="",
+                        distill_hold_steps=1500, distill_decay_steps=1500)
     if cfg_path is not None:
         unknown = sorted(set(user_cfg) - (set(defaults) - removed))
         if unknown:
@@ -2184,7 +2234,7 @@ def load_v9_config(cfg_path: Path | None, *, resume: str = "", extra_defaults: d
         if type(decoder_ckpt) is not bool and decoder_ckpt not in ("selective", "spatial"):
             raise ValueError("decoder_grad_checkpointing must be a boolean, 'selective' or 'spatial'")
         for key in ("checkpoint_save_attention", "triton_attention_48", "triton_stem_grad", "triton_encoder_grad",
-                    "triton_decoder_grad", "compile_phasor"):
+                    "triton_decoder_grad", "triton_head_projection", "compile_phasor"):
             if type(defaults[key]) is not bool:
                 raise ValueError(f"{key} must be a boolean")
         if defaults["coarse_pyramid_2x"] and defaults["context_2x"]:
@@ -2228,13 +2278,24 @@ def load_v9_config(cfg_path: Path | None, *, resume: str = "", extra_defaults: d
             m_cells = defaults["coarse_origin_margin_cells"]
             if type(m_cells) is not int or not (1 <= m_cells <= defaults["side"] // 32):
                 raise ValueError(f"coarse_origin_margin_cells must be an int in [1, {defaults['side'] // 32}]")
-        if defaults["coarse_unet_2x"] and defaults["pooled_phasor_grid"]:
-            raise ValueError("coarse_unet_2x omits PooledPhasorHead (set pooled_phasor_grid=0)")
+        if defaults["coarse_unet_2x"] and defaults["pooled_phasor_grid"] and defaults["pooled_phasor_grid"] < 4:
+            raise ValueError("coarse_unet_2x requires pooled_phasor_grid == 0 or an even integer >= 4")
         if defaults["siamese_overlap_weight"]:
             if not (defaults["coarse_pyramid_2x"] or defaults["coarse_unet_2x"]) or defaults["side"] < 64:
                 raise ValueError("siamese_overlap_weight requires coarse_pyramid_2x or coarse_unet_2x and side >= 64")
             if type(defaults["siamese_max_shift_cells"]) is not int or defaults["siamese_max_shift_cells"] < 1:
                 raise ValueError("siamese_max_shift_cells must be a positive integer")
+        if defaults["coarse_band_q"] and not defaults["coarse_unet_2x"]:
+            raise ValueError("coarse_band_q requires coarse_unet_2x=True")
+        if defaults["distill_weight"]:
+            if not defaults["coarse_unet_2x"]:
+                raise ValueError("distill_weight requires coarse_unet_2x=True")
+            if not str(defaults["distill_teacher_ckpt"]).strip():
+                raise ValueError("distill_weight > 0 requires distill_teacher_ckpt")
+            if type(defaults["distill_hold_steps"]) is not int or defaults["distill_hold_steps"] < 0:
+                raise ValueError("distill_hold_steps must be a nonnegative integer")
+            if type(defaults["distill_decay_steps"]) is not int or defaults["distill_decay_steps"] < 0:
+                raise ValueError("distill_decay_steps must be a nonnegative integer")
         if defaults["quad_backend"] not in ("cpu", "cuda"):
             raise ValueError("quad_backend must be cpu or cuda")
         prob, stride = defaults["neighbor_batch_prob"], defaults["neighbor_stride"]
@@ -2569,8 +2630,10 @@ def _warm_start_from_ema(model: AtlasV9Model, ck: dict) -> None:
     if getattr(model, "geometry_v15", False):
         if getattr(model, "coarse_unet_2x", False) and not ck.get("cfg", {}).get("coarse_unet_2x"):
             # Warm-start 1-ViT coarse_unet_2x from coarse_pyramid_2x or single-scale v15:
-            # transfer backbone + coarse_scale_embed + coarse_token_features + heads.phi_coarse;
-            # leave the new FineUNetRefiner (`decoder.*`) and fine heads (`band`, `Q`, `delta_phi_48`, `snap`) fresh.
+            # transfer backbone + coarse_scale_embed + coarse_token_features + heads.phi_coarse,
+            # clone backbone.down_projection -> decoder.encoder (pretrained DINOvol+WSM 3D CNN),
+            # transfer all shape-matching decoder blocks AND pretrained fine heads (band, Q, snap).
+            # Keep 24³ coarse-fusion bottleneck and delta_phi_48 fresh (zero-init) so step-0 phase stays clean.
             new_sd = model.state_dict()
             transferred = []
             for k in list(new_sd):
@@ -2590,9 +2653,21 @@ def _warm_start_from_ema(model: AtlasV9Model, ck: dict) -> None:
                     if src_k in sd and tuple(sd[src_k].shape) == tuple(new_sd[k].shape):
                         new_sd[k] = sd[src_k].clone()
                         transferred.append("heads.phi_coarse")
+                elif k.startswith(("heads.band.", "heads.Q.", "heads.phasor.", "heads.snap.")):
+                    if k in sd and tuple(sd[k].shape) == tuple(new_sd[k].shape):
+                        new_sd[k] = sd[k].clone()
+                        transferred.append("heads." + k.split(".")[1])
+                elif k.startswith("decoder.encoder."):
+                    src_k = "backbone.down_projection." + k[len("decoder.encoder."):]
+                    if src_k in sd and tuple(sd[src_k].shape) == tuple(new_sd[k].shape):
+                        new_sd[k] = sd[src_k].clone()
+                        transferred.append("decoder.encoder")
+                elif k.startswith("decoder.") and k in sd and tuple(sd[k].shape) == tuple(new_sd[k].shape):
+                    new_sd[k] = sd[k].clone()
+                    transferred.append("decoder." + k.split(".")[1])
             print(
                 f"Warm start (coarse_unet_2x): transferred {sorted(set(transferred))}; "
-                f"FineUNetRefiner + fine heads start fresh",
+                f"24³ coarse fusion + delta_phi_48 start fresh",
                 flush=True,
             )
             model.load_state_dict(new_sd, strict=True)
@@ -2731,6 +2806,14 @@ def _v15_train_metrics(avg):
             f"siam_b={avg['siamese_band_loss']:.4f} siam_w={avg.get('siamese_overlap_weight', 0.0):.3f} "
             f"siam_p={avg.get('siamese_paired', 0.0):.0%} "
         )
+    if "distill_feat_loss" in avg:
+        face += (
+            f"dist_f={avg['distill_feat_loss']:.4f} dist_p={avg['distill_phase_loss']:.4f} "
+            f"dist_b={avg['distill_band_loss']:.4f} dist_q={avg['distill_q_loss']:.4f} "
+            f"dist_w={avg.get('distill_weight', 0.0):.3f} "
+        )
+    if "coarse_band_loss" in avg:
+        face += f"cb={avg['coarse_band_loss']:.4f} cq={avg['coarse_q_loss']:.4f} "
     pgrad = (
         f"phase_grad(c/24/48)={avg.get('gn_phi_coarse', 0):.4g}/{avg.get('gn_delta_phi_24', 0):.4g}/{avg.get('gn_delta_phi_48', 0):.4g} "
         if "delta_24_rms" in avg
@@ -2964,6 +3047,37 @@ def main() -> None:
         esd.update(_clone_context_phase_head(ema_model, esd))
         ema_model.load_state_dict(esd, strict=True)
         resumed_ema_sd = None
+
+    # Optional frozen 2-ViT coarse-pyramid teacher for annealed dense distillation (freed once decay reaches 0).
+    distill_teacher: AtlasV9Model | None = None
+    if (
+        v15
+        and float(cfg.get("distill_weight", 0.0)) > 0.0
+        and str(cfg.get("distill_teacher_ckpt", "")).strip()
+        and compute_distill_scale(start_step + 1, int(cfg["distill_hold_steps"]), int(cfg["distill_decay_steps"])) > 0.0
+    ):
+        t_path = str(cfg["distill_teacher_ckpt"])
+        t_ck = torch.load(t_path, map_location="cpu", weights_only=False)
+        t_cfg = dict(t_ck["cfg"])
+        t_cfg["grad_checkpointing"] = False
+        t_cfg["coarse_grad_checkpointing"] = False
+        t_cfg["triton_attention_48"] = bool(cfg.get("triton_attention_48", False))
+        t_cfg["triton_stem_grad"] = False
+        t_cfg["triton_encoder_grad"] = False
+        t_cfg["triton_decoder_grad"] = False
+        distill_teacher = build_v9_model(t_cfg, init_backbone="none", grad_checkpointing=False).to(device).eval()
+        t_sd = {k.replace("_orig_mod.", "").replace("module.", ""): v for k, v in t_ck["ema_model"].items()}
+        distill_teacher.load_state_dict(t_sd, strict=True)
+        distill_teacher.requires_grad_(False)
+        if device.type == "cuda" and bool(cfg.get("channels_last_3d", True)):
+            distill_teacher.enable_channels_last_3d()
+        if is_main:
+            print(
+                f"Loaded frozen 2-ViT distillation teacher from {t_path} (step {t_ck.get('step')}); "
+                f"hold={cfg['distill_hold_steps']} decay={cfg['distill_decay_steps']}",
+                flush=True,
+            )
+        del t_ck, t_sd
 
     use_compile = bool(cfg.get("compile_model", False)) and device.type == "cuda"
     if use_compile:
@@ -3312,6 +3426,18 @@ def main() -> None:
             pg["lr"] = base_lrs[name] * sc
 
         if v15:
+            d_scale = (
+                compute_distill_scale(step, int(cfg["distill_hold_steps"]), int(cfg["distill_decay_steps"]))
+                if float(cfg.get("distill_weight", 0.0)) > 0.0
+                else 0.0
+            )
+            if distill_teacher is not None and d_scale <= 0.0:
+                distill_teacher = None
+                gc.collect()
+                if device.type == "cuda":
+                    torch.cuda.empty_cache()
+                if is_main:
+                    print(f"[DISTILL] Annealing complete at step {step}; freed 2-ViT teacher from GPU", flush=True)
             loss_options = dict(
                 ema_model=ema_model if cfg["siamese_overlap_weight"] else ema_base,
                 mv_scale=compute_ramp_scale(step, cfg["face_start_step"], cfg["face_ramp_steps"]),
@@ -3319,6 +3445,8 @@ def main() -> None:
                     step, cfg["winding_aux_start_step"], cfg["winding_aux_ramp_steps"]),
                 context_supervision_scale=compute_ramp_scale(
                     step, cfg["context_supervision_start_step"], cfg["context_supervision_ramp_steps"]),
+                distill_teacher=distill_teacher,
+                distill_scale=d_scale,
             )
         else:
             loss_options = dict(
