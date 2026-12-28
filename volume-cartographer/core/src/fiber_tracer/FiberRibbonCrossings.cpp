@@ -296,9 +296,9 @@ std::vector<FiberCrossingVerdict> fiberCrossingVerdicts(const std::span<const Fi
         verdict.severalLeft = best->left > 1;
         bool agree = false, oppose = false, agreeNear = false, opposeNear = false;
         for (std::int64_t i = best->first; i < best->first + best->count; ++i) {
-            const bool near = std::abs(crossings[i].height) <= options.nearHeight;
-            if (crossings[i].normalDot >= options.minimumDot) { agree = true; agreeNear = agreeNear || near; }
-            if (crossings[i].normalDot <= -options.minimumDot) { oppose = true; opposeNear = opposeNear || near; }
+            const bool nearby = std::abs(crossings[i].height) <= options.nearHeight;
+            if (crossings[i].normalDot >= options.minimumDot) { agree = true; agreeNear = agreeNear || nearby; }
+            if (crossings[i].normalDot <= -options.minimumDot) { oppose = true; opposeNear = opposeNear || nearby; }
         }
         verdict.mixed = agree && oppose;
         verdict.mixedNear = agreeNear && opposeNear;

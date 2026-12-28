@@ -650,10 +650,10 @@ int main(int argc, char** argv)
                     if (!done[k] && e <= 12 && d[b] + e < d[k]) { d[k] = d[b] + e; par[k] = b; }
                 }
             }
-            int far = src;
+            int distant = src;
             for (int k = 0; k < n; ++k)
-                if (d[k] < 1e300 && d[k] > d[far]) far = k;
-            return far;
+                if (d[k] < 1e300 && d[k] > d[distant]) distant = k;
+            return distant;
         };
         const int B = farthest(0), C = farthest(B);
         std::vector<cv::Point2d> path;

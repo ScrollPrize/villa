@@ -107,7 +107,7 @@ std::span<const FiberStripSample> FiberNeighbourField::fiber(const std::size_t f
 // Per-thread scratch of infer() and crossings(), reused across calls: a warm query allocates nothing.
 struct FiberNeighbourField::Scratch {
     // The neighbours of every query sample: sample s's at [begin[s], begin[s + 1]) of `near`.
-    std::vector<Near> near;
+    std::vector<Near> nearby;
     std::vector<std::size_t> begin;
     // Per neighbour its fiber's slot among the sample's neighbour fibers, and per sample the number of slots; the
     // slots come from per-fiber marks stamped per sample.
@@ -158,7 +158,7 @@ std::uint64_t FiberNeighbourField::key(const cv::Vec3d& p)
 void FiberNeighbourField::gather(const std::span<const FiberStripSample> query, const std::int64_t self,
                                  const std::set<std::uint32_t>* excluded, Scratch& g) const
 {
-    g.near.clear();
+    g.nearby.clear();
     g.fiberSlot.clear();
     g.owners.clear();
     g.begin.assign(1, 0);
@@ -190,20 +190,20 @@ void FiberNeighbourField::gather(const std::span<const FiberStripSample> query, 
                     if (std::int64_t(o) == self || (excluded && excluded->count(o))) continue;
                     const double distance = cv::norm(samples_[j].point - p);
                     if (distance > R) continue;
-                    g.near.push_back({o, j, distance});
+                    g.nearby.push_back({o, j, distance});
                 }
             }
         }
         // Per neighbour a slot of its fiber among this sample's neighbour fibers (first come, first numbered).
         if (++g.stamp == 0) { std::fill(g.mark.begin(), g.mark.end(), 0); g.stamp = 1; }
         std::uint32_t owners = 0;
-        for (std::size_t k = g.begin.back(); k < g.near.size(); ++k) {
-            const auto o = g.near[k].owner;
+        for (std::size_t k = g.begin.back(); k < g.nearby.size(); ++k) {
+            const auto o = g.nearby[k].owner;
             if (g.mark[o] != g.stamp) { g.mark[o] = g.stamp; g.slotOf[o] = owners++; }
             g.fiberSlot.push_back(g.slotOf[o]);
         }
         g.owners.push_back(owners);
-        g.begin.push_back(g.near.size());
+        g.begin.push_back(g.nearby.size());
     }
 }
 
@@ -211,14 +211,14 @@ void FiberNeighbourField::contacts(Scratch& g) const
 {
     // Every gathered neighbour sample's nearest own sample and gap (the first one on a tie).
     std::size_t capacity = 16;
-    while (capacity < 2 * g.near.size()) capacity <<= 1;
+    while (capacity < 2 * g.nearby.size()) capacity <<= 1;
     if (g.table.size() < capacity) g.table.resize(capacity);
     std::fill_n(g.table.begin(), capacity, Scratch::Slot{Scratch::kEmpty, 0, 0, 0.});
     g.mask = capacity - 1;
     g.samples.clear();
     for (std::size_t s = 0; s + 1 < g.begin.size(); ++s)
         for (std::size_t k = g.begin[s]; k < g.begin[s + 1]; ++k) {
-            const auto& nb = g.near[k];
+            const auto& nb = g.nearby[k];
             auto& slot = g.slot(nb.index);
             if (slot.key == Scratch::kEmpty) {
                 slot = {nb.index, std::uint32_t(s), 0, nb.distance};
@@ -355,8 +355,8 @@ std::vector<FiberNeighbourEstimate> FiberNeighbourField::infer(const std::span<c
     const auto firstFiber = std::find_if(variants.begin(), variants.end(), [](const auto& x) { return x.frame == FiberNeighbourFrame::Fiber; });
     for (std::size_t s = 0; s < Q; ++s) {
         const cv::Vec3d t = queryTangent(s);
-        const std::span<const Near> near(g.near.data() + g.begin[s], g.begin[s + 1] - g.begin[s]);
-        const std::span<const std::uint32_t> fiberSlot(g.fiberSlot.data() + g.begin[s], near.size());
+        const std::span<const Near> nearby(g.nearby.data() + g.begin[s], g.begin[s + 1] - g.begin[s]);
+        const std::span<const std::uint32_t> fiberSlot(g.fiberSlot.data() + g.begin[s], nearby.size());
         const std::uint32_t owners = g.owners[s];
         const auto offsetOf = [&](const Near& nb) { return samples_[nb.index].point - query[s].point; };
         const auto normalOf = [&](const Near& nb) { return samples_[nb.index].normal * double(signs_[nb.owner]); };
@@ -368,10 +368,10 @@ std::vector<FiberNeighbourEstimate> FiberNeighbourField::infer(const std::span<c
             cv::Vec3d sum{0, 0, 0};
             double w2 = 0., fiber2 = 0.;
             g.fiberSum.assign(owners, 0.);
-            for (std::size_t k = 0; k < near.size(); ++k) {
+            for (std::size_t k = 0; k < nearby.size(); ++k) {
                 const double x = weight[k];
                 if (!(x > 0.)) continue;
-                const cv::Vec3d normal = normalOf(near[k]);
+                const cv::Vec3d normal = normalOf(nearby[k]);
                 tensor += x * (normal * normal.t());
                 sum += x * normal;
                 est.weight += x; w2 += x * x; g.fiberSum[fiberSlot[k]] += x; ++est.count;
@@ -397,14 +397,14 @@ std::vector<FiberNeighbourEstimate> FiberNeighbourField::infer(const std::span<c
         auto& across = g.across;
         across.clear();
         if (fold) {
-            across.resize(near.size());
+            across.resize(nearby.size());
             const auto qc = fold->cellOf({query[s].point[0], query[s].point[1], query[s].point[2]});
             if (qc != foldCell) {
                 foldCell = qc;
                 if (++g.generation == 0) { std::fill(g.foldStamp.begin(), g.foldStamp.end(), 0); g.generation = 1; }
             }
-            for (std::size_t k = 0; k < near.size(); ++k) {
-                const auto& x = samples_[near[k].index].point;
+            for (std::size_t k = 0; k < nearby.size(); ++k) {
+                const auto& x = samples_[nearby[k].index].point;
                 const auto nc = fold->cellOf({x[0], x[1], x[2]});
                 const std::int64_t dx = nc[0] - qc[0] + foldReach, dy = nc[1] - qc[1] + foldReach, dz = nc[2] - qc[2] + foldReach;
                 if (dx < 0 || dx >= foldSide || dy < 0 || dy >= foldSide || dz < 0 || dz >= foldSide)
@@ -422,8 +422,8 @@ std::vector<FiberNeighbourEstimate> FiberNeighbourField::infer(const std::span<c
         };
         cv::Vec3d firstAxis{0, 0, 0};
         if (firstSigma > 0.) {
-            w.assign(near.size(), 0.);
-            for (std::size_t k = 0; k < near.size(); ++k) w[k] = std::exp(-0.5 * near[k].distance * near[k].distance / (firstSigma * firstSigma));
+            w.assign(nearby.size(), 0.);
+            for (std::size_t k = 0; k < nearby.size(); ++k) w[k] = std::exp(-0.5 * nearby[k].distance * nearby[k].distance / (firstSigma * firstSigma));
             applyFold(w);
             firstAxis = estimate(w).axis;
         }
@@ -436,41 +436,41 @@ std::vector<FiberNeighbourEstimate> FiberNeighbourField::infer(const std::span<c
             n = unitOrZero(P * n);  // perpendicular to the own tangent
             const bool framed = variant.frame != FiberNeighbourFrame::Isotropic && cv::norm(n) > 0. && cv::norm(t) > 0.;
             fallbacks += variant.frame != FiberNeighbourFrame::Isotropic && variant.frame != FiberNeighbourFrame::Fiber && !framed;
-            w.assign(near.size(), 0.);
+            w.assign(nearby.size(), 0.);
             if (variant.frame == FiberNeighbourFrame::Fiber) {
                 cv::Vec3d pn = unitOrZero(P * query[s].prediction);
                 if (variant.estimatedParallelFrame && !(cv::norm(pn) > 0.)) pn = unitOrZero(P * firstAxis);
                 const bool parallelFramed = cv::norm(pn) > 0. && cv::norm(t) > 0.;
                 const bool count = &variant == &*firstFiber;
-                for (std::size_t k = 0; k < near.size(); ++k) {
-                    if (near[k].distance > variant.radius) continue;
-                    const auto& c = g.contact[g.slot(near[k].index).pos];
+                for (std::size_t k = 0; k < nearby.size(); ++k) {
+                    if (nearby[k].distance > variant.radius) continue;
+                    const auto& c = g.contact[g.slot(nearby[k].index).pos];
                     double g;
                     if (c.crossing) {
                         const double a = (c.ownArc - query[s].arc) / variant.scales[0], h = c.gap / variant.scales[1],
-                                     pa = (samples_[near[k].index].arc - c.partnerArc) / variant.scales[2];
+                                     pa = (samples_[nearby[k].index].arc - c.partnerArc) / variant.scales[2];
                         g = std::sqrt(a * a + h * h + pa * pa);
                     } else {
-                        g = parallelFramed ? scaledFrameGap(offsetOf(near[k]), t, pn, variant.parallelScales) : near[k].distance / variant.parallelScales[0];
+                        g = parallelFramed ? scaledFrameGap(offsetOf(nearby[k]), t, pn, variant.parallelScales) : nearby[k].distance / variant.parallelScales[0];
                     }
                     if (count) (c.crossing ? crossingCount : parallelCount) += 1;
                     w[k] = gapFalloffFactor(variant.falloff, g);
                 }
             } else
-            for (std::size_t k = 0; k < near.size(); ++k) {
-                if (near[k].distance > variant.radius) continue;
-                const double g = framed ? scaledFrameGap(offsetOf(near[k]), t, n, variant.scales) : near[k].distance / variant.scales[0];
+            for (std::size_t k = 0; k < nearby.size(); ++k) {
+                if (nearby[k].distance > variant.radius) continue;
+                const double g = framed ? scaledFrameGap(offsetOf(nearby[k]), t, n, variant.scales) : nearby[k].distance / variant.scales[0];
                 w[k] = gapFalloffFactor(variant.falloff, g);
             }
             if (variant.fiberCap) {
                 // Each neighbour fiber's weights scaled to sum to its largest one.
                 g.capSum.assign(owners, 0.);
                 g.capTop.assign(owners, 0.);
-                for (std::size_t k = 0; k < near.size(); ++k) {
+                for (std::size_t k = 0; k < nearby.size(); ++k) {
                     g.capSum[fiberSlot[k]] += w[k];
                     g.capTop[fiberSlot[k]] = std::max(g.capTop[fiberSlot[k]], w[k]);
                 }
-                for (std::size_t k = 0; k < near.size(); ++k)
+                for (std::size_t k = 0; k < nearby.size(); ++k)
                     if (g.capSum[fiberSlot[k]] > 0.) w[k] *= g.capTop[fiberSlot[k]] / g.capSum[fiberSlot[k]];
             }
             applyFold(w);

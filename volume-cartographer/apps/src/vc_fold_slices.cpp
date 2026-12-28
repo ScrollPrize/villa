@@ -46,9 +46,9 @@ int main(int argc, char** argv)
             if (v <= 0) continue;
             const std::vector<double> pt{c[0], c[1], c[2]};
             const auto region = vc::fiber_tracer::stripRegion(pt, 1000.);
-            const auto near = vc::fiber_tracer::readSignedStripField(store, std::nullopt, std::nullopt, &region, 32);
+            const auto nearby = vc::fiber_tracer::readSignedStripField(store, std::nullopt, std::nullopt, &region, 32);
             std::size_t n = 0;
-            for (const auto& f : near.samples)
+            for (const auto& f : nearby.samples)
                 for (const auto& s : f) n += cv::norm(cv::Vec3d(s.point[0], s.point[1], s.point[2]) - c) <= 1000;
             if (n >= 5000) break;
         }

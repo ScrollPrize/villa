@@ -494,8 +494,8 @@ int run(const std::string& configPath)
         // toward falling windings, and a border.
         double farthest = 0, farthestUnder = 0;
         {
-            std::vector<double> far(solveValue.size() + boundLow.size(), 0.);
-            vc::objects::parallelFor(far.size(), workers, [&](std::size_t i) {
+            std::vector<double> distant(solveValue.size() + boundLow.size(), 0.);
+            vc::objects::parallelFor(distant.size(), workers, [&](std::size_t i) {
                 const double* p = i < solveValue.size() ? &solveXyz[3*i] : &boundXyz[3*(i - solveValue.size())];
                 double least = std::numeric_limits<double>::infinity();
                 std::size_t at = 0;
@@ -506,9 +506,9 @@ int run(const std::string& configPath)
                 // The side: the cylinder's windings rise away from the scroll axis.
                 const auto out = seam.relative(Point{reference.xyz[3*at], reference.xyz[3*at + 1], reference.xyz[3*at + 2]});
                 const bool rising = (p[0] - reference.xyz[3*at]) * out[0] + (p[1] - reference.xyz[3*at + 1]) * out[1] > 0;
-                far[i] = (rising ? 1. : -1.) * std::sqrt(least);
+                distant[i] = (rising ? 1. : -1.) * std::sqrt(least);
             });
-            for (const double d : far) { farthest = std::max(farthest, d); farthestUnder = std::max(farthestUnder, -d); }
+            for (const double d : distant) { farthest = std::max(farthest, d); farthestUnder = std::max(farthestUnder, -d); }
         }
         // The sheet is as far from the cylinder as its samples: the first field is over a section that much larger,
         // so that it is over all of the sheet.

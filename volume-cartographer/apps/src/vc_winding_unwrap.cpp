@@ -777,8 +777,8 @@ int run(const Json& cfg)
                 widen(traced);
                 if (!points.lifted[i]) continue;
                 if (vClearance > 0) {
-                    const Point near{traced[0] + vClearance * (at[0] - traced[0]), traced[1] + vClearance * (at[1] - traced[1]), traced[2] + vClearance * (at[2] - traced[2])};
-                    my.boundXyz.insert(my.boundXyz.end(), near.begin(), near.end()); my.boundLow.push_back(label); my.boundHigh.push_back(label + 1); my.boundWeight.push_back(vWeight * w); my.boundFiber.push_back(double(points.fiber[i]));
+                    const Point nearby{traced[0] + vClearance * (at[0] - traced[0]), traced[1] + vClearance * (at[1] - traced[1]), traced[2] + vClearance * (at[2] - traced[2])};
+                    my.boundXyz.insert(my.boundXyz.end(), nearby.begin(), nearby.end()); my.boundLow.push_back(label); my.boundHigh.push_back(label + 1); my.boundWeight.push_back(vWeight * w); my.boundFiber.push_back(double(points.fiber[i]));
                 } else if (vOffsetWeight > 0) {
                     my.xyz.insert(my.xyz.end(), at.begin(), at.end()); my.value.push_back(label); my.sampleWeight.push_back(vOffsetWeight * w);
                     widen(at);
@@ -891,14 +891,14 @@ int run(const Json& cfg)
             initial.cell = cell;
             // Only the blocks (8 places a side) the first stage's band reaches: within its cells and six more of a start
             // point, and the start points' spacing.
-            const double near = (band.cells + 6) * firstStep + coarseStep;
+            const double nearby = (band.cells + 6) * firstStep + coarseStep;
             std::vector<uint8_t> wanted(std::size_t(initial.blocks[0] * initial.blocks[1] * initial.blocks[2]), 0);
             for (std::size_t p = 0; p < fieldStart.valid.size(); ++p) {
                 if (!target[p]) continue;
                 int64_t lo[3], hi[3];
                 for (int a = 0; a < 3; ++a) {
-                    lo[a] = std::clamp<int64_t>(int64_t(std::floor((fieldStart.xyz[3 * p + std::size_t(a)] - near - initial.origin[a]) / (8 * cell))), 0, initial.blocks[a] - 1);
-                    hi[a] = std::clamp<int64_t>(int64_t(std::floor((fieldStart.xyz[3 * p + std::size_t(a)] + near - initial.origin[a]) / (8 * cell))), 0, initial.blocks[a] - 1);
+                    lo[a] = std::clamp<int64_t>(int64_t(std::floor((fieldStart.xyz[3 * p + std::size_t(a)] - nearby - initial.origin[a]) / (8 * cell))), 0, initial.blocks[a] - 1);
+                    hi[a] = std::clamp<int64_t>(int64_t(std::floor((fieldStart.xyz[3 * p + std::size_t(a)] + nearby - initial.origin[a]) / (8 * cell))), 0, initial.blocks[a] - 1);
                 }
                 for (int64_t bk = lo[2]; bk <= hi[2]; ++bk) for (int64_t bj = lo[1]; bj <= hi[1]; ++bj) for (int64_t bi = lo[0]; bi <= hi[0]; ++bi)
                     wanted[std::size_t((bk * initial.blocks[1] + bj) * initial.blocks[0] + bi)] = 1;
@@ -1201,17 +1201,17 @@ int run(const Json& cfg)
             enclose();
             // The distance to the nearest covered cell, and to the nearest one not covered (two passes over the 8 neighbours).
             const auto distances = [&](bool to) {
-                std::vector<float> far(covered.size());
-                for (std::size_t n = 0; n < far.size(); ++n) far[n] = bool(covered[n]) == to ? 0.f : 1e9f;
+                std::vector<float> distant(covered.size());
+                for (std::size_t n = 0; n < distant.size(); ++n) distant[n] = bool(covered[n]) == to ? 0.f : 1e9f;
                 const float diagonal = std::sqrt(2.f);
                 const auto take = [&](int64_t r, int64_t c, int64_t dr, int64_t dc, float cost) {
                     if (r + dr < 0 || r + dr >= planeRows || c + dc < 0 || c + dc >= planeColumns) return;
-                    float& here = far[std::size_t(r * planeColumns + c)];
-                    here = std::min(here, far[std::size_t((r + dr) * planeColumns + c + dc)] + cost);
+                    float& here = distant[std::size_t(r * planeColumns + c)];
+                    here = std::min(here, distant[std::size_t((r + dr) * planeColumns + c + dc)] + cost);
                 };
                 for (int64_t r = 0; r < planeRows; ++r) for (int64_t c = 0; c < planeColumns; ++c) { take(r, c, 0, -1, 1); take(r, c, -1, 0, 1); take(r, c, -1, -1, diagonal); take(r, c, -1, 1, diagonal); }
                 for (int64_t r = planeRows - 1; r >= 0; --r) for (int64_t c = planeColumns - 1; c >= 0; --c) { take(r, c, 0, 1, 1); take(r, c, 1, 0, 1); take(r, c, 1, 1, diagonal); take(r, c, 1, -1, diagonal); }
-                return far;
+                return distant;
             };
             // No narrow bays in its outline (the points are kept in the part a little beyond it, which would close a
             // bay's mouth and leave its inside as a gap of the surface): closed by `planeClose` cells, grown by that
@@ -1330,13 +1330,13 @@ int run(const Json& cfg)
         // With `debug`: section_<k>_placed_<rows>x<columns>.f32 in the output folder, per point how far outside the
         // target it is (voxels), and .u8: 1 the field has nodes for it, 2 in the target.
         if (cfg.value("debug", false) && sectionBand.outside && lastField.size() == wanted.size()) {
-            std::vector<float> far(wanted.size());
+            std::vector<float> distant(wanted.size());
             std::vector<uint8_t> bits(wanted.size());
-            vc::objects::parallelFor(far.size(), workers, [&](std::size_t i) { far[i] = float(outside(pointOf(surface.xyz, i))); bits[i] = uint8_t(lastField[i] | (wanted[i] << 1) | (surface.valid[i] << 2)); });
+            vc::objects::parallelFor(distant.size(), workers, [&](std::size_t i) { distant[i] = float(outside(pointOf(surface.xyz, i))); bits[i] = uint8_t(lastField[i] | (wanted[i] << 1) | (surface.valid[i] << 2)); });
             std::vector<float> where(surface.xyz.begin(), surface.xyz.end());
             std::ofstream(out / ("section_" + std::to_string(section) + "_points_" + std::to_string(surface.rows) + "x" + std::to_string(surface.columns) + ".f32"), std::ios::binary).write(reinterpret_cast<const char*>(where.data()), std::streamsize(where.size() * sizeof(float)));
             const std::string name = "section_" + std::to_string(section) + "_placed_" + std::to_string(surface.rows) + "x" + std::to_string(surface.columns);
-            std::ofstream(out / (name + ".f32"), std::ios::binary).write(reinterpret_cast<const char*>(far.data()), std::streamsize(far.size() * sizeof(float)));
+            std::ofstream(out / (name + ".f32"), std::ios::binary).write(reinterpret_cast<const char*>(distant.data()), std::streamsize(distant.size() * sizeof(float)));
             std::ofstream(out / (name + ".u8"), std::ios::binary).write(reinterpret_cast<const char*>(bits.data()), std::streamsize(bits.size()));
             // section_<k>_samples_outside_<count>.f32: the same distance per H sample, in the order of samples_<count>.f64.
             std::vector<float> sampleFar(value.size());

@@ -424,9 +424,9 @@ Json writeSamples(const WindingMap& map, const Points& points, const vc::geometr
             if (r >= least) found[w].push_back({r, i});
         }
     });
-    std::vector<Far> far;
-    for (auto& f : found) far.insert(far.end(), f.begin(), f.end());
-    std::sort(far.begin(), far.end(), [](const Far& a, const Far& b) { return a.r > b.r; });
+    std::vector<Far> distant;
+    for (auto& f : found) distant.insert(distant.end(), f.begin(), f.end());
+    std::sort(distant.begin(), distant.end(), [](const Far& a, const Far& b) { return a.r > b.r; });
     std::vector<Far> taken;
     std::vector<Point> places;
     // With `at`: the H points nearest the points given, instead of the worst ones.
@@ -458,7 +458,7 @@ Json writeSamples(const WindingMap& map, const Points& points, const vc::geometr
         taken.push_back(best);
         places.push_back(points.traced[best.point]);
     }
-    for (const auto& f : far) {
+    for (const auto& f : distant) {
         if (cfg.contains("at") || cfg.contains("fibers")) break;
         if (int(taken.size()) >= count) break;
         const Point x = points.traced[f.point];
@@ -714,7 +714,7 @@ Json writeSamples(const WindingMap& map, const Points& points, const vc::geometr
         std::ofstream(sampleDir / "sample.json") << one.dump(1);
         out.push_back(one);
     }
-    return {{"beyond_least", far.size()}, {"least", least}, {"samples", out}};
+    return {{"beyond_least", distant.size()}, {"least", least}, {"samples", out}};
 }
 
 int run(const Json& cfg)
