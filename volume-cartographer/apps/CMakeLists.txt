@@ -62,6 +62,9 @@ add_subdirectory(VC3D)
 add_executable(vc_render_tifxyz src/vc_render_tifxyz.cpp)
 target_link_libraries(vc_render_tifxyz vc_core Boost::program_options)
 
+add_executable(vc_snap_surface src/vc_snap_surface.cpp)
+target_link_libraries(vc_snap_surface vc_core Boost::program_options OpenMP::OpenMP_CXX)
+
 add_executable(vc_objrefine src/ObjAlphaCompRefinement.cpp)
 target_link_libraries(vc_objrefine vc_core)
 
@@ -101,7 +104,7 @@ target_link_libraries(vc_thinning vc_core vc_reader::thinning)
 # Stable compile-coverage entry point for CI. Keep every command-line
 # executable here so the CLI shard cannot silently omit a newly added tool.
 set(VC_CLI_TARGETS
-    vc_render_tifxyz vc_objrefine vc_grow_seg_from_seed
+    vc_render_tifxyz vc_snap_surface vc_objrefine vc_grow_seg_from_seed
     vc_grow_seg_from_segments vc_tifxyz2obj vc_obj2tifxyz
     vc_obj2tifxyz_legacy
     vc_fiber_trace_metric vc_cache_root vc_fiber_bake_annotations vc_fiber_constraints
@@ -127,7 +130,7 @@ add_custom_target(vc_cli_all DEPENDS ${VC_CLI_TARGETS})
 # Reuse the neutral common PCH on the CLI apps that link vc_core.
 if(VC_USE_PCH)
     foreach(_app
-        vc_render_tifxyz vc_objrefine vc_grow_seg_from_seed
+        vc_render_tifxyz vc_snap_surface vc_objrefine vc_grow_seg_from_seed
         vc_grow_seg_from_segments vc_tifxyz2obj vc_obj2tifxyz
         vc_obj2tifxyz_legacy
         vc_fiber_trace_metric
