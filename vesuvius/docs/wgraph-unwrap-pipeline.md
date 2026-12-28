@@ -58,6 +58,14 @@ Inputs that this pipeline does not produce:
 | Umbilicus (scroll axis, with the winding direction) | 6, 10, 16, inspection |
 | Trained winding-distance classifier heads (perpendicular, parallel) | 14 |
 
+Published models (Hugging Face, `hf download <repo> --local-dir <dir>`):
+
+| Model | Repository | Used by |
+|---|---|---|
+| Embedding backbone | [scrollprize/g256_compassrope_qknorm_step_781000](https://huggingface.co/scrollprize/g256_compassrope_qknorm_step_781000) | 3 |
+| Fold probe | [scrollprize/fold_probe](https://huggingface.co/scrollprize/fold_probe) | 4 |
+| Winding-distance classifier | [scrollprize/fiber_winding_distance_classifier](https://huggingface.co/scrollprize/fiber_winding_distance_classifier) (`perpendicular/`, `parallel/`) | 14 |
+
 Remote data is read through the global VC3D cache root; the tools take no per-run cache directory.
 
 ## 1. Fiber and Lasagna inference
@@ -108,7 +116,7 @@ The fold detection and the winding-distance classifier both work on a frozen emb
 per volume (PHercParis4: level 2, one token per 8 level-2 voxels = 32 base voxels):
 
 ```bash
-python -m dinovol_2.eval.embed_volume --checkpoint <backbone checkpoint> --volume $VOLUME_S3 --level 2 \
+python -m dinovol_2.eval.embed_volume --checkpoint <backbone>/g256_compass_qknorm_checkpoint_step_781000.pt --volume $VOLUME_S3 --level 2 \
   --cache-dir $CACHE_ROOT --full-volume --devices <gpus> --output <embedding.zarr>
 ```
 
@@ -122,10 +130,11 @@ limb planes, turn, distance to the apex). The sign stages and the neighbour norm
 lower the weight of sign relations inside folds (`folds.path`):
 
 ```bash
-python -m dinovol_2.folds.fold_infer --probe <probe dir with probe.pt> --embedding $EMBEDDING --out <folds.zarr> --device cuda:$GPU
+python -m dinovol_2.folds.fold_infer --probe <fold_probe> --embedding $EMBEDDING --out <folds.zarr> --device cuda:$GPU
 ```
 
-`FOLDS` in the settings file is `<folds.zarr>/fold`. The probe is trained with `dinovol_2.folds.fold_rotated` on
+`FOLDS` in the settings file is `<folds.zarr>/fold`. `<fold_probe>` is the downloaded `scrollprize/fold_probe`; it
+was trained with `dinovol_2.folds.fold_rotated` on
 hand-annotated fold planes (`dinovol/dinovol_2/folds/README.md`). **Limited range:** `--z-range` (token z).
 
 ## 5-16. From traced fibers to solved windings
@@ -187,8 +196,9 @@ vc_wgraph winding $RUN/winding.json -i $RUN/pass2/signs.vcobj -o $RUN/winding.vc
   `crossing_filter` is off in pass 1 (no findings yet) and on in pass 2.
 - **Listings.** `--order sign` lists every crossing ordered by the pass 2 signs. `listing.json` names the signs
   store as `database`.
-- **Classifier.** `HEAD_PERPENDICULAR` and `HEAD_PARALLEL` are classifier snapshots: a directory with `heads.pt`,
-  written by training (`dinovol_2.winding.train`) or, for a run trained before the weights carried their feature
+- **Classifier.** `HEAD_PERPENDICULAR` and `HEAD_PARALLEL` are classifier snapshots (the `perpendicular/` and
+  `parallel/` folders of `scrollprize/fiber_winding_distance_classifier`): a directory with `heads.pt`, written by
+  training (`dinovol_2.winding.train`) or, for a run trained before the weights carried their feature
   settings, by `python -m dinovol_2.winding.snapshot RUN OUT`. The five-class heads predict integer winding distances 0, 1, 2, 3 and "4 or more" for every
   crossing. The classifier reads the whole embedding once per process, so each listing is one process.
 - **Override.** Classes 0-3 become distances in the graph's convention (perpendicular d + 0.5 turns, parallel d).
