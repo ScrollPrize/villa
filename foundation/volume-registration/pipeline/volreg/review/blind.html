@@ -131,7 +131,9 @@ async function pick(choice) {
 
 for (const b of document.querySelectorAll("[data-publish]")) b.onclick = async () => {
   try {
-    await call(`${API}/decide`, {publish: b.dataset.publish, reason: $("reason").value.trim()});
+    await call(`${API}/decide`, {publish: b.dataset.publish, round: state.round.id,
+                                 picks: state.round.items.map(item => item.choice), fit: state.fit,
+                                 basis: state.basis, reason: $("reason").value.trim()});
     $("error").textContent = ""; await load();
   } catch (e) { $("error").textContent = e.message; }
 };
