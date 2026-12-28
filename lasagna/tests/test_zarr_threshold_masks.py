@@ -271,3 +271,210 @@ def test_build_mask_zero_iterations_and_anisotropic_schedules(
     expected = _ref_build_mask(vol.copy(), missing.copy(), **params)
     actual = ztm._build_mask(vol.copy(), missing.copy(), **params)
     assert np.array_equal(actual, expected)
+
+
+def test_create_checks_cv2_before_overwriting_zarr_output(tmp_path, monkeypatch):
+    import importlib.util
+
+    in_zarr = tmp_path / "input.zarr"
+    out_zarr = tmp_path / "existing_mask.zarr"
+    vis_dir = tmp_path / "vis"
+    sentinel_vals = (np.arange(64, dtype=np.uint8).reshape(4, 4, 4) + 17)
+
+    if ztm.ZarrWriter is not None and ztm.open_zarr is not None:
+        w_in = ztm.ZarrWriter.create(in_zarr, shape=(4, 4, 4), chunks=(4, 4, 4), dtype=np.uint8, overwrite=True)
+        w_in[:] = np.zeros((4, 4, 4), dtype=np.uint8)
+        w_out = ztm.ZarrWriter.create(out_zarr, shape=(4, 4, 4), chunks=(4, 4, 4), dtype=np.uint8, overwrite=True)
+        w_out[:] = sentinel_vals
+        w_out.attrs.put({"sentinel": "keep_original"})
+    else:
+        in_zarr.mkdir(parents=True, exist_ok=True)
+        out_zarr.mkdir(parents=True, exist_ok=True)
+        (in_zarr / ".zarray").write_text('{"zarr_format":2,"shape":[4,4,4],"chunks":[4,4,4],"dtype":"|u1"}', encoding="utf-8")
+        (out_zarr / ".zarray").write_text('{"zarr_format":2,"shape":[4,4,4],"chunks":[4,4,4],"dtype":"|u1"}', encoding="utf-8")
+        (out_zarr / ".zattrs").write_text('{"sentinel":"keep_original"}', encoding="utf-8")
+        c_dir = out_zarr / "0" / "0"
+        c_dir.mkdir(parents=True, exist_ok=True)
+        (c_dir / "0").write_bytes(sentinel_vals.tobytes())
+
+    before_snapshot = {
+        str(p.relative_to(out_zarr)): p.read_bytes()
+        for p in sorted(out_zarr.rglob("*"))
+        if p.is_file()
+    }
+    assert before_snapshot
+
+    monkeypatch.setitem(sys.modules, "cv2", None)
+    spec = importlib.util.spec_from_file_location("_ztm_missing_cv2", ztm.__file__)
+    assert spec is not None and spec.loader is not None
+    mod_no_cv2 = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod_no_cv2)
+
+    assert mod_no_cv2.cv2 is None
+    assert isinstance(mod_no_cv2._CV2_IMPORT_ERROR, ImportError)
+
+    # Standalone morphology helpers must stay importable and exact without OpenCV.
+    vol = np.full((4, 8, 8), 20, dtype=np.uint8)
+    vol[0, 0, 0] = 0
+    missing = np.zeros_like(vol, dtype=bool)
+    params = dict(
+        device=torch.device("cpu"),
+        empty_threshold=0.0,
+        grow_threshold=25.0,
+        initial_dilate=1,
+        image_close_iterations=1,
+        grow_z_iterations=2,
+        grow_xy_iterations=5,
+        close_iterations=1,
+    )
+    assert np.array_equal(mod_no_cv2._build_mask(vol.copy(), missing, **params), _ref_build_mask(vol.copy(), missing, **params))
+
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "zarr_threshold_masks.py",
+            "create",
+            str(in_zarr),
+            "--zarr-output",
+            str(out_zarr),
+            "--vis-dir",
+            str(vis_dir),
+        ],
+    )
+    with pytest.raises(ImportError) as exc_info:
+        mod_no_cv2.main()
+
+    assert exc_info.value.__cause__ is mod_no_cv2._CV2_IMPORT_ERROR
+    assert str(mod_no_cv2._CV2_IMPORT_ERROR) in str(exc_info.value)
+
+    after_snapshot = {
+        str(p.relative_to(out_zarr)): p.read_bytes()
+        for p in sorted(out_zarr.rglob("*"))
+        if p.is_file()
+    }
+    assert after_snapshot == before_snapshot
+    if ztm.open_zarr is not None:
+        arr_after = ztm.open_zarr(out_zarr)
+        assert np.array_equal(np.asarray(arr_after[...]), sentinel_vals)
+        assert arr_after.attrs.get("sentinel") == "keep_original"
+    assert not vis_dir.exists()
+
+
+def test_adaptive_frontier_mode_transitions_and_forced_modes_bit_identical():
+    # Case A: Broad border seed stops early while localized corner channel keeps growing (full-slab -> bbox switch)
+    vol_a = np.full((6, 40, 40), 180, dtype=np.uint8)
+    vol_a[:, 0, :] = 0
+    vol_a[:, -1, :] = 0
+    vol_a[:, :, 0] = 0
+    vol_a[:, :, -1] = 0
+    vol_a[:, 1:3, :] = 20
+    vol_a[1:3, 2:36, 2:5] = 20
+
+    # Case B: Single central seed expands into a broad low-value slab (bbox -> full-slab switch)
+    vol_b = np.full((6, 36, 36), 25, dtype=np.uint8)
+    vol_b[3, 18, 18] = 0
+    vol_b[:, 30:, :] = 200
+
+    # Case C: Sustained spread-out annular growth (~75% bounding box)
+    yy, xx = np.ogrid[:40, :40]
+    r2 = (yy - 19.5) ** 2 + (xx - 19.5) ** 2
+    vol_c = np.full((6, 40, 40), 210, dtype=np.uint8)
+    vol_c[:, r2 >= 18.0**2] = 0
+    vol_c[:, (r2 < 18.0**2) & (r2 >= 6.0**2)] = 30
+
+    for vol in (vol_a, vol_b, vol_c):
+        missing = np.zeros(vol.shape, dtype=bool)
+        params = dict(
+            device=torch.device("cpu"),
+            empty_threshold=0.0,
+            grow_threshold=50.0,
+            initial_dilate=1,
+            image_close_iterations=1,
+            grow_z_iterations=4,
+            grow_xy_iterations=32,
+            close_iterations=1,
+        )
+        ref = _ref_build_mask(vol.copy(), missing.copy(), **params)
+        adaptive = ztm._build_mask(vol.copy(), missing.copy(), **params)
+        assert np.array_equal(adaptive, ref)
+
+        # Verify forced full-slab (0.0) and forced bbox (1.0) internal paths produce identical masks
+        m_full = torch.zeros_like(torch.as_tensor(vol, dtype=torch.uint8))
+        m_full[vol == 0] = 1
+        m_box = m_full.clone()
+        low = (torch.as_tensor(vol, dtype=torch.uint8) <= 50).to(torch.uint8)
+        ztm._grow_frontier_inplace(
+            m_full, low, grow_z_iterations=4, grow_xy_iterations=32, bbox_max_volume_fraction=0.0
+        )
+        ztm._grow_frontier_inplace(
+            m_box, low, grow_z_iterations=4, grow_xy_iterations=32, bbox_max_volume_fraction=1.0
+        )
+        assert torch.equal(m_full, m_box)
+
+
+def test_build_mask_peak_live_slab_storage_stays_at_most_six_slabs(monkeypatch):
+    import gc
+
+    shape = (8, 48, 48)
+    slab_bytes = int(np.prod(shape))
+    vol = np.full(shape, 35, dtype=np.uint8)
+    vol[:, 0, :] = 0
+    vol[:, -1, :] = 0
+    vol[:, :, 0] = 0
+    vol[:, :, -1] = 0
+    vol[:, 12:36, 12:36] = 200
+    missing = np.zeros(shape, dtype=bool)
+
+    peak_overall = 0
+    peak_growth = 0
+
+    def _count_live_slabs() -> int:
+        ptrs: set[int] = set()
+        for obj in gc.get_objects():
+            if type(obj) is torch.Tensor and obj.device.type == "cpu":
+                st = obj.untyped_storage()
+                if st.nbytes() >= slab_bytes:
+                    ptrs.add(int(st.data_ptr()))
+        return len(ptrs)
+
+    orig_d1 = ztm._dilate_1d_uint8_with_scratch
+    orig_df = ztm._dilate_frontier_step
+
+    def _wrapped_d1(*args, **kwargs):
+        nonlocal peak_overall
+        peak_overall = max(peak_overall, _count_live_slabs())
+        out = orig_d1(*args, **kwargs)
+        peak_overall = max(peak_overall, _count_live_slabs())
+        return out
+
+    def _wrapped_df(*args, **kwargs):
+        nonlocal peak_overall, peak_growth
+        c0 = _count_live_slabs()
+        peak_overall = max(peak_overall, c0)
+        peak_growth = max(peak_growth, c0)
+        out = orig_df(*args, **kwargs)
+        c1 = _count_live_slabs()
+        peak_overall = max(peak_overall, c1)
+        peak_growth = max(peak_growth, c1)
+        return out
+
+    monkeypatch.setattr(ztm, "_dilate_1d_uint8_with_scratch", _wrapped_d1)
+    monkeypatch.setattr(ztm, "_dilate_frontier_step", _wrapped_df)
+
+    gc.collect()
+    res = ztm._build_mask(
+        vol,
+        missing,
+        device=torch.device("cpu"),
+        empty_threshold=0.0,
+        grow_threshold=50.0,
+        initial_dilate=2,
+        image_close_iterations=1,
+        grow_z_iterations=5,
+        grow_xy_iterations=24,
+        close_iterations=2,
+    )
+    assert res.dtype == bool
+    assert peak_growth <= 5, f"expected <= 5 live slabs during frontier growth, got {peak_growth}"
+    assert peak_overall <= 6, f"expected <= 6 peak live slabs across _build_mask, got {peak_overall}"
