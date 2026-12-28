@@ -54,13 +54,13 @@ Inputs that this pipeline does not produce:
 | Embedding backbone checkpoint | 3 |
 | Trained fold probe (`probe.pt`) | 4 |
 | Umbilicus (scroll axis, with the winding direction) | 6, 10, 16, inspection |
-| Fiber model snapshot `20261018133330` | 1 |
 | Trained winding-distance classifier heads (perpendicular, parallel) | 14 |
 
 Published models (Hugging Face, `hf download <repo> --local-dir <dir>`):
 
 | Model | Repository | Used by |
 |---|---|---|
+| Fiber model `20261018133330` | [scrollprize/lasagna-fiber](https://huggingface.co/scrollprize/lasagna-fiber) (`mixed_reviewed_coarse_selected_tube_stride2_128_sd1_bs128_ema_20261018_133330/snapshots/best_reviewed_trace.pt`) | 1 |
 | Lasagna model `20260419180421` | [scrollprize/lasagna](https://huggingface.co/scrollprize/lasagna) (`model_current.pt`) | 1 |
 | Embedding backbone | [scrollprize/g256_compassrope_qknorm_step_781000](https://huggingface.co/scrollprize/g256_compassrope_qknorm_step_781000) | 3 |
 | Fold probe | [scrollprize/fold_probe](https://huggingface.co/scrollprize/fold_probe) | 4 |
