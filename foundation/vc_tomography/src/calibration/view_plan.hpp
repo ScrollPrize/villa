@@ -59,6 +59,8 @@ inline bool plan_block_at(const Trajectory& a, const Trajectory& b, std::int64_t
     const std::int64_t mid = p0 + n / 2;
     const double step = local_slope(b.angle_deg, mid + J, 64);
     if (step == 0.0) return false;
+    if (local_slope(a.angle_deg, mid, 64) * step < 0)
+        throw Error("geometry calibration: blocks with opposite rotation directions are unsupported");
     plan.p0 = p0;
     plan.j0 = p0 + J;
     plan.n = n;
@@ -91,7 +93,7 @@ inline bool plan_block_at(const Trajectory& a, const Trajectory& b, std::int64_t
 inline bool plan_block(const Trajectory& a, const Trajectory& b, std::int64_t p0, int n, int margin, std::int64_t frame_hint,
                        double angle_offset_deg, BlockPlan& plan) {
     const std::int64_t na = static_cast<std::int64_t>(a.angle_deg.size()), nb = static_cast<std::int64_t>(b.angle_deg.size());
-    if (n < 1 || p0 < 0 || p0 + n > na) return false;
+    if (n < 1 || p0 < 0 || p0 + n > na || nb < 2) return false;
     const std::int64_t mid = p0 + n / 2;
     const std::int64_t guess = std::clamp<std::int64_t>(mid + frame_hint, 0, nb - 1);
     const double step = local_slope(b.angle_deg, guess, 64);

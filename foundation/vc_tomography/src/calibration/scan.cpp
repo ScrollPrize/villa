@@ -1,6 +1,6 @@
 // A BLISS tomo scan as the reconstruction reads it (vc_tomography/calibration/scan.hpp), derived as nxtomomill h52nx and
 // nx2etf derive it. The arithmetic follows numpy's where the reference uses it (numpy.linspace in long double for
-// time stamps, numpy.interp, numpy.unwrap, numpy.median), so that the values agree bit for bit.
+// time stamps, numpy.interp, numpy.unwrap, numpy.median), with timestamped monitor data preferred when available.
 #include "vc_tomography/calibration/scan.hpp"
 
 #include <sys/stat.h>
@@ -337,17 +337,16 @@ std::int64_t recorded_values(hid_t f, const std::string& e, const std::vector<st
 
 // The frames of a projection entry that its record describes. A fly scan's record can end one exposure short of its
 // frames (PHerc0306B's HA helix: 181 999 angles and heights for 182 000 frames, the last missing): that last frame
-// has no recorded angle or height and is left out. Likewise, a detector can stop a few frames short of the trigger
-// train (e.g. 220 000 recorded motor triggers for 219 997 saved frames in the final file): the trailing unmatched
-// motor values have no frame and are ignored. Any other disagreement is an error; before, the motor's one position
-// at the start of the entry silently stood for every frame.
+// has no recorded angle or height and is left out. An entry stopped before its end can record more positions than
+// frames were written (ESRF 2026-12-01, PHerc1482 D_TA: 102 000 angles for 101 998 frames; a detector a few frames
+// short of the trigger train, 220 000 triggers for 219 997 frames): the frames are the first ones, each at its own
+// position, and the positions past them are of none. Any other disagreement is an error; before, the motor's one
+// position at the start of the entry silently stood for every frame.
 std::int64_t described_frames(hid_t f, const std::string& e, std::int64_t n, std::initializer_list<const std::vector<std::string>*> motors) {
-    constexpr std::int64_t kMaxTrailingTriggers = 16;
     std::int64_t described = n;
     for (const std::vector<std::string>* names : motors) {
         const std::int64_t recorded = recorded_values(f, e, *names, n);
-        if (recorded < 0 || recorded == n) continue;
-        if (recorded > n && recorded - n <= kMaxTrailingTriggers && n >= 2) continue;
+        if (recorded < 0 || recorded >= n) continue;  // (more: the first n are the frames')
         if (recorded != n - 1 || n < 2)
             throw Error("/" + e + ": " + std::to_string(recorded) + " values of " + names->front() + " are recorded for " + std::to_string(n) + " frames");
         described = std::min(described, n - 1);
@@ -441,6 +440,41 @@ std::optional<std::int64_t> end_so_far(hid_t f, const std::string& e, std::optio
     return std::nullopt;
 }
 
+// Match each fly scan to its own monitor, even when entry intervals overlap.
+// Retain the wall-clock estimate for frames without usable timestamps.
+void apply_monitor_epochs(hid_t f, const SequenceEntry& s, double* out) {
+    const auto series = [&](const std::string& name, const std::string& key) {
+        const std::string path = name + "/measurement/" + key;
+        if (!h5::is_dataset(f, path)) return std::vector<double>{};
+        std::vector<double> values = h5::read_doubles(f, path);
+        if (key == "current") to_si(values, units(f, path), current_to_a(), "mA");
+        return values;
+    };
+    const std::size_t n = static_cast<std::size_t>(s.n_frames);
+    const auto triggers = series(s.name, "epoch_trig");
+    if (triggers.empty()) {
+        const auto times = series(s.name, "epoch"), currents = series(s.name, "current");
+        if (times.size() == n && currents.size() == n)
+            for (std::size_t i = 0; i < n; ++i)
+                if (std::isfinite(times[i]) && std::isfinite(currents[i]) && currents[i] > 0) out[i] = currents[i];
+        return;
+    }
+    const auto dot = s.name.rfind('.');
+    if (dot == std::string::npos || s.name.substr(dot) != ".1") return;
+    const std::string sibling = s.name.substr(0, dot) + ".2";
+    const auto times = series(sibling, "epoch"), currents = series(sibling, "current");
+    std::vector<double> xp, fp;
+    for (std::size_t i = 0; i < std::min(times.size(), currents.size()); ++i) {
+        if (!std::isfinite(times[i]) || !std::isfinite(currents[i]) || currents[i] <= 0) continue;
+        if (!xp.empty() && times[i] <= xp.back()) return;
+        xp.push_back(times[i]);
+        fp.push_back(currents[i]);
+    }
+    if (xp.size() < 2) return;
+    for (std::size_t i = 0; i < std::min(n, triggers.size()); ++i)
+        if (triggers[i] >= xp.front() && triggers[i] <= xp.back()) out[i] = interp(triggers[i], xp, fp);
+}
+
 // the current at every frame of the sequence's entries, in order
 std::vector<double> machine_current(hid_t f, const std::vector<SequenceEntry>& sequence) {
     std::map<std::int64_t, double> known;
@@ -484,6 +518,15 @@ std::vector<double> machine_current(hid_t f, const std::vector<SequenceEntry>& s
     std::vector<double> out(frame_t.size());
     for (std::size_t i = 0; i < out.size(); ++i) out[i] = interp(static_cast<double>(frame_t[i] * 1000000), xp, fp);
     return out;
+}
+
+void apply_monitor_epochs(hid_t f, const std::vector<SequenceEntry>& sequence, std::vector<double>& out) {
+    std::size_t offset = 0;
+    for (const SequenceEntry& s : sequence) {
+        if (!s.n_frames) continue;
+        apply_monitor_epochs(f, s, out.data() + offset);
+        offset += static_cast<std::size_t>(s.n_frames);
+    }
 }
 
 // ------------------------------------------------------------------ the master's location
@@ -534,11 +577,19 @@ bool compatible(const Scan& a, const Scan& b) {
     const double ra = a.unwrapped_angles_deg.back() - a.unwrapped_angles_deg.front();
     const double rb = b.unwrapped_angles_deg.back() - b.unwrapped_angles_deg.front();
     const std::size_t na = a.projections.size(), nb = b.projections.size();
-    // (the one frame more is one step more of angular range)
-    const double one_more = na == nb || na < 2 || nb < 2 ? 0.0 : std::max(std::fabs(ra) / static_cast<double>(na - 1), std::fabs(rb) / static_cast<double>(nb - 1));
-    return a.rows == b.rows && a.cols == b.cols && (na > nb ? na - nb : nb - na) <= 1 &&
+    const std::size_t d = na > nb ? na - nb : nb - na;
+    const double step_a = na < 2 ? 0.0 : std::fabs(ra) / static_cast<double>(na - 1);
+    const double step_b = nb < 2 ? 0.0 : std::fabs(rb) / static_cast<double>(nb - 1);
+    // (the one frame more is one step more of angular range). More frames than one apart: a scan stopped a few
+    // frames early (PHerc1482 D_TA, ESRF 2026-12-01: 101 998 frames of 102 000), at the step of the other, its
+    // range short by less than a degree like any companion's or by at most a hundredth of the frames; a different
+    // step (frames per turn) is not one.
+    const double one_more = d == 0 ? 0.0 : std::max(step_a, step_b);
+    const bool same_step = d <= 1 || (na >= 2 && nb >= 2 && is_close(step_a, step_b, 1e-3, 0.0));
+    const bool few_missing = d > 1 && same_step && 100 * d <= std::max(na, nb);
+    return a.rows == b.rows && a.cols == b.cols && same_step &&
            is_close(a.pixel_size_m, b.pixel_size_m, 1e-6, 1e-8) && is_close(a.energy_kev, b.energy_kev, 1e-6, 1e-8) &&
-           std::fabs(ra - rb) < 1.0 + one_more;
+           (std::fabs(ra - rb) < 1.0 + one_more || few_missing);
 }
 
 // whether the scan stays at one height (a circular scan; a helix travels), and that height
@@ -619,7 +670,7 @@ void Scan::check_files() const {
     throw Error(std::to_string(missing.size()) + " detector files missing for " + name + ": " + list + (missing.size() > 5 ? " ..." : ""));
 }
 
-Scan open_scan(const std::string& path) {
+Scan open_scan(const std::string& path, bool monitor_epochs) {
     Scan scan;
     scan.master = resolve_master(path);
     if (nxtomo::is_master(scan.master)) return nxtomo::open_scan(scan.master);  // a NeXus NXtomo master (GDA)
@@ -760,6 +811,7 @@ Scan open_scan(const std::string& path) {
     } catch (const NoCurrent&) {
         current.assign(kinds.size(), kNaN);
     }
+    if (monitor_epochs) apply_monitor_epochs(f, sequence, current);
     scan.unwrapped_angles_deg = unwrap_360(scan.angles_deg);
     scan.projections = FrameList::concatenate(refs["proj"]);
     for (std::size_t i = 0; i < kinds.size(); ++i) {
@@ -846,7 +898,23 @@ Scan open_scan(const std::string& path) {
     return scan;
 }
 
-std::vector<Scan> discover_scans(const std::string& root_given, int max_depth, bool require_files) {
+std::vector<std::string> mosaic_masters(const std::string& root_given, const std::string& family) {
+    if (family.empty() || family.find('/') != std::string::npos) throw Error("mosaic: give the common folder name before _T0-01");
+    const std::string root = io::source::absolute(root_given);
+    const std::string prefix = family + "_";
+    static const std::regex tile("T[0-9]+-[0-9]+");
+    std::vector<std::string> folders;
+    for (const auto& name : list_dir(root))
+        if (name.rfind(prefix, 0) == 0 && std::regex_match(name.substr(prefix.size()), tile) && is_dir(join(root, name)))
+            folders.push_back(name);
+    if (folders.size() < 2) throw Error("mosaic: expected at least two " + prefix + "T<number>-<number> folders in " + root + ", found " + std::to_string(folders.size()));
+    std::sort(folders.begin(), folders.end());
+    std::vector<std::string> masters;
+    for (const auto& folder : folders) masters.push_back(resolve_master(join(root, folder)));
+    return masters;
+}
+
+std::vector<Scan> discover_scans(const std::string& root_given, int max_depth, bool require_files, bool monitor_epochs) {
     const std::string root = io::source::absolute(root_given);
     std::vector<std::string> found;
     const std::function<void(const std::string&, int)> walk = [&](const std::string& d, int depth) {
@@ -887,7 +955,7 @@ std::vector<Scan> discover_scans(const std::string& root_given, int max_depth, b
     std::vector<Scan> scans;
     for (const std::string& m : found) {
         try {
-            Scan s = open_scan(m);
+            Scan s = open_scan(m, monitor_epochs);
             if (require_files) s.check_files();
             scans.push_back(std::move(s));
         } catch (const std::exception&) {
@@ -1020,6 +1088,8 @@ std::vector<std::vector<int>> group_companions(const std::vector<Scan>& scans) {
 
 std::vector<int> pair_companions(const std::vector<Scan>& scans) {
     const auto groups = group_companions(scans);
+    // a scan alone (a folder of one acquisition without companions): itself; its axis must lie in its field
+    if (groups.empty() && scans.size() == 1) return {0};
     if (groups.size() != 1) {
         std::string list;
         for (const auto& g : groups) {

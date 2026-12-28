@@ -323,7 +323,7 @@ std::string mode_conventions(const std::string& mode) {
         .set("row_position", text("z_interp kernel (lanczos8 by default); linear next to unmeasured rows"))
         .set("angular_gridding", text("angle_interp (views by default: a sinogram row per projection, each at its measured angle; nearest: one bin of one turn, the "
                                       "bin's mean measured angle; ghbp and linear: two-bin splat)"))
-        .set("exposure_arc", text("as recorded by default; exposure_arc=auto deconvolves the scan's recorded arc along the angle (disabled with angle_interp=views)"))
+        .set("exposure_arc", text("off by default; exposure_arc=auto deconvolves the scan's recorded arc along the angle"))
         .set("beam", text("beam_divergence (on by default): fbp backprojects along the diverging rays of the geometry calibration's fan, in the slice (not along "
                           "the axis); a calibration without a source distance, the other backprojectors and beam_divergence=off: parallel"))
         .text();

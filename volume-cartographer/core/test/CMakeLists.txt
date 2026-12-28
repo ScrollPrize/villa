@@ -369,6 +369,12 @@ if(VC_BUILD_APPS)
     set_tests_properties(test_grow_seg_store_mode PROPERTIES
         ENVIRONMENT "VC_GROW_SEG_FROM_SEED_BIN=$<TARGET_FILE:vc_grow_seg_from_seed>")
 
+    vc_add_test(NAME test_growpatch_sparse_guidance LIBS doctest::doctest vc_core Qt6::Core)
+    add_dependencies(test_growpatch_sparse_guidance vc_grow_seg_from_seed)
+    set_tests_properties(test_growpatch_sparse_guidance PROPERTIES
+        ENVIRONMENT "VC_GROW_SEG_FROM_SEED_BIN=$<TARGET_FILE:vc_grow_seg_from_seed>"
+        TIMEOUT 360)
+
     # Outputs of the mesh tools (OBJ export, OBJ rasterization)
     # on small fixed inputs.
     vc_add_test(NAME test_mesh_tool_outputs)
@@ -459,6 +465,8 @@ vc_add_test(NAME test_normal_constraint_grid_change
 set_tests_properties(test_normal_constraint_grid_change PROPERTIES TIMEOUT 30)
 
 vc_add_test(NAME test_surface_query_set)
+vc_add_test(NAME test_interpolated_surface_index)
+vc_add_test(NAME test_surface_locator)
 
 
 
@@ -585,6 +593,10 @@ vc_add_test(NAME test_growpatch_straight_loss
     LIBS doctest::doctest opencv_core OpenMP::OpenMP_CXX
     INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}/..)
 
+vc_add_test(NAME test_growpatch_direction_field
+    LIBS doctest::doctest vc_tracer Qt6::Core
+    INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}/..)
+
 vc_add_test(NAME test_growth_helpers
     LIBS doctest::doctest vc_tracer
     INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}/..)
@@ -633,3 +645,5 @@ vc_add_test(NAME test_seed_anchor LIBS doctest::doctest Ceres::ceres
 
 vc_add_test(NAME test_sheet_seed)
 vc_add_test(NAME test_foldbridge_walk)
+
+vc_add_test(NAME test_merger_sheet_lock LIBS doctest::doctest vc_tracer)

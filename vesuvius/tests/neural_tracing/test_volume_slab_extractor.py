@@ -3,7 +3,7 @@ import pytest
 from vc_reader.reader import ZarrWriter
 from scipy import ndimage
 
-from vesuvius.neural_tracing.winding_models.volume_slab_extractor import VolumeSlabExtractor
+from vesuvius.neural_tracing.winding_models.legacy.winding_model_9um.volume_slab_extractor import VolumeSlabExtractor
 
 
 @pytest.fixture

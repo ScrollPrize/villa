@@ -265,19 +265,30 @@ void mend_null_weights(float* R, const float* RW, int L, int H, int NX, float th
         }
 }
 
+void extend_filter_context(float* R, const float* RW, int L, int H, int NX, float empty, bool fill_columns) {
+#pragma omp parallel for
+    for (int j = 0; j < L; ++j) {
+        const std::size_t base = static_cast<std::size_t>(j) * H * NX;
+        std::vector<int> source(H);
+        for (int y = 0; y < H; ++y) {
+            const float* w = RW + base + static_cast<std::size_t>(y) * NX;
+            source[y] = std::any_of(w, w + NX, [](float v) { return v > 0.f; }) ? y : -1;
+        }
+        nearest_filter_rows(source.data(), H);
+        for (int y = 0; y < H; ++y) {
+            if (!fill_columns && source[y] == y) continue;
+            for (int x = 0; x < NX; ++x) fill_filter_pixel(R + base, RW + base, NX, y, x, source[y], empty, fill_columns);
+        }
+    }
+}
+
 void prepare_measured(float* R, float* RW, int L, int H, int NX, float thr, bool fill, float empty) {
 #pragma omp parallel for
     for (int q = 0; q < L * H; ++q) {
         const std::size_t o = static_cast<std::size_t>(q) * NX;
         measured_support(R + o, RW + o, NX, thr);
     }
-    if (!fill) return;
-#pragma omp parallel for collapse(2)
-    for (int j = 0; j < L; ++j)
-        for (int t = 0; t < H; ++t) {
-            const std::size_t o = static_cast<std::size_t>(j) * H * NX;
-            fill_measured_row(R + o, RW + o, H, NX, t, empty);
-        }
+    if (fill) extend_filter_context(R, RW, L, H, NX, empty, true);
 }
 
 }  // namespace cpu

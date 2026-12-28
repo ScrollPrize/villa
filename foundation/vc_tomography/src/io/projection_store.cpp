@@ -2,12 +2,14 @@
 
 #include <cmath>
 #include <cstring>
+#include <exception>
 #include <filesystem>
 #include <limits>
 #include <map>
-#include <mutex>
-#include <optional>
-#include <unordered_set>
+#include <cerrno>
+#include <dirent.h>
+#include <sys/file.h>
+#include <system_error>
 
 #include "vc_tomography/common.hpp"
 #include "vc_reader/array.hpp"
@@ -20,23 +22,6 @@ using vcr::zarr::Json;
 
 struct ProjectionStoreLevel::Impl {
     vcr::zarr::OpenedArray opened;
-    // A shard is written whole (one file per 100 frames), and an absent one would read as zeros: the files found
-    // are remembered, a missing one is an error.
-    std::optional<vcr::zarr::Writer> layout;  // for the shards' paths only
-    std::mutex mutex;
-    std::unordered_set<std::int64_t> present;
-    void require(std::int64_t frame) {
-        const std::int64_t per = layout->meta().v3 && !layout->meta().v3->shards.empty() ? layout->meta().v3->shards[0] : 1;
-        const std::int64_t shard = frame / per;
-        {
-            std::lock_guard<std::mutex> lock(mutex);
-            if (present.count(shard)) return;
-        }
-        const fs::path file = layout->chunkPath({frame, 0, 0});
-        if (!fs::exists(file)) throw Error("projection store: frame " + std::to_string(frame) + " of " + opened.location + " is not stored (no " + file.string() + ")");
-        std::lock_guard<std::mutex> lock(mutex);
-        present.insert(shard);
-    }
 };
 
 namespace {
@@ -88,7 +73,6 @@ ProjectionStoreLevel open_projection_store(const std::string& scan_group, int re
     try {
         const std::string path = (fs::path(scan_group) / level->at("path").get<std::string>()).string();
         out.impl->opened = vcr::zarr::openArray(path, vcr::zarr::OpenOptions{});
-        out.impl->layout.emplace(vcr::zarr::Writer::open(path));
     } catch (const std::exception& e) {
         throw Error(scan_group + ": " + e.what());
     }
@@ -109,9 +93,9 @@ void ProjectionStoreLevel::read_chunk(std::int64_t frame, int chunk, void* out) 
     if (!impl || frame < 0 || frame >= frames || chunk < 0 || nr < 1) throw Error("projection store: chunk outside the level");
     const std::size_t row_bytes = static_cast<std::size_t>(cols) * (dtype == "uint16" ? 2 : 4);
     auto* bytes = static_cast<std::uint8_t*>(out);
-    if (nr < chunk_rows) std::memset(bytes + static_cast<std::size_t>(nr) * row_bytes, 0, static_cast<std::size_t>(chunk_rows - nr) * row_bytes);
-    impl->require(frame);
-    impl->opened.array->read_many({vcr::Index{frame, r0, 0}}, {vcr::Index{1, nr, cols}}, {bytes});
+    if (!impl->opened.array->read_chunk({frame, chunk, 0}, bytes, chunk_rows * row_bytes))
+        throw Error("projection store: frame " + std::to_string(frame) + " of " + impl->opened.location + " is not stored (chunk " + std::to_string(chunk) + ")");
+    if (nr < chunk_rows) std::memset(bytes + nr * row_bytes, 0, (chunk_rows - nr) * row_bytes);
 }
 
 std::vector<ProjectionStoreRun> projection_store_runs(const std::string& scan_group) {
@@ -179,6 +163,7 @@ std::vector<double> projection_store_sum(const std::string& scan_group, int redu
     constexpr std::size_t kRuns = 8;
     const std::size_t runs = std::max<std::size_t>(1, std::min(kRuns, n));
     std::vector<double> partial(runs * np, 0.0);
+    std::exception_ptr error;
 #pragma omp parallel
     {
         std::vector<float> chunk(static_cast<std::size_t>(level.chunk_rows) * static_cast<std::size_t>(cols));
@@ -190,7 +175,13 @@ std::vector<double> projection_store_sum(const std::string& scan_group, int redu
                 double* to = partial.data() + static_cast<std::size_t>(g) * np + at;
                 const std::size_t k0 = n * static_cast<std::size_t>(g) / runs, k1 = n * static_cast<std::size_t>(g + 1) / runs;
                 for (std::size_t k = k0; k < k1; ++k) {
-                    level.read_chunk(frame[k], c, chunk.data());
+                    try {
+                        level.read_chunk(frame[k], c, chunk.data());
+                    } catch (...) {
+#pragma omp critical(vc_tomography_sum_error)
+                        { if (!error) error = std::current_exception(); }
+                        break;
+                    }
                     if (dark && weight) {
                         const double w = weight[k];
                         for (std::size_t i = 0; i < count; ++i) to[i] += static_cast<double>(dark[at + i]) + (static_cast<double>(chunk[i]) - static_cast<double>(dark[at + i])) * w;
@@ -200,6 +191,7 @@ std::vector<double> projection_store_sum(const std::string& scan_group, int redu
                 }
             }
     }
+    if (error) std::rethrow_exception(error);
     std::vector<double> sum(np, 0.0);
 #pragma omp parallel for schedule(static)
     for (std::int64_t i = 0; i < static_cast<std::int64_t>(np); ++i)
@@ -365,7 +357,7 @@ bool ProjectionStoreWriter::holds(std::int64_t first, std::int64_t count) const 
     const vcr::Index s = impl_->start(first, count);
     const auto& m = impl_->writer.meta();
     try {
-        return impl_->writer.chunkExists({s[0], 0, 0}) && impl_->writer.chunkExists({s[0] + count - 1, (m.shape[1] - 1) / m.chunks[1], 0});
+        return impl_->writer.chunksExist(s, {s[0] + count - 1, (m.shape[1] - 1) / m.chunks[1], 0});
     } catch (const std::exception& e) {
         throw Error(impl_->group + ": " + e.what());
     }
@@ -375,14 +367,28 @@ void ProjectionStoreWriter::write(std::int64_t first, std::int64_t count, const 
     const vcr::Index s = impl_->start(first, count);
     const auto& m = impl_->writer.meta();
     const auto* bytes = static_cast<const std::uint8_t*>(data);
+    const auto per_shard = m.v3 && !m.v3->shards.empty() ? m.v3->shards[0] : 1;
+    const auto frame_bytes = static_cast<std::size_t>(m.shape[1] * m.shape[2]) * m.itemsize();
     try {
-        impl_->writer.writeRegion(s, {count, m.shape[1], m.shape[2]}, bytes);
+        for (std::int64_t i = 0; i < count;) {
+            const vcr::Index start{s[0] + i, 0, 0};
+            const auto n = std::min(count - i, per_shard - start[0] % per_shard);
+            // The shard file is replaced on publication. Its parent directory remains
+            // the same inode across rewrites, including the first write to an empty store.
+            const auto dir = impl_->writer.chunkPath(start).parent_path();
+            fs::create_directories(dir);
+            std::unique_ptr<DIR, int(*)(DIR*)> lock(::opendir(dir.c_str()), ::closedir);
+            if (!lock) throw std::system_error(errno, std::generic_category(), dir.string());
+            while (::flock(::dirfd(lock.get()), LOCK_EX) != 0)
+                if (errno != EINTR) throw std::system_error(errno, std::generic_category(), dir.string());
+            impl_->writer.writeRegion(start, {n, m.shape[1], m.shape[2]}, bytes + i * frame_bytes);
+            i += n;
+        }
         if (!verify) return;
-        const std::size_t frame = static_cast<std::size_t>(m.shape[1] * m.shape[2]) * m.itemsize();
-        std::vector<std::uint8_t> back(frame);
+        std::vector<std::uint8_t> back(frame_bytes);
         for (std::int64_t i = 0; i < count; ++i) {
             impl_->writer.reader().read_many({vcr::Index{s[0] + i, 0, 0}}, {vcr::Index{1, m.shape[1], m.shape[2]}}, {back.data()});
-            if (std::memcmp(back.data(), bytes + static_cast<std::size_t>(i) * frame, frame) != 0)
+            if (std::memcmp(back.data(), bytes + static_cast<std::size_t>(i) * frame_bytes, frame_bytes) != 0)
                 throw Error("frame " + std::to_string(first + i) + " reads back with other values");
         }
     } catch (const Error& e) {

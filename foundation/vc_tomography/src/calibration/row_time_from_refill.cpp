@@ -24,7 +24,7 @@ struct Candidate {
     const Blocked* blocked = nullptr;
 };
 
-std::string row_time_of(Session& session, int n_rows, int n_cols, const std::vector<Candidate>& candidates, const Log& log) {
+std::string row_time_of(Session& session, int n_rows, int n_cols, const std::vector<Candidate>& candidates, bool rows_from_middle, const Log& log) {
     const std::size_t rows = static_cast<std::size_t>(n_rows), cols = static_cast<std::size_t>(n_cols);
     for (const Candidate& candidate : candidates) {
         {
@@ -115,8 +115,16 @@ std::string row_time_of(Session& session, int n_rows, int n_cols, const std::vec
                     x[static_cast<std::size_t>(i0) * rows + static_cast<std::size_t>(q)] = std::log(std::max(s / static_cast<double>(c1 - c0) - dark[static_cast<std::size_t>(q) % rows], 1.0));
                 }
             }
-            const RefillSolution got = fit_refill_shots(x.data(), static_cast<std::size_t>(n_frames), n_rows, T, E, pre);
+            const RefillSolution got = fit_refill_shots(x.data(), static_cast<std::size_t>(n_frames), n_rows, T, E, pre, {}, rows_from_middle);
             if (!got.usable) continue;
+            if (!refill_row_time_identified(got, n_rows, T, rows_from_middle)) {
+                if (log)
+                    log(fmt("  refill in scan %d %s, frames %ld..%ld: %zu shots on a raster of %.3f ms; its fit's row time %+.3f +- %.3f us per stored row is not one to take (%s); passed over",
+                            scan, candidate.name.c_str(), f_lo, f_hi, got.shots.size(), got.x[3] * 1e3, got.x[0] * 1e6, got.row_time_se * 1e6,
+                            got.uncertainty_available ? fmt("its rows would take %.0f ms of a frame period of %.1f ms", std::fabs(got.x[0]) * n_rows * 1e3, T * 1e3).c_str()
+                                                      : "the dips do not identify it"));
+                continue;
+            }
             if (log)
                 log(fmt("  refill in scan %d %s, frames %ld..%ld: %zu shots on a raster of %.3f ms, air columns %ld..%ld; row time %+.3f +- %.3f us per stored row", scan, candidate.name.c_str(), f_lo,
                         f_hi, got.shots.size(), got.x[3] * 1e3, c0, c1, got.x[0] * 1e6, got.row_time_se * 1e6));
@@ -143,7 +151,7 @@ std::string row_time_from_refill(Session& session, const Acquisition& acq, const
         for (const bool helix : {true, false})  // the helix first
             for (const StretchLayout& st : acq.scans[static_cast<std::size_t>(scan)].stretches)
                 if (st.helix == helix) candidates.push_back({scan, st.index, st.name, &st.blocked});
-    return row_time_of(session, acq.rows, acq.cols, candidates, log);
+    return row_time_of(session, acq.rows, acq.cols, candidates, acq.rows_from_middle, log);
 }
 
 }  // namespace vc_tomography::calibration::geometry_calibration

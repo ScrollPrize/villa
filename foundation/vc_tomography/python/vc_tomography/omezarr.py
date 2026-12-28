@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import numpy as np
 
-from ._core import OmeZarrWriter  # noqa: F401
+from ._core import OmeZarrWriter, assemble_parts  # noqa: F401
 
 
 def to_uint8(img, lo=-0.03, hi=0.145, disk=None, mask=None):

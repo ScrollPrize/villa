@@ -15,8 +15,8 @@
 // (rows(), cols(), every row index and count, the cache) is then in reduced values. Value (j, k) of a reduced
 // frame is the wavelet's low band at the stored pixel (j, k) 2^reduce (src/io/j2k_chunk.hpp): a geometry in
 // stored pixels holds for the reduced frame with every position divided by 2^reduce, nothing added. Only
-// compressed frames have such resolutions (plain ones are refused), and the stored rows, columns and rows per
-// chunk must be multiples of 2^reduce for uint16.
+// compressed frames have such resolutions (plain ones are refused), and internal chunk boundaries must align with the
+// reduced grid. Partial last rows and columns are rounded up.
 //
 // Also read: a scan group of a projection store (vc_tomography/projection_store.hpp: a multiscale Zarr of frames made
 // from such files) given in place of a file. Its frame indices count the group's frames, reduce = 0 .. 3 selects

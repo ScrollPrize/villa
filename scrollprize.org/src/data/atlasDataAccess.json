@@ -14,6 +14,7 @@
         "to": "https://data.aws.ash2txt.org/samples/"
       }
     ],
+    "neuroglancer": "https://vesuvius-challenge-open-data.s3.us-east-1.amazonaws.com/_apps/ng/index.html",
     "browser": {
       "base": "https://vesuvius-challenge-open-data.s3.us-east-1.amazonaws.com/",
       "indexTemplate": "https://vesuvius-challenge-open-data.s3.us-east-1.amazonaws.com/index.html#{path}"

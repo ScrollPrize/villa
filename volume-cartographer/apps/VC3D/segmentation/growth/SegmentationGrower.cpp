@@ -63,7 +63,7 @@ std::optional<std::pair<int, int>> locateGridIndex(QuadSurface* surface, ViewerM
         return std::nullopt;
     }
 
-    const cv::Mat_<cv::Vec3f>* points = surface->rawPointsPtr();
+    const cv::Mat_<cv::Vec3f>* points = std::as_const(*surface).rawPointsPtr();
     if (!points || points->empty()) {
         return std::nullopt;
     }
@@ -134,7 +134,7 @@ std::optional<cv::Rect> computeCorrectionsAffectedBounds(QuadSurface* surface,
         return std::nullopt;
     }
 
-    const cv::Mat_<cv::Vec3f>* points = surface->rawPointsPtr();
+    const cv::Mat_<cv::Vec3f>* points = std::as_const(*surface).rawPointsPtr();
     if (!points || points->empty()) {
         return std::nullopt;
     }
@@ -212,7 +212,7 @@ std::optional<CorrectionsBounds> computeCorrectionsBounds(
         return std::nullopt;
     }
 
-    const cv::Mat_<cv::Vec3f>* points = surface->rawPointsPtr();
+    const cv::Mat_<cv::Vec3f>* points = std::as_const(*surface).rawPointsPtr();
     if (!points || points->empty()) {
         return std::nullopt;
     }

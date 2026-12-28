@@ -42,6 +42,7 @@ import subprocess
 import uuid
 import tempfile
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
 
 import click
 import numpy as np
@@ -54,6 +55,72 @@ Image.MAX_IMAGE_PIXELS = None
 
 from surface_orientation import METADATA_KEY as LAYOUT_METADATA_KEY
 from tifxyz import load_tifxyz, save_tifxyz
+
+
+GIB = 1 << 30
+RENDERER_DEFAULT_CACHE_GIB = 16
+
+
+def linux_cgroup_memory_limits(proc=Path('/proc/self')):
+    """Read finite v1/v2 memory limits on the process's cgroup and its ancestors."""
+    paths = {Path('/sys/fs/cgroup/memory.max'), Path('/sys/fs/cgroup/memory/memory.limit_in_bytes')}
+    try:
+        memberships = [line.split(':', 2) for line in (proc / 'cgroup').read_text().splitlines()
+                       if line.count(':') >= 2]
+        mounts = (proc / 'mountinfo').read_text().splitlines()
+    except OSError:
+        memberships, mounts = [], []
+
+    for line in mounts:
+        mount, sep, filesystem = line.partition(' - ')
+        if not sep:
+            continue
+        fields, fs = mount.split(), filesystem.split()
+        if len(fields) < 5 or len(fs) < 3:
+            continue
+        if fs[0] == 'cgroup2':
+            filename = 'memory.max'
+            group = next((path for number, controllers, path in memberships
+                          if number == '0' and not controllers), None)
+        elif fs[0] == 'cgroup' and 'memory' in fs[2].split(','):
+            filename = 'memory.limit_in_bytes'
+            group = next((path for _, controllers, path in memberships
+                          if 'memory' in controllers.split(',')), None)
+        else:
+            continue
+        if group is None or '..' in Path(group).parts:
+            continue
+        root, mountpoint = (Path(re.sub(r'\\([0-7]{3})', lambda m: chr(int(m[1], 8)), field))
+                            for field in fields[3:5])
+        try:
+            relative = Path(group).relative_to(root)
+        except ValueError:
+            continue
+        current = mountpoint / relative
+        paths.update(parent / filename for parent in (current, *current.parents)
+                     if parent.is_relative_to(mountpoint))
+
+    for path in paths:
+        try:
+            limit = int(path.read_text().strip())
+        except (OSError, ValueError):  # cgroup v2 writes "max" for an unlimited hierarchy.
+            continue
+        if 0 < limit < 1 << 60:  # cgroup v1 uses a near-LONG_MAX sentinel for unlimited.
+            yield limit
+
+
+def usable_memory_bytes():
+    """Match the renderer's physical RAM / cgroup ceiling where it is known."""
+    limits = []
+    try:
+        pages, page_size = os.sysconf('SC_PHYS_PAGES'), os.sysconf('SC_PAGE_SIZE')
+        if pages > 0 and page_size > 0:
+            limits.append(pages * page_size)
+    except (AttributeError, OSError, ValueError):
+        pass
+    if sys.platform.startswith('linux'):
+        limits.extend(linux_cgroup_memory_limits())
+    return min(limits, default=0)
 
 
 def default_lasagna_dir(script_path=__file__):
@@ -462,6 +529,10 @@ def publish_render_tifs(per_mesh_ink, tif_paths):
 @click.option('--scale', type=float, default=0.25, show_default=True)
 @click.option('--scale-segmentation', type=float, default=1.0, show_default=True, help='Passed through to vc_render_tifxyz as --scale-segmentation: multiply mesh coordinates by this factor before sampling, for meshes traced in a different-resolution frame than --volume (e.g. 4 for a mesh in a 4x downsampled frame)')
 @click.option('--group-idx', type=int, default=1, show_default=True)
+@click.option('--cache-gb', type=click.IntRange(min=1),
+              help='Decoded chunk cache per vc_render_tifxyz process, in GiB. With concurrent '
+                   'renders the default shares one renderer budget across workers. Remote disk '
+                   'cache uses [perf] remote_cache_max_gib in VC3D.ini.')
 @click.option('--num-slices', type=int, default=5, show_default=True)
 @click.option('--num-processes', '-j', type=int, default=1, show_default=True, help='Number of meshes to render (and flatten) concurrently')
 @click.option('--flatten/--no-flatten', default=True, show_default=True, help='SLIM-flatten each concatenated mesh before rendering')
@@ -484,7 +555,7 @@ def publish_render_tifs(per_mesh_ink, tif_paths):
 @click.option('--lasagna-config', default='', help='Base lasagna flatten config json. Default: <lasagna-dir>/configs/flatten_fast_nofilter.json')
 @click.option('--lasagna-fit-script', default='', help='Lasagna fit entrypoint run for the full-scroll flatten. Default: _run_flatten_threaded.py if present, else fit.py')
 @click.option('--lasagna-device', default='cuda', show_default=True, help='--device passed to the lasagna flattener for the full-scroll flatten')
-def main(meshes_dir, volume, remote_url, vc_render_bin, scale, scale_segmentation, group_idx, num_slices, num_processes,
+def main(meshes_dir, volume, remote_url, vc_render_bin, scale, scale_segmentation, group_idx, cache_gb, num_slices, num_processes,
          flatten, flatboi_bin, flatten_keep,
          flatten_iters, flatten_energy, flatten_tol, flatten_inpaint, pre_erode,
          keep_largest, flatboi_threads,
@@ -634,6 +705,21 @@ def main(meshes_dir, volume, remote_url, vc_render_bin, scale, scale_segmentatio
             full_items.append((flat_name, flat_path))
 
     render_items = chunks + full_items
+    render_workers = max(1, min(num_processes, len(render_items)))
+    if cache_gb is None and render_workers > 1:
+        # One renderer defaults to at most 16 GiB, or half its usable memory when known.
+        # Keep the combined decoded cache within that same budget.
+        memory = usable_memory_bytes()
+        budget_gb = min(RENDERER_DEFAULT_CACHE_GIB, memory // (2 * GIB)) if memory else RENDERER_DEFAULT_CACHE_GIB
+        if budget_gb < 2:
+            render_workers = 1
+            click.echo('Using one renderer because the shared cache budget is below 2 GiB. '
+                       'Set --cache-gb to override.', err=True)
+        else:
+            render_workers = min(render_workers, budget_gb)
+            cache_gb = budget_gb // render_workers
+            click.echo(f'Render cache: {cache_gb} GiB per worker across {render_workers} concurrent '
+                       f'renders (shared budget: {budget_gb} GiB).')
 
     # Render ink from each (flattened, if enabled) mesh and max-composite it into a strip jpg.
     def render(name, concat_path):
@@ -654,6 +740,8 @@ def main(meshes_dir, volume, remote_url, vc_render_bin, scale, scale_segmentatio
             ]
             if scale_segmentation != 1.0:
                 render_cmd += ['--scale-segmentation', str(scale_segmentation)]
+            if cache_gb is not None:
+                render_cmd += ['--cache-gb', str(cache_gb)]
             if remote_url:
                 render_cmd += ['--remote-url', remote_url]
             subprocess.run(render_cmd, check=True)
@@ -664,7 +752,7 @@ def main(meshes_dir, volume, remote_url, vc_render_bin, scale, scale_segmentatio
 
     rendered_strips = 0
     empty_strips = []
-    with ThreadPoolExecutor(max_workers=max(1, num_processes)) as pool:
+    with ThreadPoolExecutor(max_workers=render_workers) as pool:
         futures = {pool.submit(render, name, cp): name for name, cp in render_items}
         for n, future in enumerate(as_completed(futures)):
             # A future keeps its result alive: drop it so each composite can be freed once

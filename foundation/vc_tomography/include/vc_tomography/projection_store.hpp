@@ -83,8 +83,7 @@ void check_projection_store_detector(std::int64_t rows, std::int64_t cols);
 std::string projection_store_typestr(const std::string& dtype);
 
 // Frames into one level of a declared scan group. Frames are numbered as in the detector's scan (the `first` of
-// the files table). Writers of different shards (different hundreds of frames) may run in parallel, in threads
-// or processes; a write of whole shards rewrites each once.
+// the files table). Threads and processes can write disjoint frame ranges concurrently, including in the same shard.
 class ProjectionStoreWriter {
   public:
     ProjectionStoreWriter(const std::string& scan_group, int reduce);
@@ -93,7 +92,7 @@ class ProjectionStoreWriter {
     int rows() const;
     int cols() const;
     const std::string& dtype() const;
-    // whether frames [first, first + count) are stored (their first and last chunks: a write stores them together)
+    // Whether every row chunk of frames [first, first + count) is stored.
     bool holds(std::int64_t first, std::int64_t count) const;
     // data: (count, rows, cols) values of dtype(). verify: read back, frame by frame, and compared (throws)
     void write(std::int64_t first, std::int64_t count, const void* data, bool verify = true);

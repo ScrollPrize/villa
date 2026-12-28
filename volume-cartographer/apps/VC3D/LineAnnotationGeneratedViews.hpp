@@ -40,17 +40,17 @@ struct GeneratedStripFrame {
 inline std::optional<GeneratedStripFrame> generatedStripFrame(QuadSurface* surface,
                                                             const cv::Vec2d& uv)
 {
-    if (!surface || !surface->rawPointsPtr() || surface->rawPointsPtr()->empty())
+    if (!surface || !std::as_const(*surface).rawPointsPtr() || std::as_const(*surface).rawPointsPtr()->empty())
         return std::nullopt;
     const cv::Vec3f ptr{float(uv[0]*surface->scale()[0]),
                        float(uv[1]*surface->scale()[1]),0};
     const auto across=vc::fiber_tracer::displayUnit(cv::Vec3d(
         surface->coord(ptr,{0,1,0})-surface->coord(ptr,{0,-1,0})));
     const double col=surface->surfaceToGrid(uv)[0];
-    const double row=surface->rawPointsPtr()->rows/2;
+    const double row=std::as_const(*surface).rawPointsPtr()->rows/2;
     const auto left=surface->gridToSurface({std::max(0.0,col-0.5),row});
     const auto right=surface->gridToSurface({
-        std::min(double(surface->rawPointsPtr()->cols-1),col+0.5),row});
+        std::min(double(std::as_const(*surface).rawPointsPtr()->cols-1),col+0.5),row});
     const cv::Vec2f leftGrid(surface->surfaceToGrid(left)), rightGrid(surface->surfaceToGrid(right));
     const float xy[]{leftGrid[0],leftGrid[1],rightGrid[0],rightGrid[1]};
     cv::Vec3f positions[2];

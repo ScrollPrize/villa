@@ -37,6 +37,11 @@ inline double mad_sd(std::vector<double> v) {
     return 1.4826 * median(std::move(v));
 }
 
+// Shared rolling-shutter timing allows for jitter in the median trigger period.
+inline bool same_frame_period(double period, double reference) {
+    return std::fabs(period - reference) <= 1e-3 * reference;
+}
+
 // an angle [deg] into [-180, 180]
 inline double wrap180(double deg) { return deg - 360.0 * std::round(deg / 360.0); }
 

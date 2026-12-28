@@ -127,8 +127,9 @@ def _copy_block(start: tuple[int, int, int], stop: tuple[int, int, int]) -> tupl
     lo = tuple(max(0, a - halo) for a in start)
     hi = tuple(min(n, b + halo) for b, n in zip(stop, shape))
     data = _src.read(_lead + tuple(slice(a, b) for a, b in zip(lo, hi)))
-    if not data.any():
-        return 0, 0  # nothing to store (skip_empty would drop every chunk anyway)
+    # Fast path for empty integer volumes; the writer handles other fill patterns per chunk.
+    if data.dtype.kind in "iub" and _dst.fill_value == 0 and not data.any():
+        return 0, 0
     cleared = 0
     if _plateau is not None:
         inner = tuple(slice(a - l, b - l) for a, b, l in zip(start, stop, lo))
@@ -136,8 +137,6 @@ def _copy_block(start: tuple[int, int, int], stop: tuple[int, int, int]) -> tupl
         if clear_plateau(data, *_plateau):
             cleared = before - np.count_nonzero(data[inner])
         data = data[inner]
-    if not data.any():
-        return 0, cleared
     _dst[tuple(slice(a, b) for a, b in zip(start, stop))] = data
     return 1, cleared
 
@@ -170,7 +169,7 @@ def convert(args: argparse.Namespace) -> None:
     root.create_array("0", shape=shape, chunks=args.chunks, dtype=dtype, compressor="blosc",
                       cname="zstd", shuffle=2, level=args.compression_level, fill_value=fill)
     root.attrs["multiscales"] = [ome_multiscales(
-        name=args.name, levels=args.levels - 1, scale=args.voxel_size, unit=args.unit,
+        name=args.name, levels=args.levels - 1, factors=args.factors, scale=args.voxel_size, unit=args.unit,
         reduction=args.reduction)]
 
     # Level 0 ------------------------------------------------------------
@@ -184,18 +183,18 @@ def convert(args: argparse.Namespace) -> None:
         plateau = (args.clear_plateau, args.plateau_size, args.plateau_ramp)
         log(f"clearing plateaus of value {plateau[0]} (core cube {plateau[1]}, ramp {plateau[2]}, "
             f"halo {plateau_halo(plateau[1], plateau[2])})")
-    nonempty = cleared = 0
+    submitted = cleared = 0
     with ProcessPoolExecutor(args.workers, initializer=_init_copy,
                              initargs=(str(args.input), out + "/0", lead, plateau)) as pool:
         futures = [pool.submit(_copy_block, a, b) for a, b in tasks]
         bar = tqdm(as_completed(futures), total=len(futures), desc="level 0", unit="block", smoothing=0.05)
         for f in bar:
             n, c = f.result()
-            nonempty += n
+            submitted += n
             cleared += c
             if plateau is not None:
                 bar.set_postfix(cleared=f"{cleared:.3g}", refresh=False)
-    log(f"level 0 done in {time.perf_counter() - t0:.1f} s ({nonempty}/{len(tasks)} blocks non-empty"
+    log(f"level 0 done in {time.perf_counter() - t0:.1f} s ({submitted}/{len(tasks)} blocks submitted to writer"
         + (f", {cleared} plateau voxels cleared)" if plateau is not None else ")"))
 
     # Levels 1+ ----------------------------------------------------------

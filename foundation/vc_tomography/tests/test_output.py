@@ -289,7 +289,8 @@ def test_remote_reference_reads_through_a_cache(tmp_path):
             np.testing.assert_array_equal(read(ReferenceMask(str(root / "plain.zarr"), scale, vol.shape)), want)
             np.testing.assert_array_equal(read(ReferenceMask(f"{url}/ref.zarr", scale, vol.shape)), want)           # no cache
             np.testing.assert_array_equal(read(ReferenceMask(f"{url}/plain.zarr", scale, vol.shape, cache)), want)
-        with pytest.raises(RuntimeError, match="no Zarr"):
+        # (vc_reader's NotFound: FileNotFoundError where its translator is registered, RuntimeError where not)
+        with pytest.raises((FileNotFoundError, RuntimeError), match="no Zarr"):
             ReferenceMask(f"{url}/nothing.zarr", 0, vol.shape)
     finally:
         server.shutdown()

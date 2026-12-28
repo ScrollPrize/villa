@@ -24,6 +24,7 @@ def _pair(tmp_path):
 def test_reduction(tmp_path):
     main, _ = _pair(tmp_path)
     dark, flats = calibration.reduce_darks_flats(main)
+    _, late = calibration.reduce_darks_flats(main, last_flats=1)
     k = {e[0]: i for i, e in enumerate(ENTRIES)}           # every frame of entry i holds the value i
     assert dark.shape == (ROWS, COLS) and flats.shape == (2, ROWS, COLS)
     assert (dark == k["2.1"]).all()
@@ -33,6 +34,7 @@ def test_reduction(tmp_path):
         f = np.float32(k[entry])
         expect = sum((dark + (f - dark) * (np.float32(0.2) / np.float32(c)) for c in ctl), np.zeros_like(dark)) / np.float32(4)
         np.testing.assert_array_equal(flats[s], expect)
+        np.testing.assert_array_equal(late[s], dark + (f - dark) * (np.float32(0.2) / np.float32(ctl[-1])))
 
 
 def test_calibrate_and_its_caches(tmp_path):
