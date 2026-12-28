@@ -972,6 +972,25 @@ def _blend_numpy(tiles, shape, W_n, n_trust):
     return np.where(wd > 0.0, pn / np.maximum(wd, 1e-8), 0.0)
 
 
+def _phase_blender():
+    """Select the plane blend only when Numba can initialize its cached kernels."""
+    try:
+        from numba import config
+
+        if not config.DISABLE_JIT:
+            from ._phase_blend import blend
+
+            return blend, _load_cache_tile_packed
+    except ImportError:
+        pass
+    except RuntimeError as exc:
+        # A read-only installation with no writable user cache has no locator.
+        message = str(exc)
+        if not (message.startswith("cannot cache function ") and ": no locator available for file " in message):
+            raise
+    return _blend_numpy, _load_cache_tile
+
+
 def _worker_step5_write_zchunk(cz: int) -> int:
     """Reconstruct and write one full Z-chunk row `[cz*cs, min(D, (cz+1)*cs))` directly into ZarrWriter."""
     cs: int = _F_CTX["chunk_size"]
@@ -990,17 +1009,7 @@ def _worker_step5_write_zchunk(cz: int) -> int:
     if not btiles:
         return 0
 
-    # Keep the original NumPy path when the optional JIT is unavailable or disabled.
-    try:
-        from numba import config
-    except ImportError:
-        config = None
-    if config is not None and not config.DISABLE_JIT:
-        from ._phase_blend import blend
-        load = _load_cache_tile_packed
-    else:
-        blend = _blend_numpy
-        load = _load_cache_tile
+    blend, load = _phase_blender()
 
     # Process in chunk-aligned XY blocks.
     z_phase = ZarrWriter.open(phase_zarr_path, skip_empty=True)

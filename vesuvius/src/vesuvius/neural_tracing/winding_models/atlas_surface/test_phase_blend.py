@@ -8,7 +8,7 @@ from vesuvius.neural_tracing.winding_models.atlas_surface import sheet_graph_syn
 
 def test_packed_blend_matches_numpy_on_strided_crops(tmp_path):
     pytest.importorskip("numba")
-    from ._phase_blend import blend
+    from vesuvius.neural_tracing.winding_models.atlas_surface._phase_blend import blend
 
     rng = np.random.default_rng(42)
     labels = rng.integers(-100, 100, 10, dtype=np.int32)
@@ -73,7 +73,7 @@ def test_writer_ties_partial_blocks_and_empty_chunks(tmp_path, monkeypatch, dtyp
 
 def test_blend_quantized_inliers_and_invalid_nodes():
     pytest.importorskip("numba")
-    from ._phase_blend import blend
+    from vesuvius.neural_tracing.winding_models.atlas_surface._phase_blend import blend
 
     # Include adjacent representable phases on either side of the 0.35 gate,
     # every quality code, low-trust clamping and nonzero sub-epsilon weights.
@@ -98,3 +98,22 @@ def test_blend_quantized_inliers_and_invalid_nodes():
     nodes[..., -1] = 1
     with pytest.raises(IndexError):
         blend(packed, shape, labels, trust)
+
+
+def test_writer_uses_numpy_when_numba_cannot_find_a_cache(monkeypatch):
+    numba = pytest.importorskip("numba")
+    monkeypatch.setattr(numba.config, "DISABLE_JIT", False)
+    real_import = __import__
+    error = "cannot cache function '_select': no locator available for file '/readonly/_phase_blend.py'"
+
+    def import_without_cache(name, *args, **kwargs):
+        if name == "_phase_blend":
+            raise RuntimeError(error)
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr("builtins.__import__", import_without_cache)
+    assert sg._phase_blender() == (sg._blend_numpy, sg._load_cache_tile)
+
+    error = "unexpected compiler failure"
+    with pytest.raises(RuntimeError, match=error):
+        sg._phase_blender()
