@@ -23,7 +23,7 @@ from typing import Literal
 import torch
 from torch import nn
 from torch.nn import functional as F
-from torch.utils.checkpoint import checkpoint
+from torch.utils.checkpoint import CheckpointPolicy, checkpoint, create_selective_checkpoint_contexts
 from vc_reader import transforms as vc_transforms
 
 from dinovol_2.model.backbone import build_backbone
@@ -530,6 +530,16 @@ class PixelShuffle3dBandHead(nn.Module):
         return base + self.skip_refine(F.silu(h)).float()
 
 
+def _save_spatial_convolutions(ctx, op, *args, **kwargs):
+    # Keep the expensive 3³ convolutions but replay pointwise projections.
+    if op is torch.ops.aten.convolution.default and args[1].shape[-3:] == (3, 3, 3):
+        return CheckpointPolicy.MUST_SAVE
+    return CheckpointPolicy.PREFER_RECOMPUTE
+
+
+_spatial_context = functools.partial(create_selective_checkpoint_contexts, _save_spatial_convolutions)
+
+
 class CleanTrilinearDecoder(nn.Module):
     """Acyclic checkerboard-free 3D U-Net decoder with pre-upsample 1x1x1 projections.
 
@@ -601,7 +611,7 @@ class CleanTrilinearDecoder(nn.Module):
         tokens: torch.Tensor,
         skips: list[torch.Tensor],
         *,
-        use_ckpt: bool | Literal["selective"] = False,
+        use_ckpt: bool | Literal["selective", "spatial"] = False,
         phase_only: bool = False,
         neighbor: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
@@ -639,7 +649,11 @@ class CleanTrilinearDecoder(nn.Module):
             s0 = self.skip0_proj(torch.cat((s0_raw, ct_in.to(s0_raw.dtype)), dim=1))
             return self.block_192(torch.cat((up, s0), dim=1))
 
-        ckpt_kwargs = {"context_fn": _save_convolutions_context} if use_ckpt == "selective" else {}
+        ckpt_kwargs = {}
+        if use_ckpt == "selective":
+            ckpt_kwargs["context_fn"] = _save_convolutions_context
+        elif use_ckpt == "spatial":
+            ckpt_kwargs["context_fn"] = _spatial_context
         if use_ckpt:
             y_96 = checkpoint(_stage_96, y_48, skips[1], use_reentrant=False, **ckpt_kwargs)
         else:
@@ -1042,9 +1056,10 @@ class AtlasV9Model(nn.Module):
         coarse_delta_48_max_turns: float = 1.0,
         coarse_grad_checkpointing: bool = False,
         checkpoint_save_attention: bool = False,
+        checkpoint_save_projections: Literal["none", "outputs", "mlp"] = "none",
         triton_attention_48: bool = False,
         triton_stem_grad: bool = False,
-        decoder_grad_checkpointing: bool | Literal["selective"] = True,
+        decoder_grad_checkpointing: bool | Literal["selective", "spatial"] = True,
     ):
         super().__init__()
         self.grad_checkpointing = bool(grad_checkpointing)
@@ -1118,6 +1133,9 @@ class AtlasV9Model(nn.Module):
             patch_attention48(self.backbone)
         if self.vit_attention_mode != "full":
             patch_fast_vit_attention(self.backbone, mode=self.vit_attention_mode)
+        if checkpoint_save_projections != "none":
+            from vesuvius.neural_tracing.winding_models.atlas_surface._attention import patch_projection_checkpointing
+            patch_projection_checkpointing(self.backbone, checkpoint_save_projections)
         self.backbone.return_embed_skips = True
         self.backbone.embed_skip_grid_start = 0
 
@@ -1689,6 +1707,7 @@ def build_v9_model(cfg: dict, *, init_backbone: str, grad_checkpointing: bool) -
         triton_stem_grad=bool(cfg.get("triton_stem_grad", False)),
         triton_attention_48=bool(cfg.get("triton_attention_48", False)),
         checkpoint_save_attention=bool(cfg.get("checkpoint_save_attention", False)),
+        checkpoint_save_projections=cfg.get("checkpoint_save_projections", "none"),
         decoder_grad_checkpointing=cfg.get("decoder_grad_checkpointing", True),
         widths=widths,
         decoder_ctx_48=bool(cfg.get("decoder_ctx_48", False)),

@@ -39,23 +39,28 @@ if HAS_TRITON:
         denom = tl.full((M,), 0., tl.float32)
         # Match FlashAttention's reverse 128-key traversal. The running max
         # changes where the unnormalized probabilities round to BF16.
-        for i in range(0, tl.cdiv(N, B)):
-            n = (tl.cdiv(N, B) - 1 - i) * B + tl.arange(0, B)
-            a = n[:, None] * (H * 48) + head
-            k = tl.load(K + a + c[None, :], mask=n[:, None] < N, other=0.)
-            v = tl.load(V + a + c[None, :], mask=n[:, None] < N, other=0.)
-            k1 = tl.load(K + a + j[None, :], mask=n[:, None] < N, other=0.)
-            v1 = tl.load(V + a + j[None, :], mask=n[:, None] < N, other=0.)
-            s = tl.dot(q, tl.trans(k))
-            s = tl.dot(q1, tl.trans(k1), s)
-            s = tl.where(n[None, :] < N, s, -float("inf"))
-            new_max = tl.maximum(mx, tl.max(s, 1))
-            p = tl.exp2((s - new_max[:, None]) * SCALE2)
-            alpha = tl.exp2((mx - new_max) * SCALE2)
-            denom = denom * alpha + tl.sum(p, 1)
-            y = tl.dot(p.to(tl.bfloat16), v, y * alpha[:, None])
-            y1 = tl.dot(p.to(tl.bfloat16), v1, y1 * alpha[:, None])
-            mx = new_max
+        # Peel the partial block so the main tensor-core loop uses unmasked loads.
+        for tail in tl.static_range(1, -1, -1):
+            for i in range(0, tl.cdiv(N, B) - N // B if tail else N // B):
+                n = (N // B if tail else N // B - 1 - i) * B + tl.arange(0, B)
+                a = n[:, None] * (H * 48) + head
+                valid = n[:, None] < N if tail else None
+                fill = 0. if tail else None
+                k = tl.load(K + a + c[None, :], mask=valid, other=fill)
+                v = tl.load(V + a + c[None, :], mask=valid, other=fill)
+                k1 = tl.load(K + a + j[None, :], mask=valid, other=fill)
+                v1 = tl.load(V + a + j[None, :], mask=valid, other=fill)
+                s = tl.dot(q, tl.trans(k))
+                s = tl.dot(q1, tl.trans(k1), s)
+                if tail:
+                    s = tl.where(n[None, :] < N, s, -float("inf"))
+                new_max = tl.maximum(mx, tl.max(s, 1))
+                p = tl.exp2((s - new_max[:, None]) * SCALE2)
+                alpha = tl.exp2((mx - new_max) * SCALE2)
+                denom = denom * alpha + tl.sum(p, 1)
+                y = tl.dot(p.to(tl.bfloat16), v, y * alpha[:, None])
+                y1 = tl.dot(p.to(tl.bfloat16), v1, y1 * alpha[:, None])
+                mx = new_max
         tl.store(Y + base + c[None, :], y / denom[:, None], mask=m[:, None] < N)
         tl.store(Y + base + j[None, :], y1 / denom[:, None], mask=m[:, None] < N)
         tl.store(LSE + bh * N + m, mx * SCALE + tl.log(denom), mask=m < N)
@@ -188,7 +193,33 @@ def _policy(ctx, op, *args, **kwargs):
 _context = partial(create_selective_checkpoint_contexts, _policy)
 
 
+def _projection_policy(ctx, op, *args, mode, width, hidden, save_attention, **kwargs):
+    # The packed SwiGLU expansion produces both the gate and value. Its output
+    # costs 2 * hidden elements per token, versus width for each output projection.
+    if op is torch.ops.aten.addmm.default:
+        src, dst = args[2].shape
+        if mode == "outputs" and dst == width:
+            return CheckpointPolicy.MUST_SAVE
+        if mode == "mlp" and (src, dst) in ((width, 2 * hidden), (hidden, width)):
+            return CheckpointPolicy.MUST_SAVE
+    if save_attention:
+        return _policy(ctx, op, *args, **kwargs)
+    return CheckpointPolicy.PREFER_RECOMPUTE
+
+
+def patch_projection_checkpointing(backbone, mode):
+    """Select retained transformer products without changing block boundaries or parameters."""
+    if mode not in ("outputs", "mlp"):
+        raise ValueError(f"Unknown checkpoint_save_projections mode: {mode!r}")
+    policy = partial(_projection_policy, mode=mode, width=backbone.embed_dim,
+                     hidden=backbone.blocks[0].mlp.fc2.in_features, save_attention=backbone.checkpoint_save_attention)
+    backbone._projection_context = partial(create_selective_checkpoint_contexts, policy)
+    backbone._attention_checkpoint_kwargs = MethodType(_checkpoint_kwargs, backbone)
+
+
 def _checkpoint_kwargs(self):
+    if hasattr(self, "_projection_context"):
+        return {"context_fn": self._projection_context}
     return {"context_fn": _context} if self.checkpoint_save_attention else {}
 
 

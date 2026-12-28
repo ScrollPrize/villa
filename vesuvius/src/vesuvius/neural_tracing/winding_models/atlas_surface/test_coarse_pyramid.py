@@ -297,15 +297,22 @@ def test_dataset_random_coarse_origin_oh_and_holdout(monkeypatch, tmp_path):
 
 
 @pytest.mark.parametrize("full_checkpoint", [False, True])
-def test_checkpointed_coarse_attention_gradients(full_checkpoint):
+@pytest.mark.parametrize("projections", ["none", "outputs", "mlp"])
+def test_checkpointed_coarse_attention_gradients(full_checkpoint, projections):
     torch.manual_seed(13)
     model = _tiny_coarse_pyramid(coarse_grad_checkpointing=True, grad_checkpointing=full_checkpoint,
-                                 triton_attention_48=True)
+                                 triton_attention_48=True, checkpoint_save_attention=True,
+                                 checkpoint_save_projections=projections)
     ct = torch.randint(1, 255, (1, 32, 32, 32), dtype=torch.uint8)
-    params = (model.coarse_scale_embed, model.backbone.blocks[0].attn.qkv.weight)
+    block = model.backbone.blocks[0]
+    params = (model.coarse_scale_embed, block.attn.qkv.weight, block.mlp.fc1.weight, block.mlp.fc2.weight)
 
-    def run(save_attention):
-        model.backbone.checkpoint_save_attention = save_attention
+    def run(enabled):
+        if projections == "none":
+            model.backbone.checkpoint_save_attention = enabled
+        else:
+            model.coarse_grad_checkpointing = enabled
+            model.grad_checkpointing = model.backbone.grad_checkpointing = enabled and full_checkpoint
         phase = model.predict_coarse(ct)
         return phase.detach(), *torch.autograd.grad(phase.square().mean(), params)
 
@@ -322,10 +329,12 @@ def test_resolve_config_coarse_pyramid(tmp_path):
     assert resolved["coarse_pyramid_2x"] is True
     assert resolved["coarse_deep_sup_weight"] == 0.25
     assert resolved["checkpoint_save_attention"] is False
+    assert resolved["checkpoint_save_projections"] == "none"
     assert resolved["triton_attention_48"] is False
     assert resolved["triton_stem_grad"] is False
     assert resolved["decoder_grad_checkpointing"] is True
-    for key in ("checkpoint_save_attention", "decoder_grad_checkpointing", "triton_attention_48", "triton_stem_grad"):
+    for key in ("checkpoint_save_attention", "checkpoint_save_projections", "decoder_grad_checkpointing",
+                "triton_attention_48", "triton_stem_grad"):
         cfg_path.write_text(json.dumps(dict(base_cfg, **{key: "false"})))
         with pytest.raises(ValueError, match=key):
             train.load_v9_config(cfg_path)
@@ -343,7 +352,8 @@ def test_resolve_config_coarse_pyramid(tmp_path):
         train.load_v9_config(cfg_path)
 
 
-def test_decoder_selective_checkpoint_gradients():
+@pytest.mark.parametrize("mode", ["selective", "spatial"])
+def test_decoder_selective_checkpoint_gradients(mode):
     torch.manual_seed(7)
     decoder = atlas_model.CleanTrilinearDecoder(widths=(32, 24, 16, 16))
     ct = torch.randn(1, 1, 16, 16, 16)
@@ -355,5 +365,5 @@ def test_decoder_selective_checkpoint_gradients():
         grads = torch.autograd.grad(out.square().mean(), (tokens, *decoder.parameters()))
         return out.detach(), *grads
 
-    for actual, expected in zip(run("selective"), run(False)):
+    for actual, expected in zip(run(mode), run(False)):
         torch.testing.assert_close(actual, expected)

@@ -64,6 +64,7 @@ attention, BF16 autocast and `phase_snap_triton` enabled.
   "batch": 1,
   "grad_checkpointing": true,
   "checkpoint_save_attention": true,
+  "checkpoint_save_projections": "outputs",
   "decoder_grad_checkpointing": false,
   "triton_attention_48": true,
   "triton_stem_grad": true
@@ -75,12 +76,26 @@ With `grad_checkpointing` enabled, both scales checkpoint the shared backbone.
 is zero, so the checkpoint replay can skip the attention calculation. It also applies
 to the coarse branch when only `coarse_grad_checkpointing` is enabled.
 
+`checkpoint_save_projections` controls which linear layer outputs the checkpointed
+transformer blocks retain for backward. It applies to both scales and works with
+standard attention as well as `triton_attention_48`.
+
+- `"none"` (default) recomputes the projections.
+- `"outputs"` retains the attention and MLP output projections, each 480 values
+  per token. This is a good starting point for the 5090.
+- `"mlp"` retains both SwiGLU projections, including the 6,912-wide gate and
+  value tensor. This saves more compute but takes about 5.3 GiB extra versus
+  `"none"` at batch 1 with 14 blocks and both scales. It can exceed the memory
+  limit during warmup. Check peak allocation including startup before long runs.
+
 Choose how much of the 96³ and 192³ decoder stages to retain for backward
 with `decoder_grad_checkpointing` when `grad_checkpointing` is enabled.
 
 - `false` keeps activations for the fastest steps.
 - `"selective"` keeps convolution outputs and recomputes operations such as
   normalization and upsampling. Use this to reduce peak training memory.
+- `"spatial"` retains the 3×3×3 convolution outputs and recomputes 1×1×1 projections
+  along with normalization and upsampling.
 - `true` (default) checkpoints both stages without explicitly saving convolution outputs.
 
 The two Triton options are off by default. `triton_attention_48` requires

@@ -284,6 +284,20 @@ def test_conv333_cl_matches_conv3d(cin, cout, dil):
 
 
 @pytest.mark.skipif(not (torch.cuda.is_available() and HAS_TRITON), reason="needs CUDA + Triton")
+@pytest.mark.parametrize("cin,dilation", [(16, 4), (16, 16), (64, 1)])
+def test_snap_weight_gradient_strips(cin, dilation):
+    from vesuvius.neural_tracing.winding_models.triton_kernels import _conv333_weight_grad
+
+    torch.manual_seed(28)
+    x, g = [torch.randn(2, 8, 12, 64, c, device="cuda", dtype=torch.bfloat16).movedim(-1, 1)
+            for c in (cin, 16)]
+    got = _conv333_weight_grad(x, g, dilation)
+    weight = torch.zeros(16, cin, 3, 3, 3, device="cuda", requires_grad=True)
+    ref, = torch.autograd.grad(F.conv3d(x.float(), weight, padding=dilation, dilation=dilation), weight, g.float())
+    torch.testing.assert_close(got, ref, atol=0.002, rtol=2.e-5)
+
+
+@pytest.mark.skipif(not (torch.cuda.is_available() and HAS_TRITON), reason="needs CUDA + Triton")
 def test_snap_split_input_matches_concatenation():
     """The three detached channels still contribute to the first convolution's weight gradient."""
     torch.manual_seed(42)
@@ -327,8 +341,10 @@ def test_snap_head_triton_matches_cudnn():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
-@pytest.mark.parametrize("use_triton_attention", [False, True])
-def test_compiled_checkpoint_rope_grads_match_eager(use_triton_attention):
+@pytest.mark.parametrize("use_triton_attention,projections", [
+    (False, "none"), (True, "none"), (False, "outputs"), (True, "mlp"),
+])
+def test_compiled_checkpoint_rope_grads_match_eager(use_triton_attention, projections):
     """Regression: torch.compile + checkpoint(use_reentrant=False) must preserve exact RoPE radii/angles grads."""
     from torch.utils.checkpoint import checkpoint
 
@@ -338,8 +354,12 @@ def test_compiled_checkpoint_rope_grads_match_eager(use_triton_attention):
     torch.manual_seed(0)
     bb = build_backbone(dict(BACKBONE, depth=1, grad_checkpointing=True)).cuda().eval()
     blk = bb.blocks[0]
-    if blk.gamma_1 is not None:
-        blk.gamma_1.data.fill_(1.0)
+    # Exercise both residual branches at unit scale so the MLP and attention
+    # gradients are large enough to compare against eager execution.
+    with torch.no_grad():
+        for gamma in (blk.gamma_1, blk.gamma_2):
+            if gamma is not None:
+                gamma.fill_(1.0)
     coords = bb._get_shared_per_block_rope_coords((8, 8, 8))
     x0 = torch.randn(2, 512 + bb.num_prefix_tokens, 480, device="cuda", dtype=torch.bfloat16) * 2.0 + 1.0
 
@@ -353,6 +373,8 @@ def test_compiled_checkpoint_rope_grads_match_eager(use_triton_attention):
             blk.rope_embed.radii.grad.float().clone(),
             blk.rope_embed.angles.grad.float().clone(),
             blk.attn.qkv.weight.grad.float().clone(),
+            blk.mlp.fc1.weight.grad.float().clone(),
+            blk.mlp.fc2.weight.grad.float().clone(),
         )
 
     ref = grads(lambda x: blk(x, rope_coords=coords))
@@ -361,11 +383,15 @@ def test_compiled_checkpoint_rope_grads_match_eager(use_triton_attention):
 
         patch_attention48(bb)
     bb.checkpoint_save_attention = True
+    if projections != "none":
+        from vesuvius.neural_tracing.winding_models.atlas_surface._attention import patch_projection_checkpointing
+
+        patch_projection_checkpointing(bb, projections)
     compiled_fn = torch.compile(
         lambda x: checkpoint(blk, x, rope_coords=coords, use_reentrant=False, **bb._attention_checkpoint_kwargs())
     )
     got = grads(compiled_fn)
-    for name, a, b in zip(("radii", "angles", "qkv"), got, ref):
+    for name, a, b in zip(("radii", "angles", "qkv", "fc1", "fc2"), got, ref):
         assert b.norm().item() > 1e-4, f"{name} ref grad unexpectedly tiny: {b.norm().item()}"
         cos = torch.nn.functional.cosine_similarity(a.flatten(), b.flatten(), dim=0).item()
         rel_norm = abs(a.norm().item() - b.norm().item()) / max(b.norm().item(), 1e-8)

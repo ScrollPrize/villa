@@ -2402,6 +2402,40 @@ if HAS_TRITON:
                  mask=vm[:, None] & (co[None, :] < COUT))
 
     @triton.jit
+    def _conv333_snap_wgrad_kernel(
+        X, G, Part, D: tl.constexpr, H: tl.constexpr, W: tl.constexpr,
+        CIN: tl.constexpr, DIL: tl.constexpr, ROWS: tl.constexpr, BLOCK_X: tl.constexpr,
+    ):
+        """One (dz, dy) strip per program. Reuse G across all input channels and three x taps."""
+        pid = tl.program_id(0)
+        tap = pid % 9
+        dz = (tap // 3 - 1) * DIL
+        dy = (tap % 3 - 1) * DIL
+        ci = tl.arange(0, CIN)
+        co = tl.arange(0, 16)
+        left = tl.zeros((16, CIN), tl.float32)
+        center = tl.zeros((16, CIN), tl.float32)
+        right = tl.zeros((16, CIN), tl.float32)
+        for i in range(0, ROWS * (W // BLOCK_X)):
+            r = pid // 9 * ROWS + i // (W // BLOCK_X)
+            y = r % H + dy
+            z = (r // H) % D + dz
+            valid = (z >= 0) & (z < D) & (y >= 0) & (y < H)
+            x = (i % (W // BLOCK_X)) * BLOCK_X + tl.arange(0, BLOCK_X)
+            g = tl.load(G + (r * W + x[:, None]) * 16 + co[None, :])
+            a = X + ((r + dz * H + dy) * W + x[:, None]) * CIN + ci[None, :]
+            lo = tl.load(a - DIL * CIN, mask=valid & (x[:, None] >= DIL), other=0.)
+            mid = tl.load(a, mask=valid, other=0.)
+            hi = tl.load(a + DIL * CIN, mask=valid & (x[:, None] < W - DIL), other=0.)
+            left = tl.dot(tl.trans(g), lo, left)
+            center = tl.dot(tl.trans(g), mid, center)
+            right = tl.dot(tl.trans(g), hi, right)
+        p = Part + pid * 3 * 16 * CIN + co[:, None] * CIN + ci[None, :]
+        tl.store(p, left)
+        tl.store(p + 16 * CIN, center)
+        tl.store(p + 32 * CIN, right)
+
+    @triton.jit
     def _conv333_cl_wgrad_kernel(
         X_ptr, G_ptr, P_ptr,
         NROWS, D: tl.constexpr, H: tl.constexpr, Wd: tl.constexpr, ROWS,
@@ -2530,6 +2564,17 @@ def _conv333_weight_grad(xb: torch.Tensor, g: torch.Tensor, dilation: int) -> to
     nrows = n * d * h
     rows = 32
     nchunks = triton.cdiv(nrows, rows)
+    # The snap layers have exactly 16 output channels. Use whole strips when the
+    # grid tiles evenly and even the padded input offsets fit signed 32-bit indexing.
+    if (cout == 16 and cin in (16, 64) and wd % 64 == 0 and nrows % rows == 0
+            and (nrows * wd + dilation * (h * wd + wd + 1)) * cin < 2**31
+            and not torch.version.hip and torch.cuda.get_device_capability(xb.device) == (12, 0)):
+        part = torch.empty((nchunks, 27, cout, cin), device=xb.device, dtype=torch.float32)
+        _conv333_snap_wgrad_kernel[(nchunks * 9,)](
+            xb, g, part, d, h, wd, cin, int(dilation), rows, 64 if cin == 16 else 32,
+            num_warps=1 if cin == 16 else 2, num_stages=3,
+        )
+        return part.sum(0).permute(1, 2, 0).reshape(cout, cin, 3, 3, 3)
     part = torch.empty((nchunks, 27, nck, cout_p, ck), device=xb.device, dtype=torch.float32)
     taps = 32 if ck == 1 else 8
     _conv333_cl_wgrad_kernel[(triton.cdiv(27, taps) * nck * nchunks,)](

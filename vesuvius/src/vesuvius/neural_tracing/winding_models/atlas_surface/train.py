@@ -16,6 +16,7 @@ import argparse
 import contextlib
 import copy
 import datetime
+import gc
 import json
 import math
 import os
@@ -2035,7 +2036,7 @@ def load_v9_config(cfg_path: Path | None, *, resume: str = "", extra_defaults: d
                         coarse_pyramid_2x=False, coarse_delta_24_max_turns=2.0, coarse_delta_48_max_turns=1.0,
                         coarse_random_origin=True, coarse_origin_margin_cells=1, coarse_lr=1.e-4,
                         coarse_grad_checkpointing=False, checkpoint_save_attention=False,
-                        triton_attention_48=False, triton_stem_grad=False,
+                        checkpoint_save_projections="none", triton_attention_48=False, triton_stem_grad=False,
                         decoder_grad_checkpointing=True)
     if cfg_path is not None:
         unknown = sorted(set(user_cfg) - (set(defaults) - removed))
@@ -2149,9 +2150,11 @@ def load_v9_config(cfg_path: Path | None, *, resume: str = "", extra_defaults: d
             raise ValueError("context_2x must be a boolean")
         if type(defaults["coarse_pyramid_2x"]) is not bool:
             raise ValueError("coarse_pyramid_2x must be a boolean")
+        if defaults["checkpoint_save_projections"] not in ("none", "outputs", "mlp"):
+            raise ValueError("checkpoint_save_projections must be 'none', 'outputs' or 'mlp'")
         decoder_ckpt = defaults["decoder_grad_checkpointing"]
-        if type(decoder_ckpt) is not bool and decoder_ckpt != "selective":
-            raise ValueError("decoder_grad_checkpointing must be a boolean or 'selective'")
+        if type(decoder_ckpt) is not bool and decoder_ckpt not in ("selective", "spatial"):
+            raise ValueError("decoder_grad_checkpointing must be a boolean, 'selective' or 'spatial'")
         for key in ("checkpoint_save_attention", "triton_attention_48", "triton_stem_grad"):
             if type(defaults[key]) is not bool:
                 raise ValueError(f"{key} must be a boolean")
@@ -3270,6 +3273,11 @@ def main() -> None:
                     loss, m_all = ddp_runner(batch, device, cfg, **loss_options)
                 with torch.profiler.record_function("atlas/backward"):
                     (loss * inv_accum).backward()
+            if use_compile and step == start_step + 1 and micro_i == 0:
+                # First-use compilation can leave large CUDA tensors in Python
+                # reference cycles. Release them before the next microbatch and
+                # before AdamW allocates its state. Keep GC out of steady state.
+                gc.collect()
             # Keep metric accumulation on GPU -> zero per-step .item() CUDA sync stalls!
             acc_loss_t = acc_loss_t + loss.detach().float() * inv_accum
             for k, v in m_all.items():
