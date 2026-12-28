@@ -8,20 +8,6 @@ import numpy as np
 import torch
 
 
-_REMOTE_PREFIXES = ("http://", "https://", "s3://")
-
-
-def volume_cache_dirs(volume_path: str, cache_root: str | None) -> str | list[str] | None:
-    """``cache_dir`` for ``vc_reader.reader.open_zarr`` of a CT volume.
-
-    Remote volumes use VC3D's configured cache root first, then the config's
-    ``volume_cache_dir``; local volumes are read in place.
-    """
-    if not str(volume_path).startswith(_REMOTE_PREFIXES):
-        return None
-    return ["vc3d", str(cache_root)] if cache_root else "vc3d"
-
-
 def level_points(
     coords_zyx_base: np.ndarray,
     valid_mask: np.ndarray,
