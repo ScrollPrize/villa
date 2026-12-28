@@ -121,7 +121,7 @@ per opened level, implies `--cuda`, default 4):
 | `vc_fiber_trace_metric` | CT textures; 3-D uint8 Lasagna channels |
 | `vc_fiberlets` | CT collision checks, crop boxes; 3-D uint8 Lasagna channels |
 | `vc_fiber_constraints`, `vc_fiber_bake_annotations` | 3-D uint8 Lasagna channels |
-| `vc_grow_seg_from_seed` | seed checks, reference-ray occlusion cost |
+| `vc_grow_seg_from_seed` | seed checks |
 
 Packed (4-D) and float32 Lasagna channels stay on the CPU. Callers that sample one point
 at a time (`vc_grow_seg_from_seed`, single Lasagna values) pay a device round trip per
