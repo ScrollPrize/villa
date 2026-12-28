@@ -196,80 +196,23 @@ def extract_tile_sheet_branches(
         `etype=1`: intra-tile wrap step (`d=+1` or `+2` bridge)
         `etype=2`: `side 2 -> side 1` branch-cut monodromy (`d=+1`).
     """
-    struct6 = ndi.generate_binary_structure(3, 1)
+    from ._sheet_components import label_branches
+
     k_int = np.rint(u_sub).astype(np.int32)
-    u_ks = np.unique(k_int[fg_sub])
-    present_sides = np.unique(sd_sub[fg_sub]).tolist()
-    nid_sub = np.full(u_sub.shape, -1, dtype=np.int16)
-    k_to_nids: dict[tuple[int, int], list[tuple[int, int, float, tuple[int, int, int, int, int, int]]]] = {}
-    lnid = 0
-
-    for kv in u_ks.tolist():
-        mk = fg_sub & (k_int == kv)
-        if int(mk.sum()) < min_vox:
-            continue
-        mk_core = mk & (qa_sub >= core_qa) & (np.abs(u_sub - kv) < core_frac)
-        for sg in present_sides:
-            m_all = mk & (sd_sub == sg)
-            if int(m_all.sum()) < min_vox:
-                continue
-            m_core = mk_core & (sd_sub == sg)
-            if int(m_core.sum()) >= min_vox:
-                lbl, nc = ndi.label(m_core, structure=struct6)
-                cnts = np.bincount(lbl.ravel())
-                kept_c = [c for c in range(1, nc + 1) if cnts[c] >= min_vox]
-            else:
-                kept_c = []
-
-            if len(kept_c) <= 1:
-                lbl2, nc2 = ndi.label(m_all, structure=struct6)
-                cnts2 = np.bincount(lbl2.ravel())
-                objs2 = ndi.find_objects(lbl2)
-                for c in range(1, nc2 + 1):
-                    if cnts2[c] < min_vox:
-                        continue
-                    sl_c = objs2[c - 1]
-                    mc = lbl2[sl_c] == c
-                    nid_sub[sl_c][mc] = lnid
-                    bb = (
-                        sl_c[0].start, sl_c[0].stop,
-                        sl_c[1].start, sl_c[1].stop,
-                        sl_c[2].start, sl_c[2].stop,
-                    )
-                    k_to_nids.setdefault((kv, sg), []).append(
-                        (lnid, int(cnts2[c]), float(qa_sub[sl_c][mc].mean()), bb)
-                    )
-                    lnid += 1
-            else:
-                seed_map = np.zeros(m_all.shape, dtype=np.int32)
-                id_map: dict[int, int] = {}
-                for c in kept_c:
-                    id_map[c] = lnid
-                    seed_map[lbl == c] = lnid + 1
-                    lnid += 1
-                rem = m_all & (seed_map == 0)
-                if rem.any():
-                    _, idx_nn = ndi.distance_transform_edt(seed_map == 0, return_indices=True)
-                    seed_map[rem] = seed_map[idx_nn[0][rem], idx_nn[1][rem], idx_nn[2][rem]]
-                objs_s = ndi.find_objects(seed_map)
-                for c in kept_c:
-                    nid_v = id_map[c]
-                    sl_c = objs_s[nid_v]
-                    if sl_c is None:
-                        continue
-                    mc = seed_map[sl_c] == (nid_v + 1)
-                    nid_sub[sl_c][mc] = nid_v
-                    bb = (
-                        sl_c[0].start, sl_c[0].stop,
-                        sl_c[1].start, sl_c[1].stop,
-                        sl_c[2].start, sl_c[2].stop,
-                    )
-                    k_to_nids.setdefault((kv, sg), []).append(
-                        (nid_v, int(mc.sum()), float(qa_sub[sl_c][mc].mean()), bb)
-                    )
-
+    # Keep phase residuals in the original dtype, like u_sub - int(k).
+    core = fg_sub & (qa_sub >= core_qa) & (np.abs(u_sub - k_int.astype(u_sub.dtype)) < core_frac)
+    nid_sub, keys = label_branches(k_int, sd_sub, fg_sub, core, min_vox)
+    lnid = len(keys)
     if lnid == 0:
         return nid_sub, 0, []
+
+    present_sides = {s for _, s in keys}
+    k_to_nids: dict[tuple[int, int], list[tuple[int, int, float, tuple[int, int, int, int, int, int]]]] = {}
+    boxes = ndi.find_objects(nid_sub.astype(np.int32) + 1, max_label=lnid)
+    for node, (key, box) in enumerate(zip(keys, boxes)):
+        mask = nid_sub[box] == node
+        bb = (box[0].start, box[0].stop, box[1].start, box[1].stop, box[2].start, box[2].stop)
+        k_to_nids.setdefault(key, []).append((node, int(mask.sum()), float(qa_sub[box][mask].mean()), bb))
 
     l_edges: list[tuple[int, int, int, float, int]] = []
     # (a) Intra-tile wrap-step edges (qa^2 weighted, bbox-gated when multi-branch)
