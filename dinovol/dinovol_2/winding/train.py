@@ -69,11 +69,19 @@ def split(path, labels, heads, pools):
     return x, labels[data['index']], heads[data['index']], data['index']
 
 
+def feature_settings(features, pools):
+    """What a run needs from its training features to be used on its own: the pooling window and the pools."""
+    roots = [Path(f) for f in ([features] if isinstance(features, str) else features)]
+    windows = {json.loads((root / 'settings.json').read_text())['window'] for root in roots}
+    if len(windows) != 1:
+        raise SystemExit(f'the features directories differ in their pooling window: {sorted(windows)}')
+    return dict(window=windows.pop(), pools=pools or [str(p) for p in np.load(roots[0] / 'test.npz')['pools']])
+
+
 def trained_heads(saved, device):
     """The pools a ``heads.pt`` was trained on and its per-head models (eval, on `device`), by head name."""
     s = saved['settings']
-    features = s['features'][0] if isinstance(s['features'], list) else s['features']  # re-saved weights list them
-    used = saved['pools'] or list(np.load(Path(features) / 'test.npz')['pools'])
+    used = saved['pools']
     state = next(iter(saved['heads'].values()))
     embed = int(state['0.weight'].shape[0]) // len(used) if s.get('model', 'mlp') == 'mlp' else int(state['norm.weight'].shape[0])
     models = {}
@@ -236,7 +244,8 @@ def main(argv=None):
         report[head] = entry
         state[head] = model.state_dict()
     writer.close()
-    torch.save(dict(heads=state, pools=args.pools, classes=CLASSES, kind=KIND, settings=vars(args)), out / 'heads.pt')
+    torch.save(dict(heads=state, classes=CLASSES, kind=KIND, settings=vars(args),
+                    **feature_settings(args.features, args.pools)), out / 'heads.pt')
     (out / 'report.json').write_text(json.dumps(report, indent=1))
     print(json.dumps(report, indent=1))
 

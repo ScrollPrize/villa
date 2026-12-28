@@ -49,10 +49,11 @@ class Classifier:
             if tuple(saved['heads']) != tuple(heads):
                 raise SystemExit(f'{run}: heads {tuple(saved["heads"])} differ from the crossings\' {heads}')
             self.class_names = tuple(saved['classes'])
+            if 'window' not in saved:
+                raise SystemExit(f'{run}: heads.pt names its features by path; make it self-contained with '
+                                 'dinovol_2.winding.snapshot')
             self.masks, self.models = trained_heads(saved, device)
-            stated = saved['settings']['features']  # re-saved weights list their feature directories
-            features = json.loads((Path(stated[0] if isinstance(stated, list) else stated) / 'settings.json').read_text())
-            self.kind, self.window, self.embedding = 'pools', features['window'], features['embedding']
+            self.kind, self.window = 'pools', saved['window']
         else:
             from dinovol_2.winding.train_stream import trained_model
             s, self.model = trained_model(run, len(heads), len(classes), device)
