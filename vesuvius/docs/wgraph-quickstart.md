@@ -39,12 +39,12 @@ These are separate commands, not one automatic pipeline invocation. A stage crea
 
 ### Accepted fiber inputs
 
-`vc_wgraph import` currently dispatches to `vc_object_import_afv`: its source must be an AFV database, not an arbitrary fiber directory. The rest of the pipeline consumes vcobj fiber stores and is not AFV-specific. Existing non-AFV adapters produce the same geometry-store input for `vc_wgraph extract`:
+`vc_wgraph import` takes an AFV database (`vc_object_import_afv`) or a stream tracer's tile directory; it does not read an arbitrary fiber directory. The rest of the pipeline consumes vcobj fiber stores and is not AFV-specific. Existing non-AFV adapters produce the same geometry-store input for `vc_wgraph extract`:
 
 | Input | Existing entry point | Notes |
 |---|---|---|
 | AFV database | `vc_wgraph import` | Native parallel/sharded bulk import. |
-| Compound stream-tracer tiles (`fiber-stream-attributes-v2`) | `fiber_stream_import.run(config)` | Completed tile export with its run/summary metadata; optional whole-fiber Z-slab selection. |
+| Compound stream-tracer tiles (`fiber-stream-attributes-v2`) | `vc_wgraph import -i <trace>/tiles` | Completed tile export with its run/summary metadata; optional whole-fiber Z-slab selection. |
 | Reduced neural-tracer route pages (`vc-fiber-routes-v4-reduced`) | `fiber_route_import.run(config)` | Route manifest and compressed pages; whole-fiber Z-slab selection. |
 | Neural full-volume tracer `fibers.vcobj` | Start at `vc_wgraph extract` | Use the tracer's native output directly, including an unsealed history-enabled store. |
 | Existing compatible vcobj fibers | Start at `vc_wgraph extract` | No format conversion or reimport needed. |

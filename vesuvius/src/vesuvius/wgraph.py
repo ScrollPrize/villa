@@ -129,7 +129,17 @@ def _run_native(stage: str, config: dict):
     return native_step(settings, stage, binary, settings, timeout=settings.get('native_timeout_seconds'))
 
 
+def _run_stream_import(config: dict):
+    from vesuvius.neural_tracing.fiber_trace_3d.fiber_stream_import import run
+    settings = {key: config[key] for key in ('output', 'report', 'volume', 'frame_template', 'workers', 'z_range') if key in config}
+    return run(dict(settings, tiles=config['source']))
+
+
 def run_stage(stage: str, config: dict):
+    if stage == 'import':
+        from vesuvius.neural_tracing.fiber_trace_3d.fiber_stream_import import is_stream_tiles
+        if is_stream_tiles(config['source']):
+            return _run_stream_import(config)
     if stage in ('import', 'extract', 'neighbours'):
         return _run_native(stage, config)
     from vesuvius.neural_tracing.fiber_trace_3d.fiber_wgraph_stages import run_stage as run_derived_stage
@@ -145,7 +155,7 @@ def parser() -> argparse.ArgumentParser:
         subcommand = subcommands.add_parser(stage, help=f'run the {stage} stage')
         subcommand.add_argument('profile', nargs='?', default='default', metavar='PROFILE_OR_JSON',
                                 help='named profile or arbitrary JSON configuration (default: default)')
-        subcommand.add_argument('-i', '--input', dest='input_path', metavar='FILE', help='override the input AFV/vcobj store')
+        subcommand.add_argument('-i', '--input', dest='input_path', metavar='FILE', help='override the input AFV, stream tile directory or vcobj store')
         subcommand.add_argument('-o', '--output', dest='output_path', metavar='FILE', help='override the new output vcobj store')
         subcommand.add_argument('--print-config', action='store_true', help='print resolved settings without running the stage')
     subcommands.add_parser('profiles', help='list available named profiles and their source files')

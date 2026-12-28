@@ -838,7 +838,8 @@ FIBER_LAYOUT_REFERENCE_SPEC=/configs/fiber-layout/benchmark.json python -m pytes
 ## Route-page import
 
 `fiber_stream_import` imports completed `fiber-stream-attributes-v2` tile exports.
-Set `tiles`, `output_root`, `frame_template`, and optionally `workers` (16).
+Set `tiles`, `output` (the new fiber store), `frame_template` or `volume`, and optionally `workers` (16);
+`vc_wgraph import -i <tiles> -o <store>` runs the same import.
 Optional `z_range: [lower, upper]` selects whole fibers intersecting that slab;
 omit it or use null for the full volume. The importer verifies completion,
 coordinate-space identity, unique source IDs, and source counts, preserves the
