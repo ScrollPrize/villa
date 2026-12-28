@@ -339,6 +339,60 @@ TEST_CASE("3. Hard Lipschitz invariant on adversarial random costs (global and t
             }
         }
     }
+
+    SUBCASE("Tiled U-shaped hole seam cliff > 2*delta is repaired to exact delta-Lipschitz")
+    {
+        // Tile 0 (cols 0..15) is split into two disconnected halves by an invalid row r = 10,
+        // driving top half to k = 0 and bottom half to k = 10. Tile 1 (cols 16..31) bridges
+        // across r = 10 with all rows valid and prefers k = 10, creating an infeasible seam pin
+        // set (|10 - 0| = 10 > 2*delta) that exercises the unpinned fallback + enforceLipschitz.
+        constexpr int UH = 21;
+        constexpr int UW = 32;
+        constexpr int UK = 11;
+        constexpr int udelta = 1;
+
+        std::vector<uint8_t> uvalid(static_cast<std::size_t>(UH) * UW, 1);
+        for (int c = 0; c < 16; ++c) {
+            uvalid[static_cast<std::size_t>(10) * UW + c] = 0;
+        }
+        std::vector<float> ucosts(static_cast<std::size_t>(UH) * UW * UK, 0.0f);
+        for (int r = 0; r < UH; ++r) {
+            for (int c = 0; c < UW; ++c) {
+                const std::size_t idx = static_cast<std::size_t>(r) * UW + c;
+                const int target = (c < 16 && r < 10) ? 0 : 10;
+                for (int k = 0; k < UK; ++k) {
+                    ucosts[idx * UK + k] = (k == target) ? -1.0f : 0.0f;
+                }
+            }
+        }
+
+        GridSolveOptions uopts;
+        uopts.max_step_delta = udelta;
+        uopts.smooth_weight = 0.02f;
+        uopts.tile_size = 16;
+        uopts.tile_overlap = 2;
+
+        const auto usolved = solveOptimalSurfaceGrid(UH, UW, UK, ucosts.data(), uvalid.data(), uopts);
+        int max_step = 0;
+        for (int r = 0; r < UH; ++r) {
+            for (int c = 0; c < UW; ++c) {
+                const std::size_t idx = static_cast<std::size_t>(r) * UW + c;
+                if (!uvalid[idx]) {
+                    CHECK(usolved[idx] == -1);
+                    continue;
+                }
+                CHECK(usolved[idx] >= 0);
+                CHECK(usolved[idx] < UK);
+                if (c + 1 < UW && uvalid[idx + 1]) {
+                    max_step = std::max(max_step, std::abs(usolved[idx] - usolved[idx + 1]));
+                }
+                if (r + 1 < UH && uvalid[idx + UW]) {
+                    max_step = std::max(max_step, std::abs(usolved[idx] - usolved[idx + UW]));
+                }
+            }
+        }
+        CHECK(max_step <= udelta);
+    }
 }
 
 TEST_CASE("4. Sub-voxel parabolic recovery of Gaussian ridge at t = +2.35")

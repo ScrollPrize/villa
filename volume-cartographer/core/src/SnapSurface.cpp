@@ -463,9 +463,10 @@ bool subgridLabelingFeasible(
     return true;
 }
 
-// Deterministic Gauss-Seidel clamp that restores |k(u) - k(v)| <= delta on every
-// 4-connected valid pair (pinned vertices never move). Only used as a last-resort repair
-// when a seam pin set was infeasible; an exact solve never needs it.
+// Exact O(V + E + K) symmetric McShane-Whitney Lipschitz envelope projection that
+// restores |k(u) - k(v)| <= delta on every 4-connected valid pair while preserving all
+// mutually feasible pins. Only used as a last-resort repair when a seam pin set (or
+// contradictory caller pins) made the exact graph-cut infeasible.
 void enforceLipschitz(
     std::vector<int32_t>& result,
     int height,
@@ -476,20 +477,32 @@ void enforceLipschitz(
     const std::vector<std::pair<int, int>>& component_ranges)
 {
     const int32_t delta = std::max(0, max_step_delta);
-    if (delta >= num_layers) {
+    if (delta >= num_layers || height <= 0 || width <= 0 || num_layers <= 1) {
         return;
     }
+    const std::size_t total = static_cast<std::size_t>(height) * static_cast<std::size_t>(width);
     constexpr std::array<std::pair<int, int>, 4> kDirs = {{{-1, 0}, {1, 0}, {0, -1}, {0, 1}}};
-    for (int iter = 0; iter < 4 * num_layers + 4; ++iter) {
-        bool changed = false;
-        for (int r = 0; r < height; ++r) {
-            for (int c = 0; c < width; ++c) {
-                const std::size_t idx = static_cast<std::size_t>(r) * width + c;
-                if (result[idx] < 0 || (pinned_layer != nullptr && pinned_layer[idx] >= 0)) {
+
+    // Upper Lipschitz envelope: u(v) = min_w (init(w) + delta * dist(v, w)).
+    auto computeUpperEnvelope = [&](const std::vector<int32_t>& init) -> std::vector<int32_t> {
+        std::vector<int32_t> env = init;
+        std::vector<std::vector<std::size_t>> buckets(static_cast<std::size_t>(num_layers));
+        for (std::size_t idx = 0; idx < total; ++idx) {
+            if (result[idx] >= 0) {
+                env[idx] = std::clamp(env[idx], 0, num_layers - 1);
+                buckets[static_cast<std::size_t>(env[idx])].push_back(idx);
+            }
+        }
+        for (int32_t lvl = 0; lvl < num_layers; ++lvl) {
+            const std::size_t bidx = static_cast<std::size_t>(lvl);
+            for (std::size_t bi = 0; bi < buckets[bidx].size(); ++bi) {
+                const std::size_t idx = buckets[bidx][bi];
+                if (env[idx] < lvl) {
                     continue;
                 }
-                int32_t lo = 0;
-                int32_t hi = num_layers - 1;
+                const int r = static_cast<int>(idx / static_cast<std::size_t>(width));
+                const int c = static_cast<int>(idx % static_cast<std::size_t>(width));
+                const int32_t next_lvl = std::min(num_layers - 1, lvl + delta);
                 for (const auto& [dr, dc] : kDirs) {
                     const int nr = r + dr;
                     const int nc = c + dc;
@@ -499,24 +512,100 @@ void enforceLipschitz(
                     if (dr == 0 && !sameComponent(c, nc, component_ranges)) {
                         continue;
                     }
-                    const int32_t nk = result[static_cast<std::size_t>(nr) * width + nc];
-                    if (nk < 0) {
+                    const std::size_t nidx = static_cast<std::size_t>(nr) * width + nc;
+                    if (result[nidx] < 0) {
                         continue;
                     }
-                    lo = std::max(lo, nk - delta);
-                    hi = std::min(hi, nk + delta);
-                }
-                if (lo <= hi) {
-                    const int32_t clamped = std::clamp(result[idx], lo, hi);
-                    if (clamped != result[idx]) {
-                        result[idx] = clamped;
-                        changed = true;
+                    if (env[nidx] > next_lvl) {
+                        env[nidx] = next_lvl;
+                        buckets[static_cast<std::size_t>(next_lvl)].push_back(nidx);
                     }
                 }
             }
         }
-        if (!changed) {
-            break;
+        return env;
+    };
+
+    // Lower Lipschitz envelope: l(v) = max_w (init(w) - delta * dist(v, w)).
+    auto computeLowerEnvelope = [&](const std::vector<int32_t>& init) -> std::vector<int32_t> {
+        std::vector<int32_t> env = init;
+        std::vector<std::vector<std::size_t>> buckets(static_cast<std::size_t>(num_layers));
+        for (std::size_t idx = 0; idx < total; ++idx) {
+            if (result[idx] >= 0) {
+                env[idx] = std::clamp(env[idx], 0, num_layers - 1);
+                buckets[static_cast<std::size_t>(env[idx])].push_back(idx);
+            }
+        }
+        for (int32_t lvl = num_layers - 1; lvl >= 0; --lvl) {
+            const std::size_t bidx = static_cast<std::size_t>(lvl);
+            for (std::size_t bi = 0; bi < buckets[bidx].size(); ++bi) {
+                const std::size_t idx = buckets[bidx][bi];
+                if (env[idx] > lvl) {
+                    continue;
+                }
+                const int r = static_cast<int>(idx / static_cast<std::size_t>(width));
+                const int c = static_cast<int>(idx % static_cast<std::size_t>(width));
+                const int32_t next_lvl = std::max<int32_t>(0, lvl - delta);
+                for (const auto& [dr, dc] : kDirs) {
+                    const int nr = r + dr;
+                    const int nc = c + dc;
+                    if (nr < 0 || nr >= height || nc < 0 || nc >= width) {
+                        continue;
+                    }
+                    if (dr == 0 && !sameComponent(c, nc, component_ranges)) {
+                        continue;
+                    }
+                    const std::size_t nidx = static_cast<std::size_t>(nr) * width + nc;
+                    if (result[nidx] < 0) {
+                        continue;
+                    }
+                    if (env[nidx] < next_lvl) {
+                        env[nidx] = next_lvl;
+                        buckets[static_cast<std::size_t>(next_lvl)].push_back(nidx);
+                    }
+                }
+            }
+        }
+        return env;
+    };
+
+    // First clamp base values into the feasible envelope induced by any pinned vertices.
+    std::vector<int32_t> base = result;
+    if (pinned_layer != nullptr) {
+        bool has_pin = false;
+        std::vector<int32_t> pin_hi_init(total, num_layers - 1);
+        std::vector<int32_t> pin_lo_init(total, 0);
+        for (std::size_t idx = 0; idx < total; ++idx) {
+            if (result[idx] >= 0 && pinned_layer[idx] >= 0) {
+                const int32_t p = std::clamp(pinned_layer[idx], 0, num_layers - 1);
+                pin_hi_init[idx] = p;
+                pin_lo_init[idx] = p;
+                has_pin = true;
+            }
+        }
+        if (has_pin) {
+            const auto u_pin = computeUpperEnvelope(pin_hi_init);
+            const auto l_pin = computeLowerEnvelope(pin_lo_init);
+            for (std::size_t idx = 0; idx < total; ++idx) {
+                if (result[idx] < 0) {
+                    continue;
+                }
+                if (l_pin[idx] <= u_pin[idx]) {
+                    base[idx] = std::clamp(base[idx], l_pin[idx], u_pin[idx]);
+                } else {
+                    base[idx] = (l_pin[idx] + u_pin[idx]) / 2;
+                }
+            }
+        }
+    }
+
+    // Symmetric midpoint floor((u + l) / 2) is provably delta-Lipschitz on every edge
+    // and preserves every mutually feasible pin exactly.
+    const auto u = computeUpperEnvelope(base);
+    const auto l = computeLowerEnvelope(base);
+    for (std::size_t idx = 0; idx < total; ++idx) {
+        if (result[idx] >= 0) {
+            result[idx] = std::clamp((u[idx] + l[idx]) / 2, 0, num_layers - 1);
         }
     }
 }

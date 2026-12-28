@@ -199,20 +199,6 @@ build/bin/vc_extend_edge -i INPUT.tifxyz -o OUTPUT.tifxyz -n VOLUME.zarr \
     --normal-step 2 --walk-mode streamline --integrator rk4 --report report.json
 ```
 
-### Surface-to-sheet graph-cut snapping (`vc_snap_surface`)
-
-`vc_snap_surface` refines a `.tifxyz` surface along its consistent normal field by solving the exact optimal-surface s-t min-cut (Li–Wu–Chen–Sonka / Ishikawa) with hard Lipschitz step bounds (`--max-delta`), soft L1 smoothness (`--smooth-weight`), and clamped parabolic sub-voxel peak refinement:
-
-```bash
-build/bin/vc_snap_surface \
-    -i INPUT.tifxyz -o OUTPUT.tifxyz -v SURFACE_PRED.zarr \
-    --mode prediction --search-radius 10 --step 1.0 \
-    --max-delta 1 --smooth-weight 0.08 --anchor-weight 0.15 \
-    --report metrics.json
-```
-
-Supported signal modes are `prediction` (default, for surface-prediction Zarrs at any pyramid level — `--volume-base-level` auto-detects `source.resolution` for `-L2` prediction stores), `ct-peak`, and `ct-recto` (for raw CT volumes). Pass `--signal-sigma` to control normal-axis smoothing (default `1.5` layers to center thick prediction bands), `--tile-size 0` for an exact single-graph global solve, `--dry-run` to evaluate without writing, or `--greedy-baseline` for per-vertex argmin comparison.
-
 Defaults (`--normal-step 0 --walk-mode projection`) preserve the original walk
 and its cached normals. Positive substeps or streamline mode evaluate the tensor
 weights at the actual query position, without rounding the query. The estimator
@@ -242,6 +228,20 @@ Build and run the extension tests with existing dependencies:
 ninja -C build test_manual_add_extend vc_extend_edge
 QT_QPA_PLATFORM=offscreen build/bin/test_manual_add_extend
 ```
+
+### Surface-to-sheet graph-cut snapping (`vc_snap_surface`)
+
+`vc_snap_surface` refines a `.tifxyz` surface along its consistent normal field by solving the exact optimal-surface s-t min-cut (Li–Wu–Chen–Sonka / Ishikawa) with hard Lipschitz step bounds (`--max-delta`), soft L1 smoothness (`--smooth-weight`), and clamped parabolic sub-voxel peak refinement:
+
+```bash
+build/bin/vc_snap_surface \
+    -i INPUT.tifxyz -o OUTPUT.tifxyz -v SURFACE_PRED.zarr \
+    --mode prediction --search-radius 10 --step 1.0 \
+    --max-delta 1 --smooth-weight 0.08 --anchor-weight 0.15 \
+    --report metrics.json
+```
+
+Supported signal modes are `prediction` (default, for surface-prediction Zarrs at any pyramid level — `--volume-base-level` auto-detects `source.resolution` for `-L2` prediction stores), `ct-peak`, and `ct-recto` (for raw CT volumes). Pass `--signal-sigma` to control normal-axis smoothing (default `1.5` layers to center thick prediction bands), `--tile-size 0` for an exact single-graph global solve, `--dry-run` to evaluate without writing, or `--greedy-baseline` for per-vertex argmin comparison.
 
 ### Basic introduction to VC3D 
 The document below is a basic introduction to the ui and keybindings available in VC3D, more detailed documentation is available in the [segmentation tutorial](https://scrollprize.org/segmentation) on the scrollprize website.
