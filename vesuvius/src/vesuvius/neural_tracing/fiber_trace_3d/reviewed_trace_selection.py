@@ -273,16 +273,38 @@ def _save_checkpoint(destination: Path, payload: Mapping[str, Any]) -> None:
         temporary.unlink(missing_ok=True)
 
 
+def _reconcile_best(snapshot_dir: Path, benchmark_sha256: str | None = None
+                    ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    destination = snapshot_dir / BEST_FILENAME
+    latest_path = snapshot_dir / LAST_BEST_FILENAME
+    best = _load_existing_best(destination)
+    latest = _load_existing_best(latest_path)
+    for checkpoint in (best, latest):
+        if checkpoint is None:
+            continue
+        identity = checkpoint["reviewed_trace_selection"].get("benchmark_identity_sha256")
+        if identity is None or (benchmark_sha256 is not None and identity != benchmark_sha256):
+            raise ValueError("reviewed trace benchmark identity changed within one training run")
+        benchmark_sha256 = identity
+
+    # Restart-only ties can have different retained lengths.
+    if best is None and latest is None:
+        return None, None
+    best_score = _best_score(best) if best is not None else math.inf
+    latest_score = _best_score(latest) if latest is not None else math.inf
+    if best is None or latest_score < best_score:
+        _save_checkpoint(destination, latest)
+        best = latest
+    elif latest is None or best_score < latest_score:
+        _save_checkpoint(latest_path, best)
+        latest = best
+    return best, latest
+
+
 def select_attempt(output: Path, snapshot_dir: Path) -> dict[str, Any]:
     """Idempotently select the exact weights of a completed trace attempt."""
     marker = output / "checkpoint_selection.json"
     latest_path = snapshot_dir / LAST_BEST_FILENAME
-    # Legacy runs already kept the first minimum. Seed the new companion without
-    # changing that historical checkpoint or requiring its deleted attempt file.
-    if not latest_path.exists():
-        existing = _load_existing_best(snapshot_dir / BEST_FILENAME)
-        if existing is not None:
-            _save_checkpoint(latest_path, existing)
     if marker.is_file():
         result = json.loads(marker.read_text())
         if not isinstance(result, dict) or result.get("version") != SCHEMA_VERSION:
@@ -307,39 +329,33 @@ def select_attempt(output: Path, snapshot_dir: Path) -> dict[str, Any]:
         if result["benchmark_identity_sha256"] != best_selection.get(
                 "benchmark_identity_sha256"):
             raise ValueError("reviewed-trace selection record benchmark identity changed")
+        legacy = "candidate_selection_score" not in result
         if best_selection.get("evaluated_checkpoint_sha256") == result[
                 "candidate_checkpoint_sha256"]:
-            if (result.get("best_step") != best_selection.get("step")
-                    or result.get("best_samples_seen") != best_selection.get("samples_seen")
+            # A former restart tie may now be the primary checkpoint.
+            prefix = "candidate" if legacy and not result["selected"] else "best"
+            if (result.get(f"{prefix}_step") != best_selection.get("step")
+                    or result.get(f"{prefix}_samples_seen") != best_selection.get("samples_seen")
                     or result.get("best_restarts_combined") != best.get("metric")):
                 raise ValueError("reviewed-trace selection record disagrees with best checkpoint")
         elif _best_score(best) > selection_score(metrics):
-            raise ValueError("reviewed-trace best checkpoint regressed after recorded selection")
+            if not legacy or int(best["metric"]) > result["candidate_restarts_combined"]:
+                raise ValueError("reviewed-trace best checkpoint regressed after recorded selection")
+        _reconcile_best(snapshot_dir, identity["sha256"])
         return result
     job, metrics, identity, checkpoint, digest, restarts, samples = _validated_attempt(output)
     destination = snapshot_dir / BEST_FILENAME
-    previous = _load_existing_best(destination)
     score = selection_score(metrics)
-    previous_score = math.inf if previous is None else _best_score(previous)
-    if previous is not None:
-        previous_identity = previous["reviewed_trace_selection"].get("benchmark_identity_sha256")
-        if previous_identity != identity["sha256"]:
-            raise ValueError(
-                "reviewed trace benchmark identity changed within one training run; "
-                "start a new run before comparing restart counts"
-            )
+    previous, latest = _reconcile_best(snapshot_dir, identity["sha256"])
+    previous_score = None if previous is None else _best_score(previous)
     same_candidate = bool(previous is not None and previous["reviewed_trace_selection"].get(
         "evaluated_checkpoint_sha256") == digest)
-    updated = score < previous_score
+    updated = previous_score is None or score < previous_score
     selected = updated or (score == previous_score and same_candidate)
-    latest = _load_existing_best(latest_path)
-    if latest is not None and latest['reviewed_trace_selection'].get('benchmark_identity_sha256') != identity['sha256']:
-        raise ValueError('reviewed trace latest-best benchmark identity changed')
-    latest_score = math.inf if latest is None else _best_score(latest)
-    update_latest = (latest is None or score < latest_score
-                     or (score == latest_score
-                         and samples > int(latest['reviewed_trace_selection']['samples_seen'])))
-    if updated or update_latest:
+    update_latest = updated or (
+        score == previous_score and samples > int(latest["reviewed_trace_selection"]["samples_seen"])
+    )
+    if update_latest:
         payload = torch.load(checkpoint, map_location="cpu", weights_only=False, mmap=True)
         payload["snapshot_kind"] = payload.get("snapshot_kind", "raw")
         payload["metric"] = restarts
@@ -355,8 +371,7 @@ def select_attempt(output: Path, snapshot_dir: Path) -> dict[str, Any]:
         }
         if updated:
             _save_checkpoint(destination, payload)
-        if update_latest:
-            _save_checkpoint(latest_path, payload)
+        _save_checkpoint(latest_path, payload)
     best = _load_existing_best(destination)
     latest = _load_existing_best(latest_path)
     result = {
@@ -419,4 +434,6 @@ def reconcile_completed_attempts(run_dir: Path, snapshot_dir: Path) -> list[Path
         else:
             for name in ("evaluated_raw.pt", "evaluated_ema_0p999.pt"):
                 (canonical / name).unlink(missing_ok=True)
+    if not reconciled:
+        _reconcile_best(snapshot_dir)
     return reconciled

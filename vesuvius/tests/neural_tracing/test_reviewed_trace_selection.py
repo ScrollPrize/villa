@@ -338,17 +338,42 @@ def test_benchmark_identity_ignores_checkpoint_and_output_but_not_workload(tmp_p
 
 def test_selection_scales_restarts_by_retained_length(tmp_path):
     snapshots = tmp_path / "snapshots"
-    snapshots.mkdir()
-    # Keeps almost nothing, so it cannot restart: score 1 / 0.01 = 100.
+    first = _attempt(tmp_path, "first", step=0, restarts=0, retained_percent=0.0)
+    _, initial, _ = finalize_attempt(first, snapshots)
+    assert initial["updated"] and initial["best_selection_score"] == float("inf")
+    assert select_attempt(first, snapshots) == initial
+
     empty = select_attempt(_attempt(tmp_path, "empty", step=1, restarts=0, retained_percent=1.0), snapshots)
     assert empty["updated"] and empty["candidate_selection_score"] == pytest.approx(100.0)
-    # Three restarts with 80 % retained scores 4 / 0.8 = 5 and replaces it.
     real = select_attempt(_attempt(tmp_path, "real", step=2, restarts=3, retained_percent=80.0), snapshots)
     assert real["updated"] and real["best_step"] == 2
     assert real["best_selection_score"] == pytest.approx(5.0) and real["best_restarts_combined"] == 3
-    # Fewer restarts but far less retained (1 / 0.1 = 10) does not.
     thin = select_attempt(_attempt(tmp_path, "thin", step=3, restarts=0, retained_percent=10.0), snapshots)
     assert not thin["updated"] and thin["best_step"] == 2
     nothing = select_attempt(_attempt(tmp_path, "nothing", step=4, restarts=0, retained_percent=0.0), snapshots)
     assert not nothing["updated"] and nothing["candidate_selection_score"] == float("inf")
 
+
+@pytest.mark.parametrize("first, last, winner", [(1.1, 2.8, 2), (2.8, 1.1, 1)])
+def test_resume_restart_only_tie(tmp_path, monkeypatch, first, last, winner):
+    from vesuvius.neural_tracing.fiber_trace_3d import reviewed_trace_selection as module
+
+    snapshots = tmp_path / "snapshots"
+    root = tmp_path / "reviewed_trace_test"
+    root.mkdir()
+    older = _attempt(root, "step_00000001", step=1, restarts=0, retained_percent=first)
+    newer = _attempt(root, ".step_00000002.attempt-1", step=2, restarts=0, retained_percent=last)
+    with monkeypatch.context() as legacy:
+        legacy.setattr(module, "selection_score", lambda metrics: metrics["restarts_combined"])
+        finalize_attempt(older, snapshots)
+        record = select_attempt(newer, snapshots)
+    del record["candidate_selection_score"], record["best_selection_score"]
+    (newer / "checkpoint_selection.json").write_text(json.dumps(record))
+
+    canonical = root / "step_00000002"
+    assert reconcile_completed_attempts(tmp_path, snapshots) == [canonical]
+    assert select_attempt(canonical, snapshots) == record
+    attempt = _attempt(root, "third", step=3, restarts=0, retained_percent=2.0)
+    assert select_attempt(attempt, snapshots)["best_step"] == winner
+    for name in (BEST_FILENAME, LAST_BEST_FILENAME):
+        assert torch.load(snapshots / name, weights_only=True)["step"] == winner
