@@ -114,19 +114,32 @@ def _specialize(model, kernels, table):
                     if rope_coords is None
                     else block.rope_embed.get_embed_from_coords(rope_coords)
                 )
-            q, k, v = (
-                a.qkv(block.norm1(x))
-                .reshape(4, 13829, 3, 10, 48)
-                .permute(2, 0, 3, 1, 4)
-                .unbind()
-            )
-            # Keep the installed PyTorch implementation of RMSNorm, including its rounding.
-            q = kernels.pad_rotate(a.q_norm(q).type_as(v), rope)
-            k = kernels.pad_rotate(a.k_norm(k).type_as(v), rope)
+            raw = a.qkv(block.norm1(x))
+            # The fused reduction follows the ATen CUDA 2.5.1 FP32 summation order
+            # and uses eps rounded to BF16. Keep native RMSNorm on other builds.
+            if (
+                torch.__version__ == "2.5.1+cu124"
+                and torch.cuda.get_device_capability(raw.device) == (8, 9)
+                and all(
+                    isinstance(n, torch.nn.RMSNorm) and n.eps == 1e-6
+                    for n in (a.q_norm, a.k_norm)
+                )
+            ):
+                q, k, v = kernels.assemble(
+                    raw, rope, (a.q_norm.weight, a.k_norm.weight)
+                )
+            else:
+                q, k, v = (
+                    raw.reshape(4, 13829, 3, 10, 48).permute(2, 0, 3, 1, 4).unbind()
+                )
+                q = kernels.pad_rotate(a.q_norm(q).type_as(v), rope)
+                k = kernels.pad_rotate(a.k_norm(k).type_as(v), rope)
+                v = F.pad(v, (0, 16))
+            del raw
             with sdpa_kernel(SDPBackend.FLASH_ATTENTION):
-                y = F.scaled_dot_product_attention(
-                    q, k, F.pad(v, (0, 16)), scale=1 / math.sqrt(48)
-                )[..., :48]
+                y = F.scaled_dot_product_attention(q, k, v, scale=1 / math.sqrt(48))[
+                    ..., :48
+                ]
             y = a.proj_drop(a.proj(a.norm(y.transpose(1, 2).reshape_as(x))))
             x = kernels.residual(x, y, block.gamma_1)
             z = kernels.gated(mlp.fc1(block.norm2(x)), table, mlp.gate_last)
@@ -211,7 +224,13 @@ class _Replay:
                 out = self.fast._heads_forward(
                     self.raw[:, None], x, x, skips, *features, False
                 )
-            return project(out, fg, q_half_res=True, emit_tifxyz=False)
+            return project(
+                out,
+                fg,
+                q_half_res=True,
+                emit_tifxyz=False,
+                pool_q=_replay_kernels.project_q,
+            )
 
         stream = torch.cuda.Stream(device=device)
         stream.wait_stream(torch.cuda.current_stream(device))

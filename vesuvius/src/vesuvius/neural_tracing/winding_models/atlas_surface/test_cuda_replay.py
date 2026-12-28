@@ -207,3 +207,60 @@ def test_wsm_replay_real_volume(monkeypatch):
     print(
         f"Median eager {baseline:.2f}s, replay {optimized:.2f}s, {baseline / optimized:.3f}x"
     )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("layout", [torch.channels_last_3d, torch.contiguous_format])
+def test_half_resolution_q(layout):
+    from vesuvius.neural_tracing.winding_models.atlas_surface import (
+        _replay_kernels as kernels,
+    )
+
+    g = torch.Generator(device="cuda").manual_seed(846)
+    q = torch.randn(4, 5, 192, 192, 192, device="cuda", generator=g).contiguous(
+        memory_format=layout
+    )
+    fg = (torch.rand(4, 192, 192, 192, device="cuda", generator=g) > 0.42).float()
+    fg[:, :16] = 0
+    q[:, :, 0:16:2] = -0.0
+    count = torch.nn.functional.avg_pool3d(fg[:, None], 2, 2)
+    ref = torch.nn.functional.avg_pool3d(q * fg[:, None], 2, 2) / count.clamp_min(1e-6)
+    got = kernels.project_q(q, fg)
+    assert torch.equal(ref.view(torch.int32), got.view(torch.int32))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_packed_attention_inputs():
+    from dinovol_2.model.rope import apply_rotary_embedding
+    from vesuvius.neural_tracing.winding_models.atlas_surface import (
+        _replay_kernels as kernels,
+    )
+
+    if torch.__version__ != "2.5.1+cu124" or torch.cuda.get_device_capability() != (
+        8,
+        9,
+    ):
+        pytest.skip("Only selected on the legacy SM89 backend")
+    g = torch.Generator(device="cuda").manual_seed(846)
+    raw = torch.randn(4, 13829, 1440, device="cuda", generator=g, dtype=torch.bfloat16)
+    raw[:, :5, ::2] = -0.0
+    weights = [torch.randn(48, device="cuda", generator=g) for _ in range(2)]
+    angles = torch.randn(10, 13824, 48, device="cuda", generator=g)
+    rope = (angles.sin(), angles.cos())
+    q, k, v = raw.reshape(4, 13829, 3, 10, 48).permute(2, 0, 3, 1, 4).unbind()
+
+    def transform(a, w):
+        t = torch.nn.functional.rms_norm(a, (48,), w.to(a.dtype), eps=1e-6)
+        return torch.nn.functional.pad(
+            apply_rotary_embedding(t.type_as(v), rope, prefix_tokens=5), (0, 16)
+        )
+
+    with torch.autocast("cuda", dtype=torch.bfloat16):
+        ref = (
+            transform(q, weights[0]),
+            transform(k, weights[1]),
+            torch.nn.functional.pad(v, (0, 16)),
+        )
+        out = kernels.assemble(raw, rope, weights)
+    for a, b in zip(ref, out, strict=True):
+        assert torch.equal(a.view(torch.int16), b.view(torch.int16))

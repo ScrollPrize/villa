@@ -183,7 +183,7 @@ def predict_tile_batch(
     return {k: v.cpu().numpy() if v is not None else None for k, v in tensors.items()}
 
 
-def _project_batch(out, fg, *, q_half_res: bool, emit_tifxyz: bool):
+def _project_batch(out, fg, *, q_half_res: bool, emit_tifxyz: bool, pool_q=None):
     """Project outputs on device, sharing the same math with CUDA graph replay."""
     side = int(fg.shape[-1])
     band_p = out["band"].float().sigmoid()[:, 0]  # (B, S, S, S)
@@ -211,7 +211,9 @@ def _project_batch(out, fg, *, q_half_res: bool, emit_tifxyz: bool):
     )
     fg_cnt_96 = torch.nn.functional.avg_pool3d(fg[:, None], 2, 2)  # (B, 1, S/2, S/2, S/2) in [0..1]
     fg_96 = fg_cnt_96[:, 0] > 0.0
-    if q_half_res:
+    if q_half_res and pool_q is not None:
+        q_out_t = pool_q(Q, fg)
+    elif q_half_res:
         q_out_t = (
             torch.nn.functional.avg_pool3d(Q * fg[:, None], 2, 2) / fg_cnt_96.clamp_min(1e-6)
         )
