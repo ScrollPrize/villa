@@ -181,6 +181,19 @@ TEST_CASE("blocked gradients give bit-identical normals to unblocked patches")
     }
 }
 
+TEST_CASE("offline normals require only the chunks of the requested patch")
+{
+    auto volume = syntheticVolume("sheet-normal-blocks-offline", std::make_shared<Source>());
+    const cv::Vec3f point(60.f, 75.f, 90.f);
+    const auto want = reference(*volume, point, false);
+    auto spec = volume->spec();
+    spec.offline = true;
+    SheetNormalField field(std::make_shared<vcr::Array>(spec, volume->memory_cache()));
+
+    CHECK(sameBits(field.normalAt(point), want));
+    CHECK_THROWS_AS(field.normalAt({60.f, 75.f, 84.f}), vcr::CacheMiss);
+}
+
 TEST_CASE("concurrent workers read each uncached block once")
 {
     auto source = std::make_shared<Source>();

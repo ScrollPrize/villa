@@ -176,12 +176,8 @@ SheetNormalField::CacheStats SheetNormalField::cacheStats() const
     return stats;
 }
 
-// The filtered patch of the 109 voxel cube around a lattice point, assembled
-// from the gradient blocks its 33^3 lattice sites fall in. Outside the volume,
-// and where no chunk is stored, voxels read as the fill value.
 std::shared_ptr<const vcr::sheet_normal::CpuPatch> SheetNormalField::preparePatch(const std::array<int, 3>& lattice)
 {
-    // First lattice site of the patch, and the blocks it covers, per axis (XYZ).
     std::array<int, 3> first{}, firstBlock{}, blocks{};
     for (int axis = 0; axis < 3; ++axis) {
         first[axis] = lattice[axis] / 3 - kHalfSites;
@@ -190,11 +186,21 @@ std::shared_ptr<const vcr::sheet_normal::CpuPatch> SheetNormalField::preparePatc
     }
     constexpr int kMaxBlocks = (kSites + 2 * B - 2) / B; // per axis
     std::array<BlockPtr, kMaxBlocks * kMaxBlocks * kMaxBlocks> covering;
-    for (int bz = 0; bz < blocks[2]; ++bz) for (int by = 0; by < blocks[1]; ++by) for (int bx = 0; bx < blocks[0]; ++bx)
-        covering[(bz * kMaxBlocks + by) * kMaxBlocks + bx] =
-            _blocks->get(*_volume, {firstBlock[0] + bx, firstBlock[1] + by, firstBlock[2] + bz});
-
     auto patch = std::make_shared<sn::CpuPatch>();
+    try {
+        for (int bz = 0; bz < blocks[2]; ++bz) for (int by = 0; by < blocks[1]; ++by) for (int bx = 0; bx < blocks[0]; ++bx)
+            covering[(bz * kMaxBlocks + by) * kMaxBlocks + bx] =
+                _blocks->get(*_volume, {firstBlock[0] + bx, firstBlock[1] + by, firstBlock[2] + bz});
+    } catch (const vcr::CacheMiss&) {
+        // A block can require uncached chunks outside the requested patch.
+        constexpr int width = sn::width, half = width / 2;
+        const vcr::Index start{lattice[2] - half, lattice[1] - half, lattice[0] - half};
+        auto image = std::make_unique_for_overwrite<uint8_t[]>(width * width * width);
+        _volume->read_many({start}, {{width, width, width}}, {image.get()});
+        sn::CpuWorkspace{}.prepare(image.get(), *patch);
+        return patch;
+    }
+
     thread_local std::vector<float> mags(sn::count);
     float* gradients = patch->gradients.get();
     for (int zz = 0; zz < kSites; ++zz) {
