@@ -88,6 +88,7 @@ int main() try
         require(expected(store.readSelectedGeometryArrays(txn, selected, "line_points", std::nullopt, true), true), "includeTails keeps them");
         require(expected(store.readGeometryArrays(txn, revisions, "line_points"), false), "revision packed read cuts the tails");
         require(expected(store.readGeometryArrays(txn, revisions, "line_points", true), true), "includeTails keeps them");
+        require(store.readGeometryArrays(txn, {}, "line_points").data.empty(), "no revisions read as no points");
         const auto packed = store.readGeometryArrays(txn, revisions, "line_points");
         for (size_t i = 0; i < selected.size(); ++i)
             if (selected[i].objectUuid == manual) {

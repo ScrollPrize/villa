@@ -75,7 +75,8 @@ inline void writeTiff(const std::filesystem::path& path, ImageView image, const 
 // One uncompressed single-channel BigTIFF image of rows x cols in tiles of `tile` (rows, columns; multiples of 16), each
 // made by `fill(row, col, out)` (the tile from that row and column on, row by row, tile[0] x tile[1] values; zeros
 // beyond the image are the caller's) and written in place by `workers` threads at once. False where this platform
-// has no positioned writes or is not little-endian (nothing written: use TiffWriter).
+// has no positioned writes or is not little-endian (nothing written: use TiffWriter). `pixelUm` gives the resolution
+// tags TiffWriter writes of it (micrometres per pixel); none without.
 bool writeTiledTiff(const std::filesystem::path& path, const std::string& dtype, std::int64_t rows, std::int64_t cols, std::array<int, 2> tile,
-                    const std::function<void(std::int64_t, std::int64_t, std::uint8_t*)>& fill, std::size_t workers);
+                    const std::function<void(std::int64_t, std::int64_t, std::uint8_t*)>& fill, std::size_t workers, std::optional<double> pixelUm = {});
 }  // namespace vcr::sources

@@ -695,7 +695,7 @@ void writeGrid(const std::filesystem::path& path, std::int64_t rows, std::int64_
                         const std::size_t lines = std::min(th, std::size_t(rows - r0)), width = std::min(tw, std::size_t(cols - c0));
                         for (std::size_t y = 0; y < lines; ++y) for (std::size_t x = 0; x < width; ++x) value(f, (std::size_t(r0) + y) * std::size_t(cols) + std::size_t(c0) + x, out + (y * tw + x) * size);
                     };
-                    if (sources::writeTiledTiff(temporary / names[f], dtype, rows, cols, {edge, edge}, fill, share)) return;
+                    if (sources::writeTiledTiff(temporary / names[f], dtype, rows, cols, {edge, edge}, fill, share, tiff.pixelUm)) return;
                 }
                 sources::TiffWriter writer(temporary / names[f], dtype, rows, cols, 1, tiff);
                 const auto side = writer.tile();

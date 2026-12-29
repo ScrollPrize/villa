@@ -414,11 +414,9 @@ std::optional<std::array<std::uint32_t, 2>> rationalTag(int fd, TIFF* tif, std::
         if (swap(tag) != wanted) continue;
         read(at + 2, &type, 2);
         if (swap(type) != TIFF_RATIONAL) return std::nullopt;
-        std::uint64_t offset = 0;
-        if (big) {
-            read(at + 12, &offset, 8);
-            offset = swap(offset);
-        } else {
+        // BigTIFF holds the rational's eight bytes in the entry itself; classic TIFF holds their offset.
+        std::uint64_t offset = at + 12;
+        if (!big) {
             std::uint32_t small = 0;
             read(at + 8, &small, 4);
             offset = swap(small);

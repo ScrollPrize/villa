@@ -10,6 +10,7 @@
 #include <vc_object_store/objects/ObjectStoreSession.hpp>
 #include <vc_object_store/objects/UmbilicusFile.hpp>
 
+#include "OpenDataVolumeOrientation.hpp"
 #include "vc/core/types/VolumePkg.hpp"
 
 class CState;
@@ -69,7 +70,11 @@ std::optional<WindingDirection> windingDirection(const CState&);
 // States it on that umbilicus. Throws when there is not exactly one, or the
 // store cannot be written.
 void stateWindingDirection(const CState&, int handedness, const std::string& source);
-// The direction the open-data catalog gives the current volume, with the
+// The open-data catalog's entry of the reference volume (the one the umbilicus
+// and all annotation are in), whichever volume is shown; nullopt where the
+// catalog does not have it.
+std::optional<opendata::CatalogVolumeSense> catalogReferenceVolume(const CState&);
+// The direction the open-data catalog gives the reference volume, with the
 // catalog's name of it ("<sample>/<volume>"); nullopt where the catalog does
 // not orient the volume.
 std::optional<std::pair<int, std::string>> catalogWindingDirection(const CState&);

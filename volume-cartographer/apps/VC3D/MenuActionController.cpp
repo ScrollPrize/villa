@@ -166,7 +166,7 @@ void MenuActionController::populateMenus(QMenuBar* menuBar)
 
     _setWindingDirectionAct = new QAction(QObject::tr("Set &Winding Direction..."), this);
     _setWindingDirectionAct->setToolTip(QObject::tr(
-        "The scroll's winding direction in the current volume, stored on its umbilicus. The open-data "
+        "The scroll's winding direction in the reference volume, stored on its umbilicus. The open-data "
         "catalog's direction is stored there by itself; this sets it where the catalog gives none."));
     connect(_setWindingDirectionAct, &QAction::triggered, this, &MenuActionController::setWindingDirection);
 

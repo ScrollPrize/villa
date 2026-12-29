@@ -19,6 +19,7 @@
 #include "vc/fiber_tracer/FiberDisplay.hpp"
 
 #include "CState.hpp"
+#include "ProjectResources.hpp"
 #include "SpiralProjectInputs.hpp"
 #include "FiberNameDisplay.hpp"
 #include "FiberSaveBatchTracker.hpp"
@@ -5747,10 +5748,7 @@ LineAnnotationController::umbilicusStatus() const
 
 std::optional<vc3d::opendata::CatalogVolumeSense> LineAnnotationController::fiberMapCatalogVolume() const
 {
-    if (!_state || !_state->vpkg() || _state->currentVolumeId().empty()) {
-        return std::nullopt;
-    }
-    return vc3d::opendata::catalogVolumeSense(*_state->vpkg(), _state->currentVolumeId());
+    return _state ? vc3d::catalogReferenceVolume(*_state) : std::nullopt;
 }
 
 LineAnnotationController::SnapshotUmbilicus

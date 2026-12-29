@@ -341,7 +341,7 @@ void writeTiff(const std::filesystem::path& path, const void* data, const std::s
 
 
 bool writeTiledTiff(const std::filesystem::path& path, const std::string& dtype, std::int64_t rows, std::int64_t cols, std::array<int, 2> tile,
-                    const std::function<void(std::int64_t, std::int64_t, std::uint8_t*)>& fill, std::size_t workers)
+                    const std::function<void(std::int64_t, std::int64_t, std::uint8_t*)>& fill, std::size_t workers, std::optional<double> pixelUm)
 {
 #ifdef _WIN32
     return false;
@@ -353,11 +353,23 @@ bool writeTiledTiff(const std::filesystem::path& path, const std::string& dtype,
     const std::uint64_t bytes = th * tw * sample.bits / 8, header = 16, data = header, ifd = data + tiles * bytes;
     // BigTIFF: the header, the tiles in order, the directory (its entries sorted by tag), the tiles' offsets and byte counts.
     struct Entry { std::uint16_t tag, type; std::uint64_t count, value; };
-    const std::uint16_t SHORT = 3, LONG = 4, LONG8 = 16;
-    const std::uint64_t entries = 12, arrays = ifd + 8 + entries * 20 + 8;
-    const Entry list[entries] = {{256, LONG, 1, std::uint64_t(cols)}, {257, LONG, 1, std::uint64_t(rows)}, {258, SHORT, 1, sample.bits}, {259, SHORT, 1, COMPRESSION_NONE},
-                                 {262, SHORT, 1, PHOTOMETRIC_MINISBLACK}, {277, SHORT, 1, 1}, {284, SHORT, 1, PLANARCONFIG_CONTIG}, {322, LONG, 1, tw}, {323, LONG, 1, th},
-                                 {324, LONG8, tiles, arrays}, {325, LONG8, tiles, arrays + 8 * tiles}, {339, SHORT, 1, sample.format}};
+    const std::uint16_t SHORT = 3, LONG = 4, RATIONAL = 5, LONG8 = 16;
+    // The pixel size as TiffWriter tags it: pixels per centimetre, a rational of the finest power of ten that fits.
+    std::uint64_t perCentimeter = 0;
+    if (pixelUm) {
+        const double value = double(float(10000. / *pixelUm));
+        std::uint64_t denominator = 1000000000;
+        while (denominator > 1 && value * double(denominator) >= 4294967295.) denominator /= 10;
+        if (!(value > 0) || value >= 4294967295.) throw std::invalid_argument("writeTiledTiff: pixel size out of range");
+        perCentimeter = std::uint64_t(std::llround(value * double(denominator))) | denominator << 32;
+    }
+    const std::uint64_t entries = pixelUm ? 15 : 12, arrays = ifd + 8 + entries * 20 + 8;
+    std::vector<Entry> list = {{256, LONG, 1, std::uint64_t(cols)}, {257, LONG, 1, std::uint64_t(rows)}, {258, SHORT, 1, sample.bits}, {259, SHORT, 1, COMPRESSION_NONE},
+                               {262, SHORT, 1, PHOTOMETRIC_MINISBLACK}, {277, SHORT, 1, 1}};
+    if (pixelUm) list.insert(list.end(), {{282, RATIONAL, 1, perCentimeter}, {283, RATIONAL, 1, perCentimeter}});
+    list.push_back({284, SHORT, 1, PLANARCONFIG_CONTIG});
+    if (pixelUm) list.push_back({296, SHORT, 1, RESUNIT_CENTIMETER});
+    list.insert(list.end(), {{322, LONG, 1, tw}, {323, LONG, 1, th}, {324, LONG8, tiles, arrays}, {325, LONG8, tiles, arrays + 8 * tiles}, {339, SHORT, 1, sample.format}});
     std::vector<std::uint8_t> tail(std::size_t(arrays - ifd + 16 * tiles), 0);
     std::uint8_t* at = tail.data();
     const auto put = [&](std::uint64_t v, int n) { std::memcpy(at, &v, std::size_t(n)); at += n; };

@@ -132,10 +132,22 @@ void stateWindingDirection(const CState& state, int handedness, const std::strin
     session.submitDurably(*attachment, request);
 }
 
+std::optional<opendata::CatalogVolumeSense> catalogReferenceVolume(const CState& state)
+{
+    const auto pkg = state.vpkg();
+    if (!pkg || !state.annotationVolume()) return std::nullopt;
+    // The reference volume as the project loads it: the catalog is asked by that volume, at any of its levels.
+    auto volumes = vc::project::projectVolumes(*pkg);
+    if (const auto current = state.currentVolume()) volumes.push_back(current);
+    for (const auto& volume : volumes)
+        if (vc::project::annotationVolume(pkg.get(), *volume).volume == state.annotationVolume()->volume)
+            if (auto sense = opendata::catalogVolumeSense(*pkg, volume->id())) return sense;
+    return std::nullopt;
+}
+
 std::optional<std::pair<int, std::string>> catalogWindingDirection(const CState& state)
 {
-    if (!state.vpkg() || state.currentVolumeId().empty()) return std::nullopt;
-    const auto catalog = vc3d::opendata::catalogVolumeSense(*state.vpkg(), state.currentVolumeId());
+    const auto catalog = catalogReferenceVolume(state);
     if (!catalog) return std::nullopt;
     const auto handedness = vc3d::opendata::windingChiralityOf(catalog->orientation);
     if (!handedness) return std::nullopt;

@@ -160,7 +160,7 @@ std::vector<vcr::catalog::TransformResolution> StoreReader::availableTransforms(
 PackedGeometryArray StoreReader::readGeometryArrays(const std::vector<std::string>& revisionUuids,
                                                    const std::string& arrayName, bool includeTails) const
 {
-    if (arrayName == "line_points" && !includeTails) {
+    if (arrayName == "line_points" && !includeTails && !revisionUuids.empty()) {
         auto line = readGeometryArrays(revisionUuids, arrayName, true);
         detail::dropLineTails(line, readGeometryArrays(revisionUuids, "control_points"));
         return line;

@@ -685,7 +685,7 @@ PackedGeometryArray ObjectStore::readGeometryArrays(const Txn& txn,
 {
     auto* db=static_cast<sqlite3*>(connection(txn));
     auto packed=readPackedGeometryArrays(db,revisions,name);
-    if(name=="line_points"&&!includeTails)dropLineTails(packed,readPackedGeometryArrays(db,revisions,"control_points"));
+    if(name=="line_points"&&!includeTails&&!revisions.empty())dropLineTails(packed,readPackedGeometryArrays(db,revisions,"control_points"));
     return packed;
 }
 

@@ -67,29 +67,6 @@ bool finiteVec3(const cv::Vec3f& v)
     return std::isfinite(v[0]) && std::isfinite(v[1]) && std::isfinite(v[2]);
 }
 
-std::optional<cv::Vec3f> transformPoint(const cv::Vec3f& point, const vcr::catalog::Affine& matrix)
-{
-    if (!finiteVec3(point)) {
-        return std::nullopt;
-    }
-    const auto transformed = matrix.apply({point[0], point[1], point[2]});
-    const cv::Vec3f out(static_cast<float>(transformed[0]),
-                        static_cast<float>(transformed[1]),
-                        static_cast<float>(transformed[2]));
-    return finiteVec3(out) ? std::optional<cv::Vec3f>(out) : std::nullopt;
-}
-
-// A direction's normal through the transform, kept when it does not map.
-cv::Vec3f transformNormal(const cv::Vec3f& normal, const vcr::catalog::Affine& matrix)
-{
-    if (!finiteVec3(normal)) {
-        return normal;
-    }
-    const auto mapped = matrix.mapNormal({normal[0], normal[1], normal[2]});
-    const cv::Vec3f out(static_cast<float>(mapped[0]), static_cast<float>(mapped[1]), static_cast<float>(mapped[2]));
-    return finiteVec3(out) && cv::norm(out) > 0.0f ? out : normal;
-}
-
 // Measurement overlay switches shared by every manager (main and Spiral), so the View
 // menu and the agent bridge always act on the same set of viewers.
 vc3d::hud::Options& sharedHudOptions()
