@@ -83,6 +83,10 @@ function showScores() {
 async function showItem() {
   if (!state.round) return;
   const items = state.round.items, item = items[index];
+  if (!item) {
+    $("item-title").textContent = "Nothing to compare: the fit has no bend that parts from its affine. Decide on the scores.";
+    return;
+  }
   $("item-title").textContent = `Patch ${item.patch} · ${index + 1} of ${items.length} · your pick: ${pickName(item.choice)}`;
   $("options").innerHTML = [...Array(item.options).keys()].map(k =>
     `<button data-k="${k}" class="${k === shown ? "on" : ""}"><kbd>${k + 1}</kbd> ${LETTERS[k]}</button>`).join("");
@@ -103,7 +107,7 @@ async function showItem() {
 }
 
 function showOption(k) {
-  if (!state.round || k >= state.round.items[index].options) return;
+  if (!state.round || !state.round.items.length || k >= state.round.items[index].options) return;
   shown = k; render();
   for (const b of $("options").children) b.classList.toggle("on", Number(b.dataset.k) === k);
 }
