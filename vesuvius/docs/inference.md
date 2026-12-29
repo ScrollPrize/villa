@@ -31,7 +31,7 @@ vesuvius.predict \
 | `--input_anon` | Read the input bucket anonymously. Required for `s3://vesuvius-challenge-open-data/...`, which is public but unsigned.
 | `--output_dir` (required) | Destination folder for logits (`logits_part_{id}.zarr`) and coordinates.
 | `--input_format` | Force `zarr`, `tiff`, or `volume` detection. Usually optional.
-| `--tta_type` / `--disable_tta` | Choose `rotation` (default) or `mirroring`, or disable test-time augmentation.
+| `--tta_type` / `--disable_tta` | Choose `mirroring` (default), `rotation` or `alternating`, or disable test-time augmentation. See [Alternating mirroring](#alternating-mirroring).
 | `--num_parts` / `--part_id` | Partition inference so multiple machines can process different chunks.
 | `--bbox` | Restrict inference to a region of interest: `"z0:z1,y0:y1,x0:x1"` in global voxel coordinates, half-open. Omit a bound to reach the volume edge (`"1000:1400,:,2000:"`). See [Region-of-interest inference](#region-of-interest-inference).
 | `--blend_in_memory OUTPUT_PATH` | Blend the patches in RAM and write the finalized output (what `blend_and_finalize` would write) to `OUTPUT_PATH`, with no per-patch logits on disk. Takes `--mode`, `--threshold`/`--threshold_value`, `--blend_sigma_scale`, `--blend_chunk_size` and `--blend_compression_level`. See [Blending in memory](#blending-in-memory).
@@ -62,6 +62,53 @@ vesuvius.predict --model_path ... --num_parts 4 --part_id 1 --device cuda:0
 ```
 
 Each worker writes `logits_part_<id>.zarr` and `coordinates_part_<id>.zarr` into the output directory.
+
+### Alternating mirroring
+
+With the default overlap of `0.5`, most voxels away from the volume border are predicted by 8
+patches, and without test-time augmentation all 8 see them in the same orientation. `--tta_type
+alternating` mirrors each patch on the axes where its index in the patch grid is odd and mirrors the
+output back before blending, so the 8 patches see 8 different orientations. Each patch still runs
+through the network once, where `--tta_type mirroring` runs it 8 times.
+
+```bash
+vesuvius.predict --model_path /path/to/model --input_dir /path/to/input.zarr \
+    --output_dir /tmp/logits --tta_type alternating
+vesuvius.blend_logits /tmp/logits /tmp/merged_logits.zarr --sigma_scale 4
+```
+
+Use it with a wider blending window: `--sigma_scale 4` as above, or `--blend_sigma_scale 4` with
+`--blend_in_memory`. With the default window (sigma = patch size / 8) one or two of the 8 patches
+decide most voxels, and mirroring them in turn changes little.
+
+`surface_m7_nnunet` on twelve boxes of about 384 voxels per side from the 9.4 um scans of PHerc. 0139
+and PHerc. 0814, with the probabilities cut at 0.2. The reference is the surface that a model
+predicts on the registered 2.4 um scan (a separate model on PHerc. 0139, the same model on
+PHerc. 0814), not a hand label:
+
+| Test-time augmentation | Sigma scale | Network runs | Merged sheets per cm² | Missed surface | False surface |
+| --- | --- | --- | --- | --- | --- |
+| none (`--disable_tta`) | 8 | 1x | 20.5 | 14.8% | 12.9% |
+| none (`--disable_tta`) | 4 | 1x | 11.5 | 15.5% | 11.2% |
+| `alternating` | 4 | 1x | 9.3 | 15.3% | 10.0% |
+| `mirroring` (default) | 8 | 8x | 8.7 | 15.3% | 9.9% |
+| `mirroring` | 4 | 8x | 5.7 | 16.2% | 8.9% |
+
+These numbers come from a separate implementation that normalizes each patch by z-score and counts the
+patch index from the corner of each box. `vesuvius.predict` uses the CT normalization stored with this
+model. On one 576 voxel cube the two agree with a Dice of 0.99.
+
+At the same cut the other four rows mark 7% to 14% fewer voxels than the first, so choose
+`--threshold_value` again after changing these settings.
+
+The index is counted in the grid of the whole volume, so `--num_parts`, `--bbox` and
+`--batch_size` do not change which way a patch is mirrored. It only helps where patches overlap:
+with `--overlap 0` most voxels are predicted once, in one orientation.
+
+Mirroring moves the voxels of a direction output, such as surface normals, but does not turn the
+directions. `alternating` therefore refuses models with a target whose name or `task_type` contains
+`normals`, `inplane_direction`, `nearest_component`, `structure_tensor`, `surface_frame` or `mutex_`.
+Other direction outputs are not recognized, and `--tta_type mirroring` does not check for them.
 
 ### Region-of-interest inference
 
