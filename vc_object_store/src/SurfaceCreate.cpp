@@ -10,7 +10,7 @@ const std::vector<std::string>& tifxyzFileKeys()
 {
     // The area keys too: the store keeps the surface's area itself (SurfaceDetail::area).
     static const std::vector<std::string> keys{"uuid", "name", "format", "type", "bbox", "scale", "tiff_dimensions",
-                                               "area_vx2", "area_cm2"};
+                                               "area_vx2", "area_cm2", "isometry"};
     return keys;
 }
 
