@@ -1211,6 +1211,52 @@ def test_read_acquisition_binned_narrow_overlap(tmp_path, monkeypatch):
     assert not summary["scans"][1]["axis_in_field"] and summary["scans"][1]["coarse_axis"] == pytest.approx(axis_ta, abs=2.0)
 
 
+def test_layout_falls_back_to_the_motors(tmp_path, monkeypatch):
+    """Motor and relative profile estimates need registration even inside the field."""
+    import sys
+    module = sys.modules[__name__]
+    rows, cols, n = 256, 320, 240
+    monkeypatch.setattr(module, "ROWS", rows)
+    monkeypatch.setattr(module, "COLS", cols)
+    monkeypatch.setattr(module, "PER_TURN", n)
+    rng = np.random.default_rng(5)
+    dark_img = np.full((4, rows, cols), 290, dtype=np.uint16)
+    flat_img = np.full((4, rows, cols), 20290, dtype=np.uint16)
+
+    def make_scan(label, axis, rest):
+        d = tmp_path / label
+        d.mkdir()
+        master = _write_record(d, rng, name="sample_" + label, frames={
+            "2.1": dark_img, "3.1": flat_img, "7.1": flat_img,
+            "4.1": rest, "5.1": rest[:1], "6.1": rest[:1],
+        })
+        with h5py.File(master, "r+") as f:
+            for where in ("positioners_start", "positioners_end"):
+                f[f"4.1/instrument/{where}/yrot"][...] = (axis - (cols - 1) / 2.0) * 8.0e-3
+        (d / "scan0005" / "det3_0000.h5").unlink()
+        (d / "scan0006" / "det3_0000.h5").unlink()
+        return str(master)
+
+    axis = cols - 1 - 41.0
+    blank = np.broadcast_to(flat_img[0], (n, rows, cols))
+    ta = make_scan("TA", axis, blank)
+    said = []
+    acq = _core.geometry_read_acquisition(_core.CalibrationSession([ta]), "cpu", said.append)
+    summary = json.loads(acq.summary)
+    assert summary["anchor"] == 0 and summary["window_columns"] == 32
+    assert summary["scans"][0]["axis_in_field"] and summary["scans"][0]["coarse_axis"] == pytest.approx(axis, abs=1e-6)
+    assert any("WARNING: scan 0 (TA)" in line for line in said)
+    with pytest.raises(ValueError, match="no opposite views registered"):
+        _core.calibrate_geometry([ta], device="cpu", row_time=0)
+
+    half = rng.integers(9000, 11000, (n // 2, rows, cols), dtype=np.uint16)
+    ha = make_scan("HA", (cols - 1) / 2, np.concatenate([half, half[:, :, ::-1]]))
+    tb = make_scan("TB", axis, np.concatenate([half, blank[n // 2:]]))
+    for other in (ta, tb):
+        with pytest.raises(ValueError, match="only 0 patches register"):
+            _core.calibrate_geometry([ha, other], device="cpu", row_time=0, order=0)
+
+
 def _repeating_helix(tmp_path, monkeypatch, rows=256, cols=256, per_turn=200):
     rng = np.random.default_rng(47)
     monkeypatch.setitem(globals(), "ROWS", rows)

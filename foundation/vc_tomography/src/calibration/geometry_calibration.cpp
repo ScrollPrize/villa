@@ -821,7 +821,8 @@ Acquisition read_acquisition(Session& session, Device device, const Log& log, bo
             said += fmt("%s%s %+.0f (%.2f, the other sense %.2f)", said.empty() ? "" : ", ", sc.name.c_str(), sense, found.score, found.other);
         }
         const CoarseAxis& chosen = sense > 0 ? axis[1] : sense < 0 ? axis[0] : likely;
-        if (chosen.score >= bar && window_width(chosen.axis, cols) > 0) sc.axis = chosen.axis;
+        sc.axis_from_opposite_profiles = chosen.score >= bar && window_width(chosen.axis, cols) > 0;
+        if (sc.axis_from_opposite_profiles) sc.axis = chosen.axis;
         say(log, fmt("  scan %d (%s): axis column about %.1f (profiles half a turn apart correlate %.2f%s)%s", k, sc.name.c_str(), chosen.axis, chosen.score,
                      bar < 0.2 ? fmt("; looked for within %.0f px of the motors' %.1f", near_motors, motors).c_str() : "", std::isnan(sc.axis) ? ": not taken as inside the field" : ""));
     }
@@ -899,6 +900,14 @@ Acquisition read_acquisition(Session& session, Device device, const Log& log, bo
             const double away = mosaic && known ? std::hypot(sc.on_stage[0] - middle[0] / known, sc.on_stage[1] - middle[1] / known) : 0.0;
             if (acq.anchor < 0 || away < nearest) acq.anchor = k, nearest = away;  // of scans at one place: the first
         }
+        for (int k = 0; k < S && acq.anchor < 0; ++k) {
+            ScanLayout& sc = acq.scans[static_cast<std::size_t>(k)];
+            const double motors = (cols - 1) / 2.0 + sc.across_beam;
+            if (!std::isfinite(motors) || window_width(motors, cols) <= 0) continue;
+            sc.axis = motors, acq.anchor = k;
+            say(log, fmt("  WARNING: scan %d (%s): no scan's axis column is found from its frames; taken where the record's motors put it, %.1f (%d columns from the detector's edge)",
+                         k, sc.name.c_str(), motors, static_cast<int>(std::min(motors, cols - 1 - motors))));
+        }
         if (acq.anchor < 0) throw Error("geometry calibration: no scan has its rotation axis inside the detector's field");
         for (int k = 0; k < S; ++k) acq.scans[static_cast<std::size_t>(k)].moved_on_stage = apart(acq.anchor, k) > 1.0;
     }
@@ -936,6 +945,12 @@ Acquisition read_acquisition(Session& session, Device device, const Log& log, bo
         CoarseMove found = pick_coarse_move(move_cp, cols);
         double bar = 0.2;
         if (found.score < bar && std::isfinite(motors)) bar = 0.1, found = pick_coarse_move(move_cp, cols, motors, near_motors);
+        if (found.score < bar && std::isfinite(motors)) {
+            sc.axis = other.axis + motors;
+            say(log, fmt("  WARNING: scan %d (%s): its content was not found in scan %d (profiles at equal frames correlate %.2f); placed by the motors, %+.1f px from scan %d: axis column about %.1f",
+                         k, sc.name.c_str(), ref, found.score, motors, ref, sc.axis));
+            continue;
+        }
         if (found.score < bar) {
             say(log, fmt("  scan %d (%s): its content was not found in scan %d (profiles at equal frames correlate %.2f): its axis column is not known", k, sc.name.c_str(), ref, found.score));
             continue;
@@ -1760,6 +1775,23 @@ std::string calibrate_geometry(const std::vector<std::string>& scans, const Opti
     // A helix may also have stationary turns at its ends. Use the recorded motion, not the scan label.
     const bool single_helix = acq.scans.size() == 1 && helix_of(acq.scans.front()) >= 0;
     const bool mosaic = acq.scans.size() > 1 && std::any_of(acq.scans.begin(), acq.scans.end(), [](const ScanLayout& sc) { return sc.moved_on_stage; });
+    if (!mosaic) {
+        constexpr int kLeastPairs = 16;
+        const ScanLayout& anchor = acq.scans[static_cast<std::size_t>(acq.anchor)];
+        for (int k = 0; k < static_cast<int>(acq.scans.size()); ++k) {
+            const ScanLayout& sc = acq.scans[static_cast<std::size_t>(k)];
+            if (sc.axis_from_opposite_profiles) continue;
+            if (std::any_of(comparisons.begin(), comparisons.end(), [&](const Comparison& c) { return c.opposite && c.a.scan == k; })) continue;
+            // Same-direction pairs only measure differences between axes.
+            if (k == acq.anchor && !accepted.count("opposite"))
+                throw Error(fmt("geometry calibration: scan %s: no opposite views registered to measure the axis estimated by the motors at %.1f", sc.name.c_str(), sc.axis));
+            const long long pairs = std::count_if(comparisons.begin(), comparisons.end(), [&](const Comparison& c) { return c.a.scan != c.b.scan && (c.a.scan == k || c.b.scan == k); });
+            if (pairs >= kLeastPairs) continue;
+            throw Error(fmt("geometry calibration: scan %s: only %lld patches register against the other scans (at least %d are needed), so its place is not measured "
+                            "(the layout put its axis column at %.1f, the record's motors at %.1f)",
+                            sc.name.c_str(), pairs, kLeastPairs, sc.axis, start.scans[static_cast<std::size_t>(acq.anchor)].axis + sc.across_beam - anchor.across_beam));
+        }
+    }
     if (single_helix && !share && !options.radial_map && !options.order) {
         how.observable_map = true;
     } else if (!mosaic && (options.radial_map || options.polynomial_order() > 0)) {
