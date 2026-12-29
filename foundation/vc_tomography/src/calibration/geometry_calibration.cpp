@@ -940,15 +940,15 @@ Acquisition read_acquisition(Session& session, Device device, const Log& log, bo
         }
         const ScanLayout& other = acq.scans[static_cast<std::size_t>(ref)];
         const double motors = sc.across_beam - other.across_beam;
-        // the frames at rest and those of the helix, whichever correlate better: a turn at rest can lie where the
-        // sample shows little (PHerc0841, PHerc0846B: 0.10 to 0.14 at rest, the move then not found)
-        CoarseProfile move_cp = coarse_move_profile(session, acq, ref, k, false);
+        // the frames at rest, else those of the helix where they find the move outright: a turn at rest can lie
+        // where the sample shows little (PHerc0841, PHerc0846B: 0.10 to 0.14 at rest; the helix 0.60 and 0.27). A
+        // helix that finds nothing either is not looked at near the motors: PHerc0800's (0.14 at 53 px from the
+        // motors, 3 px off the published axis) put TA_B where no pair registered; the rest turn's peaks near the
+        // motors are kept to that, as before.
+        const CoarseProfile move_cp = coarse_move_profile(session, acq, ref, k, false);
         CoarseMove found = pick_coarse_move(move_cp, cols);
-        if (found.score < 0.2) {
-            const CoarseProfile in_helix = coarse_move_profile(session, acq, ref, k, true);
-            const CoarseMove there = pick_coarse_move(in_helix, cols);
-            if (there.score > found.score) move_cp = in_helix, found = there;
-        }
+        if (found.score < 0.2)
+            if (const CoarseMove there = pick_coarse_move(coarse_move_profile(session, acq, ref, k, true), cols); there.score >= 0.2) found = there;
         double bar = 0.2;
         if (found.score < bar && std::isfinite(motors)) bar = 0.1, found = pick_coarse_move(move_cp, cols, motors, near_motors);
         if (found.score < bar && std::isfinite(motors)) {
