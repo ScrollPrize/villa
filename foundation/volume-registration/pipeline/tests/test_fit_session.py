@@ -102,6 +102,21 @@ def test_the_loop_finds_a_planted_offset(stores, tmp_path, fixed_is_coarse):
                                   session.coarse_block("p0001"))
 
 
+def test_a_pair_can_allow_longer_shifts(stores, tmp_path):
+    coarse, fine = stores
+    session = Session.create(tmp_path / "s", coarse, fine, 1.0, 1.0,
+                             start_matrix(np.full(3, -PAD) + [7.0, 7.0, 7.0]), "far off")
+    session.sample(4)
+    session.state["sampling"]["sign"] = -1.0
+    session.correlate()
+    assert {patch["auto"] for patch in session.state["patches"]} == {"shift-out-of-range"}
+    session.state["sampling"]["max_shift_voxels"] = 16.0
+    session.correlate()
+    for patch in session.state["patches"]:
+        assert patch["auto"] == "ok"
+        assert np.linalg.norm(patch["measurement"]["shift_zyx"]) == pytest.approx(12.12, abs=0.3)
+
+
 def measured_session(tmp_path, count=24, outlier=None):
     """A session holding measurements only: a pure offset, plus one patch that is off."""
     rng = np.random.default_rng(1)

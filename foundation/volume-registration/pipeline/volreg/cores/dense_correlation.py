@@ -86,7 +86,8 @@ SLAB = 16
 
 # How far a block's measured shift may sit before it is treated as a mismatch rather than
 # a measurement. In coarse voxels, and wide enough to cover a starting transform that is
-# a few voxels out.
+# a few voxels out. A scroll that lies bent differently in the two scans can sit further from
+# any affine; such a pair raises its own limit (`stages.run_capture`).
 MAX_SHIFT_VOXELS = 8.0
 
 # The perturbation the sign calibration plants, in coarse voxels. Large enough that the
@@ -555,7 +556,7 @@ class Measurement(NamedTuple):
 
 def measure_block(origin, coarse_block, fine_array, fine_scale, fine_to_coarse, sign,
                   cache=None, key=None, with_match=True, with_check=False,
-                  with_octants=False):
+                  with_octants=False, max_shift=MAX_SHIFT_VOXELS):
     """One block's correspondence, or a string naming why it has none.
 
     Returns a `Measurement`: the coarse point the evidence sits at, the fine point it
@@ -565,25 +566,26 @@ def measure_block(origin, coarse_block, fine_array, fine_scale, fine_to_coarse, 
     costs a few dozen more NCCs), and `measure_octants` (None without `with_octants`,
     about the cost of the block again). The two refusals are told apart
     because a person reviewing the blocks needs to know whether the fine volume was
-    missing or the peak was out of range.
+    missing or the peak was out of range (longer than `max_shift` coarse voxels).
     """
     fine_block = resample_fine(fine_array, fine_scale, fine_to_coarse, origin, BLOCK,
                                cache, key)
     if fine_block is None:
         return "not-covered"
     shift, error = correlate(coarse_block, fine_block)
-    if not np.isfinite(shift).all() or np.linalg.norm(shift) > MAX_SHIFT_VOXELS:
+    if not np.isfinite(shift).all() or np.linalg.norm(shift) > max_shift:
         return "shift-out-of-range"
     centre = signal_centre(coarse_block, origin)
     return Measurement(
         centre, apply(np.linalg.inv(fine_to_coarse), centre + sign * shift), shift, error,
         aligned_match(coarse_block, fine_block, shift) if with_match else None,
         peak_check(coarse_block, fine_block, shift) if with_check else None,
-        measure_octants(origin, coarse_block, fine_block, fine_to_coarse, sign)
+        measure_octants(origin, coarse_block, fine_block, fine_to_coarse, sign, max_shift)
         if with_octants else None)
 
 
-def measure_octants(origin, coarse_block, fine_block, fine_to_coarse, sign):
+def measure_octants(origin, coarse_block, fine_block, fine_to_coarse, sign,
+                    max_shift=MAX_SHIFT_VOXELS):
     """The block's eight half-size sub-blocks, each measured on its own.
 
     One shift per 128^3 block assumes the block moved as a whole. Where it did not -- the
@@ -607,7 +609,7 @@ def measure_octants(origin, coarse_block, fine_block, fine_to_coarse, sign):
         shift = None
         if reason is None:
             shift, _error = correlate(coarse, fine)
-            if not np.isfinite(shift).all() or np.linalg.norm(shift) > MAX_SHIFT_VOXELS:
+            if not np.isfinite(shift).all() or np.linalg.norm(shift) > max_shift:
                 reason = "shift-out-of-range"
         if reason is not None:
             entry["rejected"] = reason

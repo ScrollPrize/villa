@@ -72,9 +72,17 @@ def open_session(pipeline):
 def run_capture(pipeline, params):
     """Does the start transform land patches close enough to measure? A few probe patches
     are drawn and measured under it; they stay as fit patches afterwards. Fails, saying how
-    well they matched, when too few match -- before anyone is asked to judge anything."""
+    well they matched, when too few match -- before anyone is asked to judge anything.
+
+    `max_shift_voxels`, in a pair's `params.json`, is how far a patch of this pair may sit from
+    where the affine puts it, in coarse voxels, in every stage (`dense.MAX_SHIFT_VOXELS` unless
+    set). Raise it for a scroll that lies bent differently in the two scans: else the stretches
+    furthest from the affine are refused, and neither fitted nor judged."""
     with session_lock(pipeline):
         session = open_session(pipeline)
+        if params.get("max_shift_voxels"):
+            session.state["sampling"]["max_shift_voxels"] = float(params["max_shift_voxels"])
+            session.save()
         # The overview images are for the review page; a store without pyramid levels has none.
         if params["overview"] and not (session.directory / "overview").exists():
             session_overview.build(session)
@@ -264,7 +272,8 @@ def run_recheck(pipeline, params):
                 continue
             measured = fs.dense.measure_block(
                 np.asarray(patch["origin_zyx"]), session.coarse_block(patch["id"]), fine_array,
-                fine_scale, fine_to_coarse, sign, session._fine, patch["id"], with_check=True)
+                fine_scale, fine_to_coarse, sign, session._fine, patch["id"], with_check=True,
+                max_shift=session.max_shift)
             if isinstance(measured, str):
                 moved[patch["id"]] = {"refused": measured}
                 continue

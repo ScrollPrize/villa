@@ -382,6 +382,11 @@ class Session:
         record = self.fit_record(fit_id)
         return zyx4(record["matrix_xyz"] if record else self.state["start"]["matrix_xyz"])
 
+    @property
+    def max_shift(self):
+        """How far a measured shift may go, in coarse voxels: the pair's own limit, if set."""
+        return self.state["sampling"].get("max_shift_voxels", dense.MAX_SHIFT_VOXELS)
+
     def fine_to_coarse(self, fit_id=None):
         matrix = self.matrix(fit_id)
         return matrix if self.fixed_is_coarse else np.linalg.inv(matrix)
@@ -620,7 +625,8 @@ class Session:
             origin = np.asarray(patch["origin_zyx"])
             return dense.measure_block(origin, self._coarse[patch["id"]], fine_array,
                                        fine_scale, fine_to_coarse, sign, self._fine,
-                                       patch["id"], with_check=True, with_octants=True)
+                                       patch["id"], with_check=True, with_octants=True,
+                                       max_shift=self.max_shift)
 
         with ThreadPoolExecutor(max_workers=dense.THREADS) as pool:
             results = list(pool.map(one, patches))

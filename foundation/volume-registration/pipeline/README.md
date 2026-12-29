@@ -102,6 +102,11 @@ From this directory. The reviewer comes from `--handle` and `--email`, or from
 `discovered/` ones), its volumes from the manifest entry of the same name, and runs it. Only
 the start's affine part is kept. With `--no-run` it only creates the pair.
 
+Check that the hold-out patches cover the scroll. Where whole stretches have none and their
+patches are `shift-out-of-range`, the scroll lies bent differently in the two scans: raise the
+pair's limit before its first run, with `{"capture": {"max_shift_voxels": 16}}` in its
+`params.json`.
+
 `run` starts jobs in the background and returns. In a batch job use `run PAIR --wait`: it works
 through the stages until a person is next, and exits 1 if one failed. The Argo workflow `volreg`
 (infra repository) does that for many pairs at once, in S3; judge a synced copy of them, without
