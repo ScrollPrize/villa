@@ -464,9 +464,4 @@ def stages():
 
 
 def pipeline(directory):
-    """A pair's pipeline, with the parameters its `params.json` sets (`volreg more` and
-    friends write there; it is part of the record, since it says what was asked for)."""
-    record = rec.Record(directory)
-    params = record.read(PARAMS) if record.exists(PARAMS) else {}
-    params.pop("schema", None)
-    return Pipeline(directory, stages(), params)
+    return Pipeline(directory, stages(), params_file=PARAMS)

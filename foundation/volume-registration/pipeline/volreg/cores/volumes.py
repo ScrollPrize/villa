@@ -4,33 +4,24 @@ Zarr v2 stores (OME-NGFF 0.4) and v3 ones (0.5), among them the sharded vc-delta
 of the atlas; installing `vc-delta3d[zarr]` registers their codec with zarr.
 """
 
+import re
 import time
+from urllib.parse import urlsplit
 
 import numpy as np
 import zarr
-from fsspec.implementations.http import HTTPFileSystem
 from zarr.storage import FsspecStore
 
-# The chunk rewriter (zarr.aws.ash2txt.org) answers 500 for a chunk that is not stored. Zarr
-# reads a missing chunk as the fill value only when the filesystem says "not found".
-_raise_not_found_for_status = HTTPFileSystem._raise_not_found_for_status
-
-
-def _raise_not_found_also_for_500(self, response, url):
-    if response.status == 500 and "zarr" in url.lower():
-        raise FileNotFoundError(url)
-    return _raise_not_found_for_status(self, response, url)
-
-
-HTTPFileSystem._raise_not_found_for_status = _raise_not_found_also_for_500
-
-
-# The public stores intermittently answer a chunk request with a server error even though
-# the chunk is there and reads fine a moment later, so a read is retried before it counts
-# as a failure. Treating those as missing data instead would quietly replace real voxels
-# with the fill value, which is far worse than waiting.
+REWRITER_HOST = "zarr.aws.ash2txt.org"
 PATCH_READ_ATTEMPTS = 3
 PATCH_READ_RETRY_DELAY_S = 0.25
+
+
+async def _check_rewriter_response(response):
+    # The rewriter can report missing chunks as 500. Other errors must reach read_patch.
+    if (response.status == 500 and re.search(r"/\d+[./]\d+[./]\d+$", response.url.path)
+            and (await response.read()).startswith(b"Storage error: File not found:")):
+        raise FileNotFoundError(str(response.url))
 
 
 def multiscales(group):
@@ -48,7 +39,10 @@ def open_volume_levels(path: str) -> list:
     level's. Anisotropic levels are not useful to the callers here and are dropped; a store
     with no readable multiscale metadata comes back as level 0 alone.
     """
-    store = zarr.open_group(path, mode="r")
+    options = None
+    if urlsplit(str(path)).hostname == REWRITER_HOST:
+        options = {"raise_for_status": _check_rewriter_response}
+    store = zarr.open_group(path, mode="r", storage_options=options)
     try:
         datasets = multiscales(store)[0]["datasets"]
     except (KeyError, IndexError, TypeError):

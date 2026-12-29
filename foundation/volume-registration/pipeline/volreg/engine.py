@@ -94,7 +94,7 @@ def code_version():
 class Pipeline:
     """The stages of one pair, over its folder."""
 
-    def __init__(self, directory, stages, params=None):
+    def __init__(self, directory, stages, params=None, *, params_file=None):
         self.directory = Path(directory)
         self.record = rec.Record(self.directory)
         self.stages = {stage.name: stage for stage in stages}
@@ -104,6 +104,8 @@ class Pipeline:
                 if self.order.index(need) >= self.order.index(stage.name):
                     raise ValueError(f"{stage.name} needs {need}, which must come before it")
         self.params = params or {}
+        self.params_file = params_file
+        self._reload_params()
 
     # ---------------------------------------------------------------------- the files
 
@@ -129,6 +131,11 @@ class Pipeline:
 
     def log_path(self, name):
         return self.work("stages", f"{name}.log")
+
+    def _reload_params(self):
+        if self.params_file is not None:
+            self.params = self.record.read(self.params_file) if self.record.exists(self.params_file) else {}
+            self.params.pop("schema", None)
 
     def stage_params(self, name):
         return self.stages[name].params | self.params.get(name, {})
@@ -254,7 +261,9 @@ class Pipeline:
         now is not tried again, and the ones beside it run to their end."""
         jobs = {}
         while True:
-            for name in [name for name, job in jobs.items() if job.poll() is not None]:
+            finished = [name for name, job in jobs.items() if job.poll() is not None]
+            self._reload_params()
+            for name in finished:
                 if jobs.pop(name).returncode and self.state(name) != FAILED:
                     raise RuntimeError(f"the job of {name} ended without a result; see {self.log_path(name)}")
             states = self.states()

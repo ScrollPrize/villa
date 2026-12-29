@@ -165,6 +165,18 @@ def test_run_through_stops_at_a_person_and_goes_on_after_the_answers(tmp_path):
     assert ran == ["draw", "fit", "score"]
 
 
+def test_run_through_recognizes_a_job_run_with_updated_settings(tmp_path):
+    pipeline = Pipeline(tmp_path, [make(tmp_path).stages["draw"]], params_file="params.json")
+
+    def launch(name):
+        assert pipeline.stamp(name) is None
+        params = {"draw": {"count": 20}}
+        pipeline.record.write("params.json", params)
+        return Finished(make(tmp_path, params=params).run_stage(name))
+
+    assert pipeline.run_through(launch, poll_s=0) == {"draw": DONE}
+
+
 def test_run_through_tries_a_failing_stage_once(tmp_path):
     pipeline, ran = make(tmp_path, fail=True), []
 

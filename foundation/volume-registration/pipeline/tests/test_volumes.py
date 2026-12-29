@@ -78,16 +78,26 @@ def test_a_sharded_vc_delta3d_pyramid(tmp_path, unit):
         assert np.array_equal(volumes.read_patch(array, lo, hi), data[tuple(map(slice, lo, hi))])
 
 
-def test_a_chunk_the_rewriter_answers_500_for_reads_as_empty(tmp_path):
-    zarr.create_array(str(tmp_path / "v.zarr" / "0"), shape=(8, 8, 8), chunks=(4, 4, 4), dtype="u1",
-                      compressors=None, zarr_format=2, fill_value=0)[:4] = 9
+@pytest.mark.parametrize("stop", [8, 9])
+def test_only_missing_chunks_get_the_fill_value(tmp_path, monkeypatch, stop):
+    monkeypatch.setattr(volumes, "REWRITER_HOST", "127.0.0.1")
+    group = zarr.open_group(str(tmp_path / "v.zarr"), mode="w", zarr_format=2)
+    group.create_array("0", shape=(8, 4, 4), chunks=(4, 4, 4), dtype="u1",
+                       compressors=None, fill_value=7)[:4] = 9
+    failed = False
 
     class Rewriter(BaseHTTPRequestHandler):
         def do_GET(self):
+            nonlocal failed
             file = tmp_path / self.path.lstrip("/")
-            chunk = file.name[0].isdigit()
-            self.send_response(200 if file.is_file() else 500 if chunk else 404)
-            body = file.read_bytes() if file.is_file() else b""
+            if file.name == "0.0.0" and not failed:
+                failed = True
+                status, body = 500, b""
+            elif file.name == "1.0.0":
+                status, body = 500, b"Storage error: File not found: Path not found: 0/1/0/0"
+            else:
+                status, body = (200, file.read_bytes()) if file.is_file() else (404, b"")
+            self.send_response(status)
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
@@ -98,7 +108,9 @@ def test_a_chunk_the_rewriter_answers_500_for_reads_as_empty(tmp_path):
     server = HTTPServer(("127.0.0.1", 0), Rewriter)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
-        array = zarr.open_array(f"http://127.0.0.1:{server.server_port}/v.zarr/0", mode="r", zarr_format=2)
-        assert (array[:4] == 9).all() and (array[4:] == 0).all()
+        array, _ = volumes.open_volume_levels(f"http://127.0.0.1:{server.server_port}/v.zarr")[0]
+        patch = volumes.read_patch(array, (0, 0, 0), (stop, 4, 4))
+        assert (patch[:4] == 9).all() and (patch[4:] == 7).all()
     finally:
         server.shutdown()
+        server.server_close()
