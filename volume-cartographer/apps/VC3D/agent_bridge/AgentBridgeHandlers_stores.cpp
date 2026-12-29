@@ -17,6 +17,7 @@
 #include "CWindow.hpp"
 #include "LineAnnotationController.hpp"
 #include "MenuActionController.hpp"
+#include "OpenDataCatalogGate.hpp"
 #include "ProjectResources.hpp"
 #include "StoreImportController.hpp"
 #include "segmentation/SegmentationModule.hpp"
@@ -485,13 +486,23 @@ QJsonObject AgentBridgeServer::handleStoresRoute(const QJsonValue& params)
 
 QJsonObject AgentBridgeServer::handleProjectSaveAs(const QJsonValue& params)
 {
-    namespace fs = std::filesystem;
     CState& state = requireProject(_window ? _window->_state : nullptr);
+    auto path = absolutePathParam(params.toObject(), "path");
+    if (!path.has_extension()) path += ".vcproj";
+    openWithCatalog([locations = state.vpkg()->openDataVolumeLocations()] {
+                        return vc3d::opendata::catalogForOpening(locations);
+                    },
+                    [this, path](const CatalogPtr& catalog) { return saveProjectAs(path, catalog); });
+}
+
+
+QJsonObject AgentBridgeServer::saveProjectAs(const std::filesystem::path& path, const CatalogPtr& catalog)
+{
+    namespace fs = std::filesystem;
+    CState& state = requireProject(_window->_state);
     // Reopening detaches every store, which would stop an import or export.
     requireSourceIdle(QStringLiteral("import"));
     requireSourceIdle(QStringLiteral("export"));
-    auto path = absolutePathParam(params.toObject(), "path");
-    if (!path.has_extension()) path += ".vcproj";
     std::error_code existsError;
     if (fs::exists(path, existsError))
         throw AgentBridgeError{-32005, "A file already exists at that path", {{"path", QString::fromStdString(path.string())}}};
@@ -510,7 +521,8 @@ QJsonObject AgentBridgeServer::handleProjectSaveAs(const QJsonValue& params)
     }
     QString error;
     const QString file = QString::fromStdString(path.string());
-    if (!_window->openVolumePackage(file, false, &error, QString::fromStdString(state.currentVolumeId())))
+    if (!_window->openVolumePackage(file, false, &error, QString::fromStdString(state.currentVolumeId()),
+                                    nullptr, catalog))
         throw AgentBridgeError{-32005, "The project was saved but could not be reopened", {{"path", file}, {"detail", error}}};
     return {{"path", file}, {"previousPath", previous}};
 }

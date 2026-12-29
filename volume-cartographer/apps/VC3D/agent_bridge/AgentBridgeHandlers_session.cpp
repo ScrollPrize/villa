@@ -30,6 +30,7 @@
 #include "CWindow.hpp"
 #include "AxisAlignedSliceController.hpp"
 #include "CState.hpp"
+#include "OpenDataCatalogGate.hpp"
 #include "OpenDataResourceSelection.hpp"
 #include "ProjectResources.hpp"
 #include "SegmentationCommandHandler.hpp"
@@ -802,9 +803,18 @@ QJsonObject AgentBridgeServer::handleVolumeOpen(const QJsonValue& params)
     }
 
     const QString volumeId = p.value("volumeId").toString();
+    openWithCatalog([path] { return vc3d::opendata::catalogForProject(path.toStdString()); },
+                    [this, path, volumeId](const CatalogPtr& catalog) {
+                        return openProject(path, volumeId, catalog);
+                    });
+}
+
+
+QJsonObject AgentBridgeServer::openProject(const QString& path, const QString& volumeId, const CatalogPtr& catalog)
+{
     QString errorMessage;
     CWindow::VolumeOpenError openError = CWindow::VolumeOpenError::None;
-    if (!_window->openVolumePackage(path, false, &errorMessage, volumeId, &openError)) {
+    if (!_window->openVolumePackage(path, false, &errorMessage, volumeId, &openError, catalog)) {
         QJsonObject data;
         data["detail"] = errorMessage.isEmpty()
             ? QStringLiteral("failed to open volume package at %1").arg(path)

@@ -286,6 +286,39 @@ private slots:
         QVERIFY(answerer.texts.isEmpty());
     }
 
+    void withoutADialogNoEventsRun()
+    {
+        // `VC3D --project` and agent-bridge opens: a startup timer or another agent
+        // request must not run before the project is open.
+        const auto project = vc::test::createTestProject().path;
+        QVERIFY(VolumePkg::open(project, {.deferResolution = true})
+                    ->addVolumeEntry(kPrediction, {std::string(vc::project::kAnonymousRemoteAuthTag)}));
+
+        bool eventsRan = false;
+        QTimer::singleShot(0, this, [&] { eventsRan = true; });
+        QString error;
+        // No cache: the download fails, offline.
+        QVERIFY(!catalogForProject(project, &error));
+        QCOMPARE(error, QStringLiteral("VC3D is set to work offline."));
+        QVERIFY(!catalogForOpenDataLocations(nullptr, QStringLiteral("Open Project"), {kPrediction}, nullptr, false));
+
+        // A cached file that is not in memory yet: another size than the tests below write,
+        // which tell files apart by size and time.
+        auto cached = pherc0332Catalog(true)->raw;
+        cached["test"] = "read without events";
+        writeCache(cached);
+        QVERIFY(!vcr::catalog::loadedManifest(catalogCache()));
+        const auto opened = catalogForOpenDataLocations(
+            nullptr, QStringLiteral("Open Project"), {kPrediction}, nullptr, false);
+        QVERIFY(opened && *opened);
+        QVERIFY(vc::project::catalogNames(opened->get(), kPrediction));
+        QVERIFY(catalogForProject(project) == *opened);
+        QVERIFY(!eventsRan);
+        removeCache();
+        QCoreApplication::processEvents();
+        QVERIFY(eventsRan);
+    }
+
     void aRequestReadsARefreshedCacheBeforeTheProjectsCatalogIsUsed()
     {
         MessageBoxAnswerer answerer({QMessageBox::Cancel});

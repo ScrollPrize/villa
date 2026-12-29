@@ -189,6 +189,16 @@ CatalogPtr newerCatalog(CatalogPtr current, QString* error)
     return current ? nullptr : tryDownload(error);
 }
 
+CatalogPtr catalogForOpening(const std::vector<std::string>& locations, QString* error)
+{
+    return catalogFor(cachedCatalog(), locations, error);
+}
+
+CatalogPtr catalogForProject(const std::filesystem::path& project, QString* error)
+{
+    return catalogForOpening(VolumePkg::open(project, {.deferResolution = true})->openDataVolumeLocations(), error);
+}
+
 CatalogPtr cachedCatalogInWorker()
 {
     if (auto loaded = loadedCatalog()) return loaded;
@@ -241,19 +251,21 @@ std::optional<CatalogPtr> catalogForOpenDataLocations(
     const auto* needing = firstOpenDataLocation(locations);
     if (!needing) return current;
     if (auto known = chooseCatalog(current, loadedCatalog(), locations); namesAll(known, locations)) return known;
+    if (!interactive) {
+        QString reason;
+        if (auto catalog = catalogFor(current, locations, &reason)) return catalog;
+        if (error) *error = catalogLoadMessage(reason, *needing);
+        return std::nullopt;
+    }
     for (;;) {
-        if (interactive) QApplication::setOverrideCursor(Qt::WaitCursor);
+        QApplication::setOverrideCursor(Qt::WaitCursor);
         auto [catalog, reason] = runInWorker([&current, &locations] {
             QString why;
             auto loaded = catalogFor(current, locations, &why);
             return std::pair{std::move(loaded), std::move(why)};
         });
-        if (interactive) QApplication::restoreOverrideCursor();
+        QApplication::restoreOverrideCursor();
         if (catalog) return catalog;
-        if (!interactive) {
-            if (error) *error = catalogLoadMessage(reason, *needing);
-            return std::nullopt;
-        }
         if (!askRetry(parent, title, reason, *needing, error)) return std::nullopt;
     }
 }

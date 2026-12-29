@@ -248,15 +248,21 @@ void AgentBridgeServer::onNewConnection()
 
 void AgentBridgeServer::onSocketReadyRead()
 {
-    auto* socket = qobject_cast<QLocalSocket*>(sender());
-    if (!socket)
-        return;
+    if (auto* socket = qobject_cast<QLocalSocket*>(sender()))
+        readRequests(socket);
+}
+
+
+void AgentBridgeServer::readRequests(QLocalSocket* socket)
+{
+    if (_requestsHeld)
+        return;  // openWithCatalog reads them when it is done
 
     QByteArray& buffer = _buffers[socket];
     buffer.append(socket->readAll());
 
     int newlineIdx;
-    while ((newlineIdx = buffer.indexOf('\n')) != -1) {
+    while (!_requestsHeld && (newlineIdx = buffer.indexOf('\n')) != -1) {
         QByteArray line = buffer.left(newlineIdx);
         buffer.remove(0, newlineIdx + 1);
         if (line.endsWith('\r'))
@@ -278,7 +284,7 @@ void AgentBridgeServer::onSocketReadyRead()
     // Bound the unterminated remainder: an oversized request that never sends a
     // newline must not grow memory without limit. Any residual over the bound is
     // a partial oversized line -- report it best-effort and drop only this client.
-    if (buffer.size() > kMaxLineBytes) {
+    if (!_requestsHeld && buffer.size() > kMaxLineBytes) {
         sendError(socket, QJsonValue(QJsonValue::Null), -32600,
                   QStringLiteral("Invalid Request: request exceeds %1-byte limit")
                       .arg(kMaxLineBytes));
@@ -724,6 +730,10 @@ int AgentBridgeServer::beginDeferred(int timeoutMs, const QString& signalDesc)
     pd.id = _currentRequestId;
     pd.method = _currentMethod;
     pd.signalDesc = signalDesc;
+    if (timeoutMs <= 0) {
+        _pendingDeferred.insert(token, pd);
+        return token;
+    }
     pd.timer = new QTimer(this);
     pd.timer->setSingleShot(true);
     connect(pd.timer, &QTimer::timeout, this, [this, token, timeoutMs]() {
@@ -776,4 +786,55 @@ void AgentBridgeServer::completeDeferredError(int token, int code, const QString
         pd.socket && pd.socket->state() == QLocalSocket::ConnectedState) {
         sendError(pd.socket.data(), pd.id, code, message, data);
     }
+}
+
+
+// ---------------------------------------------------------------------------
+// Opening a project
+// ---------------------------------------------------------------------------
+
+void AgentBridgeServer::openWithCatalog(std::function<CatalogPtr()> load,
+                                        std::function<QJsonObject(const CatalogPtr&)> open)
+{
+    const int token = beginDeferred(0, "Open Data catalog load");
+    _requestsHeld = true;
+
+    auto* watcher = new QFutureWatcher<CatalogPtr>(this);
+    connect(watcher, &QFutureWatcher<CatalogPtr>::finished, this,
+            [this, token, watcher, open = std::move(open),
+             project = std::weak_ptr<VolumePkg>(_window->_state->vpkg())]() {
+                const CatalogPtr catalog = watcher->result();
+                watcher->deleteLater();
+                try {
+                    if (_window->_state->vpkg() != project.lock()) {
+                        QJsonObject data;
+                        data["detail"] = "the open project changed while the Open Data catalog was loading";
+                        throw AgentBridgeError{-32005, "Project not opened", data};
+                    }
+                    const ScopedLineAnnotationDialogSuppression suppressLineAnnotationDialogs(
+                        _window->_lineAnnotationController.get());
+                    completeDeferredResult(token, open(catalog));
+                } catch (const AgentBridgeError& e) {
+                    completeDeferredError(token, e.code, e.message, e.data);
+                } catch (const std::exception& e) {
+                    QJsonObject data;
+                    data["detail"] = QString::fromUtf8(e.what());
+                    completeDeferredError(token, -32010, "Internal error", data);
+                }
+                // The held requests, in order for each client. One of them may hold
+                // the rest again; a client may be dropped for an oversized line.
+                _requestsHeld = false;
+                for (auto* socket : _buffers.keys())
+                    if (_buffers.contains(socket))
+                        readRequests(socket);
+            });
+    // Without a catalog the open reports why it fails, or which volumes stay unopened.
+    watcher->setFuture(QtConcurrent::run([load = std::move(load)]() -> CatalogPtr {
+        try {
+            return load();
+        } catch (const std::exception&) {
+            return nullptr;
+        }
+    }));
+    throw AgentBridgeDeferred{};
 }

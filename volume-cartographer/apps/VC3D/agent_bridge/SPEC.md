@@ -300,6 +300,11 @@ dialog.
   name.
 - `volume.open` may select a volume. Failed opens do not discard the current
   project.
+- `volume.open` and `project.save_as` are deferred responses: a worker loads the
+  Open Data catalog, then the project opens in one GUI-thread turn. Requests that
+  arrive meanwhile, from any client, are dispatched after it, in order; those of a
+  client that disconnects first are dropped. When the user opens another project
+  in the window meanwhile, the call fails with `-32005` and that project stays.
 - `volume.attach` loads one local zarr or remote `.zarr` URL asynchronously,
   then persists it in the project only if the same project is still open. It
   preserves the current primary volume, is idempotent by location, and rejects

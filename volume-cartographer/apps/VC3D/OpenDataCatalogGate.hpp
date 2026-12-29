@@ -42,6 +42,16 @@ using CatalogPtr = std::shared_ptr<const vcr::catalog::OpenDataManifest>;
 // nothing newer to try, with the reason a load failed in `error`. Blocks.
 [[nodiscard]] CatalogPtr newerCatalog(CatalogPtr current, QString* error = nullptr);
 
+// The catalog a project with volumes at `locations` opens with: the cached one, else a
+// download when one of them is in the Open Data bucket; nullptr when there is none,
+// with the reason a load failed in `error`. Blocks: for workers, and for opens before
+// the window is shown.
+[[nodiscard]] CatalogPtr catalogForOpening(const std::vector<std::string>& locations, QString* error = nullptr);
+
+// catalogForOpening for the volumes the project file lists. Throws what
+// VolumePkg::open throws.
+[[nodiscard]] CatalogPtr catalogForProject(const std::filesystem::path& project, QString* error = nullptr);
+
 // The cached catalog, read by a worker unless it is in memory; nullptr when there is
 // none. Returns when it is read, with this thread's event loop running. No download.
 [[nodiscard]] CatalogPtr cachedCatalogInWorker();
@@ -75,8 +85,10 @@ void requestOpenDataCatalog(QObject* context, QWidget* parent, const QString& ti
 // requestOpenDataCatalog for callers that need the answer before they go on (opening
 // a project): `current` (the project's catalog) when it names `locations`, else the
 // cached catalog, else a download, with Retry when that fails (interactive) or the
-// reason in `error`. A worker reads and downloads while this thread's event loop
-// runs without user input. nullopt when nothing may be opened.
+// reason in `error`. nullopt when nothing may be opened.
+// Interactive: a worker reads and downloads while this thread's event loop runs
+// without user input. Otherwise it blocks and runs no events, so that nothing else
+// (another agent request, a startup timer) runs inside the caller.
 [[nodiscard]] std::optional<CatalogPtr> catalogForOpenDataLocations(
     QWidget* parent, const QString& title, const std::vector<std::string>& locations, CatalogPtr current,
     bool interactive, QString* error = nullptr);

@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
+import os
+import socket
 import tempfile
 import time
 from pathlib import Path
@@ -25,6 +28,7 @@ def main() -> None:
             "[viewer]\nusername=project-smoke\nremote_cache_dir=" + str(root / "cache") +
             "\n[project]\nshow_open_data_catalog_on_startup=false\nauto_open=0\n")
         volume = create_test_volume(root / "volumes" / "scan", "scan")
+        os.environ["VC_READER_CACHE_DIR"] = str(root / "reader-cache")
         process = launch(args.vc3d, unique_name("projects"), config_home=str(config))
         client = None
         try:
@@ -104,6 +108,7 @@ def main() -> None:
             call("volume.open", {"path": str(project)})
             assert call("state.get")["stores"][0]["storeUuid"] == shared_state["stores"][0]["storeUuid"]
 
+            requests_wait_for_an_open(process.wait_for_handshake(1), root, project, shared)
             stores_and_resources(call, root, volume)
 
             # File permissions and store permissions are independent.
@@ -124,6 +129,54 @@ def main() -> None:
             if client:
                 client.close()
             process.terminate()
+
+
+def requests_wait_for_an_open(address: str, root: Path, project: Path, shared: Path) -> None:
+    """While one client opens a project or saves it to a new file, other requests
+    (its own and another client's) wait: each sees the project it leaves open."""
+    source = "https://vesuvius-challenge-open-data.s3.us-east-1.amazonaws.com/metadata.json"
+    cache = root / "reader-cache" / f"metadata-{hashlib.sha256(source.encode()).hexdigest()[:16]}.json"
+    cache.parent.mkdir(parents=True, exist_ok=True)
+    other = BridgeClient(address)
+
+    def during(method, params, expected: Path) -> None:
+        # Large enough that reading it outlasts the requests below. Written again
+        # each time, so it is not in memory.
+        padding = [{"n": i, "text": "x" * 40} for i in range(600_000)]
+        cache.write_text(json.dumps({"samples": {}, "padding": padding, "written": time.time()}))
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as opener:
+            opener.settimeout(60)
+            opener.connect(address)
+
+            def send(*requests):
+                opener.sendall(b"".join(
+                    json.dumps({"jsonrpc": "2.0", "id": i, "method": name, "params": arguments}).encode() + b"\n"
+                    for i, name, arguments in requests))
+                time.sleep(0.1)
+
+            # One request in the same write as the open, one after it, one of another client.
+            send((1, method, params), (2, "state.get", {}))
+            send((3, "state.get", {}))
+            seen = [other.call("state.get", {}, timeout=60)[0]]
+            replies = []
+            with opener.makefile("rb") as lines:
+                while len(replies) < 3:
+                    message = json.loads(next(lines))
+                    if "id" in message:
+                        replies.append(message)
+        assert [reply["id"] for reply in replies] == [1, 2, 3], replies
+        assert "result" in replies[0], replies[0]
+        seen += [reply["result"] for reply in replies[1:]]
+        assert [state["project"]["path"] for state in seen] == [str(expected)] * 3, (method, seen)
+
+    try:
+        during("volume.open", {"path": str(shared)}, shared)
+        copy = root / "copied.vcproj"
+        during("project.save_as", {"path": str(copy)}, copy)
+        during("volume.open", {"path": str(project)}, project)
+    finally:
+        other.close()
+        cache.unlink(missing_ok=True)
 
 
 def expect_error(call, method, params, code):
