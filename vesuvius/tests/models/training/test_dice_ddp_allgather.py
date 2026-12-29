@@ -2,6 +2,12 @@
 
 from __future__ import annotations
 
+import faulthandler
+import os
+import sys
+import time
+from datetime import timedelta
+
 import pytest
 import torch
 import torch.distributed as dist
@@ -20,6 +26,12 @@ requires_gloo = pytest.mark.skipif(
 )
 
 WORLD = 2
+# One passing test takes a few seconds. A worker waiting for its peer fails
+# after PEER_TIMEOUT_S, a worker blocked anywhere else prints its stack and
+# exits after WORKER_DUMP_S, and the parent stops waiting after JOIN_TIMEOUT_S.
+PEER_TIMEOUT_S = 60
+WORKER_DUMP_S = 60
+JOIN_TIMEOUT_S = 120
 LOSSES = {"soft": SoftDiceLoss, "memory_efficient": MemoryEfficientSoftDiceLoss}
 
 
@@ -45,8 +57,13 @@ def _model():
 
 
 def _worker(rank, name, init_file, out_prefix):
+    faulthandler.dump_traceback_later(WORKER_DUMP_S, exit=True)
     dist.init_process_group(
-        "gloo", init_method=f"file://{init_file}", rank=rank, world_size=WORLD
+        "gloo",
+        init_method=f"file://{init_file}",
+        rank=rank,
+        world_size=WORLD,
+        timeout=timedelta(seconds=PEER_TIMEOUT_S),
     )
     try:
         probabilities, labels = _batch()
@@ -55,8 +72,30 @@ def _worker(rank, name, init_file, out_prefix):
         loss = _loss(name, ddp=True)(local, _rank_half(rank, labels))
         loss.backward()
         torch.save({"loss": loss.detach(), "grad": model.module.weight.grad}, f"{out_prefix}.{rank}")
+        # The model holds the process group. Drop it first, so the group is
+        # torn down by destroy_process_group and not at interpreter shutdown.
+        del loss, local, model
     finally:
         dist.destroy_process_group()
+    # The result is on disk. Leave without interpreter shutdown, where the
+    # remaining native threads can block the exit.
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(0)
+
+
+def _run_workers(name, init_file, out_prefix):
+    context = mp.spawn(_worker, args=(name, init_file, out_prefix), nprocs=WORLD, join=False)
+    deadline = time.monotonic() + JOIN_TIMEOUT_S
+    try:
+        while not context.join(timeout=1.0):
+            if time.monotonic() > deadline:
+                alive = [rank for rank, process in enumerate(context.processes) if process.is_alive()]
+                pytest.fail(f"workers of rank {alive} still running after {JOIN_TIMEOUT_S} s")
+    finally:
+        for process in context.processes:
+            if process.is_alive():
+                process.kill()
 
 
 @requires_gloo
@@ -68,12 +107,7 @@ def test_batch_dice_under_ddp_matches_one_process(tmp_path, name):
     reference.backward()
 
     out_prefix = str(tmp_path / "rank")
-    mp.spawn(
-        _worker,
-        args=(name, str(tmp_path / "process_group"), out_prefix),
-        nprocs=WORLD,
-        join=True,
-    )
+    _run_workers(name, str(tmp_path / "process_group"), out_prefix)
 
     for rank in range(WORLD):
         result = torch.load(f"{out_prefix}.{rank}")
