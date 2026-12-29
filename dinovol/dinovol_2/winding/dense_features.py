@@ -43,7 +43,13 @@ def level_placement(embedding, volume, cache_dir):
     """(scale, offset) of the embedded level of `volume`: level0 = scale * index + offset (isotropic)."""
     from vc_reader.reader.zarr_group import open_group
     attrs = json.loads((Path(embedding) / '.zattrs').read_text())
-    scale, offset = open_group(volume, cache_dir=cache_dir).placement(str(attrs['level']))
+    group = open_group(volume, cache_dir=cache_dir)
+    # The embedding must be of this volume: it records the shape of the level it was computed from.
+    level_shape = [int(v) for v in group.array(str(attrs['level'])).shape]
+    if [int(v) for v in attrs['volume_shape']] != level_shape:
+        raise ValueError(f"The embedding was computed from a level-{attrs['level']} grid {list(attrs['volume_shape'])} (z, y, x), "
+                         f"the volume's is {level_shape}")
+    scale, offset = group.placement(str(attrs['level']))
     if len(set(scale)) != 1 or len(set(offset)) != 1:
         raise ValueError('Expected an isotropic level placement')
     return float(scale[0]), float(offset[0])

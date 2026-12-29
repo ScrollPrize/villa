@@ -1,7 +1,7 @@
 {
  "classification": "run",
  "crossing_filter": true,
- "database": "${RUN}/pass2/signs.vcobj",
+ "database": "${SIGNS}",
  "devices": "${GPU}",
  "normal_dot_weight_power": 2,
  "normal_sign": "run",

@@ -96,7 +96,7 @@ Use this workflow-profile structure, filling the stage settings for your inputs:
 }
 ```
 
-Import needs the source volume/coordinate binding; extraction additionally needs the normal and winding prediction sources and umbilicus configuration. H/V classification can use `native_config` pointing to the resolved extraction configuration for geometry-derived axial priors. Sign alignment can use `priors` pointing to extraction's outward-normal prior report. Winding and UV also need the measured-geometry/umbilicus coordinate binding. See [the full configuration guide](wgraph.md) and [fiber workflow formats](fiber_workflows.md) for the supported settings.
+Import needs the source volume/coordinate binding; extraction additionally needs the normal and winding prediction sources, the umbilicus and the CT volume's locator (`volume_locator`; no stage takes the volume's shape as a setting, each reads it from the volume and checks its inputs against it). H/V classification can use `native_config` pointing to the resolved extraction configuration for geometry-derived axial priors. Sign alignment can use `priors` pointing to extraction's outward-normal prior report. Winding and UV also need the measured-geometry/umbilicus coordinate binding. See [the full configuration guide](wgraph.md) and [fiber workflow formats](fiber_workflows.md) for the supported settings.
 
 Inspect configuration without loading data or launching solvers:
 

@@ -50,10 +50,10 @@ Inputs that this pipeline does not produce:
 
 | Input | Used by |
 |---|---|
-| CT volume (OME-Zarr, open-data catalog or local) | 1, 2, 3, 14, inspection |
+| CT volume (OME-Zarr, open-data catalog or local) | 1, 2, 3, 14, inspection; its grid in 6-12 |
 | Embedding backbone checkpoint | 3 |
 | Trained fold probe (`probe.pt`) | 4 |
-| Umbilicus (scroll axis, with the winding direction) | 6, 10, 16, inspection |
+| Umbilicus (scroll axis) and the winding direction | 6, 7, 10, 11, 13, 16, inspection |
 | Trained winding-distance classifier heads (perpendicular, parallel) | 14 |
 
 Published models (Hugging Face, `hf download <repo> --local-dir <dir>`):
@@ -81,6 +81,26 @@ one of each prediction (`NORMAL_PROVENANCE`, `WINDING_PROVENANCE`) and stores it
 store names the exact predictions it was built from.
 
 Remote data is read through the global VC3D cache root; the tools take no per-run cache directory.
+
+**Volume shape.** No config states the volume's shape. A stage that needs it takes the CT volume's locator
+(`volume_locator`, the settings file's `VOLUME_S3`), reads the level-0 grid from the volume's own metadata, and
+stops when another input states a different grid:
+
+| Stage | Compared with the volume's grid |
+|---|---|
+| Extraction (6, 10) | base shape of the fiber prediction manifest and of the Lasagna manifest; the umbilicus is placed on the volume's grid |
+| H/V classification (7, 11) | the umbilicus is placed on the volume's grid |
+| Signs (8, 12), neighbour normals (9) | the fold grid: one cell per 32 voxels over the volume |
+| Classifier inference (14) | the level shape the embedding records for the volume it was computed from |
+
+The umbilicus is a published umbilicus document (`control_points`) or a `vc_umbilicus` file (`points`).
+
+**Winding direction.** The listing, the winding solve and the fiber cache take the scroll's winding direction
+from a store's umbilicus record or, without one, from the open-data catalog's orientation of the volume; it is
+never guessed from the geometry. For a volume the catalog does not orient (PHerc0332), set `HANDEDNESS=1` or
+`HANDEDNESS=-1` in the settings file: `run.sh` then states it once, after the pass 2 signs, on a store over them
+(`vc_winding_handedness pass2/signs-directed.vcobj --base pass2/signs.vcobj --volume <id> --import <umbilicus>
+--set <direction>`), and the listing and the solve read that store. No stage config carries the direction.
 
 ## 1. Fiber and Lasagna inference
 
@@ -300,7 +320,7 @@ Not needed for the windings and not a full unwrap: these steps make the solve vi
   pixel grey where one fiber passes and white where two or more do. Structure that follows the sheet over many
   turns, such as a kollesis, shows as a line across the picture.
 - **Short section unwrap.** Three sections of the spiral over a limited height (`z_range`) and turn range
-  (`turn_range`), each fitted to its fibers. With `obj: true` every section gets `obj/section_<k>/`: `stage_<cell>.obj`
+  (`turn_range`; the settings file's `SECTION_Z_RANGE` and `SECTION_TURNS`), each fitted to its fibers. With `obj: true` every section gets `obj/section_<k>/`: `stage_<cell>.obj`
   is the surface after the fit at that cell size (the smallest cell is the final one, coloured by its distance from
   the level set), `fibers_h_sheet.obj`, `fibers_h_other.obj` and `fibers_v.obj` its fibers. With `render`,
   `sections/<k>/surface.jpg` is the CT sampled at the surface, one pixel per surface point: the section flattened.

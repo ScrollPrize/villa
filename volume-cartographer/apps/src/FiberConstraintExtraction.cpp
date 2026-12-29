@@ -13,6 +13,7 @@
 #include "FiberConstraintParallelism.hpp"
 #include "FiberNormalSamplingBenchmark.hpp"
 #include "FiberConstraintSources.hpp"
+#include "FiberPipelineVolume.hpp"
 #include "vc/fiber_tracer/FiberAxialAlignment.hpp"
 #include "vc/fiber_tracer/FiberBendSeeds.hpp"
 #include "vc/fiber_tracer/FiberPredictionNormals.hpp"
@@ -244,12 +245,16 @@ int runFiberConstraintExtraction(int argc, char** argv)
     }else if(normalSource!="lasagna")throw std::invalid_argument("normal_source must be lasagna, fiber, geometry or fused");
     if (!dataset.manifest().baseShapeZYX)
         throw std::invalid_argument("Lasagna manifest has no base shape");
+    // The volume's own grid is the shape. Both prediction manifests must state it; the umbilicus is bound to it below.
+    const auto volumeShapeZYX=fiber_pipeline::volumeShapeZYX(cfg.at("volume_locator").get<std::string>());
     const auto baseShapeZYX=*dataset.manifest().baseShapeZYX;
+    fiber_pipeline::requireVolumeShape(volumeShapeZYX,baseShapeZYX,"The normal manifest");
     std::optional<FiberConstraintSource> windingInput;
     if(cfg.contains("winding_manifest")) {
         windingInput=openFiberConstraintSource(cfg,"winding",scan,open);
-        if(*windingInput->dataset.manifest().baseShapeZYX!=baseShapeZYX)
-            throw std::invalid_argument("Normal and winding sources use different base shapes");
+        if(!windingInput->dataset.manifest().baseShapeZYX)
+            throw std::invalid_argument("Winding manifest has no base shape");
+        fiber_pipeline::requireVolumeShape(volumeShapeZYX,*windingInput->dataset.manifest().baseShapeZYX,"The winding manifest");
         if(windingInput->dataset.manifest().raw.value("normal_source",std::string{})=="fiber_sheet")
             throw std::invalid_argument("Fiber sheet validity is not winding density");
     }
@@ -817,7 +822,7 @@ int runFiberConstraintExtraction(int argc, char** argv)
     const auto output=std::filesystem::path(cfg.at("output").get<std::string>());
     std::filesystem::create_directories(output.parent_path());
     const auto loadAxis=[&]() {
-        // The volume's grid, as the Lasagna manifest states it; the umbilicus
+        // The volume's grid (the manifests were checked against it); the umbilicus
         // file's own voxel size is not cross-checked. Only a frame the file
         // states is used; an inferred or unstated one would need confirming.
         const auto& shape=baseShapeZYX;

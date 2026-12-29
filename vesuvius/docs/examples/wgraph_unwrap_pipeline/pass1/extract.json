@@ -26,6 +26,7 @@
  "strip_twist_weight": 1000.0,
  "threads": ${THREADS},
  "umbilicus": "${UMBILICUS}",
+ "volume_locator": "${VOLUME_S3}",
  "umbilicus_sha256": "${UMBILICUS_SHA256}",
  "winding_distances": true,
  "winding_manifest": "${WINDING_MANIFEST}",
