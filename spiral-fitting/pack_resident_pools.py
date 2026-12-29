@@ -87,6 +87,54 @@ def _list_chunk_keys(array_dir: Path, separator: str) -> set[tuple[int, int, int
     return keys
 
 
+def _listing_mtime(array_dir: Path) -> float:
+    """The newest modification time of an array directory's chunk-index
+    directories (its own entries and, for '/'-separated stores, their
+    subdirectories): it moves whenever a chunk file is added."""
+    array_dir = Path(array_dir)
+    newest = array_dir.stat().st_mtime
+    for entry in os.scandir(array_dir):
+        if entry.is_dir() and entry.name.isdigit():
+            newest = max(newest, entry.stat().st_mtime)
+            for sub in os.scandir(entry.path):
+                if sub.is_dir():
+                    newest = max(newest, sub.stat().st_mtime)
+    return newest
+
+
+def pool_staleness(sidecar_dir: str) -> str | None:
+    """Why the pack at ``sidecar_dir`` no longer matches its local source
+    arrays (more chunk files than it was built from, or, for a pack that
+    did not record its chunk counts, chunk directories changed after it was
+    built), or None when it matches or its sources are not local. A pack
+    built from a partial download keeps serving zeros where the missing
+    chunks were, which a fit cannot tell from empty space."""
+    with open(Path(sidecar_dir) / 'meta.json') as f:
+        meta = json.load(f)
+    dirs = [Path(d) for d in meta.get('channels', [])]
+    if not dirs or not all((d / '.zarray').is_file() for d in dirs):
+        return None
+    counts = meta.get('source_chunk_counts')
+    if counts is not None:
+        now = [len(_list_chunk_keys(d, _read_zarray_meta(d).get('dimension_separator', '.')))
+               for d in dirs]
+        if any(n > c for n, c in zip(now, counts)):
+            return (f'its source arrays now hold {now} chunk files, it was built from {counts}')
+        return None
+    built = meta.get('source_listing_mtime')
+    if built is None:
+        created = meta.get('created')
+        if not created:
+            return None
+        built = time.mktime(time.strptime(created, '%Y-%m-%dT%H:%M:%S%z'))
+    changed = max(_listing_mtime(d) for d in dirs)
+    if changed > built + 1:
+        return ('its source arrays\' chunk directories changed after it was built '
+                f'({time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(changed))} > '
+                f'{time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(built))})')
+    return None
+
+
 def _chunk_path(array_dir: Path, key: tuple[int, int, int], separator: str) -> Path:
     if separator == '/':
         return array_dir / str(key[0]) / str(key[1]) / str(key[2])
@@ -397,6 +445,11 @@ def pack_arrays(
         'lasagna_identity': lasagna_identity,
         'ct_mask': ct_masker.describe() if ct_masker is not None else None,
         'created': time.strftime('%Y-%m-%dT%H:%M:%S%z'),
+        # What the pack was built from, so a later fit can tell a pack built
+        # from a partial download (missing chunks read as zero) from the
+        # arrays it now finds (pool_staleness).
+        'source_chunk_counts': [len(k) for k in per_channel_keys],
+        'source_listing_mtime': max(_listing_mtime(d) for d in array_dirs),
     }
     with open(meta_path, 'w') as f:
         json.dump(meta, f, indent=2)

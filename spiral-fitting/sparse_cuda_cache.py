@@ -118,6 +118,23 @@ class ResidentBrickPool:
             os.environ.get("FIT_SPIRAL_RESIDENT_BOUNDS_CHECK") == "1")
         self.resident_bricks = len(kept_ids)
         self.total_bricks = rows
+        # The brick layers of the ROI that hold no brick at all: a pool
+        # built from a partial download (or for another z range) serves
+        # zeros there, silently, so say so.
+        self.empty_roi_layers = 0
+        if z_roi is not None and rows > 1:
+            layers = np.arange(max(0, z_lo // brick[0]),
+                               min(int(meta["grid_shape"][0]), -(-z_hi // brick[0])))
+            occupied = np.unique(coords_np[1:, 0])
+            self.empty_roi_layers = int(np.count_nonzero(~np.isin(layers, occupied)))
+            if len(layers) and self.empty_roi_layers > len(layers) // 2:
+                print(
+                    f"{self.label}: WARNING {self.empty_roi_layers} of the {len(layers)} brick "
+                    f"layers of the z ROI [{z_lo}, {z_hi}) hold no brick of {Path(sidecar_dir).name} "
+                    f"(its bricks span layers {int(occupied.min())}..{int(occupied.max())}); "
+                    "they read as zero (no data)",
+                    flush=True,
+                )
         self._gathers = 0
         self._gather_seconds = 0.0
         self.load_seconds = time.perf_counter() - started

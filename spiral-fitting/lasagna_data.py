@@ -128,6 +128,12 @@ def _require_sidecar(source, cache_directory, kind):
         raise RuntimeError(
             f'{label}: {sidecar} holds Lasagna dataset {packed}, not '
             f'{source.identity}')
+    from pack_resident_pools import pool_staleness
+    stale = pool_staleness(sidecar)
+    if stale:
+        print(f'{label}: WARNING the resident pool {sidecar} is stale: {stale}; chunks missing '
+              f'when it was built read as zero (no data). Rebuild it with pack_resident_pools.py '
+              f'<the .lasagna.json> --cache <cache> --what {kind} --force', flush=True)
     return sidecar
 
 

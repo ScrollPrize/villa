@@ -335,3 +335,38 @@ def test_arrays_that_are_not_the_fit_volume_s_downsampling_are_refused(tmp_path)
             volume, use_normals=True, use_spacing=False, source=source,
             cache_directory=str(tmp_path), z_begin=0, z_end=100, lasagna_scale=2,
             device='cpu')
+
+
+def test_a_pack_built_from_a_partial_download_is_reported_stale(tmp_path, capsys):
+    """Chunks missing when a pack was built read as zero for ever after: a
+    pack whose source arrays have since gained chunks is reported, and a
+    pool whose z ROI holds no brick at all says so (the PHercParis3 normals
+    pack, built while only the bottom 20 of 134 chunk layers had been
+    downloaded, served zeros to every band fit above them)."""
+    from pack_resident_pools import pool_staleness
+    data = np.zeros((64, 16, 16), dtype=np.uint8)
+    data[:16] = 7
+    path = write_array(tmp_path / 'partial', data)
+    out = pack_arrays([path], path + '.pool', label='partial')
+    assert pool_staleness(out) is None
+    # The rest of the "download" arrives.
+    array = zarr.open(path, mode='r+')
+    array[16:] = 9
+    assert 'chunk files' in pool_staleness(out)
+    # A pack that predates the recorded chunk counts: judged by when the
+    # chunk directories last changed.
+    meta_path = Path(out) / 'meta.json'
+    meta = json.loads(meta_path.read_text())
+    del meta['source_chunk_counts'], meta['source_listing_mtime']
+    meta['created'] = '2000-01-01T00:00:00+0000'
+    meta_path.write_text(json.dumps(meta))
+    assert 'changed after it was built' in pool_staleness(out)
+    # The ROI above the packed layers holds no brick: warned.
+    capsys.readouterr()
+    pool = ResidentBrickPool(out, device='cpu', label='partial', origin_zyx=(32, 0, 0),
+                             z_roi=(32, 64))
+    assert pool.resident_bricks == 1 and pool.empty_roi_layers == 2
+    assert 'WARNING 2 of the 2 brick layers' in capsys.readouterr().out
+    full = ResidentBrickPool(out, device='cpu', label='partial', origin_zyx=(0, 0, 0),
+                             z_roi=(0, 16))
+    assert full.empty_roi_layers == 0
