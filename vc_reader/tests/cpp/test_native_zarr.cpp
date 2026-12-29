@@ -1,12 +1,18 @@
 // The native opener: metadata parsing, local arrays and OME-Zarr groups, and
 // remote (sftp://) arrays with decoded and VC3D disk caches, online and offline.
 #include "vc_reader/zarr.hpp"
+#include "../../src/cpp/zarr/files.hpp"
 #include "vc_reader/array.hpp"
 #include "vc_reader/zarr_write.hpp"
 #include "sftp_fixture.hpp"
+#include "../support/LoopbackHttpServer.hpp"
+
+#include <vc_delta3d/codec.hpp>
 
 #include <algorithm>
+#include <iterator>
 #include <limits>
+#include <span>
 #include <array>
 #include <chrono>
 #include <cmath>
@@ -125,6 +131,17 @@ void metadata()
     auto m = vcr::zarr::parseArrayMeta(Json::parse(kZarray));
     require(m.dtype == "<u2" && m.itemsize() == 2 && !m.type.swap && m.chunkBytes() == 16, "v2 dtype");
     require(m.fill == std::vector<uint8_t>{7, 0} && m.codec().empty() && !m.v3, "v2 fill and codec");
+    const auto delta3dAxis = [](const std::string& shape, const std::string& axis) {
+        return vcr::zarr::parseArrayMeta(Json::parse(
+                   R"({"zarr_format":2,"shape":)" + shape + R"(,"chunks":)" + shape +
+                   R"(,"dtype":"|u1","compressor":{"id":"vc-delta3d","quant":1,"channel_axis":)" + axis +
+                   R"(},"filters":null,"fill_value":0,"order":"C"})"))
+            .delta3dChannelAxis();
+    };
+    require(delta3dAxis("[2,4,4,4]", "\"first\"") == "first" && delta3dAxis("[4,4,4,2]", "\"last\"") == "last",
+            "a 4-D vc-delta3d channel axis");
+    require(delta3dAxis("[4,4,4]", "\"first\"").empty() && delta3dAxis("[2,4,4,4]", "null").empty(),
+            "no channel axis for 3-D chunks or a null axis");
     require(m.decodedZarray()["compressor"].is_null(), "decoded layout");
     require(m.delta3dZarray()["compressor"]["id"] == "vc-delta3d", "delta3d layout");
 
@@ -263,30 +280,33 @@ void sparseLevels(const fs::path& root)
     require(vcr::zarr::openPyramidLevel(path.string(), 1, {}).location == (path / "coarse").string(),
             "named OME levels use advertised order");
 
-    // A remote metadata hook sees the same sparse topology without needing a
-    // directory listing. Only the selected level is opened, never its siblings.
-    std::vector<std::string> requested;
+    // A remote store shows the same sparse topology without a directory
+    // listing. Only the selected level is opened, never its siblings.
+    const auto served = root / "sparse-remote";
+    write_text(served / "sparse/.zgroup", R"({"zarr_format":2})");
+    write_text(served / "sparse/3/.zarray", kZarray);
+    write_text(served / "indexed/.zgroup", R"({"zarr_format":2})");
+    write_text(served / "indexed/.zmetadata", Json{{"metadata", {{"3/.zarray", Json::parse(kZarray)},
+                                                              {"10/.zarray", Json::parse(kZarray)},
+                                                              {"10/.zattrs", Json::object()}}}}.dump());
+    vcr::test::LoopbackHttpServer server;
+    server.serveDirectory(served);
+    const auto requested = [&](const std::string& path) {
+        for (const auto& request : server.requests())
+            if (request.path == path)
+                return true;
+        return false;
+    };
     vcr::zarr::OpenOptions options;
-    options.metadata = [&](const std::string& location, const std::string& name) -> std::optional<std::string> {
-        requested.push_back(location + "/" + name);
-        if (name == ".zgroup" && location == "https://example.invalid/sparse") return R"({"zarr_format":2})";
-        if (name == ".zarray" && location == "https://example.invalid/sparse/3") return kZarray;
-        return {};
-    };
-    auto remote = vcr::zarr::openPyramidLevel("https://example.invalid/sparse", 3, options, 5);
+    auto remote = vcr::zarr::openPyramidLevel(server.url() + "/sparse", 3, options, 5);
     require(remote.meta.shape == vcr::Index{4,4,4}, "remote bounded sparse probing");
-    require(std::find(requested.begin(), requested.end(), "https://example.invalid/sparse/5/.zarray") == requested.end(),
-            "remote probing respects limit");
-    options.metadata = [&](const std::string& location, const std::string& name) -> std::optional<std::string> {
-        if (location != "https://example.invalid/sparse") throw std::runtime_error("unexpected child metadata fetch");
-        if (name == ".zgroup") return R"({"zarr_format":2})";
-        if (name == ".zmetadata") return Json{{"metadata", {{"3/.zarray", Json::parse(kZarray)},
-                                                           {"10/.zarray", Json::parse(kZarray)},
-                                                           {"10/.zattrs", Json::object()}}}}.dump();
-        return {};
-    };
-    auto indexed = vcr::zarr::Group::open("https://example.invalid/sparse", options);
+    require(requested("/sparse/3/.zarray") && !requested("/sparse/5/.zarray"), "remote probing respects limit");
+    // Consolidated metadata answers for the children: none of them is asked for.
+    auto indexed = vcr::zarr::Group::open(server.url() + "/indexed", options);
     require(indexed.levels() == std::vector<std::string>{"3", "10"}, "consolidated sparse discovery");
+    for (const auto& request : server.requests())
+        require(!request.path.starts_with("/indexed/3") && !request.path.starts_with("/indexed/10"),
+                "no child metadata is fetched under consolidated metadata");
 
     const auto v3path = root / "sparse-v3.zarr";
     vcr::zarr::CreateOptions create;
@@ -392,7 +412,10 @@ void remote(const fs::path& root, const std::vector<uint16_t>& v)
     const auto decoded = vcr::zarr::decodedCachePath(cache, sftp_fixture::url(group / "0"));
     require(fs::exists(decoded / ".zarray") && fs::exists(decoded / "0.0.0") && fs::exists(decoded / "1.1.1.missing"),
             "decoded cache files and missing markers written");
-    require(fs::exists(vcr::zarr::decodedCachePath(cache, groupUrl) / ".zattrs"), "group metadata cached");
+    // The store's own documents are kept in the node's folder, apart from the cache array's.
+    require(fs::exists(vcr::zarr::decodedCachePath(cache, groupUrl) / ".vc_reader_source" / ".zattrs"),
+            "group metadata cached");
+    require(fs::exists(decoded / ".vc_reader_source" / ".zarray"), "array metadata cached");
 
     // Offline: metadata and chunks only from the caches, even with the source gone.
     fs::rename(group, root / "moved.zarr");
@@ -408,53 +431,29 @@ void remote(const fs::path& root, const std::vector<uint16_t>& v)
     }
     fs::rename(root / "moved.zarr", group);
 
-    // A VC3D mirror cache of the group is found by its URL-derived directory, read
-    // first, and appended to. Its stored chunk differs from the source on purpose.
-    const auto vc3d = root / "vc3d";
-    const auto vdir = vc3d / vcr::zarr::vc3dVolumeId(groupUrl);
-    write_text(vdir / "0/.zarray", kZarray);
-    write_file(vdir / "0/0.0.0", chunk_bytes(v, 0, 0, 0, 5000));
-    vcr::zarr::OpenOptions vc3dOptions;
-    vc3dOptions.cacheDirs = {vc3d.string()};
-    {
-        auto a = vcr::zarr::Group::open(groupUrl, vc3dOptions).array("0");
-        require(a.layers.size() == 1 && a.layers[0].kind == "vc3d-mirror" && a.writer == 0, "VC3D mirror layer");
-        std::vector<uint16_t> first(8);
-        a.array->read_many({{0, 0, 0}}, {{2, 2, 2}}, {reinterpret_cast<uint8_t*>(first.data())});
-        require(first[0] == uint16_t(v[0] + 5000), "the mirror's chunk is read, not the source's");
-        read_all(*a.array);
-        a.array->flush();
-    }
-    require(fs::exists(vdir / "0/0.1.0") && fs::exists(vdir / "0/1.1.1.empty"), "VC3D mirror appended in its format");
-
-    // A bounded mirror stays the write layer and adopts pre-existing chunks.
-    vc3dOptions.cacheMaxBytes=32;
-    {
-        auto a=vcr::zarr::Group::open(groupUrl,vc3dOptions).array("0");
-        require(a.writer==0 && a.layers[0].kind=="vc3d-mirror" && !a.layers[0].budgetRoot.empty(),
-                "bounded VC3D cache remains the writer");
-        expect_volume(read_all(*a.array),v,"bounded mirror read");
-        a.array->flush();
-        require(a.array->last_write_error().empty(),"bounded mirror writes succeed");
-        std::uintmax_t bytes=0;
-        for(const auto& file:fs::directory_iterator(vdir/"0"))
-            if(file.is_regular_file() && file.path().filename().string().find_first_not_of("0123456789.")==std::string::npos)
-                bytes+=file.file_size();
-        require(bytes<=32,"existing and newly fetched mirror chunks share the byte budget");
-        require(fs::exists(vdir/"0/.zarray") && fs::exists(vdir/"0/1.1.1.empty"),"budget preserves metadata and fill markers");
-    }
-
     // Under a free-space floor nothing is cached and nothing cached is removed.
     {
+        // A cache that holds one chunk of the array and the marker of its missing
+        // one, so the rest has to be fetched.
+        vcr::zarr::OpenOptions partOptions;
+        partOptions.cacheDirs = {(root / "floor-cache").string()};
+        {
+            auto a = vcr::zarr::Group::open(groupUrl, partOptions).array("0");
+            std::vector<uint16_t> first(8), missing(8);
+            a.array->read_many({{0, 0, 0}, {2, 2, 2}}, {{2, 2, 2}, {2, 2, 2}},
+                               {reinterpret_cast<uint8_t*>(first.data()), reinterpret_cast<uint8_t*>(missing.data())});
+            a.array->flush();
+        }
+        const auto part = vcr::zarr::decodedCachePath(root / "floor-cache", sftp_fixture::url(group / "0"));
         const auto files=[&] {
             std::vector<std::string> names;
-            for(const auto& file:fs::directory_iterator(vdir/"0"))
+            for(const auto& file:fs::directory_iterator(part))
                 names.push_back(file.path().filename().string());
             std::sort(names.begin(),names.end());
             return names;
         };
         const auto before=files();
-        auto floorOptions=vc3dOptions;
+        auto floorOptions=partOptions;
         floorOptions.cacheMaxBytes=std::numeric_limits<std::int64_t>::max();
         floorOptions.cacheMinFreeBytes=std::numeric_limits<std::int64_t>::max()/2;
         auto a=vcr::zarr::Group::open(groupUrl,floorOptions).array("0");
@@ -466,62 +465,218 @@ void remote(const fs::path& root, const std::vector<uint16_t>& v)
         require(budget->low_space(),"the budget reports low space");
         require(files()==before && budget->total_bytes()==accounted,"low space neither writes nor deletes");
         budget->set_min_free_bytes(0);
-        budget->set_max_bytes(32);
     }
 
-    // An owner-named VC3D directory is used as given (VC3D names caches by volume ID).
-    const auto named = root / "named" / "my-volume";
-    vcr::zarr::createVc3dVolumeDir(named, false);
-    vcr::zarr::OpenOptions namedOptions;
-    namedOptions.vc3dVolumeDir = named;
-    {
-        auto a = vcr::zarr::Group::open(groupUrl, namedOptions).array("0");
-        require(a.layers.size() == 1 && a.layers[0].kind == "vc3d-mirror" && a.layers[0].root == (named / "0").string(),
-                "owner-named VC3D layer");
-        expect_volume(read_all(*a.array), v, "owner-named VC3D cache");
-        a.array->flush();
-    }
-    require(fs::exists(named / "0/.zarray") && fs::exists(named / "0/0.0.0"), "owner-named cache filled");
-
-    // Budgeted Delta3D caches keep their format and reuse both data and fill.
-    const auto delta=root/"delta-cache"/"my-volume";
-    vcr::zarr::createVc3dVolumeDir(delta,true);
-    vcr::zarr::OpenOptions deltaOptions;
-    deltaOptions.vc3dVolumeDir=delta;
-    deltaOptions.cacheMaxBytes=8192;
-    {
-        auto a=vcr::zarr::Group::open(groupUrl,deltaOptions).array("0");
-        require(a.layers[0].kind=="vc3d-delta3d" && a.writer==0,"bounded Delta3D writer");
-        expect_volume(read_all(*a.array),v,"bounded Delta3D read");
-        a.array->flush();
-        require(a.array->last_write_error().empty(),"bounded Delta3D writes succeed");
-    }
-    {
-        auto a=vcr::zarr::Group::open(groupUrl,deltaOptions).array("0");
-        expect_volume(read_all(*a.array),v,"reused Delta3D read");
-        require(a.array->stats().remote_fetches==0,"Delta3D data and fill reuse without downloading");
-    }
-    require(fs::exists(delta/".zattrs") && fs::exists(delta/".zgroup"),"VC3D group metadata mirrored");
-    deltaOptions.offline=true;
-    {
-        auto g=vcr::zarr::Group::open(groupUrl,deltaOptions);
-        require(g.levels()==std::vector<std::string>{"0","1"},"named cache offline multiscales metadata");
-        auto a=g.array("0");
-        expect_volume(read_all(*a.array),v,"offline named Delta3D cache");
-        require(a.array->stats().remote_fetches==0,"offline named cache never downloads");
-    }
-    deltaOptions.offline=false;
-    deltaOptions.cacheMaxBytes=0;
-    {
-        auto a=vcr::zarr::Group::open(groupUrl,deltaOptions).array("0");
-        require(!fs::exists(delta/"0/0.0.0") && fs::exists(delta/"0/.zarray"),"Delta3D budget eviction preserves metadata");
-    }
-
-    // A changed source refuses a stale decoded cache instead of mixing arrays.
+    // Cached chunks that do not fit the array (a corrupt or foreign cache folder) are refused:
+    // here the cache folder of another array of the same name, read by a later process.
     write_text(group / "0/.zarray", R"({"zarr_format":2,"shape":[4,4,6],"chunks":[2,2,2],"dtype":"<u2",)"
                                     R"("compressor":null,"filters":null,"fill_value":7,"order":"C"})");
     options.offline = false;
-    must_fail([&] { vcr::zarr::Group::open(groupUrl, options).array("0"); }, "stale decoded cache refused");
+    vcr::zarr::detail::dropRememberedSourceDocuments();
+    std::vector<fs::path> kept;
+    for (const auto& entry : fs::recursive_directory_iterator(cache))
+        if (entry.path().filename() == ".vc_reader_source")
+            kept.push_back(entry.path());
+    for (const auto& folder : kept)
+        fs::remove_all(folder);
+    must_fail([&] { vcr::zarr::Group::open(groupUrl, options).array("0"); }, "a foreign decoded cache refused");
+}
+
+// Runs `f`, which must throw std::invalid_argument saying `expected`.
+template <class F>
+void must_refuse(F&& f, const std::string& expected, const std::string& message)
+{
+    try {
+        f();
+    } catch (const std::invalid_argument& e) {
+        require(std::string(e.what()).find(expected) != std::string::npos,
+                message + ": refused for another reason: " + e.what());
+        return;
+    }
+    throw std::runtime_error(message);
+}
+
+// A vc-delta3d source served over HTTP, behind decoded caches that store vc-delta3d.
+struct Delta3dCase {
+    std::string name;
+    vcr::Index shape, chunks;
+    std::string dtype, channelAxis;  // channelAxis: "first", "last", or "" for 3-D chunks
+};
+
+std::vector<uint8_t> case_bytes(const Delta3dCase& c)
+{
+    std::size_t n = std::stoul(c.dtype.substr(2));
+    for (const auto extent : c.shape)
+        n *= std::size_t(extent);
+    std::vector<uint8_t> data(n);
+    for (size_t i = 0; i < n; ++i)
+        data[i] = uint8_t((i * 37 + i / 97 * 11) % 251);
+    return data;
+}
+
+// The bytes of `data` (C order over `shape`, `itemsize`-byte elements) in the box [start, start + extent).
+std::vector<uint8_t> box_bytes(const std::vector<uint8_t>& data, const vcr::Index& shape, std::size_t itemsize,
+                               const vcr::Index& start, const vcr::Index& extent)
+{
+    std::vector<uint8_t> out;
+    for (std::int64_t a = 0; a < extent[0]; ++a)
+        for (std::int64_t b = 0; b < extent[1]; ++b)
+            for (std::int64_t c = 0; c < extent[2]; ++c)
+                for (std::int64_t d = 0; d < extent[3]; ++d) {
+                    const auto i = (((start[0] + a) * shape[1] + start[1] + b) * shape[2] + start[2] + c) * shape[3] +
+                                   start[3] + d;
+                    out.insert(out.end(), data.begin() + i * itemsize, data.begin() + (i + 1) * itemsize);
+                }
+    return out;
+}
+
+// A raw copy of a 4-D source's .zarray and one of its chunks (a download into the cache folder):
+// the reader keeps the cache's vc-delta3d with its channel axis, appends what it fetches in that
+// format, and reads it back offline. Then compressCache on an empty folder makes such a cache.
+void channelDelta3dCase(const fs::path& root, vcr::test::LoopbackHttpServer& server, const Delta3dCase& c)
+{
+    const auto source = root / "channel-served" / (c.name + ".zarr");
+    vcr::zarr::CreateOptions create;
+    create.shape = c.shape;
+    create.chunks = c.chunks;
+    create.dtype = c.dtype;
+    create.compressor = "vc-delta3d";
+    create.channelAxis = c.channelAxis;
+    create.separator = "/";
+    const auto itemsize = std::size_t(std::stoul(c.dtype.substr(2)));
+    const auto data = case_bytes(c);
+    vcr::zarr::Writer::create(source, create).writeRegion({0, 0, 0, 0}, c.shape, data.data());
+    const auto url = server.url() + "/" + c.name + ".zarr";
+    std::int64_t chunks = 1;
+    for (size_t i = 0; i < 4; ++i)
+        chunks *= (c.shape[i] + c.chunks[i] - 1) / c.chunks[i];
+    // One channel, the second, of the whole array.
+    const size_t channelDim = c.channelAxis == "last" ? 3 : 0;
+    vcr::Index oneStart(4, 0), oneExtent = c.shape;
+    oneStart[channelDim] = 1;
+    oneExtent[channelDim] = 1;
+    const auto oneChannel = box_bytes(data, c.shape, itemsize, oneStart, oneExtent);
+    const auto check = [&](vcr::Array& array, const std::string& what) {
+        std::vector<uint8_t> all(data.size()), one(oneChannel.size());
+        array.read_many({vcr::Index(4, 0), oneStart}, {c.shape, oneExtent}, {all.data(), one.data()});
+        require(all == data, c.name + ": " + what + " reads the source");
+        require(one == oneChannel, c.name + ": " + what + " reads one channel");
+    };
+
+    const auto seeded = root / ("channel-seeded-" + c.name);
+    const auto seededArray = vcr::zarr::decodedCachePath(seeded, url);
+    fs::create_directories(seededArray / "0/0/0");
+    fs::copy_file(source / ".zarray", seededArray / ".zarray");
+    fs::copy_file(source / "0/0/0/0", seededArray / "0/0/0/0");
+    vcr::zarr::OpenOptions options;
+    options.cacheDirs = {seeded.string()};
+    {
+        auto a = vcr::zarr::openArray(url, options);
+        require(a.writer == 0 && a.layers.size() == 1, c.name + ": the seeded cache is the writer");
+        require(a.layers[0].stored.delta3dChannelAxis() == c.channelAxis, c.name + ": the seeded cache keeps its axis");
+        check(*a.array, "a seeded cache");
+        a.array->flush();
+        require(a.array->last_write_error().empty(), c.name + ": chunks are written to the seeded cache");
+        require(a.array->stats().remote_fetches.load() == std::uint64_t(chunks - 1),
+                c.name + ": every chunk but the seeded one is fetched once");
+    }
+    // The last chunk was fetched and written: a frame of the array's channels, in its layout.
+    {
+        std::string key;
+        for (size_t i = 0; i < 4; ++i)
+            key += (i ? "/" : "") + std::to_string((c.shape[i] + c.chunks[i] - 1) / c.chunks[i] - 1);
+        std::ifstream in(seededArray / key, std::ios::binary);
+        const std::vector<uint8_t> frame{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+        require(vc_delta3d::channelCount(std::as_bytes(std::span(frame))) == std::size_t(c.chunks[channelDim]),
+                c.name + ": a written chunk holds the array's channels");
+    }
+    auto offline = options;
+    offline.offline = true;
+    {
+        auto a = vcr::zarr::openArray(url, offline);
+        check(*a.array, "the seeded cache offline");
+    }
+
+    vcr::zarr::OpenOptions compressed;
+    compressed.cacheDirs = {(root / ("channel-compressed-" + c.name)).string()};
+    compressed.compressCache = true;
+    {
+        auto a = vcr::zarr::openArray(url, compressed);
+        require(a.writer == 0, c.name + ": a compressed cache is created");
+        const auto& stored = a.layers[0].stored;
+        require(stored.codec() == "vc-delta3d" && stored.delta3dChannelAxis() == c.channelAxis &&
+                    stored.dtype == a.meta.dtype,
+                c.name + ": the compressed cache stores the source's axis and dtype");
+        check(*a.array, "a compressed cache");
+        a.array->flush();
+        require(a.array->last_write_error().empty(), c.name + ": chunks are written to the compressed cache");
+    }
+    offline = compressed;
+    offline.offline = true;
+    {
+        auto a = vcr::zarr::openArray(url, offline);
+        check(*a.array, "the compressed cache offline");
+    }
+}
+
+// Compact Lasagna stores [C,Z,Y,X] uint8 chunks with channel_axis "first".
+void channelDelta3dCaches(const fs::path& root)
+{
+    vcr::test::LoopbackHttpServer server;
+    server.serveDirectory(root / "channel-served");
+    channelDelta3dCase(root, server, {"first-u1", {2, 5, 6, 7}, {2, 4, 4, 4}, "|u1", "first"});
+    channelDelta3dCase(root, server, {"last-u2", {5, 6, 7, 3}, {4, 4, 4, 3}, "<u2", "last"});
+    channelDelta3dCase(root, server, {"first-be-u2", {3, 5, 4, 6}, {3, 4, 4, 4}, ">u2", "first"});
+
+    // A 4-D vc-delta3d cache stating another byte order than the source is another array.
+    const auto flipped = root / "channel-flipped";
+    const auto beUrl = server.url() + "/first-be-u2.zarr";
+    auto beZarray = Json::parse(std::ifstream(root / "channel-served" / "first-be-u2.zarr" / ".zarray"));
+    beZarray["dtype"] = "<u2";
+    write_text(vcr::zarr::decodedCachePath(flipped, beUrl) / ".zarray", beZarray.dump());
+    vcr::zarr::OpenOptions flippedOptions;
+    flippedOptions.cacheDirs = {flipped.string()};
+    must_refuse([&] { vcr::zarr::openArray(beUrl, flippedOptions); }, "holds a different array",
+                "a 4-D vc-delta3d cache in another byte order is refused");
+
+    // A 3-D vc-delta3d cache whose .zarray states "channel_axis": null still serves as one.
+    const auto source3 = root / "channel-served" / "plain3.zarr";
+    vcr::zarr::CreateOptions create3;
+    create3.shape = {4, 4, 4};
+    create3.chunks = {2, 2, 2};
+    create3.compressor = "vc-delta3d";
+    std::vector<uint8_t> data3(64);
+    for (size_t i = 0; i < data3.size(); ++i)
+        data3[i] = uint8_t(i * 7);
+    vcr::zarr::Writer::create(source3, create3).writeRegion({0, 0, 0}, create3.shape, data3.data());
+    const auto url3 = server.url() + "/plain3.zarr";
+    const auto nullAxis = root / "channel-null-axis";
+    auto zarray = Json::parse(std::ifstream(source3 / ".zarray"));
+    zarray["compressor"]["channel_axis"] = nullptr;
+    write_text(vcr::zarr::decodedCachePath(nullAxis, url3) / ".zarray", zarray.dump());
+    vcr::zarr::OpenOptions nullOptions;
+    nullOptions.cacheDirs = {nullAxis.string()};
+    {
+        auto a = vcr::zarr::openArray(url3, nullOptions);
+        require(a.writer == 0, "a 3-D cache with a null channel_axis is the writer");
+        std::vector<uint8_t> out(64);
+        a.array->read_many({{0, 0, 0}}, {create3.shape}, {out.data()});
+        require(out == data3, "a 3-D cache with a null channel_axis reads the source");
+        a.array->flush();
+        require(a.array->last_write_error().empty(), "3-D chunks are written beside a null channel_axis");
+    }
+
+    // A 4-D source without a vc-delta3d channel axis has none to keep: compressCache refuses it.
+    vcr::zarr::CreateOptions plain;
+    plain.shape = {2, 4, 4, 4};
+    plain.chunks = {2, 2, 2, 2};
+    plain.compressor = "";
+    vcr::zarr::Writer::create(root / "channel-served" / "plain4.zarr", plain);
+    vcr::zarr::OpenOptions plainOptions;
+    plainOptions.cacheDirs = {(root / "channel-plain").string()};
+    plainOptions.compressCache = true;
+    must_refuse([&] { vcr::zarr::openArray(server.url() + "/plain4.zarr", plainOptions); }, "compress_cache needs",
+                "compressCache refuses 4-D chunks without a channel axis");
 }
 }  // namespace
 
@@ -547,6 +702,8 @@ void vc3dRoot(const fs::path& root)
     write_text(config / "cache.json", "{\"version\":1}");
     must_fail([] { vcr::zarr::vc3dCacheRoot(); }, "a cache.json without a root");
     must_fail([] { vcr::zarr::selectedVc3dCacheRoot(); }, "a writer sees a malformed cache.json too");
+    write_text(config / "cache.json", "{\"version\":1,");
+    must_fail([] { vcr::zarr::vc3dCacheRoot(); }, "a cache.json that is not JSON is an error, not skipped");
     fs::remove(config / "cache.json");
     require(vcr::zarr::vc3dCacheRoot() == iniRoot, "without cache.json the INI again");
     require(vcr::zarr::vc3dConfigDirectory() == config, "VC3D_CONFIG_DIR names the configuration directory");
@@ -606,6 +763,7 @@ int main(int argc, char** argv)
         declaredOmePlacement();
         sparseLevels(root);
         levelPlacement(root);
+        channelDelta3dCaches(root);
         if (!sftp_fixture::install(root)) {
             std::cout << "metadata and local groups passed; no OpenSSH sftp-server for remote cases\n";
             return 0;

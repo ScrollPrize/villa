@@ -226,7 +226,7 @@ SegmentationLasagnaPanel::SegmentationLasagnaPanel(
     hostLabel->setFixedWidth(60);
     _hostEdit = new QLineEdit(_hostPortWidget);
     _hostEdit->setText(QStringLiteral("127.0.0.1"));
-    _hostEdit->setPlaceholderText(QStringLiteral("127.0.0.1"));
+    _hostEdit->setPlaceholderText(QStringLiteral("127.0.0.1 or HTTPS hostname"));
     auto* portLabel = new QLabel(tr("Port:"), _hostPortWidget);
     _portEdit = new QLineEdit(_hostPortWidget);
     _portEdit->setText(QStringLiteral("9999"));
@@ -1598,14 +1598,6 @@ SegmentationLasagnaPanel::startOptimizationWithOverrides(
         }
     }
     const QJsonArray volumeShapeZyx = volumeShapeZyxForState(state);
-    const QString modelInit = args[QStringLiteral("model-init")].toString().trimmed().toLower();
-    if (!isNewModel && modelInit == QStringLiteral("model") && !hasModel) {
-        auto msg = tr("Re-optimize needs a surface made by a Lasagna fit (one with its model in the object store).");
-        std::cerr << "[lasagna] " << msg.toStdString() << " surface=" << activeUuid << std::endl;
-        showStatus(msg, 7000);
-        return SubmissionResult::failure(msg);
-    }
-
     QJsonObject request;
     request[QStringLiteral("data_input")] = dataInput;
     request[QStringLiteral("single_segment")] = true;

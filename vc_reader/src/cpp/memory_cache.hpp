@@ -140,6 +140,15 @@ public:
         return {true, value->chunk};
     }
 
+    // Whether the key is cached (a chunk or "missing"), without counting a hit
+    // or miss or refreshing its recency.
+    bool contains(const std::string& key)
+    {
+        auto& shard = shard_for(key);
+        TimedLock lock(*this, shard.mutex, shard.profile.get);
+        return shard.entries.peek(key) != nullptr;
+    }
+
     void put(const std::string& key, ChunkPtr value)
     {
         if (!maintenance_.load(std::memory_order_relaxed)) refresh_if_due();
@@ -187,11 +196,26 @@ public:
     }
 
     std::size_t max_bytes() const { return budget_.load(std::memory_order_relaxed); }
+    // Changes the byte budget of a fixed cache while it is in use; a smaller budget
+    // evicts down to it. An auto-sized cache follows available memory instead and
+    // throws std::logic_error.
+    void set_max_bytes(std::size_t max_bytes)
+    {
+        if (auto_) throw std::logic_error("an auto-sized memory cache has no byte budget to set");
+        apply_budget(max_bytes);
+    }
     bool is_auto() const noexcept { return auto_.has_value(); }
     double fraction() const noexcept { return auto_ ? auto_->fraction : 0; }
     double smoothing_seconds() const noexcept { return auto_ ? auto_->smoothing_seconds : 0; }
     // Normally refreshed at most once a second during reads/writes. An explicit
     // refresh is useful before a new workload or after releasing other memory.
+    // The budget in effect from now on; what exceeds it is evicted.
+    void apply_budget(std::size_t bytes)
+    {
+        budget_.store(bytes, std::memory_order_relaxed);
+        if (maintenance_.load(std::memory_order_relaxed)) request_eviction();
+        else trim();
+    }
     void refresh_budget()
     {
         if (!auto_) return;
@@ -215,10 +239,8 @@ public:
         // at zero available RAM this permits no further cache growth.
         const long double ceiling = resident + auto_->fraction*static_cast<long double>(available);
         smoothed_budget_ = std::min(smoothed_budget_,ceiling);
-        budget_.store(static_cast<std::size_t>(std::min(smoothed_budget_,
-            static_cast<long double>(std::numeric_limits<std::size_t>::max()))), std::memory_order_relaxed);
-        if (maintenance_.load(std::memory_order_relaxed)) request_eviction();
-        else trim();
+        apply_budget(static_cast<std::size_t>(std::min(smoothed_budget_,
+            static_cast<long double>(std::numeric_limits<std::size_t>::max()))));
         last_refresh_ = now;
         next_refresh_.store(milliseconds(now) + auto_->refresh_interval.count(), std::memory_order_relaxed);
     }

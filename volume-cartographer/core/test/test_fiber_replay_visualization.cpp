@@ -37,12 +37,6 @@ std::filesystem::path temporaryDirectory()
     return path;
 }
 
-// Level `key` of the CT pyramid at `group`, placed relative to its level 0.
-vcr::zarr::OpenedArray openCtLevel(const std::filesystem::path& group, const std::string& key)
-{
-    return vcr::zarr::Group::open(group.string(), {}).array(key);
-}
-
 class RecordingNormalSampler final : public vc::lasagna::NormalSampler
 {
 public:
@@ -131,7 +125,7 @@ TEST_CASE("crop CT source validates concrete uint8 arrays and preserves OME offs
         {{"type","scale"},{"scale",{2,4,6}}},
         {{"type","translation"},{"translation",{2,2,2}}}};
     vcr::zarr::writeAttributes(directory / "ct", attrs);
-    const auto ct = openCtLevel(directory / "ct", "1");
+    const auto ct = Volume::OpenLevel((directory / "ct" / "1").string());
     const auto source = validateFiberReplayStripCtVolume(ct);
     CHECK(source.locator == (directory / "ct/1").string());
     CHECK(source.shapeZYX == std::array<int,3>{4,4,4});
@@ -150,7 +144,7 @@ TEST_CASE("crop CT source validates concrete uint8 arrays and preserves OME offs
     vcr::zarr::Writer::create(volumeRoot2 / "0", levelZero2);
     auto wider = Volume::New(volumeRoot2);
     wider.reset();
-    CHECK_THROWS(validateFiberReplayStripCtVolume(openCtLevel(directory / "uint16", "0")));
+    CHECK_THROWS(validateFiberReplayStripCtVolume(Volume::OpenLevel((directory / "uint16" / "0").string())));
     std::filesystem::remove_all(directory);
 }
 
@@ -436,7 +430,7 @@ TEST_CASE("long-span overview maps overlays and endpoint markers to resampled co
     const std::filesystem::path volumeRoot3 = directory / "ct";
     const vcr::zarr::CreateOptions levelZero3{.shape = {64, 64, 64}, .chunks = {16, 16, 16}, .compressor = "", .overwrite = true};
     vcr::zarr::Writer::create(volumeRoot3 / "0", levelZero3);
-    const auto ct = openCtLevel(directory / "ct", "0");
+    const auto ct = Volume::OpenLevel((directory / "ct" / "0").string());
     const std::vector<cv::Vec3d> reference{{8, 32, 32}, {40, 32, 32}};
     vc::fiber_tracer::FiberReplayTraceResult greedy;
     greedy.referenceEndArcBase = 32;
@@ -500,7 +494,7 @@ TEST_CASE("full replay overview renders selected top and side strips with discon
     vcr::zarr::Writer::open(directory / "0").writeRegion({0, 0, 0}, {32, 32, 32}, values.data());
     vcr::zarr::Writer::open(directory / "1").writeRegion({0, 0, 0}, {16, 16, 16}, values.data());
     pyramid.reset();
-    const auto ct = openCtLevel(directory, "1");
+    const auto ct = Volume::OpenLevel((directory / "1").string());
 
     const std::vector<cv::Vec3d> reference{
         {6.0, 16.0, 16.0},

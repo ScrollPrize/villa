@@ -94,7 +94,7 @@ Alongside the meshes, a fit writes a model checkpoint, *satisfaction metrics* �
 
 ### How to run it
 
-The code lives in the villa repository under [`spiral-fitting`](https://github.com/ScrollPrize/villa/tree/main/spiral-fitting); the main entry point is [`fit_spiral.py`](https://github.com/ScrollPrize/villa/blob/main/spiral-fitting/fit_spiral.py). You'll need Python ≥ 3.14 and an NVIDIA GPU.
+The code lives in the villa repository under [`spiral-fitting`](https://github.com/ScrollPrize/villa/tree/main/spiral-fitting); the main entry point is [`fit_spiral.py`](https://github.com/ScrollPrize/villa/blob/main/spiral-fitting/fit_spiral.py). You'll need Python ≥ 3.14 and a GPU: an NVIDIA one, or an Apple-silicon Mac, where the fit runs on PyTorch's MPS backend (see [Running without CUDA](https://github.com/ScrollPrize/villa/blob/main/spiral-fitting/README.md#running-without-cuda)).
 
 ```bash
 git clone https://github.com/ScrollPrize/villa.git
@@ -102,7 +102,7 @@ cd villa/spiral-fitting
 uv sync
 ```
 
-Everything the fit needs is declared in the project's own [`pyproject.toml`](https://github.com/ScrollPrize/villa/blob/main/spiral-fitting/pyproject.toml), `torch` included — on Linux it comes from the CUDA 12.8 wheel index, so there is no separate torch install to get right. `uv sync` also builds `vc_spiral`, a small C++ extension the fit uses to link point annotations to patch surfaces, so the machine needs cmake and a C++ toolchain; you no longer need a volume-cartographer Python install.
+Everything the fit needs is declared in the project's own [`pyproject.toml`](https://github.com/ScrollPrize/villa/blob/main/spiral-fitting/pyproject.toml), `torch` included — on Linux it comes from the CUDA 12.8 wheel index, so there is no separate torch install to get right. `uv sync` also builds the repository's C++ packages: `vc_spiral`, the fit's native helpers, and `vc_reader` and `vc_object_store`, which read the object store the fit takes its inputs from. So the machine needs cmake, a C++ toolchain and their system libraries (Boost, Blosc, OpenCV, OpenSSL, SQLite, zstd and a few more), installed before `uv sync`; VC3D's dependency lists for [Ubuntu](https://github.com/ScrollPrize/villa/blob/main/volume-cartographer/scripts/install_build_deps.sh) and [Homebrew](https://github.com/ScrollPrize/villa/blob/main/volume-cartographer/scripts/build_macos.sh) include them. If `uv` picks Ubuntu's own Python 3.14, also install `python3-dev` for its headers. You no longer need a volume-cartographer Python install.
 
 On Windows, `uv sync` also installs `triton-windows`, a community build of Triton, because PyTorch publishes no `triton` wheel there and the fit's fused kernels need one. The first run compiles those kernels once.
 
@@ -340,7 +340,7 @@ In **Spiral Service**, choose a connection:
 
 - **Local:** set **Output** (and optionally **Winding inference**, the directory of a winding-inference store, needed only for winding-model supervision), then **Connect**. VC3D launches the service locally; its Python environment must have the spiral-fitting dependencies installed. The service has no dataset: the scroll's facts, umbilicus, Lasagna and fiber-inference datasets come from the open VC3D project, and geometry from the service's object store.
 - **Remote (SSH):** start the service on the GPU machine using the command below, then click **+SSH** in VC3D. Enter `[user@]host` (an SSH-config alias also works) and port `8765`, then **Connect**. Use SSH keys or an agent; if the host is new, connect once with `ssh user@host` in a terminal to accept its host key. VC3D creates the tunnel and retrieves the API key automatically.
-- **Remote (LAN):** start the same service with `--bind 0.0.0.0`, then click **+LAN**. Set **Endpoint** to `http://HOST:8765` and paste the API key printed by the service. Direct HTTP is unencrypted; use it on a trusted network, or use SSH.
+- **Remote (LAN):** keep the service bound to loopback and configure an HTTPS reverse proxy on the same GPU machine with a trusted certificate. Click **+LAN**, set **Endpoint** to the proxy's `https://HOST:PORT` address, and paste the API key printed by the service. Without a TLS proxy, use **Remote (SSH)**; direct remote HTTP is rejected.
 
 For either remote connection, run this on the GPU host from `villa/spiral-fitting` with dependencies installed (add `--bind 0.0.0.0` for LAN):
 

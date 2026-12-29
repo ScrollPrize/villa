@@ -40,17 +40,17 @@ struct GeneratedStripFrame {
 inline std::optional<GeneratedStripFrame> generatedStripFrame(QuadSurface* surface,
                                                             const cv::Vec2d& uv)
 {
-    if (!surface || !surface->rawPointsPtr() || surface->rawPointsPtr()->empty())
+    if (!surface || !std::as_const(*surface).rawPointsPtr() || std::as_const(*surface).rawPointsPtr()->empty())
         return std::nullopt;
     const cv::Vec3f ptr{float(uv[0]*surface->scale()[0]),
                        float(uv[1]*surface->scale()[1]),0};
     const auto across=vc::fiber_tracer::displayUnit(cv::Vec3d(
         surface->coord(ptr,{0,1,0})-surface->coord(ptr,{0,-1,0})));
     const double col=surface->surfaceToGrid(uv)[0];
-    const double row=surface->rawPointsPtr()->rows/2;
+    const double row=std::as_const(*surface).rawPointsPtr()->rows/2;
     const auto left=surface->gridToSurface({std::max(0.0,col-0.5),row});
     const auto right=surface->gridToSurface({
-        std::min(double(surface->rawPointsPtr()->cols-1),col+0.5),row});
+        std::min(double(std::as_const(*surface).rawPointsPtr()->cols-1),col+0.5),row});
     const cv::Vec2f leftGrid(surface->surfaceToGrid(left)), rightGrid(surface->surfaceToGrid(right));
     const float xy[]{leftGrid[0],leftGrid[1],rightGrid[0],rightGrid[1]};
     cv::Vec3f positions[2];
@@ -1050,24 +1050,85 @@ inline float generatedDisplayTangentSign(const std::vector<cv::Vec3f>& linePoint
     return 1.0f;
 }
 
-inline std::optional<std::pair<double, double>> generatedControlLinePositionRange(
-    const std::vector<GeneratedOverlay::ControlPointMarker>& controlPoints)
+// The position a control is drawn at on the displayed line: its displayed
+// position while a provisional update is shown, otherwise its live one.
+inline double generatedShownLinePosition(const GeneratedOverlay::ControlPointMarker& control)
+{
+    return std::isfinite(control.displayedLinePosition) ? control.displayedLinePosition
+                                                        : control.linePosition;
+}
+
+template <typename Position>
+inline std::optional<std::pair<double, double>> generatedControlPositionRange(
+    const std::vector<GeneratedOverlay::ControlPointMarker>& controlPoints,
+    Position&& positionOf)
 {
     double first = std::numeric_limits<double>::infinity();
     double last = -std::numeric_limits<double>::infinity();
     int finiteCount = 0;
     for (const auto& control : controlPoints) {
-        if (!std::isfinite(control.linePosition)) {
+        const double position = positionOf(control);
+        if (!std::isfinite(position)) {
             continue;
         }
         ++finiteCount;
-        first = std::min(first, control.linePosition);
-        last = std::max(last, control.linePosition);
+        first = std::min(first, position);
+        last = std::max(last, position);
     }
     if (finiteCount < 2 || !std::isfinite(first) || !std::isfinite(last) || first >= last) {
         return std::nullopt;
     }
     return std::make_pair(first, last);
+}
+
+// Whether two control lists give the Fibers 3D snapshot of the line the same
+// tails, gap/damaged spans and markers. Span ranges filter and order by the
+// live position and end at the shown one, so both take part. Non-finite
+// values of a field equal each other: an unchanged invalid control is no change.
+inline bool generatedControls3DEqual(
+    const std::vector<GeneratedOverlay::ControlPointMarker>& a,
+    const std::vector<GeneratedOverlay::ControlPointMarker>& b)
+{
+    const auto same = [](double x, double y) {
+        return (!std::isfinite(x) && !std::isfinite(y)) || x == y;
+    };
+    if (a.size() != b.size()) {
+        return false;
+    }
+    for (size_t i = 0; i < a.size(); ++i) {
+        const auto& l = a[i];
+        const auto& r = b[i];
+        for (int k = 0; k < 3; ++k) {
+            if (!same(l.point[k], r.point[k])) {
+                return false;
+            }
+        }
+        if (!same(l.linePosition, r.linePosition) ||
+            !same(generatedShownLinePosition(l), generatedShownLinePosition(r)) ||
+            l.isBreak != r.isBreak || l.isKollesisTermination != r.isKollesisTermination ||
+            l.hasGapToNext != r.hasGapToNext || l.hasDamagedToNext != r.hasDamagedToNext) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// The outermost control points' live line positions.
+inline std::optional<std::pair<double, double>> generatedControlLinePositionRange(
+    const std::vector<GeneratedOverlay::ControlPointMarker>& controlPoints)
+{
+    return generatedControlPositionRange(
+        controlPoints, [](const GeneratedOverlay::ControlPointMarker& control) {
+            return control.linePosition;
+        });
+}
+
+// The outermost control points' positions on the DISPLAYED line (indices into
+// GeneratedViews::linePoints), which is what a snapshot of that line needs.
+inline std::optional<std::pair<double, double>> generatedShownControlLinePositionRange(
+    const std::vector<GeneratedOverlay::ControlPointMarker>& controlPoints)
+{
+    return generatedControlPositionRange(controlPoints, generatedShownLinePosition);
 }
 
 inline std::vector<double> finiteGeneratedControlPointLinePositions(
@@ -2144,11 +2205,6 @@ inline bool generatedFiniteSortedTable(const std::vector<double>& table)
     return true;
 }
 
-inline double generatedShownLinePosition(const GeneratedOverlay::ControlPointMarker& control)
-{
-    return std::isfinite(control.displayedLinePosition) ? control.displayedLinePosition
-                                                        : control.linePosition;
-}
 
 // The strip grid column at an arc length along the centre line, from the
 // map's per-column arc lengths (nondecreasing); clamped to the strip.

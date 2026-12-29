@@ -10,7 +10,7 @@ import {
   pacificDateTimeToInstant,
   parseCycle,
   previousCycle,
-} from '../index.mjs';
+} from '../dates.mjs';
 
 test('cycle helpers are strict and cross year boundaries', () => {
   assert.deepEqual(parseCycle('2026-07'), { cycle: '2026-07', year: 2026, month: 7 });

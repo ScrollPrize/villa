@@ -21,7 +21,9 @@ namespace vc3d::fibers3d
 using scene3d::Point;
 using scene3d::Bounds;
 enum class Source { Annotation, Store };
-enum class SpanStyle { Solid, Gap, InferredGap, Damaged };
+// Tail: line points beyond the outermost control points (never part of the
+// fibre; drawn grey). Values are passed to the shader: append only.
+enum class SpanStyle { Solid, Gap, InferredGap, Damaged, Tail };
 enum class MarkerKind { ControlPoint, Break, KollesisTermination };
 struct Marker {
     Point point{};

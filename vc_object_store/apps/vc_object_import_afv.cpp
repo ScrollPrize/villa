@@ -123,7 +123,7 @@ Json importNative(const Json& config,const std::filesystem::path& input,const st
         edgeSource->setMmapBytes(sourceMmapBytes);
         const auto estimated=edgeLimit?edgeLimit:edgeSource->constraintCount();
         const auto chunkRows=integerOption("source_chunk_edges",2048,sizeLimit);
-        edgeRanges=edgeSource->idRanges(std::max(size_t(readers),size_t(estimated)/chunkRows+1),edgeLimit);
+        edgeRanges=edgeSource->idRanges(std::max(size_t(readers),size_t(estimated)/size_t(chunkRows)+1),edgeLimit);
     }
     InitialImportOptions options;options.store.author=config.value("author",std::string("afv-import"));
     options.store.sqliteCacheBytes=integerOption("sqlite_cache_bytes",512*1024*1024,sizeLimit,true);
@@ -362,16 +362,15 @@ int main(int argc,char** argv)
             throw std::invalid_argument("profile_sqlite_stacks requires profile_sqlite_mutex");
         if(config.value("profile_sqlite_mutex",false))
             benchmark::sqlite_profile::install(config.value("profile_sqlite_stacks",false),config.value("profile_stack_interval",uint64_t(65536)));
-        // Benchmark-only opt-in. Do not alter the application's SQLite global
-        // allocator configuration inside ObjectStore or a worker thread.
+        // Benchmark-only opt-ins (SqliteRuntime.hpp: memory statistics are off
+        // unless asked for).
         const auto pageBulk=config.value("sqlite_pagecache_bulk_bytes",int64_t(0));
         if(pageBulk<0 || pageBulk>int64_t(INT_MAX)*1024)
             throw std::invalid_argument("invalid SQLite page-cache allocation size");
         // A null buffer with negative N selects an independent initial bulk
         // allocation per cache, not the shared process-wide page buffer. This
         // avoids allocator-lock traffic without changing SQLite's page format.
-        configureSqliteRuntime(config.value("sqlite_memory_statistics",true)?std::optional<bool>{}:std::optional<bool>{false},
-                               size_t(pageBulk));
+        configureSqliteRuntime(config.value("sqlite_memory_statistics",false),size_t(pageBulk));
         const auto input=std::filesystem::absolute(config.at("source").get<std::string>());
         const auto output=std::filesystem::absolute(config.at("output").get<std::string>());
         if (std::filesystem::exists(output) || std::filesystem::is_symlink(output)) throw std::runtime_error("output exists");

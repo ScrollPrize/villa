@@ -31,7 +31,10 @@ Crop coordinates and CLI distances are base-volume voxels, except `--cell-size`,
 which is in stored prediction voxels. Manifest scale determines the conversion;
 the canonical grid requires matching presence/direction shapes and scales.
 Normals are interpolated through the shared normal sampler, not as independent
-encoded scalar channels. `--cache-gib` controls decoded cache capacity.
+encoded scalar channels. `--cache-gib` is the budget of the
+one decoded-chunk memory cache of the run, shared by the prediction, the
+normals and the fiberlet chunks; `--remote-cache-dir` names the disk cache
+root of remote inputs (VC's remote cache directory when omitted).
 
 `anchors` writes inspection artifacts; `paths` reads their manifest identity and
 geometry before calculating routes. `preprocess-volume` uses the chunk pipeline

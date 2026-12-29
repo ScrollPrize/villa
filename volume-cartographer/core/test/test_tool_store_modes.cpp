@@ -250,6 +250,44 @@ TEST_CASE("vc_render_tifxyz checks a surface's scale in its own frame under a no
     CHECK(log.find("Not rendering") != std::string::npos);
 }
 
+TEST_CASE("vc_render_tifxyz --strict-scale writes nothing for a mismatched or unmeasured gappy surface")
+{
+    Fixture f;
+    writeRampVolume(f.dir / "volume.zarr");
+    // Two copies of a 24 x 32 grid, vertices 4 voxels apart along columns and 6 along rows, scale 0.25 (4) on both.
+    // "shifted": only rows 2-3 of every four and not every fourth column are valid, so row pairs exist only from
+    // rows = 2 mod 4 and rows are +50 % off the scale. "unmeasured": only even rows are valid, so no vertex has a
+    // valid neighbour along rows and that axis has no spacing at all.
+    const auto write = [&](const fs::path& path, auto valid) {
+        cv::Mat_<cv::Vec3f> points(24, 32, cv::Vec3f(-1.f, -1.f, -1.f));
+        for (int r = 0; r < points.rows; ++r)
+            for (int c = 0; c < points.cols; ++c)
+                if (valid(r, c)) points(r, c) = {40.f + 4.f * c, 30.f + 6.f * r, 64.f};
+        QuadSurface(points, {0.25f, 0.25f}).save(path, true);
+    };
+    write(f.dir / "shifted.tifxyz", [](int r, int c) { return (r % 4 == 2 || r % 4 == 3) && c % 4 != 3; });
+    write(f.dir / "unmeasured.tifxyz", [](int r, int) { return r % 2 == 0; });
+    const auto bin = tool("VC_RENDER_TIFXYZ_BIN") + " --volume \"" + (f.dir / "volume.zarr").string() + "\" --scale 1 --group-idx 0 --num-slices 1";
+    const auto strict = [&](const std::string& name) {
+        const auto out = f.dir / (name + ".zarr");
+        const auto status = std::system((bin + " --strict-scale --segmentation \"" + (f.dir / (name + ".tifxyz")).string() +
+            "\" --zarr-output \"" + out.string() + "\" > \"" + (f.dir / (name + ".log")).string() + "\" 2>&1").c_str());
+        CHECK(status != 0);
+        CHECK_FALSE(fs::exists(out));
+        return readFile(f.dir / (name + ".log"));
+    };
+    const auto shifted = strict("shifted");
+    CHECK(shifted.find("along rows") != std::string::npos);
+    CHECK(shifted.find("Not rendering") != std::string::npos);
+    const auto unmeasured = strict("unmeasured");
+    CHECK(unmeasured.find("rows axis unmeasured") != std::string::npos);
+    CHECK(unmeasured.find("Not rendering") != std::string::npos);
+    // Without --strict-scale the unmeasured surface still renders, as before.
+    run(bin + " --segmentation \"" + (f.dir / "unmeasured.tifxyz").string() + "\" --zarr-output \"" +
+        (f.dir / "lenient.zarr").string() + "\"", f.dir / "lenient.log");
+    CHECK(fs::exists(f.dir / "lenient.zarr"));
+}
+
 namespace {
 std::string surfaceUuid(const std::string& output)
 {
@@ -314,6 +352,27 @@ TEST_CASE("vc_objrefine refines a stored surface into a new object or in place")
         CHECK(cv::norm(*stored->rawPointsPtr(), *files->rawPointsPtr(), cv::NORM_INF) == 0);
     }
     CHECK(db.objectByUuid(txn, created)->name == "refined");
+}
+
+TEST_CASE("vc_objrefine reports a chunk it cannot read instead of aborting")
+{
+    Fixture f;
+    writeRampVolume(f.dir / "volume.zarr");
+    // A chunk under the surface that cannot be read: its file is a directory.
+    const fs::path chunk = f.dir / "volume.zarr" / "0" / "1.1.1";
+    REQUIRE(fs::is_regular_file(chunk));
+    fs::remove(chunk);
+    fs::create_directory(chunk);
+    std::ofstream(f.dir / "params.json") << R"({"refine": true, "start": -3, "stop": 3, "step": 1, "r": 1, "scale_group": "0", "reader_scale": 1})";
+    const auto log = f.dir / "unreadable.log";
+    const std::string command = tool("VC_OBJREFINE_BIN") + " " + f.storeArgs() + " --name refined \"" +
+                                (f.dir / "volume.zarr").string() + "\" \"" + (f.dir / "params.json").string() + "\"";
+    const int status = std::system((command + " > \"" + log.string() + "\" 2>&1").c_str());
+    const auto output = readFile(log);
+    const bool reported = output.find("failed to refine stored surface") != std::string::npos;
+    if (status == 0 || !reported) MESSAGE(command << "\n" << output);
+    CHECK(status != 0);
+    CHECK(reported);
 }
 
 TEST_CASE("vc_objrefine retains fractional intensities when computing offsets")

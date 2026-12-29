@@ -1132,6 +1132,7 @@ private:
     // Tells the pane's dialog whether a solve is running and whether edits
     // are queued (the overview bar's settled-layout gate).
     void syncDialogLineSolveActivity(const LineAnnotationSession& session);
+    void noteLineSolveStopped(const LineAnnotationSession& session);
     // Source of LineControlPoint::identity (see controlMarkersForSession).
     mutable uint64_t _nextControlIdentity = 1;
     bool placementAllowedByFocusBounds(const cv::Vec3d& point,
@@ -1215,8 +1216,16 @@ private:
     [[nodiscard]] static bool fiberFollowEnabled();
     // GUI thread: starts the fiber-follow service if needed; false (error
     // shown unless headless) when it cannot run.
+    // WarmUp loads the model ahead of use (settings change, reopening a
+    // model-only fiber); RequestedSolve is preparation for a solve or trace the
+    // user asked for, which the asking tab's pane frames show as optimizing.
+    enum class FiberFollowPurpose { WarmUp, RequestedSolve };
     bool ensureFiberFollowService(bool headless, LineAnnotationDialog* dialog = nullptr,
-                                  const std::function<bool()>& stillValid = {});
+                                  const std::function<bool()>& stillValid = {},
+                                  FiberFollowPurpose purpose = FiberFollowPurpose::WarmUp);
+    // The tab whose pane frames show solve work done on a session that has no
+    // pane of its own (the other fiber of an interactive link).
+    QPointer<LineAnnotationDialog> _solveActivityOwner;
     // Points the request's tail extrapolation and Trace spans at the running
     // fiber-follow service. familyHint: "H", "V" or empty (from the direction).
     void installFiberFollowTracer(vc3d::line_annotation::FiberModeOptimizationRequest& request,

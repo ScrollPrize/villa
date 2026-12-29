@@ -23,19 +23,6 @@ bool isArrayMetadata(const std::string& name)
     return base == ".zarray" || base == "zarr.json";
 }
 
-// Once this process has changed an array's metadata at a remote store, or
-// removed it, the document readArrayDocument keeps for it (and for arrays
-// below it) is dropped, also when the change failed part way.
-struct ForgetKnownArrays {
-    const std::string& location;
-    const Access& access;
-    bool active;
-    ~ForgetKnownArrays()
-    {
-        if (active)
-            detail::forgetKnownArrays(location, access);
-    }
-};
 }  // namespace
 
 struct Store::Impl {
@@ -43,22 +30,28 @@ struct Store::Impl {
     bool remote = false;
     Access access;
     int connections = 16;
-    std::shared_ptr<HttpClient> http;
-    MetadataReader reader;
+    bool signs = false;  // a writable S3 store: requests go through client()
+    detail::StoreReader reader;
     std::mutex mutex;  // guards reader and access across a key reload
 
     Impl(const fs::path& path, const Access& keys, int count)
         : location(utf8String(path)), remote(isRemote(location)), access(keys), connections(count)
     {
-        while (location.size() > 1 && location.back() == '/')
-            location.pop_back();
-        reader = metadataReader(access, connections);
-        if (remote && writable()) {
-            HttpOptions options;
-            options.connections = connections;
+        location = withoutTrailingSlashes(std::move(location), true);
+        reader = detail::storeReader(access, connections);
+        signs = remote && writable();
+    }
+
+    // The process's client for the store's current keys.
+    std::shared_ptr<HttpClient> client()
+    {
+        HttpOptions options;
+        options.connections = connections;
+        {
+            std::lock_guard lock(mutex);
             options.auth = access.auth;
-            http = std::make_shared<HttpClient>(options);
         }
+        return httpClient(options);
     }
 
     bool writable() const { return location.starts_with("s3://") && access.kind == Access::Kind::S3; }
@@ -85,14 +78,12 @@ struct Store::Impl {
             if (!access.fromEnvironment)
                 throw;
             reloadEnvironmentKeys(access);
-            if (http)
-                http->set_auth(access.auth);
-            reader = metadataReader(access, connections);
+            reader = detail::storeReader(access, connections);
         }
         return request();
     }
 
-    MetadataReader currentReader()
+    detail::StoreReader currentReader()
     {
         std::lock_guard lock(mutex);
         return reader;
@@ -117,18 +108,16 @@ std::optional<std::string> Store::read(const std::string& name) const
 
 void Store::write(const std::string& name, std::string_view data, Durability durability) const
 {
-    const ForgetKnownArrays forget{impl_->location, impl_->access, impl_->remote && isArrayMetadata(name)};
     if (!impl_->remote) {
         atomicWrite(utf8Path(impl_->location) / utf8Path(name), data.data(), data.size(), durability);
         return;
     }
     impl_->needWritable();
-    impl_->signedRequest([&] { impl_->http->put(impl_->url(name), data.data(), data.size()); });
+    impl_->signedRequest([&] { impl_->client()->put(impl_->url(name), data.data(), data.size()); });
 }
 
 void Store::writeFile(const std::string& name, const fs::path& file) const
 {
-    const ForgetKnownArrays forget{impl_->location, impl_->access, impl_->remote && isArrayMetadata(name)};
     const auto bytes = fs::file_size(file);
     if (!impl_->remote) {
         const auto target = utf8Path(impl_->location) / utf8Path(name);
@@ -151,11 +140,11 @@ void Store::writeFile(const std::string& name, const fs::path& file) const
     std::vector<char> buffer(std::size_t(std::min<std::uint64_t>(std::max<std::uint64_t>(kPartBytes, bytes / 9000 + 1), std::max<std::uint64_t>(bytes, 1))));
     if (bytes <= kPartBytes) {
         in.read(buffer.data(), std::streamsize(bytes));
-        impl_->signedRequest([&] { impl_->http->put(impl_->url(name), buffer.data(), std::size_t(bytes)); });
+        impl_->signedRequest([&] { impl_->client()->put(impl_->url(name), buffer.data(), std::size_t(bytes)); });
         return;
     }
     const auto url = impl_->url(name);
-    const auto started = impl_->signedRequest([&] { return impl_->http->post(url + "?uploads=", "", 0); });
+    const auto started = impl_->signedRequest([&] { return impl_->client()->post(url + "?uploads=", "", 0); });
     const auto open = started.find("<UploadId>"), close = started.find("</UploadId>");
     if (open == std::string::npos || close == std::string::npos) throw std::runtime_error("starting an upload of " + url + ": no UploadId");
     const auto id = started.substr(open + 10, close - open - 10);
@@ -166,17 +155,17 @@ void Store::writeFile(const std::string& name, const fs::path& file) const
             const auto size = std::size_t(std::min<std::uint64_t>(buffer.size(), bytes - sent));
             if (!in.read(buffer.data(), std::streamsize(size))) throw std::runtime_error("cannot read " + utf8String(file));
             const auto partUrl = url + "?partNumber=" + std::to_string(part) + "&uploadId=" + id;
-            const auto etag = impl_->signedRequest([&] { return impl_->http->put_part(partUrl, buffer.data(), size); });
+            const auto etag = impl_->signedRequest([&] { return impl_->client()->put_part(partUrl, buffer.data(), size); });
             done += "<Part><PartNumber>" + std::to_string(part) + "</PartNumber><ETag>" + etag + "</ETag></Part>";
             sent += size;
         }
         done += "</CompleteMultipartUpload>";
-        const auto answer = impl_->signedRequest([&] { return impl_->http->post(url + "?uploadId=" + id, done.data(), done.size()); });
+        const auto answer = impl_->signedRequest([&] { return impl_->client()->post(url + "?uploadId=" + id, done.data(), done.size()); });
         // S3 may answer 200 and still report a failure in the body.
         if (answer.find("<Error>") != std::string::npos) throw std::runtime_error("completing an upload of " + url + ": " + answer);
     } catch (...) {
         try {
-            impl_->http->remove(url + "?uploadId=" + id);
+            impl_->client()->remove(url + "?uploadId=" + id);
         } catch (...) {
         }
         throw;
@@ -198,7 +187,7 @@ bool Store::readFile(const std::string& name, const fs::path& file) const
         fs::copy_file(source, temporary, fs::copy_options::overwrite_existing);
         return finish(true);
     }
-    if (!impl_->http) {
+    if (!impl_->signs) {
         const auto data = read(name);
         if (!data) return false;
         atomicWrite(file, *data);
@@ -206,7 +195,7 @@ bool Store::readFile(const std::string& name, const fs::path& file) const
     }
     std::ofstream out;
     const auto response = impl_->signedRequest([&] {
-        return impl_->http->get_stream(impl_->url(name), [&] {
+        return impl_->client()->get_stream(impl_->url(name), [&] {
             out.close();
             out.open(temporary, std::ios::binary | std::ios::trunc);
             if (!out) throw std::runtime_error("cannot write " + utf8String(temporary));
@@ -227,8 +216,8 @@ bool Store::exists(const std::string& name) const
         std::error_code ec;
         return fs::exists(utf8Path(impl_->location) / utf8Path(name), ec);
     }
-    if (!impl_->http) return read(name).has_value();
-    return impl_->signedRequest([&] { return impl_->http->head(impl_->url(name)); });
+    if (!impl_->signs) return read(name).has_value();
+    return impl_->signedRequest([&] { return impl_->client()->head(impl_->url(name)); });
 }
 
 bool Store::remove(const std::string& name) const
@@ -251,20 +240,18 @@ bool Store::remove(const std::string& name) const
 
 void Store::discard(const std::string& name) const
 {
-    const ForgetKnownArrays forget{impl_->location, impl_->access, impl_->remote && isArrayMetadata(name)};
     if (!impl_->remote) {
         remove(name);
         return;
     }
     impl_->needWritable();
-    impl_->signedRequest([&] { impl_->http->remove(impl_->url(name)); });
+    impl_->signedRequest([&] { impl_->client()->remove(impl_->url(name)); });
 }
 
 bool Store::removeAll() const
 {
     if (!impl_->remote)
         return fs::remove_all(utf8Path(impl_->location)) > 0;
-    const ForgetKnownArrays forget{impl_->location, impl_->access, true};
     impl_->needWritable();
     const auto objects = list();
     ThreadPool pool(std::size_t(std::max(impl_->connections - 1, 0)));
@@ -344,11 +331,18 @@ bool Store::isNode() const
 
 bool Store::isArray() const
 {
-    if (exists(".zarray")) return true;
-    const auto text = read("zarr.json");
-    if (!text) return false;
-    const auto node = Json::parse(*text, nullptr, false);
-    return node.is_object() && node.value("node_type", "") == "array";
+    return arrayDocument().has_value();
+}
+
+std::optional<Json> Store::arrayDocument() const
+{
+    if (const auto v2 = read(".zarray"))
+        return Json::parse(*v2);
+    const auto v3 = read("zarr.json");
+    if (!v3) return std::nullopt;
+    auto node = Json::parse(*v3, nullptr, false);
+    if (!node.is_object() || node.value("node_type", "") != "array") return std::nullopt;
+    return node;
 }
 
 }  // namespace vcr::zarr

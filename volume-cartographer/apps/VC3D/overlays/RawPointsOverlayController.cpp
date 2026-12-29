@@ -7,6 +7,7 @@
 #include "vc/core/util/QuadSurface.hpp"
 #include "vc/core/util/PlaneSurface.hpp"
 
+#include <utility>
 #include <algorithm>
 #include <cmath>
 #include <vector>
@@ -102,7 +103,7 @@ std::optional<std::pair<int, int>> RawPointsOverlayController::focusGridPosition
         return std::nullopt;
     }
 
-    const cv::Mat_<cv::Vec3f>* points = surface->rawPointsPtr();
+    const cv::Mat_<cv::Vec3f>* points = std::as_const(*surface).rawPointsPtr();
     if (!points || points->empty()) {
         return std::nullopt;
     }
@@ -130,7 +131,7 @@ void RawPointsOverlayController::collectFlattenedViewPoints(VolumeViewerBase* vi
     const int focusRow = focusPos->first;
     const int focusCol = focusPos->second;
 
-    const cv::Mat_<cv::Vec3f>* points = surface->rawPointsPtr();
+    const cv::Mat_<cv::Vec3f>* points = std::as_const(*surface).rawPointsPtr();
     if (!points || points->empty()) {
         return;
     }
@@ -227,7 +228,7 @@ void RawPointsOverlayController::collectPlaneViewPoints(VolumeViewerBase* viewer
         return;
     }
 
-    const cv::Mat_<cv::Vec3f>* points = surface->rawPointsPtr();
+    const cv::Mat_<cv::Vec3f>* points = std::as_const(*surface).rawPointsPtr();
     if (!points || points->empty()) {
         return;
     }

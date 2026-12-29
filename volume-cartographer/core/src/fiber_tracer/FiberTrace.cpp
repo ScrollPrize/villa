@@ -22,6 +22,9 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <mutex>
+#include <new>
+#include <cstddef>
 #include <numeric>
 #include <optional>
 #include <set>
@@ -761,11 +764,52 @@ void validateTraceConfig(const FiberTraceConfig& config)
         chosen + traceNormalizedOrZero(historyDirection) * count, chosen);
 }
 
+// Beam path nodes of one trace come from one pool: exhaustive lookahead
+// creates a node per scored candidate, and allocating each from the global heap
+// made heap locks the bottleneck with many tracing threads. Every node's
+// control block holds the pool, so the pool lives until its last node is gone.
+// Freed nodes are reused; blocks return to the heap with the pool.
+class PathNodePool {
+    static constexpr size_t kBlockNodes = 256;
+    std::mutex mutex_;
+    size_t size_ = 0;
+    std::vector<std::unique_ptr<std::byte[]>> blocks_;
+    std::vector<void*> free_;
+    size_t used_ = kBlockNodes;
+public:
+    void* allocate(size_t bytes) {
+        std::lock_guard lock(mutex_);
+        if (size_ == 0) size_ = (bytes + alignof(std::max_align_t) - 1) / alignof(std::max_align_t) * alignof(std::max_align_t);
+        if (bytes > size_) return ::operator new(bytes);
+        if (!free_.empty()) {void* p = free_.back(); free_.pop_back(); return p;}
+        if (used_ == kBlockNodes) {
+            blocks_.emplace_back(new std::byte[size_ * kBlockNodes]);
+            used_ = 0;
+        }
+        return blocks_.back().get() + size_ * used_++;
+    }
+    void deallocate(void* p, size_t bytes) {
+        std::lock_guard lock(mutex_);
+        if (bytes > size_) {::operator delete(p); return;}
+        free_.push_back(p);
+    }
+};
+template<class T> struct PathNodeAllocator {
+    using value_type = T;
+    std::shared_ptr<PathNodePool> pool;
+    explicit PathNodeAllocator(std::shared_ptr<PathNodePool> p) : pool(std::move(p)) {}
+    template<class U> PathNodeAllocator(const PathNodeAllocator<U>& other) : pool(other.pool) {}
+    T* allocate(size_t n) {return static_cast<T*>(pool->allocate(n * sizeof(T)));}
+    void deallocate(T* p, size_t n) {pool->deallocate(p, n * sizeof(T));}
+    template<class U> bool operator==(const PathNodeAllocator<U>& other) const {return pool == other.pool;}
+};
+
 struct BeamState {
     FiberEmbeddingHistory embeddingHistory;
     struct PathNode {
         TraceVec point{0.0f, 0.0f, 0.0f};
         std::shared_ptr<const PathNode> previous;
+        PathNodePool* pool = nullptr; // kept alive by this node's control block
         size_t length = 1;
         float cumulativeLoss = 0.0f;
         float modulatedPresence = 0.0f;
@@ -798,7 +842,14 @@ struct BeamState {
     float cutoffPresence = 0.0f, float sampledWidth = 0.0f,
     float stepCost = 0.0f, TraceVec normal = {}, bool normalValid = false)
 {
-    auto node = std::make_shared<BeamState::PathNode>();
+    auto pool = previous ? std::shared_ptr<PathNodePool>() : std::make_shared<PathNodePool>();
+    PathNodePool* raw = previous ? previous->pool : pool.get();
+    if (!pool) {
+        // Reacquire shared ownership through the parent's allocator-held pool.
+        pool = std::shared_ptr<PathNodePool>(std::shared_ptr<const BeamState::PathNode>(previous), raw);
+    }
+    auto node = std::allocate_shared<BeamState::PathNode>(PathNodeAllocator<BeamState::PathNode>(pool));
+    node->pool = raw;
     node->point = point;
     node->cumulativeLoss = cumulativeLoss;
     node->modulatedPresence = modulatedPresence;
@@ -3806,12 +3857,12 @@ public:
         bool corners = false;  // byte presence, presence/nx/ny on one grid
     };
 
-    Impl(const vc::lasagna::LasagnaDataset& dataset, std::shared_ptr<vcr::MemoryCache> cache,
+    Impl(const vc::lasagna::LasagnaDataset& dataset,
          FiberPredictionFieldBindingMode bindingMode = FiberPredictionFieldBindingMode::TraceOptions,
          bool enableEmbeddings = false, bool enableWidth = false)
-        : manifest_(dataset.manifest()), arrays_(std::move(cache))
+        : dataset_(dataset), arrays_(dataset_)
     {
-        const auto& manifest = manifest_;
+        const auto& manifest = dataset_.manifest();
         sourceScaleExplicit_ = manifest.raw.empty() || (manifest.raw.contains("source_to_base") && manifest.raw.at("source_to_base").is_number());
         const auto availablePrefixes = manifest.fiberPredictionPrefixes();
         const std::vector<std::string> prefixes =
@@ -3831,9 +3882,9 @@ public:
             const auto channels = predictionChannelNames(prefix);
             Option option;
             option.name = prefix.empty() ? std::string("option_000") : prefix;
-            option.presence = vc::lasagna::bindLasagnaChannel(manifest, channels[0], arrays_);
-            option.nx = vc::lasagna::bindLasagnaChannel(manifest, channels[1], arrays_);
-            option.ny = vc::lasagna::bindLasagnaChannel(manifest, channels[2], arrays_);
+            option.presence = vc::lasagna::bindLasagnaChannel(arrays_, channels[0]);
+            option.nx = vc::lasagna::bindLasagnaChannel(arrays_, channels[1]);
+            option.ny = vc::lasagna::bindLasagnaChannel(arrays_, channels[2]);
             option.corners =
                 !option.presence.float32 &&
                 vc::lasagna::sameLasagnaSamplingGrid(option.presence, option.nx) &&
@@ -3847,10 +3898,10 @@ public:
             sharedCornerGrid_ = sharedCornerGrid_ && cornerSamplingAvailable_ &&
                 vc::lasagna::sameLasagnaSamplingGrid(options_.front().presence, option.presence);
         if (enableEmbeddings) {
-            embeddings_ = vc::lasagna::bindLasagnaEmbeddingChannels(manifest, options_.front().presence, arrays_);
+            embeddings_ = vc::lasagna::bindLasagnaEmbeddingChannels(arrays_, options_.front().presence);
         }
         if (enableWidth) {
-            auto width = vc::lasagna::bindLasagnaChannel(manifest, "width", arrays_, true);
+            auto width = vc::lasagna::bindLasagnaChannel(arrays_, "width", true);
             const auto& lattice = options_.front().presence;
             const bool baseWidth = manifest.raw.value("width_encoding", std::string{}) == "uint8-base-voxels";
             if ((!baseWidth && !width.float32) ||
@@ -3915,14 +3966,15 @@ public:
                 continue;
             }
             const auto& meta = arrays_.arrays.at(group)->meta;
-            std::shared_ptr<vcr::Array> store(vc::lasagna::openLasagnaGroupArray(*group, nullptr).array);
+            // The computed chunks are cached, not the stored ones they are read from.
+            std::shared_ptr<vcr::Array> store(vc::lasagna::openLasagnaGroupArray(dataset_, *group, false).array);
             vcr::computed::Options options;
             options.shape = meta.shape;
             options.chunks = meta.chunks;
             options.dtype = meta.dtype;
             options.fillValue = meta.raw.value("fill_value", nlohmann::json(0));
             options.identity = "live:" + std::to_string(generation) + ":" + vc::lasagna::lasagnaGroupSourceLocation(*group);
-            options.memoryCache = arrays_.cache;
+            options.memoryCache = vcr::cache::processMemoryCache();
             // The gate waits on the sampling thread, where a case queue can
             // switch cases and cancel the wait.
             options.callerThreadOnly = true;
@@ -4246,7 +4298,7 @@ public:
             throw std::invalid_argument("sparse fiber presence scanning requires a 3D presence array");
         // Every chunk once: read without the memory cache.
         const std::shared_ptr<vcr::Array> array(
-            vc::lasagna::openLasagnaGroupArray(*binding.group, nullptr).array);
+            vc::lasagna::openLasagnaGroupArray(dataset_, *binding.group, false).array);
         FiberPresenceChunkScanReport report;
         report.shapeZYX = binding.shapeZYX;
         report.chunksZYX = binding.chunksZYX;
@@ -4374,7 +4426,7 @@ private:
     }
 
     // Bindings refer to its channel groups.
-    const vc::lasagna::LasagnaDatasetManifest manifest_;
+    const vc::lasagna::LasagnaDataset dataset_;  // the field's own: bindings name its groups
     vc::lasagna::LasagnaGroupArrays arrays_;
     // The opened group arrays, before any live-inference wrapping.
     std::map<const vc::lasagna::LasagnaChannelGroup*, std::shared_ptr<vcr::Array>> stored_;
@@ -4390,10 +4442,8 @@ private:
     bool sharedCornerGrid_ = true;
 };
 
-FiberPredictionField::FiberPredictionField(
-    const vc::lasagna::LasagnaDataset& dataset,
-    size_t maxCachedBytes)
-    : impl_(std::make_unique<Impl>(dataset, std::make_shared<vcr::MemoryCache>(maxCachedBytes)))
+FiberPredictionField::FiberPredictionField(const vc::lasagna::LasagnaDataset& dataset)
+    : impl_(std::make_unique<Impl>(dataset))
 {
 }
 
@@ -4406,9 +4456,7 @@ void FiberPredictionField::setReadinessGate(FiberPredictionReadinessGate gate)
 
 FiberPredictionField::FiberPredictionField(const vc::lasagna::LasagnaDataset& dataset,
     const FiberPredictionFieldOptions& options)
-    : impl_(std::make_unique<Impl>(dataset,
-          options.memoryCache ? options.memoryCache : std::make_shared<vcr::MemoryCache>(options.maxCachedBytes),
-          options.bindingMode, options.enableEmbeddings, options.enableWidth)) {}
+    : impl_(std::make_unique<Impl>(dataset, options.bindingMode, options.enableEmbeddings, options.enableWidth)) {}
 
 void FiberPredictionField::sampleWidths(const std::vector<cv::Vec3f>& points,
                                         std::vector<float>& widths) const
@@ -4440,8 +4488,8 @@ void FiberPredictionField::sampleEmbeddings(const std::vector<cv::Vec3f>& points
 }
 
 FiberPredictionField::FiberPredictionField(const vc::lasagna::LasagnaDataset& dataset,
-    FiberPredictionFieldBindingMode mode, size_t maxCachedBytes)
-    : impl_(std::make_unique<Impl>(dataset, std::make_shared<vcr::MemoryCache>(maxCachedBytes), mode)) {}
+    FiberPredictionFieldBindingMode mode)
+    : impl_(std::make_unique<Impl>(dataset, mode)) {}
 
 FiberPredictionGridInfo FiberPredictionField::storedGridInfo() const
 {

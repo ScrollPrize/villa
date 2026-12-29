@@ -20,6 +20,7 @@ class QAction;
 class QDialog;
 class QMenu;
 class QMenuBar;
+class StoreCommands;
 class CWindow;
 class Volume;
 
@@ -132,14 +133,17 @@ public slots:
 private slots:
     void importUmbilicus();
     void removeUmbilicus();
+    void setWindingDirection();
     void detachEntry();
     void openRecentVolpkg();
     void showAboutDialog();
+    void showCommandPalette();
     void showKeybindings();
     void resetSegmentationViews();
     void toggleConsoleOutput();
     void toggleDrawBBox(bool enabled);
     void toggleCursorMirroring(bool enabled);
+    void applyMeasurementOverlays();
     void surfaceFromSelection();
     void clearSelection();
     void beginRotateSurfaceTransform();
@@ -152,9 +156,14 @@ signals:
 private:
     // The Stores menu: the stores beside the project and the store each kind uses.
     void refreshStoresMenu();
+    // Enables the Stores commands for the open project, for the menu and the
+    // command palette alike.
+    void updateStoreCommands();
     QStringList loadRecentPaths() const;
     void saveRecentPaths(const QStringList& paths);
     void ensureRecentActions();
+    // Gives every menu action a stable id in the window's command catalog.
+    void registerCommands();
 
     QStringList loadRecentRemoteUrls() const;
     void saveRecentRemoteUrls(const QStringList& urls);
@@ -205,7 +214,9 @@ private:
     QMenu* _selectionMenu{nullptr};
     QMenu* _helpMenu{nullptr};
     QMenu* _recentMenu{nullptr};
+    QMenu* _measurementMenu{nullptr};
     QMenu* _storesMenu{nullptr};
+    StoreCommands* _storeCommands{nullptr};
 
     QAction* _newProjectAct{nullptr};
     QAction* _saveProjectAsAct{nullptr};
@@ -213,6 +224,7 @@ private:
     QAction* _attachNormalGridAct{nullptr};
     QAction* _importUmbilicusAct{nullptr};
     QAction* _removeUmbilicusAct{nullptr};
+    QAction* _setWindingDirectionAct{nullptr};
     QAction* _attachLasagnaManifestAct{nullptr};
     QAction* _attachRemoteLasagnaManifestAct{nullptr};
     QAction* _detachEntryAct{nullptr};
@@ -222,12 +234,18 @@ private:
     std::array<QAction*, kMaxRecentVolpkg> _recentActs{};
     QAction* _settingsAct{nullptr};
     QAction* _exitAct{nullptr};
+    QAction* _commandPaletteAct{nullptr};
     QAction* _keybindsAct{nullptr};
     QAction* _aboutAct{nullptr};
     QAction* _resetViewsAct{nullptr};
     QAction* _showConsoleAct{nullptr};
     QAction* _drawBBoxAct{nullptr};
     QAction* _mirrorCursorAct{nullptr};
+    QAction* _hudHistogramAct{nullptr};
+    QAction* _hudLineProfileAct{nullptr};
+    QAction* _hudDrawProfileAct{nullptr};
+    QAction* _hudGridAct{nullptr};
+    QAction* _hudLoupeAct{nullptr};
     QAction* _surfaceFromSelectionAct{nullptr};
     QAction* _selectionClearAct{nullptr};
     QAction* _rotateSurfaceAct{nullptr};

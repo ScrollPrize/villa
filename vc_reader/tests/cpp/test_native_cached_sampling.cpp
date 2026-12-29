@@ -50,12 +50,12 @@ int main()
         spec.chunks = {4, 4, 4};
         spec.fill = {7};
         spec.identity = store.string();
-        spec.layers.push_back({"array", store.string(), "", "", false});
+        spec.layers.push_back({"array", store.string(), "", false});
         vcr::Array reference(spec, std::make_shared<vcr::MemoryCache>(1 << 20));
 
         vcr::ArraySpec remote = spec;
         remote.identity = "remote";
-        remote.layers = {{"decoded", cache.string(), "", "", false}};
+        remote.layers = {{"decoded", cache.string(), "", false}};
         remote.remote_url = "http://127.0.0.1:9/never-fetched";  // nothing listens: a fetch fails
         remote.http.retries = 0;
         vcr::Array array(remote, std::make_shared<vcr::MemoryCache>(1 << 20));
@@ -164,7 +164,7 @@ int main()
             std::ofstream(broken / "0.0.1", std::ios::binary).write("short", 5);
             vcr::ArraySpec b = spec;
             b.identity = broken.string();
-            b.layers = {{"array", broken.string(), "", "", false}};
+            b.layers = {{"array", broken.string(), "", false}};
             for (const char* mode : {"cache", "mmap", "slab"}) {
                 b.read_mode = std::string(mode) == "slab" ? "slab" : "mmap";
                 vcr::Array a(b, std::string(mode) == "cache" ? std::make_shared<vcr::MemoryCache>(1 << 20) : nullptr);

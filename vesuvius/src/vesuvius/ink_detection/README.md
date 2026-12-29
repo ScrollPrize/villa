@@ -5,7 +5,8 @@ inference, native tifxyz-guided 3D inference, label conversion, and aligned
 21-slice input preparation.
 
 For the complete config and CLI reference, see
-[`docs/ink_detection.md`](../../../docs/ink_detection.md).
+[`docs/ink_detection.md`](../../../docs/ink_detection.md). For sparse 3D scribble training, pseudo-scribble growth, and 3D inference (`vesuvius.ink_detection.stos`), see
+[`stos/README.md`](stos/README.md).
 
 ## Environment
 

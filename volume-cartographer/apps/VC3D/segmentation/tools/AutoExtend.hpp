@@ -7,6 +7,7 @@
 #include <vector>
 
 class QuadSurface;
+namespace vcr { class Array; }
 
 namespace segmentation
 {
@@ -42,6 +43,9 @@ struct AutoExtendStep
     // Normal queries with no usable normal (includes RK stages and derivatives).
     // Kept under the legacy steps_without_normal report key.
     int stepsWithoutNormal{0};
+    // Proposed vertices dropped because tracing or grid-join coherence checks
+    // rejected them (e.g. FoldBridge).
+    int rejectedVertices{0};
     // Set when the side had no edge to extend this round.
     std::string skipped;
 };
@@ -50,12 +54,14 @@ struct AutoExtendResult
 {
     std::vector<AutoExtendStep> steps;
     int added{0};
+    int rejectedVertices{0};
 };
 
 std::optional<AutoExtendResult> autoExtendSurface(QuadSurface& surface,
                                                   const ManualAddTool::SheetNormalFn& normal,
                                                   const AutoExtendOptions& options,
-                                                  std::string* status = nullptr);
+                                                  std::string* status = nullptr,
+                                                  vcr::Array* volume = nullptr);
 
 const char* extendSideName(ManualAddTool::ExtendSide side);
 std::optional<ManualAddTool::ExtendSide> extendSideFromName(const std::string& name);

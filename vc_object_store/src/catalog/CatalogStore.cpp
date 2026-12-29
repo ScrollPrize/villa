@@ -204,7 +204,7 @@ CatalogStoreReport updateCatalogRecords(ObjectStoreSession& session, const Attac
 
 void downloadFile(const std::string& url, const fs::path& path)
 {
-    vcr::HttpClient client(vcr::HttpOptions{});
+    auto& client = *vcr::httpClient();
     std::vector<std::uint8_t> body;
     if (!client.get(url, body)) throw std::runtime_error("cannot fetch " + url);
     fs::create_directories(path.parent_path());

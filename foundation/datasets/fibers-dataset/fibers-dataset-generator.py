@@ -1,5 +1,6 @@
 # Giorgio Angelotti - 2024
 import argparse
+from webknossos_connection import secure_wk_url
 import os
 import webknossos as wk
 from webknossos import webknossos_context
@@ -89,6 +90,8 @@ if __name__ == "__main__":
     parser.add_argument("--output_folder", required=True, help="Output folder path.")
     parser.add_argument("--token_path", default="token.txt",
                         help="Path to a file containing the WebKnossos token.")
+    parser.add_argument("--wk_url", required=True, type=secure_wk_url,
+                        help="HTTPS endpoint, or loopback HTTP through an SSH tunnel (see README.md).")
     args = parser.parse_args()
 
     # Read the token before any expensive work: the volume download needs it, and
@@ -147,7 +150,7 @@ if __name__ == "__main__":
 
     print("Loading volume (using webknossos)...")
 
-    WK_URL = "http://dl.ash2txt.org:8080"
+    WK_URL = args.wk_url
 
     ORGANIZATION_ID = "Scroll_Prize"
 

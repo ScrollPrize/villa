@@ -29,28 +29,26 @@ struct StoreMetadata {
     std::string sampleId, volumeId, scanId, name, createdAt, dataFormat;  // from the Open Data catalog
     Json documents = Json::object();  // file name (.zattrs too) or "catalog" -> the document as published
 };
-// The metadata of the store at `location` (or a numbered level of one). A missing,
-// unreadable or malformed document does not end the search; this never throws. The
-// default reader reads local stores and anonymous remote ones.
-StoreMetadata storeMetadata(const std::string& location, const MetadataReader& read = {});
-inline std::optional<double> storeVoxelSizeUm(const std::string& location, const MetadataReader& read = {})
+// The metadata of the store at `location` (or a numbered level of one), from its sidecar
+// documents. They are read like every file of a store: a local one at each call, a remote
+// one once and then from this process and the disk caches (see OpenOptions). A missing,
+// unreadable or malformed document does not end the search; this never throws.
+StoreMetadata storeMetadata(const std::string& location, const OpenOptions& options = {});
+inline std::optional<double> storeVoxelSizeUm(const std::string& location, const OpenOptions& options = {})
 {
-    return storeMetadata(location, read).voxelSizeUm;
+    return storeMetadata(location, options).voxelSizeUm;
 }
 // Everything known about the volume at `location`: its sidecar documents and, for a store
-// in a public channel, the Open Data catalog, one value per field with the store's
-// documents winning. A remote store's result is gathered only the first time: it is kept
-// with the volume in the disk caches (and for this process), and a kept copy is trusted
-// like a chunk. A local store's documents are read at each call. `refresh` reads both
-// sources as published now and replaces what was kept; if a source cannot be read, nothing
-// kept changes and the kept metadata is returned when there is one.
-StoreMetadata volumeMetadata(const std::string& location, const OpenOptions& options, bool refresh = false);
+// in a public channel, its entry in the Open Data catalog, one value per field with the
+// store's documents winning. Nothing of it is stored on its own: the store's files come
+// from the file cache and the entry from the catalog's cache, at every call. The store's
+// files never change; the catalog does, and is refreshed as a catalog
+// (catalog::loadCatalog).
+StoreMetadata volumeMetadata(const std::string& location, const OpenOptions& options);
 // Micrometers per voxel of the array at `levelKey` of its store, along Z, Y, X: level 0's
 // voxel size scaled by where the store's OME metadata places that level. An empty key is
 // level 0. nullopt when the store does not state a voxel size.
 std::optional<std::array<double, 3>> levelVoxelSizeZYX(const StoreMetadata& metadata, const std::string& levelKey);
-// Drops what this process remembers (not what is kept on disk).
-void forgetVolumeMetadata();
 Json storeMetadataJson(const StoreMetadata& metadata);
 StoreMetadata storeMetadataFromJson(const Json& json);
 

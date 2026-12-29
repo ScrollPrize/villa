@@ -19,8 +19,8 @@ REVIEWER = {"handle": "test", "email": "test@example.org"}
 
 
 def write_store(path, data):
-    group = zarr.open_group(str(path), mode="w")
-    group.create_dataset("0", data=data, chunks=(128, 128, 128), compressor=None)
+    group = zarr.open_group(str(path), mode="w", zarr_format=2)
+    group.create_array("0", data=data, chunks=(128, 128, 128), compressors=None)
     group.attrs["multiscales"] = [{"datasets": [{
         "path": "0", "coordinateTransformations": [{"type": "scale", "scale": [1.0, 1.0, 1.0]}]}]}]
     return str(path)

@@ -175,26 +175,28 @@ TEST_CASE("Packed prediction sheet normals preserve channel identity and odd bas
     CHECK_FALSE(doubles[1].sample.valid);
     // Policy sampling must preserve the corner-buffer reference exactly, with
     // channel chunking, replicated volume edges, invalid corners and bad points.
+    // The cache is emptied first and the policy sampler reads first, so the
+    // bytes that policy keeps can be counted.
     vc::lasagna::LasagnaNormalSamplerOptions fusedOptions;
     fusedOptions.channelCache=true;
-    fusedOptions.memoryCache=std::make_shared<vcr::MemoryCache>(1<<20);
+    const auto memory=vcr::cache::processMemoryCache();
+    memory->clear();
     vc::lasagna::LasagnaNormalSampler fused(normals,fusedOptions);
     auto referenceOptions=fusedOptions;
     referenceOptions.pointInterpolation=false;
-    referenceOptions.memoryCache=std::make_shared<vcr::MemoryCache>(1<<20);
     vc::lasagna::LasagnaNormalSampler reference(normals,referenceOptions);
     const std::vector<cv::Vec3f> locations{{0,0,0},{2,2,2},{4,0,0},{4,4,4},
         {-1,0,0},{8,0,0},{NAN,0,0},{INFINITY,0,0},{1,2,3},{2,2,2}};
     std::vector<vc::lasagna::LasagnaNormalSampler::FloatNormalSample> policyValues,cornerValues;
     (void)fused.sampleNormalBatch(locations,1,policyValues);
+    CHECK(memory->nbytes()==24);
+    CHECK(memory->size()==3);
     (void)reference.sampleNormalBatch(locations,1,cornerValues);
     REQUIRE(policyValues.size()==cornerValues.size());
     for(size_t i=0;i<locations.size();++i) {
         CHECK(policyValues[i].valid==cornerValues[i].valid);
         CHECK(policyValues[i].normal==cornerValues[i].normal);
     }
-    CHECK(fusedOptions.memoryCache->nbytes()==24);
-    CHECK(fusedOptions.memoryCache->size()==3);
     CHECK((fused.regionChannels()[0].array->cache_channels()==std::vector<int64_t>{0,4,5}));
     auto floatPacked=vcr::zarr::Writer::create(dir/"float",{
         .shape={7,2,2,2},.chunks={4,2,2,2},.dtype="<f4",.compressor="",.fillValue=0.});
@@ -214,23 +216,26 @@ TEST_CASE("Packed prediction sheet normals preserve channel identity and odd bas
         group.zarrPath=dir/"float";
     }
     const vc::lasagna::LasagnaDataset floatDataset(floatManifest);
-    fusedOptions.memoryCache=std::make_shared<vcr::MemoryCache>(1<<20);
-    referenceOptions.memoryCache=std::make_shared<vcr::MemoryCache>(1<<20);
+    memory->clear();
     vc::lasagna::LasagnaNormalSampler floatFused(floatDataset,fusedOptions),floatReference(floatDataset,referenceOptions);
     REQUIRE(floatFused.regionChannels()[0].float32);
     (void)floatFused.sampleNormalBatch(locations,1,policyValues);
+    CHECK(memory->nbytes()==96);
     (void)floatReference.sampleNormalBatch(locations,1,cornerValues);
     for(size_t i=0;i<locations.size();++i) {
         CHECK(policyValues[i].valid==cornerValues[i].valid);
         CHECK(policyValues[i].normal==cornerValues[i].normal);
     }
-    CHECK(fusedOptions.memoryCache->nbytes()==96);
-    vc::lasagna::LasagnaGroupArrays arrays(0);
-    const auto direction=vc::lasagna::bindLasagnaChannel(prediction.manifest(),"nx",arrays);
+    auto arrays=vc::lasagna::LasagnaGroupArrays::uncached(prediction);
+    const auto direction=vc::lasagna::bindLasagnaChannel(arrays,"nx");
     CHECK(vc::lasagna::sampleLasagnaChannel(direction,cv::Vec3d{2,2,2}).value()==255);
     CHECK(prediction.manifest().groupForChannel("sheet_nx")->channelIndex("sheet_nx")==4);
     auto bad=prediction.manifest(); bad.groups[0].channels.pop_back();  // drops the unused sheet_grad_mag
-    CHECK_THROWS(vc::lasagna::bindLasagnaChannel(bad,"nx",arrays));
+    {
+        const vc::lasagna::LasagnaDataset badDataset(bad);
+        auto badArrays=vc::lasagna::LasagnaGroupArrays::uncached(badDataset);
+        CHECK_THROWS(vc::lasagna::bindLasagnaChannel(badArrays,"nx"));
+    }
     CHECK_NOTHROW(vc::lasagna::fiberSheetNormalDataset(vc::lasagna::LasagnaDataset(bad)));
     bad.groups[0].channels.pop_back();  // drops sheet_ny
     CHECK_THROWS(vc::lasagna::fiberSheetNormalDataset(vc::lasagna::LasagnaDataset(bad)));
@@ -260,10 +265,10 @@ TEST_CASE("packed corner batches combine channels without changing corner values
                 "channels":["extra0","extra1","extra2","extra3","nx","ny","grad_mag"]}}})");
         const auto dataset=LasagnaDataset::open(root/"dataset.lasagna.json");
         for (bool channelCache : {false,true}) {
-            LasagnaGroupArrays arrays(1<<20,channelCache);
-            const auto nx=bindLasagnaChannel(dataset.manifest(),"nx",arrays);
-            const auto ny=bindLasagnaChannel(dataset.manifest(),"ny",arrays);
-            const auto mag=bindLasagnaChannel(dataset.manifest(),"grad_mag",arrays);
+            LasagnaGroupArrays arrays(dataset,channelCache);
+            const auto nx=bindLasagnaChannel(arrays,"nx");
+            const auto ny=bindLasagnaChannel(arrays,"ny");
+            const auto mag=bindLasagnaChannel(arrays,"grad_mag");
             const std::vector<const LasagnaChannelBinding*> bindings{&ny,&mag,&nx,&ny};
             const std::vector<cv::Vec3f> points{{0.2f,0.4f,0.8f},{1.9f,1.4f,1.1f},{2,2,2},{-1,0,0},{0.2f,0.4f,0.8f}};
             LasagnaCornerBatch batch;
@@ -277,12 +282,15 @@ TEST_CASE("packed corner batches combine channels without changing corner values
                     for(size_t k=0;k<8;++k)CHECK(batch.values[b][i][k]==scalar.values[i][k]);
             }
         }
+        // A sampler has no cache of its own: its arrays hold their chunks in
+        // the memory cache of the dataset's caches.
         LasagnaNormalSamplerOptions options;
-        options.autoCacheFraction=0.5;options.channelCache=true;
-        LasagnaNormalSampler automatic(dataset,options);
-        const auto channels=automatic.regionChannels();
+        options.channelCache=true;
+        LasagnaNormalSampler shared(dataset,options);
+        const auto channels=shared.regionChannels();
         REQUIRE(channels[0].array->memory_cache());
         CHECK(channels[0].array->memory_cache()==channels[1].array->memory_cache());
+        CHECK(channels[0].array->memory_cache()==vcr::cache::processMemoryCache());
         CHECK(channels[0].array->memory_cache()->max_bytes()>0);
     }
 }
@@ -539,9 +547,9 @@ TEST_CASE("validity masks companion corners without diluting width or presence")
         "y":{"zarr":"ny.zarr","scaledown":0,"channels":["ny"]},
         "w":{"zarr":"width.zarr","scaledown":0,"channels":["width"]}}})");
     auto dataset=LasagnaDataset::open(dir/"dataset.lasagna.json");
-    LasagnaGroupArrays arrays(1<<20);
-    const auto m=bindLasagnaChannel(dataset.manifest(),"grad_mag",arrays);
-    const auto w=bindLasagnaChannel(dataset.manifest(),"width",arrays);
+    LasagnaGroupArrays arrays(dataset);
+    const auto m=bindLasagnaChannel(arrays,"grad_mag");
+    const auto w=bindLasagnaChannel(arrays,"width");
     std::vector<std::vector<float>> out;
     sampleLasagnaVectorBatch({w},{{.5f,.5f,.5f},{1,1,1},{0,0,0}},out,false,&m);
     REQUIRE(out[0].size()==1); CHECK(out[0][0]==doctest::Approx(40));

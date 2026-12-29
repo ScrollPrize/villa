@@ -217,7 +217,7 @@ inline const std::string& sigv4_empty_payload()
 }
 
 // Headers that sign a `method` request of `url` (http(s)://host[:port]/path[?query]) for S3.
-// `extra` headers (lowercase names) are sent and signed as well. `payload` is the hex
+// `extra` headers are sent and signed as well (their names lowercased). `payload` is the hex
 // SHA-256 of the body.
 inline std::vector<std::pair<std::string, std::string>> sigv4_headers(
     const std::string& method, const std::string& url, const S3Key& key, const std::string& date,
@@ -260,7 +260,13 @@ inline std::vector<std::pair<std::string, std::string>> sigv4_headers(
     for (const auto& [k, v] : params)
         canonical_query += (canonical_query.empty() ? "" : "&") + k + "=" + v;
 
-    std::vector<std::pair<std::string, std::string>> headers = extra;
+    // (header names are signed lowercase, as S3 compares them: "Range" signed as such does not match)
+    std::vector<std::pair<std::string, std::string>> headers;
+    for (const auto& [name, value] : extra) {
+        std::string lower = name;
+        for (char& c : lower) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        headers.emplace_back(std::move(lower), value);
+    }
     headers.emplace_back("x-amz-content-sha256", payload);
     headers.emplace_back("x-amz-date", date);
     if (!key.session_token.empty())

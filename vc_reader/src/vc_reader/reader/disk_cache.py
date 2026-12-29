@@ -1,27 +1,23 @@
-"""The on-disk chunk caches of remote arrays, in the formats other tools already write.
+"""The on-disk caches of remote stores.
 
-The native reader finds caches, checks that they hold the requested array, creates level
-metadata where an append needs it, holds VC3D's lease, reads and appends chunks
-(``vc_reader/zarr.hpp``). Supported layouts:
+The native reader finds a cache, checks that it holds the requested array, and
+reads and appends to it (``vc_reader/zarr.hpp``). A remote store is immutable to
+its readers, so what was read from it is kept and not asked for again.
 
-* ``decoded`` (vc_reader, and vesuvius' ``RemoteChunkedArray``):
-  ``<root>/s3/<bucket>/<path>/<level>/`` is a zarr v2 array of the decoded
-  chunks, uncompressed or (vc_reader's ``compress_cache``) losslessly
-  Delta3D-encoded, as its ``.zarray`` says. vc_reader marks missing chunks with
-  ``<key>.missing``; vesuvius writes them as fill-valued chunks, which read the
-  same.
-* ``vc3d-mirror`` (VC3D ``ZarrMirror``): ``<root>/<name>-<fnv1a64(url)>/`` mirrors
-  the source group. Chunks are the source's stored bytes and ``<key>.empty``
-  marks a missing chunk.
-* ``vc3d-delta3d`` (VC3D ``Delta3d``): the same directory with a
-  ``.vc_delta3d_cache`` marker. Chunks are decoded voxels re-encoded with the
-  lossless VC-Delta3D codec, and missing chunks are marked under
-  ``.vc_cache_empty/<level>/<key>.empty``.
+Every node of a store has one folder, at its URL's own place under a cache
+directory, ``<root>/<scheme>/<host or bucket>/<path>/``:
 
-VC3D caches are used under VC3D's shared lease (``flock`` on
-``<root>/.<id>.vc_cache.lock``): VC3D only replaces a cache directory when it
-can take that lock exclusively. The entry ``"vc3d"`` in ``cache_dir`` stands for
-VC3D's configured remote cache root.
+* its chunks, as a zarr v2 array of the decoded chunks, uncompressed or
+  (``compress_cache``) losslessly Delta3D-encoded, as its ``.zarray`` says (also
+  what vesuvius' ``RemoteChunkedArray`` writes). A chunk the store does not
+  have is marked ``<key>.missing``; vesuvius writes those as fill-valued
+  chunks, which read the same.
+* the store's own files - its Zarr documents and its sidecars (``meta.json``,
+  ``metadata.json``) - under ``.vc_reader_source/<name>``, and
+  ``.vc_reader_source/<name>.missing`` for one the store does not have.
+
+A remote store is immutable: nothing re-reads one. The entry ``"vc3d"`` in ``cache_dir`` stands for VC3D's
+configured remote cache root.
 """
 
 from __future__ import annotations

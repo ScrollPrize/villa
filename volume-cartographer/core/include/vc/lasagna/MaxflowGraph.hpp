@@ -1,5 +1,6 @@
 #pragma once
 
+#include "vc/lasagna/Dataset.hpp"
 #include "vc/lasagna/Manifest.hpp"
 
 #include <array>
@@ -113,7 +114,7 @@ struct MaxflowGraphBuildReport {
     const MaxflowGraphBuildOptions& options = {});
 
 [[nodiscard]] MaxflowPredDtVolume loadPredDtPassability(
-    const LasagnaDatasetManifest& manifest,
+    const LasagnaDataset& dataset,
     const MaxflowManifestBuildOptions& options);
 
 [[nodiscard]] MaxflowGraphBuildReport buildMaxflowGraphFromManifest(

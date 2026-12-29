@@ -14,13 +14,14 @@ After loading the volume, the script:
 
 Usage Examples:
   -- Load from TIFF:
-    python voxels-to-skeleton.py --tiff_path input_volume.tiff --output_nml output_annotation.nml
+    python voxels-to-skeleton.py --tiff_path input_volume.tiff --output_nml output_annotation.nml --wk_url https://YOUR-WEBKNOSSOS-HOST
   
   -- Load from WebKnossos:
-    python voxels-to-skeleton.py --dataset_name my_dataset --x_start 100 --y_start 200 --z_start 50 --size 256 --token_path token.txt --output_nml output_annotation.nml
+    python voxels-to-skeleton.py --dataset_name my_dataset --x_start 100 --y_start 200 --z_start 50 --size 256 --token_path token.txt --output_nml output_annotation.nml --wk_url https://YOUR-WEBKNOSSOS-HOST
 """
 
 import argparse
+from webknossos_connection import secure_wk_url
 from pathlib import Path
 from collections import defaultdict
 from tqdm import tqdm
@@ -54,7 +55,7 @@ def download_volume_from_webknossos(dataset_name: str,
                                     x_start: int, y_start: int, z_start: int,
                                     size: int,
                                     token: str,
-                                    wk_url: str = "http://dl.ash2txt.org:8080",
+                                    wk_url: str,
                                     organization_id: str = "Scroll_Prize") -> np.ndarray:
     """
     Download a volume chunk from a remote WebKnossos dataset.
@@ -72,7 +73,7 @@ def download_volume_from_webknossos(dataset_name: str,
         axes=('x', 'y', 'z')
     )
 
-    with webknossos_context(url=wk_url, token=token):
+    with webknossos_context(url=secure_wk_url(wk_url), token=token):
         ds = wk.Dataset.open_remote(dataset_name, organization_id)
         volume_layer = ds.get_layer("Fibers")
         # Get the highest available magnification (e.g., "1")
@@ -266,7 +267,7 @@ def main():
     parser.add_argument("--size", type=int, help="Cubic chunk size for bounding box (WebKnossos mode).")
     
     parser.add_argument("--token_path", default="token.txt", help="Path to a file containing the WebKnossos token.")
-    parser.add_argument("--wk_url", default="http://dl.ash2txt.org:8080", help="WebKnossos URL.")
+    parser.add_argument("--wk_url", required=True, type=secure_wk_url, help="WebKnossos URL.")
     parser.add_argument("--organization_id", default="Scroll_Prize", help="WebKnossos organization ID.")
     
     parser.add_argument("--output_nml", required=True, help="Path to save the output .nml annotation file.")

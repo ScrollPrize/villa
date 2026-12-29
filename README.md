@@ -4,15 +4,21 @@
 [![Stars][stars-badge]][stars-url]
 [![Discord chat][discord-badge]][discord-url]
 
-Vesuvius Challenge is a machine learning and computer vision competition to read the Herculaneum scrolls.  
-This repository contains the source code for Vesuvius Challenge: scroll tools, libraries, our website, data processing scripts, and [more](https://github.com/ScrollPrize/villa/blob/main/scrollprize.org/docs/20_community_projects.md).
+Vesuvius Challenge is an open science research organization reading the carbonized Herculaneum scrolls without unrolling them.  
+This repository contains the source code for Vesuvius Challenge: scroll tools, libraries, our website, and data processing scripts.
 
 ---
 
 ## Libraries for Accessing Scrolls
 
+### [vc_reader](vc_reader/)
+Tools for working with Vesuvius Challenge data: discover scans and annotations, read and sample large CT volumes, and transform image and label inputs on CPU or CUDA for PyTorch training pipelines.
+
 ### [vesuvius](vesuvius/)
 A Python library for accessing CT scans of ancient scrolls, and for training and running the ML models used throughout the pipeline (e.g. surface prediction).
+
+### [vc_object_store](vc_object_store/)
+A SQLite object database (`.vcobj`) for scroll geometry: surfaces, fibers, point collections, tracks and umbilici, with revision history and links between objects. Used by VC3D and spiral fitting.
 
 ---
 
@@ -30,7 +36,7 @@ A self-supervised 3D DINO implementation for learning volumetric representations
 
 ---
 
-## Automatic Unwrapping (Segmentation) Pipelines
+## Unwrapping (Segmentation) Pipelines
 
 ### [VC3D (surface tracer)](volume-cartographer)
 A semi-automatic segmentation pipeline to extract papyrus sheets from CT scans of ancient scrolls.
@@ -57,23 +63,32 @@ Released model checkpoints.
 ### [Weights & Biases](https://wandb.ai/vesuvius-challenge/projects)
 Training run logs.
 
+### [gpu_manager](gpu_manager/)
+A cooperative manager for sharing CPU, GPU and VRAM budgets between jobs on one machine.
+
 ---
 
-## Deprecated
+## Citing
 
-### [thaumato-anakalyptor](deprecated/thaumato-anakalyptor/)
-A semi-automatic segmentation pipeline to extract papyrus sheets from CT scans of ancient scrolls.  
-Originally developed by [Julian Schilliger](https://github.com/schillij95). Superseded by [VC3D](volume-cartographer) and [lasagna](lasagna/).
+If you use any software from this repository in academic work, please cite:
 
-### [vesuvius-c](deprecated/vesuvius-c/)
-A single-header C library for accessing CT scans of ancient scrolls.
+```bibtex
+@misc{angelotti2026complete,
+  title         = {Complete virtual unwrapping and reading of a rolled Herculaneum papyrus},
+  author        = {Angelotti, Giorgio and Parsons, Stephen and Nicolardi, Federica and Nader, Youssef and Johnson, Sean and Josey, David and Henderson, Paul and Schilling, Hendrik and Rudolph, Johannes and McDonald, Forrest and Rafael Dal Pr{\'a}, Elian and Tafforeau, Paul and Mirone, Alessandro and Parker, C. Seth and Posma, Jan Paul and Kyles, Benjamin and Vergara, Claudio and Lavorante, Alessia and Villa, Rossella and Robustelli, Maria Chiara and D'Angelo, Marzia and Del Mastro, Gianluca and McOsker, Michael and Fleischer, Kilian and Chapman, Christy and Friedman, Nat and Seales, W. Brent},
+  year          = {2026},
+  eprint        = {2606.29085},
+  archivePrefix = {arXiv},
+  url           = {https://arxiv.org/abs/2606.29085}
+}
+```
 
-### [crackle-viewer](deprecated/crackle-viewer/)
-A GUI tool to inspect and label ink on virtually unwrapped segments of ancient scrolls.  
-Originally developed by [Julian Schilliger](https://github.com/schillij95).
+Some tools ask for additional citations:
 
-### [discord_chatbot](deprecated/discord_chatbot/)
-A Retrieval-Augmented Generation chatbot for answering questions from Discord chat history.
+- **[spiral fitting](spiral-fitting/)**: please also cite Henderson, *Virtually Unrolling the Herculaneum Papyri by Diffeomorphic Spiral Fitting*, WACV 2026 (BibTeX in the [spiral-fitting README](spiral-fitting/README.md#citing)).
+- **[VC3D](volume-cartographer/)**: please also cite EduceLab's original Volume Cartographer ([doi:10.5281/zenodo.4604881](https://doi.org/10.5281/zenodo.4604881)), using the citation given on that Zenodo record.
+
+Publications that use Vesuvius Challenge data must also cite the dataset; see [How to Cite](https://scrollprize.org/data#how-to-cite).
 
 [licence-badge]: https://img.shields.io/github/license/ScrollPrize/villa?color=blue
 [licence-url]: https://github.com/ScrollPrize/villa/blob/main/LICENSE

@@ -2,6 +2,7 @@
 #include "vc_reader/zarr.hpp"
 #include "vc_reader/native/array.hpp"
 #include "vc_reader/sftp.hpp"
+#include "vc_reader/source_reader.hpp"
 #include "vc_reader/native/http.hpp"
 #include "sftp_fixture.hpp"
 
@@ -147,7 +148,30 @@ int main(int argc, char** argv)
                     std::to_string(shard.size()), "suffix range");
         const auto listed = vcr::sftp::Fetcher().list(sftp_fixture::url(root));
         require(listed.size() == 3 && listed[0].directory && listed[0].name == "bin", "directory listing");
-        std::cout << "sftp:// v2, ssh:// alias, sharded v3, ranges and listing passed\n";
+
+        // A file's SFTP tag is its size and modification time: not a version of its
+        // bytes, since a file rewritten with both unchanged keeps it. Range reads
+        // report no version, so a reader pins such a file by content instead.
+        {
+            const auto grid = root / "grid.bin";
+            write_text(grid, std::string(4096, 'a'));
+            const auto when = fs::last_write_time(grid);
+            vcr::sources::EncodedFiles files(vcr::sources::defaultOptions());
+            const auto first = files.readRanges(sftp_fixture::url(grid), {{0, 8}, {4000, 8}});
+            require(first.version.empty() && first.parts[0] == "aaaaaaaa", "sftp range reads report no version");
+            write_text(grid, std::string(4096, 'b'));
+            fs::last_write_time(grid, when);  // the same size and modification time
+            const auto second = files.readRanges(sftp_fixture::url(grid), {{0, 8}});
+            require(second.version.empty() && second.parts[0] == "bbbbbbbb", "a same-size, same-time rewrite is read");
+            bool refused = false;
+            try {
+                (void)files.readRanges(sftp_fixture::url(grid), {{0, 8}}, http.get_range(sftp_fixture::url(grid), body, "0-7", 8).etag);
+            } catch (const vcr::sources::EncodedFiles::Changed&) {
+                refused = true;
+            }
+            require(refused, "an sftp tag is not taken for a version");
+        }
+        std::cout << "sftp:// v2, ssh:// alias, sharded v3, ranges, listing and versions passed\n";
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n';
         return 1;

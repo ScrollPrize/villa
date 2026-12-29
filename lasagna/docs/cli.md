@@ -7,7 +7,8 @@
 Each part provides `add_args(parser)` + `from_args(args)`:
 
 - **data**: [`cli_data.py`](../cli_data.py)
-  - `--input` path to `.lasagna.json` volume manifest
+  - `--input` path or `https://` / `s3://` URL of a `.lasagna.json` volume manifest (see the README's
+    "Fitting published predictions without downloading them")
   - `--device` (default `cuda`)
   - `--seed cx cy cz` seed point in fullres voxels
   - `--model-w`, `--model-h` model extent in fullres voxels
@@ -28,7 +29,7 @@ Each part provides `add_args(parser)` + `from_args(args)`:
 - **opt**: [`cli_opt.py`](../cli_opt.py)
   - `--snapshot-interval` save model snapshots every N steps
   - `--corr-snap` correction point snap mode
-  - `--normal-mask-zero` mask zero-normal vertices in direction loss
+  - `--normal-mask-zero` drop vertices without a source normal from the direction loss, using the `normal_valid` channel of `labels_to_lasagna_normals.py` output (older volumes: stored (nx, ny) = (0, 0), which also drops valid normals along z)
 
 ## fit.py-specific arguments
 
@@ -71,7 +72,7 @@ For VC3D integration, VC3D is transport only: it sends the selected tifxyz/model
 ### Stored surfaces (VC3D)
 
 VC3D works on surfaces in a VC object store, never on tifxyz directories. Start the service with `--store LOCATION`:
-a store file, or the endpoint of the `vc_object_server` that hosts the store (`http://host:8750`, e.g. through an SSH
+a store file, or the endpoint of the `vc_object_server` that hosts the store (`https://host:8750`, e.g. through an SSH
 tunnel), so a service on another machine works on the store VC3D attached; `/health` reports its `store_uuid`. VC3D
 starts its internal service on its attached store (file or endpoint) with `--shared-store`. A VC3D request names that store
 (`store_uuid`) and the volume it works in (`volume_uuid`); its selected surface references are

@@ -40,6 +40,11 @@ def _debug_cuda_sync(label: str) -> None:
 			torch.cuda.synchronize()
 		except RuntimeError as exc:
 			raise RuntimeError(f"CUDA failure after {label}") from exc
+	elif torch.backends.mps.is_available():
+		try:
+			torch.mps.synchronize()
+		except RuntimeError as exc:
+			raise RuntimeError(f"MPS failure after {label}") from exc
 
 
 def _cuda_mem_debug_enabled() -> bool:
@@ -1496,6 +1501,8 @@ def optimize(
 	def _timing_cuda_sync() -> None:
 		if torch.cuda.is_available():
 			torch.cuda.synchronize()
+		elif torch.backends.mps.is_available():
+			torch.mps.synchronize()
 
 	def _truthy(value) -> bool:
 		if isinstance(value, bool):
@@ -2569,6 +2576,7 @@ def optimize(
 				mesh_normals=True,
 				ext_surfaces=(self_map_mode == "off"),
 			))
+		stage_needs = stage_needs.with_normal_validity(data)
 		if not is_cyl_shelling_stage:
 			print(
 				f"[optimizer] {label}: forward_needs={stage_needs.summary()} "
@@ -3306,6 +3314,7 @@ def optimize(
 			_stage_done(f"{label}.ensure_data", _t)
 
 		def _prefetch_model_points(needs_: fit_model.ModelForwardNeeds, *, sync: bool = True) -> None:
+			needs_ = needs_.with_normal_validity(data)
 			if not _active_caches:
 				return
 			with torch.no_grad():

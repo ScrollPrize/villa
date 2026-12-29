@@ -180,7 +180,7 @@ def test_native_normal_interpolation_and_validity(tmp_path, capsys):
     manifest.write_text(json.dumps({"version":2, "source_to_base":1,
         "base_shape_zyx":[8,8,8], "grad_mag_encode_scale":1000,
         "grad_mag_factor":.25, "groups":groups}))
-    sampler = NormalSampler(str(manifest), str(tmp_path / "cache"))
+    sampler = NormalSampler(str(manifest))
     points = np.array([[1.5,2,2], [1,1,1], [6,6,6], [2,2,2]], dtype=np.float32)
     normals, valid = sampler.sample(points)
     assert valid.tolist() == [True, False, False, True]

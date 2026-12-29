@@ -513,9 +513,16 @@ void QuadSurface::pointAt(float column, float row, float* xyz, float* normal, fl
     surface->pointsAt(local, 1, xyz, normal, columnTangent, rowTangent);
 }
 
+std::uint64_t QuadSurface::nextPointsStamp()
+{
+    static std::atomic<std::uint64_t> last{0};
+    return last.fetch_add(1, std::memory_order_relaxed) + 1;
+}
+
 void QuadSurface::dropPointSurface() const
 {
     std::lock_guard<std::mutex> lock(_cacheMutex);
+    _pointsStamp.store(nextPointsStamp(), std::memory_order_release);
     _pointSurface.reset();
     _windowQueries.store(0, std::memory_order_relaxed);
 }
@@ -681,6 +688,7 @@ cv::Mat_<cv::Vec3f> QuadSurface::pointsForStorage()
 cv::Mat_<cv::Vec3f> QuadSurface::pointsForStorage(const cv::Rect& rectangle)
 {
     ensureLoaded();
+    dropPointSurface();  // the result can be a writable view
     const auto area = rectangle & cv::Rect(cv::Point{}, _points->size());
     auto points = (*_points)(area);
     if (maskedVertices.empty()) return points;
@@ -1439,6 +1447,12 @@ void QuadSurface::rotate(float angleDeg)
         for (auto& [name, values] : _channels) {
             if (values.empty() || name == "mask" || name == "growth_exclusions") continue;
             const double sx = double(values.cols) / sourceSize.width, sy = double(values.rows) / sourceSize.height;
+            if (name == "inpaint_support") {
+                // The flags were scored on vertices that resampling replaces.
+                values = cv::Mat(int(dstSize.height * sy), int(dstSize.width * sx), values.type(), cv::Scalar::all(0));
+                if (meta.is_object()) meta.erase(name);
+                continue;
+            }
             const cv::Matx33d toGrid(1/sx, 0, .5/sx-.5, 0, 1/sy, .5/sy-.5, 0, 0, 1);
             const cv::Matx33d toChannel(sx, 0, .5*sx-.5, 0, sy, .5*sy-.5, 0, 0, 1);
             const cv::Matx33d gridRotation(rotation.at<double>(0,0), rotation.at<double>(0,1), rotation.at<double>(0,2),

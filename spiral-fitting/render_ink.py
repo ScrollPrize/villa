@@ -42,6 +42,7 @@ import subprocess
 import uuid
 import tempfile
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
 
 import click
 import numpy as np
@@ -54,6 +55,72 @@ Image.MAX_IMAGE_PIXELS = None
 
 from surface_orientation import METADATA_KEY as LAYOUT_METADATA_KEY
 from tifxyz import load_tifxyz, save_tifxyz
+
+
+GIB = 1 << 30
+RENDERER_DEFAULT_CACHE_GIB = 16
+
+
+def linux_cgroup_memory_limits(proc=Path('/proc/self')):
+    """Read finite v1/v2 memory limits on the process's cgroup and its ancestors."""
+    paths = {Path('/sys/fs/cgroup/memory.max'), Path('/sys/fs/cgroup/memory/memory.limit_in_bytes')}
+    try:
+        memberships = [line.split(':', 2) for line in (proc / 'cgroup').read_text().splitlines()
+                       if line.count(':') >= 2]
+        mounts = (proc / 'mountinfo').read_text().splitlines()
+    except OSError:
+        memberships, mounts = [], []
+
+    for line in mounts:
+        mount, sep, filesystem = line.partition(' - ')
+        if not sep:
+            continue
+        fields, fs = mount.split(), filesystem.split()
+        if len(fields) < 5 or len(fs) < 3:
+            continue
+        if fs[0] == 'cgroup2':
+            filename = 'memory.max'
+            group = next((path for number, controllers, path in memberships
+                          if number == '0' and not controllers), None)
+        elif fs[0] == 'cgroup' and 'memory' in fs[2].split(','):
+            filename = 'memory.limit_in_bytes'
+            group = next((path for _, controllers, path in memberships
+                          if 'memory' in controllers.split(',')), None)
+        else:
+            continue
+        if group is None or '..' in Path(group).parts:
+            continue
+        root, mountpoint = (Path(re.sub(r'\\([0-7]{3})', lambda m: chr(int(m[1], 8)), field))
+                            for field in fields[3:5])
+        try:
+            relative = Path(group).relative_to(root)
+        except ValueError:
+            continue
+        current = mountpoint / relative
+        paths.update(parent / filename for parent in (current, *current.parents)
+                     if parent.is_relative_to(mountpoint))
+
+    for path in paths:
+        try:
+            limit = int(path.read_text().strip())
+        except (OSError, ValueError):  # cgroup v2 writes "max" for an unlimited hierarchy.
+            continue
+        if 0 < limit < 1 << 60:  # cgroup v1 uses a near-LONG_MAX sentinel for unlimited.
+            yield limit
+
+
+def usable_memory_bytes():
+    """Match the renderer's physical RAM / cgroup ceiling where it is known."""
+    limits = []
+    try:
+        pages, page_size = os.sysconf('SC_PHYS_PAGES'), os.sysconf('SC_PAGE_SIZE')
+        if pages > 0 and page_size > 0:
+            limits.append(pages * page_size)
+    except (AttributeError, OSError, ValueError):
+        pass
+    if sys.platform.startswith('linux'):
+        limits.extend(linux_cgroup_memory_limits())
+    return min(limits, default=0)
 
 
 def default_lasagna_dir(script_path=__file__):
@@ -330,15 +397,66 @@ def trim_tifxyz_to_valid(tifxyz_path):
     return (h, w), (int(r1 - r0), int(c1 - c0))
 
 
+# Pixels per block for the blockwise steps below, which keeps their temporary copies small
+# next to the strip.
+BLOCK_PIXELS = 1 << 22
+
+
 def max_composite(tif_paths):
+    """Max-composite the slice TIFFs, folding each slice in by row bands and in place, so
+    memory holds the composite and one decoded slice. np.asarray of a whole slice would copy
+    it (Pillow's tobytes), and np.maximum without out= would allocate another full array."""
     composite = None
-    for tif_path in tif_paths:
-        layer = np.asarray(Image.open(tif_path))
-        if composite is None:
-            composite = layer
-        else:
-            composite = np.maximum(composite, layer)
+    for i, tif_path in enumerate(tif_paths):
+        with Image.open(tif_path) as im:
+            im.load()
+            if i == 0:
+                first = (im.mode, im.size)
+            elif (im.mode, im.size) != first:
+                raise ValueError(f'{tif_path} is {(im.mode, im.size)}, the first slice {first}')
+            width, height = im.size
+            rows = max(1, BLOCK_PIXELS // width)
+            for y0 in range(0, height, rows):
+                band = np.asarray(im.crop((0, y0, width, min(height, y0 + rows))))
+                if composite is None:
+                    composite = np.empty((height,) + band.shape[1:], band.dtype)
+                out = composite[y0:y0 + rows]
+                if i == 0:
+                    out[...] = band
+                else:
+                    np.maximum(out, band, out=out)
     return composite
+
+
+def scale_to_uint8(comp):
+    """Scale a composite to 8 bits with its 95th percentile at 255, clipping above.
+
+    Returns (strip8, p95) with the same pixels and p95 as
+    ``np.clip(comp.astype(np.float32) / p95, 0, 1) * 255`` cast to uint8. For uint8/uint16
+    composites (what vc_render_tifxyz writes) that expression is applied to each possible
+    value once and the strip is looked up in the result, so no full-size float copy of the
+    strip is made."""
+    if comp.dtype.kind != 'u' or comp.dtype.itemsize > 2:
+        strip = comp.astype(np.float32)
+        p95 = np.percentile(strip, 95)
+        strip = np.clip(strip / p95, 0, 1) * 255 if p95 > 0 else strip
+        return strip.astype(np.uint8), p95
+    # The percentile interpolates between the 'lower' and 'higher' order statistics. When
+    # they are equal, as they nearly always are in a large integer strip, the float32
+    # percentile is exactly that value; otherwise compute it on a float32 copy of the strip.
+    lower = np.percentile(comp, 95, method='lower')
+    if lower == np.percentile(comp, 95, method='higher'):
+        p95 = np.float32(lower)
+    else:
+        p95 = np.percentile(comp.astype(np.float32), 95, overwrite_input=True)
+    lut = np.arange(np.iinfo(comp.dtype).max + 1, dtype=np.float32)
+    lut = (np.clip(lut / p95, 0, 1) * 255 if p95 > 0 else lut).astype(np.uint8)
+    strip8 = np.empty(comp.shape, dtype=np.uint8)
+    # np.take makes an intp copy of its indices, so look the strip up a block at a time.
+    src, dst = comp.reshape(-1), strip8.reshape(-1)
+    for i in range(0, src.size, BLOCK_PIXELS):
+        np.take(lut, src[i:i + BLOCK_PIXELS], out=dst[i:i + BLOCK_PIXELS])
+    return strip8, p95
 
 
 def strip_jpg_paths(collect_dir, name):
@@ -411,6 +529,10 @@ def publish_render_tifs(per_mesh_ink, tif_paths):
 @click.option('--scale', type=float, default=0.25, show_default=True)
 @click.option('--scale-segmentation', type=float, default=1.0, show_default=True, help='Passed through to vc_render_tifxyz as --scale-segmentation: multiply mesh coordinates by this factor before sampling, for meshes traced in a different-resolution frame than --volume (e.g. 4 for a mesh in a 4x downsampled frame)')
 @click.option('--group-idx', type=int, default=1, show_default=True)
+@click.option('--cache-gb', type=click.IntRange(min=1),
+              help='Decoded chunk cache per vc_render_tifxyz process, in GiB. With concurrent '
+                   'renders the default shares one renderer budget across workers. Remote disk '
+                   'cache uses [perf] remote_cache_max_gib in VC3D.ini.')
 @click.option('--num-slices', type=int, default=5, show_default=True)
 @click.option('--num-processes', '-j', type=int, default=1, show_default=True, help='Number of meshes to render (and flatten) concurrently')
 @click.option('--flatten/--no-flatten', default=True, show_default=True, help='SLIM-flatten each concatenated mesh before rendering')
@@ -433,7 +555,7 @@ def publish_render_tifs(per_mesh_ink, tif_paths):
 @click.option('--lasagna-config', default='', help='Base lasagna flatten config json. Default: <lasagna-dir>/configs/flatten_fast_nofilter.json')
 @click.option('--lasagna-fit-script', default='', help='Lasagna fit entrypoint run for the full-scroll flatten. Default: _run_flatten_threaded.py if present, else fit.py')
 @click.option('--lasagna-device', default='cuda', show_default=True, help='--device passed to the lasagna flattener for the full-scroll flatten')
-def main(meshes_dir, volume, remote_url, vc_render_bin, scale, scale_segmentation, group_idx, num_slices, num_processes,
+def main(meshes_dir, volume, remote_url, vc_render_bin, scale, scale_segmentation, group_idx, cache_gb, num_slices, num_processes,
          flatten, flatboi_bin, flatten_keep,
          flatten_iters, flatten_energy, flatten_tol, flatten_inpaint, pre_erode,
          keep_largest, flatboi_threads,
@@ -583,6 +705,21 @@ def main(meshes_dir, volume, remote_url, vc_render_bin, scale, scale_segmentatio
             full_items.append((flat_name, flat_path))
 
     render_items = chunks + full_items
+    render_workers = max(1, min(num_processes, len(render_items)))
+    if cache_gb is None and render_workers > 1:
+        # One renderer defaults to at most 16 GiB, or half its usable memory when known.
+        # Keep the combined decoded cache within that same budget.
+        memory = usable_memory_bytes()
+        budget_gb = min(RENDERER_DEFAULT_CACHE_GIB, memory // (2 * GIB)) if memory else RENDERER_DEFAULT_CACHE_GIB
+        if budget_gb < 2:
+            render_workers = 1
+            click.echo('Using one renderer because the shared cache budget is below 2 GiB. '
+                       'Set --cache-gb to override.', err=True)
+        else:
+            render_workers = min(render_workers, budget_gb)
+            cache_gb = budget_gb // render_workers
+            click.echo(f'Render cache: {cache_gb} GiB per worker across {render_workers} concurrent '
+                       f'renders (shared budget: {budget_gb} GiB).')
 
     # Render ink from each (flattened, if enabled) mesh and max-composite it into a strip jpg.
     def render(name, concat_path):
@@ -603,6 +740,8 @@ def main(meshes_dir, volume, remote_url, vc_render_bin, scale, scale_segmentatio
             ]
             if scale_segmentation != 1.0:
                 render_cmd += ['--scale-segmentation', str(scale_segmentation)]
+            if cache_gb is not None:
+                render_cmd += ['--cache-gb', str(cache_gb)]
             if remote_url:
                 render_cmd += ['--remote-url', remote_url]
             subprocess.run(render_cmd, check=True)
@@ -613,11 +752,14 @@ def main(meshes_dir, volume, remote_url, vc_render_bin, scale, scale_segmentatio
 
     rendered_strips = 0
     empty_strips = []
-    with ThreadPoolExecutor(max_workers=max(1, num_processes)) as pool:
+    with ThreadPoolExecutor(max_workers=render_workers) as pool:
         futures = {pool.submit(render, name, cp): name for name, cp in render_items}
         for n, future in enumerate(as_completed(futures)):
-            name = futures[future]
+            # A future keeps its result alive: drop it so each composite can be freed once
+            # its strip is written, instead of all of them staying in memory until the end.
+            name = futures.pop(future)
             comp = future.result()
+            del future
             if comp is None:
                 remove_strip_jpgs(collect_dir, name)
                 print(f'[{n + 1}/{len(render_items)}] {name}: WARNING no tifs produced, skipping')
@@ -634,10 +776,8 @@ def main(meshes_dir, volume, remote_url, vc_render_bin, scale, scale_segmentatio
                     # current output. Remove it rather than leave a stale success artifact.
                     remove_strip_jpgs(collect_dir, name)
                     continue
-            strip = comp.astype(np.float32)
-            p95 = np.percentile(strip, 95)
-            strip = np.clip(strip / p95, 0, 1) * 255 if p95 > 0 else strip
-            strip8 = strip.astype(np.uint8)
+            strip8, p95 = scale_to_uint8(comp)
+            del comp
             # Stage all JPGs before replacing old outputs. This keeps the last usable
             # strip if image encoding fails midway through writing a tiled result.
             width = write_strip_jpgs(strip8, name, collect_dir, max_strip_width)

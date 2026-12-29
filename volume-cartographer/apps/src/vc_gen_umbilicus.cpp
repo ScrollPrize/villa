@@ -417,12 +417,14 @@ int main(int argc, char** argv)
                 Estimate e;
                 e.slice = slice;
                 e.repeat = task.repeat;
-                e.gridSize = grid->size();
                 if (baseSeed) {
                     e.seed = static_cast<std::uint32_t>(*baseSeed + slice +
                                                         1000 * static_cast<std::uint32_t>(task.repeat));
                 }
                 e.point = align_and_extract_umbilicus(*grid, e.seed, static_cast<float>(uncrush));
+                // After the read: a slice read a part at a time may have been
+                // read whole meanwhile, and then its dimensions are that copy's.
+                e.gridSize = grid->size();
                 if (std::isnan(e.point[0]) || std::isnan(e.point[1])) {
                     std::lock_guard<std::mutex> lock(reportMutex);
                     std::cerr << "slice " << slice << ": no segments, skipped" << std::endl;
@@ -450,6 +452,17 @@ int main(int argc, char** argv)
         }
         for (auto& thread : pool) {
             thread.join();
+        }
+    }
+
+    // With range reads, a slice whose read failed answered with no paths, as an
+    // empty one does: an estimate from it is wrong or missing, so nothing is
+    // written (GrowPatch does the same before it saves a patch).
+    if (volume) {
+        if (const uint64_t readFailures = volume->readFailures()) {
+            std::cerr << "Error: normal grid reads failed " << readFailures
+                      << " time(s); nothing was written." << std::endl;
+            return EXIT_FAILURE;
         }
     }
 

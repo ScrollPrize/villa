@@ -20,13 +20,16 @@ constexpr double kBottomCrossSliceLineStepFactor = 1.5;
 // arclength map (intersection inspection follow slices).
 constexpr double kControlPointSnapLinePositionThreshold = 0.25;
 
-// Along-line motion in the current cut is measured in base-voxel arclength,
-// not vertex indices: the dense line is 4 vx per vertex in trace spans and
-// ~32 vx in cspline/Lasagna spans, so index steps moved 8x faster in one than
-// the other. One shift+wheel notch (at slice step size 1) moves one strip
-// column; Space snaps onto a control within a quarter of a column.
-constexpr double kShiftScrollLineStepBaseVoxels =
-    vc::lasagna::kLineViewAlongSamplingDistanceBaseVoxels;
+// One wheel notch of every Shift+wheel gesture in the Line Annotation panes
+// moves the viewer's Z-scroll sensitivity in base voxels, the same distance a
+// notch moves a plane in the ordinary viewers: along the line and straight
+// ahead in the current cut, and along the normal in the side cut. The setting
+// is used as it is (0.5 is half a voxel); nothing is rounded.
+//
+// Along-line motion is measured in base-voxel arclength, not vertex indices:
+// the dense line is 4 vx per vertex in trace spans and ~32 vx in
+// cspline/Lasagna spans, so index steps moved 8x faster in one than the other.
+// Space snaps onto a control within a quarter of a strip column.
 constexpr double kControlPointSnapArclengthBaseVoxels =
     vc::lasagna::kLineViewAlongSamplingDistanceBaseVoxels * 0.25;
 
@@ -45,41 +48,43 @@ inline bool lineArclengthsUsable(const std::vector<double>& cumulativeArclengths
     return lineArclengthsUsable(cumulativeArclengths, cumulativeArclengths.size());
 }
 
-inline int shiftScrollLineStepSize(int viewerSliceStepSize)
+// Base voxels per wheel notch for a Z-scroll sensitivity; one voxel when the
+// sensitivity is not a positive number.
+inline double shiftScrollStepVoxels(double zScrollSensitivity)
 {
-    return std::max(1, viewerSliceStepSize);
+    return std::isfinite(zScrollSensitivity) && zScrollSensitivity > 0.0 ? zScrollSensitivity : 1.0;
 }
 
+// Index-based step, for a line without a usable arclength map: `stepSize`
+// line positions per notch.
 inline double shiftedLinePosition(double currentPosition,
                                   int scrollSteps,
-                                  int viewerSliceStepSize,
+                                  double stepSize,
                                   int linePointCount)
 {
     if (linePointCount <= 0) {
         return currentPosition;
     }
     const double maxLinePosition = static_cast<double>(linePointCount - 1);
-    const double delta = static_cast<double>(scrollSteps) *
-                         static_cast<double>(shiftScrollLineStepSize(viewerSliceStepSize));
+    const double delta = static_cast<double>(scrollSteps) * shiftScrollStepVoxels(stepSize);
     return std::clamp(currentPosition + delta, 0.0, maxLinePosition);
 }
 
 // Arclength-based sibling of shiftedLinePosition: each notch moves
-// kShiftScrollLineStepBaseVoxels * step size along the optimized polyline.
+// `voxelsPerNotch` base voxels along the optimized polyline.
 // Without a usable arclength map it falls back to the index-based step.
 inline double shiftedLinePositionByArclength(double currentPosition,
                                              int scrollSteps,
-                                             int viewerSliceStepSize,
+                                             double voxelsPerNotch,
                                              const std::vector<double>& cumulativeArclengths)
 {
     const int linePointCount = static_cast<int>(cumulativeArclengths.size());
     if (!lineArclengthsUsable(cumulativeArclengths)) {
-        return shiftedLinePosition(currentPosition, scrollSteps, viewerSliceStepSize, linePointCount);
+        return shiftedLinePosition(currentPosition, scrollSteps, voxelsPerNotch, linePointCount);
     }
     const double maxLinePosition = static_cast<double>(linePointCount - 1);
     const double deltaBaseVoxels = static_cast<double>(scrollSteps) *
-                                   static_cast<double>(shiftScrollLineStepSize(viewerSliceStepSize)) *
-                                   kShiftScrollLineStepBaseVoxels;
+                                   shiftScrollStepVoxels(voxelsPerNotch);
     const double currentArclength = vc3d::fiber_line::arclengthAtLinePosition(
         cumulativeArclengths, std::clamp(currentPosition, 0.0, maxLinePosition));
     const double targetArclength = std::clamp(
@@ -110,17 +115,17 @@ inline cv::Vec3f planeOriginShiftedAlongNormal(const cv::Vec3f& currentOrigin,
     return currentOrigin + planeNormal * (static_cast<float>(distanceVx) / n);
 }
 
-// Side-cut Shift+wheel: one notch moves the plane one voxel (times the slice
-// step size) along its normal.
+// Side-cut Shift+wheel: one notch moves the plane `voxelsPerNotch` base voxels
+// along its normal.
 inline cv::Vec3f shiftedPlaneOriginAlongNormal(const cv::Vec3f& currentOrigin,
                                                const cv::Vec3f& planeNormal,
                                                int scrollSteps,
-                                               int viewerSliceStepSize)
+                                               double voxelsPerNotch)
 {
     return planeOriginShiftedAlongNormal(
         currentOrigin,
         planeNormal,
-        static_cast<double>(scrollSteps * shiftScrollLineStepSize(viewerSliceStepSize)));
+        static_cast<double>(scrollSteps) * shiftScrollStepVoxels(voxelsPerNotch));
 }
 
 // Sign of the straight-ahead translation along the current cut's plane normal.

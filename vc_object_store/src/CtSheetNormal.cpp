@@ -1,5 +1,6 @@
 #include "vc_object_store/CtSheetNormal.hpp"
 #include <vc_reader/array.hpp>
+#include <vc_reader/cache.hpp>
 #include <vc_reader/reader.hpp>
 #include <vc_reader/zarr.hpp>
 
@@ -19,6 +20,16 @@
 #include <vector>
 
 namespace vc {
+namespace {
+// Local arrays, read through the memory cache every volume reader of the process shares.
+vcr::zarr::OpenOptions sharedCacheOptions()
+{
+    vcr::zarr::OpenOptions out;
+    out.memoryCache = vcr::cache::processMemoryCache();
+    return out;
+}
+}  // namespace
+
 struct CtSheetNormalSampler::Impl {
     vcr::zarr::OpenedArray ct;
     double scale;
@@ -27,14 +38,7 @@ struct CtSheetNormalSampler::Impl {
     std::deque<std::array<double, 3>> order;
 
     Impl(const std::filesystem::path& path, int level, double scale)
-        : ct(vcr::zarr::openPyramidLevel(path.string(), level, options())), scale(scale) {}
-
-    static vcr::zarr::OpenOptions options()
-    {
-        vcr::zarr::OpenOptions out;
-        out.memoryCache = std::make_shared<vcr::MemoryCache>(std::size_t(64) << 20);
-        return out;
-    }
+        : ct(vcr::zarr::openPyramidLevel(path.string(), level, sharedCacheOptions())), scale(scale) {}
 };
 
 CtSheetNormalSampler::CtSheetNormalSampler(const std::filesystem::path& path, int level, double scale)
@@ -84,9 +88,7 @@ struct LasagnaSheetNormalSampler::Impl {
 
     static vcr::zarr::OpenedArray open(const std::filesystem::path& path, int level)
     {
-        vcr::zarr::OpenOptions options;
-        options.memoryCache = std::make_shared<vcr::MemoryCache>(std::size_t(64) << 20);
-        auto opened = vcr::zarr::openPyramidLevel(path.string(), level, options);
+        auto opened = vcr::zarr::openPyramidLevel(path.string(), level, sharedCacheOptions());
         if (opened.meta.dtype != "|u1" || opened.meta.shape.size() != 3)
             throw std::invalid_argument("lasagna normal volume " + path.string() + " must be a 3D uint8 array");
         return opened;

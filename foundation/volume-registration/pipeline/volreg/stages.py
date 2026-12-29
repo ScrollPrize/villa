@@ -443,11 +443,12 @@ def stages():
         Stage("judge-holdout", "judge the hold-out set", needs=("holdout",),
               complete=holdout_judged, identity=holdout_identity,
               params={"min_lines_up": BAR["min_lines_up"]}),
-        # Starts right after the capture check, beside the hold-out set: neither draws on the
-        # other's patches (the sampler skips taken origins, a fit never uses a hold-out
-        # patch), so more hold-out patches do not fit again, and more fit patches do not
-        # touch what a person judged.
-        Stage("fit", "sample, measure and fit", needs=("capture",),
+        # Runs once the hold-out set is measured, beside the judging. Measured after a fit, the
+        # set would be measured under that fit, and rechecking the fit with it would say
+        # nothing. It does not need the set, though: neither draws on the other's patches (the
+        # sampler skips taken origins, a fit never uses a hold-out patch), so more hold-out
+        # patches do not fit again, and more fit patches do not touch what a person judged.
+        Stage("fit", "sample, measure and fit", needs=("capture",), after=("holdout",),
               run=run_fit, params={"patches": 200, "passes": 2, "seed": 2000}),
         Stage("recheck", "measure the hold-out set again under the fit", needs=("fit", "holdout"),
               run=run_recheck, params={"drift_fine_voxels": 0.5}),
@@ -463,9 +464,4 @@ def stages():
 
 
 def pipeline(directory):
-    """A pair's pipeline, with the parameters its `params.json` sets (`volreg more` and
-    friends write there; it is part of the record, since it says what was asked for)."""
-    record = rec.Record(directory)
-    params = record.read(PARAMS) if record.exists(PARAMS) else {}
-    params.pop("schema", None)
-    return Pipeline(directory, stages(), params)
+    return Pipeline(directory, stages(), params_file=PARAMS)

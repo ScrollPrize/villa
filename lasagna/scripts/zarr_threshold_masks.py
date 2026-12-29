@@ -10,23 +10,50 @@ import sys
 import time
 from pathlib import Path
 
-import cv2
 import numpy as np
-from vc_reader import images
-from vc_reader.reader import ZarrGroup, ZarrReader, ZarrWriter, open_group, open_node, open_zarr
 import torch
+
+try:
+    import cv2
+except ImportError as exc:
+    cv2 = None  # type: ignore[assignment]
+    _CV2_IMPORT_ERROR: ImportError | None = exc
+else:
+    _CV2_IMPORT_ERROR = None
 
 _LASAGNA_DIR = Path(__file__).resolve().parents[1]
 if str(_LASAGNA_DIR) not in sys.path:
     sys.path.insert(0, str(_LASAGNA_DIR))
 
-from lasagna_volume import LASAGNA_VOLUME_VERSION, LasagnaVolume
-from omezarr_pyramid import (
-    build_normal_omezarr_pyramid,
-    build_scalar_omezarr_pyramid,
-    clear_coarser_levels,
-    print_progress as _print_progress,
-)
+try:
+    from vc_reader import images
+    from vc_reader.reader import ZarrGroup, ZarrReader, ZarrWriter, open_group, open_node, open_zarr
+    from lasagna_volume import LASAGNA_VOLUME_VERSION, LasagnaVolume
+    from omezarr_pyramid import (
+        build_normal_omezarr_pyramid,
+        build_scalar_omezarr_pyramid,
+        clear_coarser_levels,
+        print_progress as _print_progress,
+    )
+except ImportError:
+    images = None  # type: ignore[assignment]
+    ZarrGroup = ZarrReader = ZarrWriter = None  # type: ignore[assignment,misc]
+    open_group = open_node = open_zarr = None  # type: ignore[assignment]
+    LASAGNA_VOLUME_VERSION = 2
+    LasagnaVolume = None  # type: ignore[assignment,misc]
+    build_normal_omezarr_pyramid = build_scalar_omezarr_pyramid = clear_coarser_levels = None  # type: ignore[assignment]
+
+    def _print_progress(*, prefix: str, done: int, total: int, t0: float) -> None:
+        return None
+
+
+def _require_cv2() -> None:
+    if cv2 is None:
+        if _CV2_IMPORT_ERROR is not None:
+            raise ImportError(
+                f"OpenCV (cv2) is required to write JPEG previews in 'create': {_CV2_IMPORT_ERROR}"
+            ) from _CV2_IMPORT_ERROR
+        raise ImportError("OpenCV (cv2) is required to write JPEG previews in 'create'")
 
 
 def _parse_z_range(value: str) -> tuple[int, int]:
@@ -261,6 +288,42 @@ def _shift_slices(
     return tuple(dst), tuple(src)
 
 
+def _axis_shift_slices(
+    ndim: int,
+    axis: int,
+    delta: int,
+) -> tuple[tuple[slice, ...], tuple[slice, ...]]:
+    lo = [slice(None)] * ndim
+    hi = [slice(None)] * ndim
+    lo[axis] = slice(0, -delta)
+    hi[axis] = slice(delta, None)
+    return tuple(lo), tuple(hi)
+
+
+def _dilate_1d_uint8_with_scratch(
+    cur: torch.Tensor,
+    nxt: torch.Tensor,
+    *,
+    axis: int,
+    radius: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    size = int(cur.shape[axis])
+    if radius <= 0 or size <= 1 or cur.numel() == 0:
+        return cur, nxt
+    covered = 0
+    ndim = cur.ndim
+    while covered < radius:
+        delta = min(covered + 1, radius - covered)
+        nxt.copy_(cur)
+        if delta < size:
+            sl_lo, sl_hi = _axis_shift_slices(ndim, axis, delta)
+            torch.maximum(nxt[sl_hi], cur[sl_lo], out=nxt[sl_hi])
+            torch.maximum(nxt[sl_lo], cur[sl_hi], out=nxt[sl_lo])
+        cur, nxt = nxt, cur
+        covered += delta
+    return cur, nxt
+
+
 def _uint8_dilate_aniso(
     image: torch.Tensor,
     iterations: int,
@@ -282,20 +345,24 @@ def _uint8_dilate_aniso(
     if radius_z == 0 and radius_y == 0 and radius_x == 0:
         return image
 
-    x = image
-    offsets = [
-        (dz, dy, dx)
-        for dz in range(-radius_z, radius_z + 1)
-        for dy in range(-radius_y, radius_y + 1)
-        for dx in range(-radius_x, radius_x + 1)
-    ]
-    for _ in range(iterations):
-        out = torch.zeros_like(x)
-        for dz, dy, dx in offsets:
-            dst, src = _shift_slices(x.ndim, dz, dy, dx)
-            out[dst] = torch.maximum(out[dst], x[src])
-        x = out
-    return x
+    cur = image.clone()
+    if cur.numel() == 0:
+        return cur
+    nxt = torch.empty_like(cur)
+    ndim = cur.ndim
+    for axis, total_radius in (
+        (ndim - 3, iterations * radius_z),
+        (ndim - 2, iterations * radius_y),
+        (ndim - 1, iterations * radius_x),
+    ):
+        if total_radius > 0:
+            cur, nxt = _dilate_1d_uint8_with_scratch(
+                cur,
+                nxt,
+                axis=axis,
+                radius=total_radius,
+            )
+    return cur
 
 
 def _uint8_dilate(image: torch.Tensor, iterations: int, radius: int = 1) -> torch.Tensor:
@@ -361,6 +428,206 @@ def _grayscale_close(image: torch.Tensor, iterations: int, radius: int = 1) -> t
     return image
 
 
+_BBOX_MAX_VOLUME_FRACTION = 0.25
+_FULL_SLAB_PROBE_INTERVAL = 16
+
+
+def _dilate_frontier_step(
+    src: torch.Tensor,
+    buf_a: torch.Tensor,
+    buf_b: torch.Tensor,
+    *,
+    rz: int,
+    rxy: int,
+) -> torch.Tensor:
+    Z, Y, X = (int(src.shape[0]), int(src.shape[1]), int(src.shape[2]))
+    cur: torch.Tensor | None = None
+    tmp: torch.Tensor | None = None
+    if rxy > 0 and X > 1:
+        buf_a.copy_(src)
+        torch.maximum(buf_a[:, :, 1:], src[:, :, :-1], out=buf_a[:, :, 1:])
+        torch.maximum(buf_a[:, :, :-1], src[:, :, 1:], out=buf_a[:, :, :-1])
+        cur, tmp = buf_a, buf_b
+    if rxy > 0 and Y > 1:
+        if cur is None:
+            buf_a.copy_(src)
+            torch.maximum(buf_a[:, 1:, :], src[:, :-1, :], out=buf_a[:, 1:, :])
+            torch.maximum(buf_a[:, :-1, :], src[:, 1:, :], out=buf_a[:, :-1, :])
+            cur, tmp = buf_a, buf_b
+        else:
+            assert tmp is not None
+            tmp.copy_(cur)
+            torch.maximum(tmp[:, 1:, :], cur[:, :-1, :], out=tmp[:, 1:, :])
+            torch.maximum(tmp[:, :-1, :], cur[:, 1:, :], out=tmp[:, :-1, :])
+            cur, tmp = tmp, cur
+    if rz > 0 and Z > 1:
+        if cur is None:
+            buf_a.copy_(src)
+            torch.maximum(buf_a[1:, :, :], src[:-1, :, :], out=buf_a[1:, :, :])
+            torch.maximum(buf_a[:-1, :, :], src[1:, :, :], out=buf_a[:-1, :, :])
+            cur, tmp = buf_a, buf_b
+        else:
+            assert tmp is not None
+            tmp.copy_(cur)
+            torch.maximum(tmp[1:, :, :], cur[:-1, :], out=tmp[1:, :, :])
+            torch.maximum(tmp[:-1, :, :], cur[1:, :, :], out=tmp[:-1, :, :])
+            cur, tmp = tmp, cur
+    if cur is None:
+        buf_a.copy_(src)
+        cur = buf_a
+    return cur
+
+
+def _tight_bbox_3d(src: torch.Tensor) -> tuple[int, int, int, int, int, int] | None:
+    zy_any = src.any(dim=2)
+    z_any = zy_any.any(dim=1)
+    if not bool(z_any.any()):
+        return None
+    z_idx = torch.where(z_any)[0]
+    lz0, lz1 = int(z_idx[0]), int(z_idx[-1]) + 1
+    y_idx = torch.where(zy_any[lz0:lz1].any(dim=0))[0]
+    ly0, ly1 = int(y_idx[0]), int(y_idx[-1]) + 1
+    x_idx = torch.where(src[lz0:lz1, ly0:ly1].any(dim=(0, 1)))[0]
+    lx0, lx1 = int(x_idx[0]), int(x_idx[-1]) + 1
+    return lz0, lz1, ly0, ly1, lx0, lx1
+
+
+def _probe_narrow_bbox(
+    frontier: torch.Tensor,
+    *,
+    max_bbox_voxels: int,
+    rz_next: int,
+    rxy_next: int,
+) -> tuple[bool, tuple[int, int, int, int, int, int] | None]:
+    Z, Y, X = (int(frontier.shape[0]), int(frontier.shape[1]), int(frontier.shape[2]))
+    zy_any = frontier.any(dim=2)
+    z_any = zy_any.any(dim=1)
+    if not bool(z_any.any()):
+        return True, None
+    z_idx = torch.where(z_any)[0]
+    fz0, fz1 = int(z_idx[0]), int(z_idx[-1]) + 1
+    y_idx = torch.where(zy_any[fz0:fz1].any(dim=0))[0]
+    fy0, fy1 = int(y_idx[0]), int(y_idx[-1]) + 1
+
+    ez = min(Z, fz1 + rz_next) - max(0, fz0 - rz_next)
+    ey = min(Y, fy1 + rxy_next) - max(0, fy0 - rxy_next)
+    strip = max(1, X // 12)
+    if X > 2 * strip and ez * ey * (X - 2 * strip) > max_bbox_voxels:
+        f_zy = frontier[fz0:fz1, fy0:fy1]
+        if bool(f_zy[:, :, :strip].any()) and bool(f_zy[:, :, X - strip :].any()):
+            return False, None
+
+    x_idx = torch.where(frontier[fz0:fz1, fy0:fy1].any(dim=(0, 1)))[0]
+    fx0, fx1 = int(x_idx[0]), int(x_idx[-1]) + 1
+    ex = min(X, fx1 + rxy_next) - max(0, fx0 - rxy_next)
+    if ez * ey * ex <= max_bbox_voxels:
+        return False, (fz0, fz1, fy0, fy1, fx0, fx1)
+    return False, None
+
+
+def _should_probe_full_slab(step_idx: int, grow_steps: int, probe_interval: int) -> bool:
+    if probe_interval <= 0 or (step_idx + 1) >= grow_steps:
+        return False
+    done = step_idx + 1
+    return done in (2, 4, 8, 12) or (done > 12 and (done - 12) % probe_interval == 0)
+
+
+def _grow_frontier_inplace(
+    m3: torch.Tensor,
+    low3: torch.Tensor,
+    *,
+    grow_z_iterations: int,
+    grow_xy_iterations: int,
+    bbox_max_volume_fraction: float = _BBOX_MAX_VOLUME_FRACTION,
+    probe_interval: int = _FULL_SLAB_PROBE_INTERVAL,
+) -> None:
+    grow_steps = max(grow_z_iterations, grow_xy_iterations)
+    if grow_steps <= 0 or m3.numel() == 0:
+        return
+    Z, Y, X = (int(m3.shape[0]), int(m3.shape[1]), int(m3.shape[2]))
+    total_voxels = Z * Y * X
+    max_bbox_voxels = int(total_voxels * bbox_max_volume_fraction)
+    frontier = m3.clone()
+
+    rz0 = 1 if grow_z_iterations > 0 else 0
+    rxy0 = 1 if grow_xy_iterations > 0 else 0
+    spans_xy = (
+        bool(frontier[:, 0, :].any())
+        and bool(frontier[:, -1, :].any())
+        and bool(frontier[:, :, 0].any())
+        and bool(frontier[:, :, -1].any())
+    )
+    if spans_xy and (Z == 1 or (bool(frontier[0, :, :].any()) and bool(frontier[-1, :, :].any()))):
+        use_bbox = max_bbox_voxels >= total_voxels
+        fz0, fz1, fy0, fy1, fx0, fx1 = 0, Z, 0, Y, 0, X
+    elif max_bbox_voxels <= 0:
+        if not bool(frontier.any()):
+            return
+        use_bbox = False
+        fz0, fz1, fy0, fy1, fx0, fx1 = 0, Z, 0, Y, 0, X
+    else:
+        is_empty, init_box = _probe_narrow_bbox(
+            frontier, max_bbox_voxels=max_bbox_voxels, rz_next=rz0, rxy_next=rxy0
+        )
+        if is_empty:
+            return
+        if init_box is not None:
+            fz0, fz1, fy0, fy1, fx0, fx1 = init_box
+            use_bbox = True
+        else:
+            fz0, fz1, fy0, fy1, fx0, fx1 = 0, Z, 0, Y, 0, X
+            use_bbox = False
+
+    buf_a = torch.empty_like(m3)
+    buf_b = torch.empty_like(m3)
+
+    for i in range(grow_steps):
+        rz = 1 if i < grow_z_iterations else 0
+        rxy = 1 if i < grow_xy_iterations else 0
+        if use_bbox:
+            bz0, bz1 = max(0, fz0 - rz), min(Z, fz1 + rz)
+            by0, by1 = max(0, fy0 - rxy), min(Y, fy1 + rxy)
+            bx0, bx1 = max(0, fx0 - rxy), min(X, fx1 + rxy)
+            if (bz1 - bz0) * (by1 - by0) * (bx1 - bx0) > max_bbox_voxels:
+                use_bbox = False
+
+        if use_bbox:
+            sub = (slice(bz0, bz1), slice(by0, by1), slice(bx0, bx1))
+            src_sub = frontier[sub]
+            cur_sub = _dilate_frontier_step(src_sub, buf_a[sub], buf_b[sub], rz=rz, rxy=rxy)
+            torch.bitwise_and(cur_sub, low3[sub], out=cur_sub)
+            m_sub = m3[sub]
+            torch.gt(cur_sub, m_sub, out=src_sub)
+            tight = _tight_bbox_3d(src_sub)
+            if tight is None:
+                break
+            torch.bitwise_or(m_sub, src_sub, out=m_sub)
+            lz0, lz1, ly0, ly1, lx0, lx1 = tight
+            fz0, fz1 = bz0 + lz0, bz0 + lz1
+            fy0, fy1 = by0 + ly0, by0 + ly1
+            fx0, fx1 = bx0 + lx0, bx0 + lx1
+        else:
+            cur = _dilate_frontier_step(frontier, buf_a, buf_b, rz=rz, rxy=rxy)
+            torch.bitwise_and(cur, low3, out=cur)
+            torch.gt(cur, m3, out=frontier)
+            if max_bbox_voxels > 0 and _should_probe_full_slab(i, grow_steps, probe_interval):
+                rz_n = 1 if (i + 1) < grow_z_iterations else 0
+                rxy_n = 1 if (i + 1) < grow_xy_iterations else 0
+                is_empty, narrow_box = _probe_narrow_bbox(
+                    frontier, max_bbox_voxels=max_bbox_voxels, rz_next=rz_n, rxy_next=rxy_n
+                )
+                if is_empty:
+                    break
+                torch.bitwise_or(m3, frontier, out=m3)
+                if narrow_box is not None:
+                    fz0, fz1, fy0, fy1, fx0, fx1 = narrow_box
+                    use_bbox = True
+            else:
+                if not bool(frontier.any()):
+                    break
+                torch.bitwise_or(m3, frontier, out=m3)
+
+
 def _build_mask(
     volume: np.ndarray,
     missing_mask: np.ndarray,
@@ -396,20 +663,13 @@ def _build_mask(
 
     grow_z_iterations = max(0, int(grow_z_iterations))
     grow_xy_iterations = max(0, int(grow_xy_iterations))
-    grow_steps = max(grow_z_iterations, grow_xy_iterations)
-    for i in range(grow_steps):
-        rz = 1 if i < grow_z_iterations else 0
-        rxy = 1 if i < grow_xy_iterations else 0
-        expanded = _uint8_dilate_aniso(
-            mask,
-            iterations=1,
-            radius_z=rz,
-            radius_y=rxy,
-            radius_x=rxy,
-        )
-        new_mask = expanded & (1 - mask)
-        mask = mask | (new_mask & low_value)
-        del expanded, new_mask
+    _grow_frontier_inplace(
+        mask[0, 0],
+        low_value[0, 0],
+        grow_z_iterations=grow_z_iterations,
+        grow_xy_iterations=grow_xy_iterations,
+    )
+    del low_value
 
     mask = _uint8_dilate_aniso(
         mask,
@@ -526,6 +786,7 @@ def _write_overlay_jpgs(
     include_mask_panel: bool,
     quality: int,
 ) -> int:
+    _require_cv2()
     out_dir.mkdir(parents=True, exist_ok=True)
     written = 0
     for actual_full, z_arr, local_z in previews:
@@ -977,7 +1238,7 @@ def add_create_args(parser: argparse.ArgumentParser) -> None:
 
 
 def run_create(args: argparse.Namespace) -> None:
-
+    _require_cv2()
     t0 = time.perf_counter()
     arr, array_path = _open_zarr_array(args.zarr_path, args.array)
     if len(arr.shape) not in {3, 4}:

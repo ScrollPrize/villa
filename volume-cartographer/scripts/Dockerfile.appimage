@@ -32,6 +32,11 @@ ARG DEBIAN_FRONTEND=noninteractive
 ARG VC_GIT_SHA1=
 ARG VC_GIT_COMMIT_DATE=
 
+# Normalize the old pinned builder's inherited APT sources before the first
+# package request, as well as before the shared dependency installer runs.
+COPY volume-cartographer/scripts/install_build_deps.sh /tmp/install_build_deps.sh
+RUN bash /tmp/install_build_deps.sh https-apt
+
 # patchelf: rewrites RPATHs during bundling. file/desktop-file-utils: used by
 # linuxdeploy for ELF/desktop validation. zstd: compresses the debug-symbols
 # companion (build_appimage.sh falls back to gzip without it).
@@ -44,7 +49,6 @@ RUN apt-get update \
 # before BUILDER_IMAGE is re-pinned to the republished image; with a current
 # pin this installs nothing. Copied alone so the layer is reused until the
 # recipe changes.
-COPY volume-cartographer/scripts/install_build_deps.sh /tmp/install_build_deps.sh
 RUN bash /tmp/install_build_deps.sh minimal-build \
  && rm -rf /var/lib/apt/lists/* /tmp/install_build_deps.sh
 

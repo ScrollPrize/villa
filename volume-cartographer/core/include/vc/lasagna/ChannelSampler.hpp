@@ -38,14 +38,27 @@ inline uint8_t encodedLasagnaByteValue(double value)
 }
 
 // The channel-group arrays of one dataset, each opened once through vc_reader
-// (openLasagnaGroupArray) and sharing one memory cache. Channels of one packed
-// group share its array.
+// (openLasagnaGroupArray) with the dataset's caches: their decoded chunks are
+// held in the memory cache every reader of the dataset shares. There is no
+// other cache to give it. Channels of one packed group share its array.
+// Bindings name groups of the dataset's manifest, so the dataset outlives the
+// bindings made here.
 struct LasagnaGroupArrays {
-    explicit LasagnaGroupArrays(std::size_t memoryCacheBytes, bool channelCache = false)
-        : cache(std::make_shared<vcr::MemoryCache>(memoryCacheBytes)), channelCache(channelCache) {}
-    explicit LasagnaGroupArrays(std::shared_ptr<vcr::MemoryCache> sharedCache, bool channelCache = false)
-        : cache(std::move(sharedCache)), channelCache(channelCache) {}
-    std::shared_ptr<vcr::MemoryCache> cache;
+    explicit LasagnaGroupArrays(const LasagnaDataset& dataset, bool channelCache = false)
+        : dataset(&dataset), channelCache(channelCache) {}
+    // Arrays opened without a memory cache (openLasagnaGroupArray, memoryCached false),
+    // for bindings that are only inspected (shape, chunks, spacing, dtype) or
+    // read once in one pass: checking a dataset creates no cache, and a
+    // one-off region read does not displace what samplers hold. Reads through
+    // such bindings keep nothing in memory; samplers never use this.
+    [[nodiscard]] static LasagnaGroupArrays uncached(const LasagnaDataset& dataset)
+    {
+        LasagnaGroupArrays arrays(dataset);
+        arrays.memoryCached = false;
+        return arrays;
+    }
+    const LasagnaDataset* dataset;                 // read when a channel is bound
+    bool memoryCached = true;
     bool channelCache = false;
     std::size_t readerThreads=0;
     // The opened level of each group, whole: its cache layers (and a VC3D layer's lease)
@@ -86,6 +99,13 @@ public:
     [[nodiscard]] bool storedAt(int64_t x, int64_t y, int64_t z);
     // Whether spatial chunk (cx, cy, cz) is stored.
     [[nodiscard]] bool storedChunk(int64_t cx, int64_t cy, int64_t cz);
+    // Asks for every one of these spatial chunks that is not known yet, all
+    // at once on the array's own readers. Asking is what fetches a remote
+    // chunk, so a batch that would otherwise pull its chunks in one after
+    // another - each a round trip to the source - pulls them in together.
+    // Chunks outside the grid and repeated ones are fine; afterwards
+    // storedChunk() and storedAt() answer from memory.
+    void resolveChunks(std::vector<std::array<int64_t, 3>> chunksXYZ);
     [[nodiscard]] const std::array<int64_t, 3>& chunkShapeXYZ() const noexcept { return chunkXYZ_; }
 private:
     struct State;
@@ -93,19 +113,18 @@ private:
     std::array<int64_t, 3> chunkXYZ_{1, 1, 1};
 };
 
+// A channel of the arrays' dataset.
 [[nodiscard]] LasagnaChannelBinding bindLasagnaChannel(
-    const LasagnaDatasetManifest& manifest,
-    std::string_view channel,
     LasagnaGroupArrays& arrays,
+    std::string_view channel,
     bool allowFloat32 = false);
 
 // The dataset's validity: its validity channel (on its own grid), or, with
 // validity_channel "chunks", a chunk-validity binding over `lattice`'s array and
 // grid. Throws when the manifest declares no validity.
 [[nodiscard]] LasagnaChannelBinding bindLasagnaValidity(
-    const LasagnaDatasetManifest& manifest,
-    const LasagnaChannelBinding& lattice,
-    LasagnaGroupArrays& arrays);
+    LasagnaGroupArrays& arrays,
+    const LasagnaChannelBinding& lattice);
 
 // The validity bytes (255 stored, 0 not stored or outside the grid) of every voxel
 // of the box [originXYZ, originXYZ + shapeXYZ), [z][y][x], for a chunk-validity binding.
@@ -116,8 +135,7 @@ void readLasagnaChunkValidityBox(
     std::vector<uint8_t>& out);
 
 [[nodiscard]] std::vector<LasagnaChannelBinding> bindLasagnaEmbeddingChannels(
-    const LasagnaDatasetManifest& manifest, const LasagnaChannelBinding& lattice,
-    LasagnaGroupArrays& arrays);
+    LasagnaGroupArrays& arrays, const LasagnaChannelBinding& lattice);
 
 [[nodiscard]] bool sameLasagnaSamplingGrid(
     const LasagnaChannelBinding& a,

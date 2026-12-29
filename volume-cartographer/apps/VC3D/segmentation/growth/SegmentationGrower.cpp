@@ -34,6 +34,7 @@
 #include <fstream>
 #include <limits>
 #include <map>
+#include <optional>
 #include <utility>
 #include <cstdint>
 #include <cctype>
@@ -62,7 +63,7 @@ std::optional<std::pair<int, int>> locateGridIndex(QuadSurface* surface, ViewerM
         return std::nullopt;
     }
 
-    const cv::Mat_<cv::Vec3f>* points = surface->rawPointsPtr();
+    const cv::Mat_<cv::Vec3f>* points = std::as_const(*surface).rawPointsPtr();
     if (!points || points->empty()) {
         return std::nullopt;
     }
@@ -133,7 +134,7 @@ std::optional<cv::Rect> computeCorrectionsAffectedBounds(QuadSurface* surface,
         return std::nullopt;
     }
 
-    const cv::Mat_<cv::Vec3f>* points = surface->rawPointsPtr();
+    const cv::Mat_<cv::Vec3f>* points = std::as_const(*surface).rawPointsPtr();
     if (!points || points->empty()) {
         return std::nullopt;
     }
@@ -211,7 +212,7 @@ std::optional<CorrectionsBounds> computeCorrectionsBounds(
         return std::nullopt;
     }
 
-    const cv::Mat_<cv::Vec3f>* points = surface->rawPointsPtr();
+    const cv::Mat_<cv::Vec3f>* points = std::as_const(*surface).rawPointsPtr();
     if (!points || points->empty()) {
         return std::nullopt;
     }
@@ -990,6 +991,26 @@ void SegmentationGrower::onFutureFinished()
         return;
     }
 
+    // Tracer inpaint's count of filled cells and of fills the scan does not
+    // back, for the status line.
+    std::optional<std::pair<int, int>> inpaintSupportSummary;
+    QString inpaintSupportWithheld;
+    if (request.inpaintOnly && result.surface->meta.is_object() &&
+        result.surface->meta.contains("inpaint_support") &&
+        result.surface->meta["inpaint_support"].is_object() &&
+        result.surface->meta["inpaint_support"].value("status", std::string()) == "not_scored") {
+        inpaintSupportWithheld = QString::fromStdString(
+            result.surface->meta["inpaint_support"].value("reason", std::string("unknown reason")));
+    }
+    if (request.inpaintOnly && result.surface->meta.is_object() &&
+        result.surface->meta.contains("inpaint_support") &&
+        result.surface->meta["inpaint_support"].is_object() &&
+        result.surface->meta["inpaint_support"].contains("filled_cells")) {
+        const auto& support = result.surface->meta["inpaint_support"];
+        inpaintSupportSummary = std::make_pair(support.value("filled_cells", 0),
+                                               support.value("unsupported_cells", 0));
+    }
+
     std::vector<std::shared_ptr<QuadSurface>> surfacesToUpdate;
     surfacesToUpdate.reserve(3);
     auto appendUniqueSurface = [&](const std::shared_ptr<QuadSurface>& surface) {
@@ -1049,6 +1070,7 @@ void SegmentationGrower::onFutureFinished()
             targetSurface->invalidateCache();
         }
 
+        // Also installs or clears tracer inpaint's support flags and summary.
         segmentation::applyGrowthChannels(*targetSurface, *result.surface);
     }
 
@@ -1192,6 +1214,13 @@ void SegmentationGrower::onFutureFinished()
     QString message;
     if (!correctionsSaved) {
         message = tr("Growth completed, but corrections were not saved; pending corrections were kept.");
+    } else if (inpaintSupportSummary) {
+        // Ahead of the worker's generic message, which every tracer run sets.
+        const auto [filled, unsupported] = *inpaintSupportSummary;
+        message = tr("Tracer inpainting complete: %1 cells filled, %2 not backed by the scan (review those).")
+                      .arg(filled).arg(unsupported);
+    } else if (!inpaintSupportWithheld.isEmpty()) {
+        message = tr("Tracer inpainting complete; support flags not computed: %1.").arg(inpaintSupportWithheld);
     } else if (!result.statusMessage.isEmpty()) {
         message = result.statusMessage;
     } else if (request.usingCorrections) {

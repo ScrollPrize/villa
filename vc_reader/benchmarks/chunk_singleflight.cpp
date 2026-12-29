@@ -55,7 +55,7 @@ int main(int argc,char** argv) {
             std::atomic<size_t> computes=0;
             if(computed)spec.compute=[&](const auto&,auto* out){++computes;
                 std::this_thread::sleep_for(std::chrono::milliseconds(2));std::memcpy(out,reference.data(),bytes);return true;};
-            else spec.layers.push_back({"array",(root/(raw?"raw":"blosc")).string(),raw?"raw":"blosc","",false});
+            else spec.layers.push_back({"array",(root/(raw?"raw":"blosc")).string(),raw?"raw":"blosc",false});
             auto cache=noCache?std::shared_ptr<vcr::MemoryCache>{}:std::make_shared<vcr::MemoryCache>(512*1024*1024);
             vcr::Array reader(spec,cache);if(selected)reader.request_channel_cache({2});
             const auto read=[&](size_t worker){

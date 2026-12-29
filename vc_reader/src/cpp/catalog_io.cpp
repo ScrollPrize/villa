@@ -43,7 +43,7 @@ std::string decode(std::string body) {
 std::pair<std::string,HttpResponse> request(const std::string& url,const std::string& etag={},double timeout=60) {
     if(!std::isfinite(timeout)||timeout<=0||timeout>86400)throw std::invalid_argument("catalog timeout must be in (0, 86400] seconds");
     HttpOptions options;options.request_timeout_ms=std::max(1L,long(timeout*1000));options.retries=0;
-    HttpClient client(options);std::string body;
+    auto& client=*httpClient(options);std::string body;
     std::vector<std::pair<std::string,std::string>> headers;
     if(!etag.empty())headers.emplace_back("If-None-Match",etag);
     const auto response=client.get_stream(url,[&]{body.clear();},[&](const char* p,size_t n){
@@ -93,5 +93,26 @@ CatalogLoadResult loadCatalog(const std::string& source,const CatalogLoadOptions
         }catch(const std::exception& e){if(cached&&!onDisk)throw;warning=std::string("catalog not cached: ")+e.what();}
         return {std::move(manifest),response.status==304,onDisk,std::move(warning)};
     }catch(const std::exception& e){if(cached)return {*cached,true,true,e.what()};throw;}
+}
+std::pair<int,std::string> catalogVolumeWindingHandedness(const std::string& volume) {
+    const auto loaded=loadCatalog();
+    const OpenDataSample* sample=nullptr;
+    const OpenDataVolume* found=nullptr;
+    for(const auto& candidate:loaded.manifest.samples)
+        if(const auto* entry=candidate.findVolume(volume)) {
+            if(found) throw std::runtime_error("the catalog lists volume "+volume+" under several samples");
+            sample=&candidate;
+            found=entry;
+        }
+    if(!found) throw std::runtime_error("the open-data catalog lists no volume "+volume);
+    const auto handedness=windingHandedness(found->orientation);
+    if(!handedness) {
+        std::string missing;
+        if(!found->orientation.zTopToBottom) missing+=" z_direction_is_top_to_bottom";
+        if(!found->orientation.leftHandedCoordinates) missing+=" left_handed_coordinates";
+        throw std::runtime_error("the open-data catalog does not orient volume "+sample->id+"/"+volume+
+                                 " (unset:"+missing+"); state the direction by hand with vc_winding_handedness --set +1 or --set -1");
+    }
+    return {*handedness,"catalog "+sample->id+"/"+volume};
 }
 }

@@ -252,3 +252,26 @@ def test_links_inside_a_gap_span_are_dropped_before_promotion():
     # A version-3 document has no span tags: nothing is dropped.
     data['version'] = 3
     assert mod.drop_links_inside_gap_spans([inside], fibers) == [inside]
+
+
+@pytest.mark.parametrize('dtype', [np.float32, np.float64])
+def test_control_vertices_include_off_line_points_and_first_ties(dtype):
+    # The trace crosses itself, contains duplicate points and has two
+    # equidistant neighbors for a control a legacy file stored off its trace.
+    line = np.array([[0, 0, 0], [1, 0, 0], [0, 0, 0], [3, 0, 0]], dtype=dtype)
+    controls = np.array([[0, 0, 0], [2, 0, 0], [3.1, 0, 0]], dtype=dtype)
+    np.testing.assert_array_equal(bfl.nearest_fiber_line_indices(line, controls), [0, 1, 3])
+
+
+@pytest.mark.parametrize('dtype', [np.float32, np.float64])
+def test_control_vertex_tie_from_underflow(dtype):
+    offset = dtype(0.7) * np.sqrt(np.finfo(dtype).smallest_subnormal)
+    line = np.array([[offset] * 3, [0] * 3, [2] * 3], dtype=dtype)
+    np.testing.assert_array_equal(bfl.nearest_fiber_line_indices(line, line[1:]), [0, 2])
+
+
+def test_nonfinite_legacy_coordinates_preserve_argmin():
+    line = np.array([[0., 0., 0.], [np.nan, 0., 0.], [2., 0., 0.]])
+    controls = np.array([[2., 0., 0.], [0., 0., 0.]])
+    expected = ((line[None] - controls[:, None]) ** 2).sum(axis=-1).argmin(axis=1)
+    np.testing.assert_array_equal(bfl.nearest_fiber_line_indices(line, controls), expected)

@@ -67,6 +67,7 @@ private:
     QDoubleSpinBox* _spinNormalStep{nullptr};
     QComboBox* _comboWalkMode{nullptr};
     QComboBox* _comboIntegrator{nullptr};
+    QComboBox* _comboFoldBridgePreset{nullptr};
     QPushButton* _btnClearPending{nullptr};
     QPushButton* _btnRecompute{nullptr};
     QPushButton* _btnApplyExit{nullptr};
