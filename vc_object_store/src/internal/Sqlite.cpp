@@ -1,6 +1,7 @@
 #include "internal/Database.hpp"
 #include "internal/ReadRequest.hpp"
 #include "vc_object_store/objects/PackedStore.hpp"
+#include "vc_object_store/SqliteRuntime.hpp"
 #include <limits>
 
 namespace vc::objects::detail {
@@ -143,12 +144,17 @@ void applyPragmas(sqlite3* db, const OpenOptions& options, bool queryOnly)
         throw std::invalid_argument("object store: SQLite cache budget exceeds supported range");
     const auto cachePragma="PRAGMA cache_size=-"+std::to_string(cacheKiB)+";";
     exec(db,cachePragma.c_str());
-    if (queryOnly)
+    if (queryOnly) {
         exec(db, "PRAGMA query_only=ON;");
+        // Pages straight from the kernel's page cache, shared by every connection,
+        // up to SQLite's compiled limit (SQLITE_MAX_MMAP_SIZE); beyond it, reads.
+        exec(db, "PRAGMA mmap_size=1099511627776;");
+    }
 }
 
 sqlite3* openConnection(const std::filesystem::path& path, int flags, const OpenOptions& options, bool queryOnly)
 {
+    applySqliteRuntimeDefaults();
     sqlite3* db = nullptr;
     const bool packedLocator = isPackedDatabasePath(path);
     const bool packedFile = !packedLocator && isPackedStore(path);

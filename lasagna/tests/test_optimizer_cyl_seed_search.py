@@ -183,6 +183,8 @@ class _FakeShellModel(torch.nn.Module):
 		self.cyl_shell_width_target_step = 100.0
 		self.cyl_shell_growth_factor = 2.0
 		self.cyl_shell_current_width_step = 100.0
+		self.cyl_grow_reference_width_count = 64
+		self.cyl_grow_reference_circumference = 6400.0
 		self.cyl_shell_search_direction = 1
 		self.cyl_shell_search_crossed = False
 		self.cyl_shell_search_done = False
@@ -192,7 +194,7 @@ class _FakeShellModel(torch.nn.Module):
 		self.refine_calls: list[int] = []
 		self.resample_calls: list[int] = []
 		self.step_resample_calls: list[float] = []
-		self.radius_checks: list[tuple[int, int, float]] = []
+		self.count_resample_calls: list[tuple[int, float | None]] = []
 		self.forward_width_steps: list[float] = []
 		self.measure_calls = 0
 		self.bracket_calls = 0
@@ -230,6 +232,20 @@ class _FakeShellModel(torch.nn.Module):
 		if self._reset_width_on_resample:
 			self._width_step_avg = float(target_step)
 
+	def resample_current_cylinder_shell_width_to_count(
+		self,
+		data: _FakeData,
+		target_w: int,
+		*,
+		target_step: float | None = None,
+	) -> None:
+		self.count_resample_calls.append((int(target_w), None if target_step is None else float(target_step)))
+		if target_step is not None:
+			self.cyl_shell_width_target_step = float(target_step)
+			self.cyl_shell_current_width_step = float(target_step)
+			if self._reset_width_on_resample:
+				self._width_step_avg = float(target_step)
+
 	def complete_current_cylinder_shell(self, data: _FakeData) -> None:
 		shell = torch.zeros(2, 3, 3)
 		idx = self._active_idx
@@ -265,11 +281,6 @@ class _FakeShellModel(torch.nn.Module):
 			tolerance=1.0e-3,
 			row_index=0,
 		)
-
-	def cylinder_shell_search_target_radius(self, idx: int, *, direction: int) -> float:
-		radius = 1000.0 + float(direction) * float(idx) * 100.0
-		self.radius_checks.append((int(idx), int(direction), radius))
-		return radius
 
 	def _shell_width_step_stats(self) -> tuple[float, float, float]:
 		avg = float(self._width_step_avg)
@@ -320,6 +331,21 @@ class _FakeShellModel(torch.nn.Module):
 			cyl_shell_delta_xyz=torch.zeros(2, 3, 3),
 			cyl_shell_index=self._active_idx,
 		)
+
+
+def _grow_count_targets(factor: float = 1.5, direction: int = 1, shells: int = 4) -> list[tuple[int, float]]:
+	# Width count and step each grow shell is resampled to, from the fake model's 64 x 100 reference.
+	targets = [
+		optimizer.cylinder_grow_width_target(
+			reference_width_count=64,
+			reference_circumference=6400.0,
+			shell_index=idx,
+			grow_factor=factor,
+			direction=direction,
+		)
+		for idx in range(1, shells + 1)
+	]
+	return [(t.width_count, t.width_step) for t in targets]
 
 
 def _zero_cyl_loss(*, res: fit_model.FitResult3D):
@@ -410,7 +436,8 @@ class CylinderSeedDynamicSearchSmokeTest(unittest.TestCase):
 		self.assertEqual(mdl.begin_calls, [(0, 1), (1, 1), (2, 1), (3, 1), (4, 1)])
 		self.assertEqual(mdl.measure_calls, 0)
 		self.assertEqual(mdl.bracket_calls, 0)
-		self.assertEqual(mdl.step_resample_calls, [100.0, 100.0, 100.0, 100.0])
+		self.assertEqual(mdl.count_resample_calls, [(96, 100.0), (144, 100.0), (216, 100.0), (324, 100.0)])
+		self.assertEqual(mdl.step_resample_calls, [])
 		self.assertTrue(mdl.cyl_shell_search_done)
 		self.assertFalse(mdl.cyl_shell_search_crossed)
 		self.assertEqual(len(mdl.cyl_shell_completed), 1)
@@ -422,10 +449,8 @@ class CylinderSeedDynamicSearchSmokeTest(unittest.TestCase):
 		)
 
 		self.assertEqual(mdl.begin_calls, [(0, 1), (1, -1), (2, -1), (3, -1), (4, -1)])
-		self.assertEqual(
-			mdl.radius_checks,
-			[(1, -1, 900.0), (2, -1, 800.0), (3, -1, 700.0), (4, -1, 600.0)],
-		)
+		self.assertEqual(mdl.count_resample_calls, _grow_count_targets(direction=-1))
+		self.assertEqual([w for w, _step in mdl.count_resample_calls], [43, 28, 19, 13])
 		self.assertTrue(mdl.cyl_shell_search_done)
 		self.assertEqual(len(mdl.cyl_shell_completed), 1)
 
@@ -497,7 +522,8 @@ class CylinderSeedDynamicSearchSmokeTest(unittest.TestCase):
 		self.assertEqual(mdl.begin_calls, [(0, 1), (1, 1)])
 		self.assertEqual(mdl.refine_calls, [0, 0])
 		self.assertEqual(mdl.resample_calls, [])
-		self.assertEqual(mdl.step_resample_calls, [100.0])
+		self.assertEqual(mdl.count_resample_calls, [(96, 100.0)])
+		self.assertEqual(mdl.step_resample_calls, [])
 		self.assertFalse(mdl.cyl_shell_search_crossed)
 		self.assertTrue(mdl.cyl_shell_search_done)
 		self.assertEqual(len(mdl.cyl_shell_completed), 1)
@@ -587,8 +613,7 @@ class CylinderSeedDynamicSearchSmokeTest(unittest.TestCase):
 		self.assertNotIn("ERROR", stdout)
 		self.assertIn(1, mdl.refine_calls)
 		self.assertIn(4, mdl.refine_calls)
-		self.assertIn(150.0, mdl.forward_width_steps)
-		self.assertIn(100.0, mdl.forward_width_steps)
+		self.assertEqual(set(mdl.forward_width_steps), {100.0})
 
 	def test_grow_refine_runs_without_seed_detection(self) -> None:
 		mdl, stdout = self._run_search(
@@ -664,7 +689,7 @@ class CylinderSeedDynamicSearchSmokeTest(unittest.TestCase):
 		self.assertTrue(mdl.cyl_shell_search_done)
 		self.assertEqual(len(mdl.cyl_shell_completed), 1)
 
-	def test_linear_grow_resamples_back_to_model_step_after_pass(self) -> None:
+	def test_grow_resamples_each_shell_to_reference_count_after_pass(self) -> None:
 		mdl, _stdout = self._run_search(
 			[
 				("outside", 1000.0),
@@ -675,10 +700,10 @@ class CylinderSeedDynamicSearchSmokeTest(unittest.TestCase):
 			grow_steps=3,
 		)
 
-		self.assertEqual(mdl.step_resample_calls, [100.0, 100.0, 100.0, 100.0])
+		self.assertEqual(mdl.count_resample_calls, _grow_count_targets())
 		self.assertTrue(mdl.cyl_shell_search_done)
 
-	def test_linear_grow_uses_model_step_without_compounding_from_actual_avg(self) -> None:
+	def test_grow_uses_reference_step_without_compounding_from_actual_avg(self) -> None:
 		mdl, _stdout = self._run_search(
 			["outside"] + [("outside", 1000.0)] * 10 + [("inside", -1.0)],
 			grow_steps=10,
@@ -686,11 +711,11 @@ class CylinderSeedDynamicSearchSmokeTest(unittest.TestCase):
 			width_step_avg=50.0,
 		)
 
-		self.assertIn(150.0, mdl.forward_width_steps)
-		self.assertEqual(mdl.step_resample_calls, [100.0, 100.0, 100.0, 100.0])
+		self.assertEqual(set(mdl.forward_width_steps), {100.0})
+		self.assertEqual(mdl.count_resample_calls, _grow_count_targets())
 		self.assertTrue(mdl.cyl_shell_search_done)
 
-	def test_grow_target_linearly_expands_to_default_factor(self) -> None:
+	def test_grow_target_count_expands_by_default_factor(self) -> None:
 		mdl, _stdout = self._run_search(
 			[
 				"outside",
@@ -702,12 +727,11 @@ class CylinderSeedDynamicSearchSmokeTest(unittest.TestCase):
 			post_steps=0,
 		)
 
-		self.assertIn(125.0, mdl.forward_width_steps)
-		self.assertIn(150.0, mdl.forward_width_steps)
-		self.assertEqual(mdl.step_resample_calls, [100.0, 100.0, 100.0, 100.0])
+		self.assertEqual([w for w, _step in mdl.count_resample_calls], [96, 144, 216, 324])
+		self.assertEqual(set(mdl.forward_width_steps), {100.0})
 		self.assertTrue(mdl.cyl_shell_search_done)
 
-	def test_grow_target_linearly_shrinks_to_inverse_default_factor(self) -> None:
+	def test_grow_target_count_shrinks_by_inverse_default_factor(self) -> None:
 		mdl, _stdout = self._run_search(
 			[
 				"inside",
@@ -720,12 +744,15 @@ class CylinderSeedDynamicSearchSmokeTest(unittest.TestCase):
 			grow_args={"cyl_grow_direction": "inward"},
 		)
 
-		self.assertIn(100.0 + 0.5 * ((100.0 / 1.5) - 100.0), mdl.forward_width_steps)
-		self.assertIn(100.0 / 1.5, mdl.forward_width_steps)
-		self.assertEqual(mdl.step_resample_calls, [100.0, 100.0, 100.0, 100.0])
+		targets = _grow_count_targets(direction=-1)
+		self.assertEqual(mdl.count_resample_calls, targets)
+		self.assertEqual([w for w, _step in targets], [43, 28, 19, 13])
+		first_step = targets[0][1]
+		self.assertIn(100.0 + 0.5 * (first_step - 100.0), mdl.forward_width_steps)
+		self.assertIn(first_step, mdl.forward_width_steps)
 		self.assertTrue(mdl.cyl_shell_search_done)
 
-	def test_grow_factor_arg_changes_linear_target_end(self) -> None:
+	def test_grow_factor_arg_changes_target_count(self) -> None:
 		mdl, _stdout = self._run_search(
 			[
 				"outside",
@@ -738,12 +765,15 @@ class CylinderSeedDynamicSearchSmokeTest(unittest.TestCase):
 			grow_args={"cyl_grow_factor": 1.2},
 		)
 
-		self.assertIn(110.0, mdl.forward_width_steps)
-		self.assertIn(120.0, mdl.forward_width_steps)
-		self.assertEqual(mdl.step_resample_calls, [100.0, 100.0, 100.0, 100.0])
+		targets = _grow_count_targets(factor=1.2)
+		self.assertEqual(mdl.count_resample_calls, targets)
+		self.assertEqual([w for w, _step in targets], [77, 92, 111, 133])
+		first_step = targets[0][1]
+		self.assertIn(100.0 + 0.5 * (first_step - 100.0), mdl.forward_width_steps)
+		self.assertIn(first_step, mdl.forward_width_steps)
 		self.assertTrue(mdl.cyl_shell_search_done)
 
-	def test_growth_resamples_each_shell_back_to_model_step(self) -> None:
+	def test_growth_resamples_each_shell_to_reference_count(self) -> None:
 		mdl, _stdout = self._run_search(
 			[
 				"outside",
@@ -755,7 +785,8 @@ class CylinderSeedDynamicSearchSmokeTest(unittest.TestCase):
 			width_step_avg=150.0,
 		)
 
-		self.assertEqual(mdl.step_resample_calls, [100.0, 100.0, 100.0, 100.0])
+		self.assertEqual(mdl.count_resample_calls, _grow_count_targets())
+		self.assertEqual(mdl.step_resample_calls, [])
 		self.assertTrue(mdl.cyl_shell_search_done)
 
 	def test_post_cylinder_stages_track_current_avg_wtarget(self) -> None:
@@ -771,7 +802,8 @@ class CylinderSeedDynamicSearchSmokeTest(unittest.TestCase):
 			width_step_avg=150.0,
 		)
 
-		self.assertEqual(mdl.step_resample_calls, [100.0, 100.0, 100.0, 100.0])
+		self.assertEqual(mdl.count_resample_calls, _grow_count_targets())
+		self.assertEqual(mdl.step_resample_calls, [])
 		self.assertEqual(len(mdl.cyl_shell_completed), 1)
 		self.assertTrue(mdl.cyl_shell_search_done)
 
@@ -804,7 +836,8 @@ class CylinderSeedDynamicSearchSmokeTest(unittest.TestCase):
 			width_step_avg=150.0,
 		)
 
-		self.assertEqual(mdl.step_resample_calls, [100.0, 100.0, 100.0, 100.0, 50.0])
+		self.assertEqual(mdl.count_resample_calls, _grow_count_targets())
+		self.assertEqual(mdl.step_resample_calls, [50.0])
 		self.assertIn(50.0, mdl.forward_width_steps)
 
 	def test_cyl_outside_field_builds_for_grow_reuses_for_refine_and_replaces_next_shell(self) -> None:
@@ -855,7 +888,7 @@ class CylinderSeedDynamicSearchSmokeTest(unittest.TestCase):
 
 		with mock.patch.object(optimizer.opt_loss_cyl, "cyl_normal_loss", _zero_cyl_loss):
 			with mock.patch.object(optimizer.opt_loss_cyl, "cyl_outside_loss", _zero_cyl_loss):
-				with mock.patch.object(optimizer.cyl_sdf_volume, "build_previous_shell_inside_depth_volume", side_effect=_fake_build):
+				with mock.patch.object(optimizer.cyl_sdf_volume, "build_previous_shell_violation_depth_volume", side_effect=_fake_build):
 					with contextlib.redirect_stdout(io.StringIO()):
 						optimizer.optimize(
 							model=mdl,

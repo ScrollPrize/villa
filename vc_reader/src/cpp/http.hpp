@@ -43,6 +43,20 @@
 
 namespace vcr {
 
+// Process-wide libcurl setup. Every handle sets CURLOPT_NOSIGNAL, so libcurl
+// does not guard its socket writes: a write on a connection the server closed
+// would raise SIGPIPE and kill the process. Ignore it; the write fails instead.
+inline void initCurl()
+{
+    static std::once_flag init;
+    std::call_once(init, [] {
+        curl_global_init(CURL_GLOBAL_DEFAULT);
+#ifndef _WIN32
+        std::signal(SIGPIPE, SIG_IGN);
+#endif
+    });
+}
+
 struct HttpOptions {
     // Concurrent requests of one client; also how many idle connections to an
     // origin the process keeps for the client's returning handles (CurlHandles).
@@ -313,15 +327,7 @@ class HttpClient {
 public:
     explicit HttpClient(HttpOptions options) : options_(options)
     {
-        static std::once_flag init;
-        std::call_once(init, [] {
-#ifndef _WIN32
-            // CURLOPT_NOSIGNAL leaves SIGPIPE unignored; ignore it once so OpenSSL writes to a peer-closed
-            // keep-alive socket return EPIPE instead of killing C++ tools (exit 141).
-            std::signal(SIGPIPE, SIG_IGN);
-#endif
-            curl_global_init(CURL_GLOBAL_DEFAULT);
-        });
+        initCurl();
         if (options_.connections < 1)
             options_.connections = 1;
         auth_ = std::make_shared<const Auth>(options_.auth);

@@ -5,6 +5,7 @@
 #include <QMetaObject>
 #include <QPointer>
 
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -37,6 +38,10 @@ public:
         QPointer<QSpinBox> compositeLayersFrontSpin;
         QPointer<QSpinBox> compositeLayersBehindSpin;
     };
+
+    // Why no registration places a volume in the project's reference frame
+    // (CState::volumePlacement); the selector marks such volumes.
+    void setPlacementIssue(std::function<QString(const Volume&)> issue) { _placementIssue = std::move(issue); }
 
     struct Window {
         float low{0.0f};
@@ -125,6 +130,7 @@ private:
     std::vector<ViewerManager*> _viewerManagers;
     UiRefs _ui;
     std::shared_ptr<VolumePkg> _volumePkg;
+    std::function<QString(const Volume&)> _placementIssue;
     QString _volpkgPath;
     std::shared_ptr<Volume> _overlayVolume;
 

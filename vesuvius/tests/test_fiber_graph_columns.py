@@ -77,8 +77,9 @@ def test_graph_lengths_follow_selected_geometry_not_ingestion_summary(tmp_path,w
     from vc_object_store import write_extension_store
     graph=measured_store(tmp_path/'fixture',[(1,10,20,False,.5)],workers=workers)
     with ObjectStore.open(str(source),author='edit') as store:
-        store.edit_geometry(uid(10),[dict(array='line_points',element_offset=3,
-            data=np.array([25.,0.,0.]).tobytes())],store.current_version(uid(10)))
+        # The end control moves with the line end: line points past the last control are a tail, not fiber length.
+        store.edit_geometry(uid(10),[dict(array=array,element_offset=3,data=np.array([25.,0.,0.]).tobytes())
+                                     for array in ('control_points','line_points')],store.current_version(uid(10)))
     # Reuse measured relations but override their fiber geometry through a newer layer.
     write_extension_store(str(tmp_path/'overlay.vcobj'),[str(source),str(graph)],[],{})
     with CollectionReader(str(tmp_path/'overlay.vcobj')) as reader:

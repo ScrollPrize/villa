@@ -394,7 +394,8 @@ def scan_poses(cal, angles_deg, heights_rows):
     The step's poses are its model's, frame by frame (vc_tomography/geometry.hpp lists them): the row from the scan's
     height, its stretch's, the axial scale and the stage's lift once per turn; the axis from the scan's axis
     column, its slope along the travel, the stage's move twice per turn and the scan's place; the slopes from the
-    roll; the rows' timing in angle_deg_per_row and row_scale. What the solve left is under "not_applied".
+    roll; the angle the recorded one plus the scan's angle_offset_deg (its turn against the first, where the
+    calibration measured one); the rows' timing in angle_deg_per_row and row_scale. What the solve left is under "not_applied".
     (vc_tomography::geometry::Calibration::scan_poses)"""
     from . import _core
     poses, not_applied = _core.GeometryCalibration(_text(cal)).scan_poses([np.asarray(a_, np.float64).tolist() for a_ in angles_deg],

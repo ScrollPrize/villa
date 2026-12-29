@@ -1,0 +1,39 @@
+{
+ "version": 1,
+ "common": {
+  "workers": ${THREADS},
+  "volume_locator": "${VOLUME_S3}"
+ },
+ "stages": {
+  "hvb": {
+   "native_config": {
+    "umbilicus": "${UMBILICUS}",
+    "axial_sample_spacing": 16.0
+   },
+   "devices": "${GPU}",
+   "workers": ${THREADS},
+   "gpu_manager": {
+    "exclusive": false,
+    "vram_bytes_per_gpu": 34359738368,
+    "cpu_cores": 16
+   }
+  },
+  "sign": {
+   "classification": "run",
+   "devices": "${GPU}",
+   "workers": ${THREADS},
+   "priors": "${RUN}/pass2/priors.json",
+   "winding_distance_weight": "inverse_square",
+   "crossing_filter": true,
+   "folds": {
+    "path": "${FOLDS}",
+    "dilate": 1
+   },
+   "gpu_manager": {
+    "exclusive": false,
+    "vram_bytes_per_gpu": 34359738368,
+    "cpu_cores": 16
+   }
+  }
+ }
+}

@@ -1,0 +1,4 @@
+{
+ "volume": "${VOLUME_ID}",
+ "workers": ${THREADS}
+}

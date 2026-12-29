@@ -135,4 +135,10 @@ std::vector<std::vector<int>> group_companions(const std::vector<Scan>& scans);
 // indices of the main scan first, then its companions. `scans` of one scan without a family: that scan alone ({0}).
 std::vector<int> pair_companions(const std::vector<Scan>& scans);
 
+// `scans` as one family in the order given, the main scan (HA's role) first, then TA, TA2, ..., their names not
+// parsed: an acquisition whose scans were named otherwise (a retake, PHerc0800's ..._TA_B_0001). Throws unless each
+// is compatible with the first and each was recorded at another place across the beam than the ones before it
+// (another lateral position; of circular scans, also another height).
+std::vector<int> given_companions(const std::vector<Scan>& scans);
+
 }  // namespace vc_tomography::calibration
