@@ -204,7 +204,8 @@ def predict_tile_batch(
         phi_96_ref = torch.nn.functional.avg_pool3d(phi_192[:, None], 2, 2)[:, 0]
     else:
         phi_96_raw = out["phi_96"].float()
-        phi_up = trilinear_upsample_3d(phi_96_raw, (side, side, side))
+        # `low_memory.py` replaces `_atlas_upsample` on the model.
+        phi_up = getattr(model, "_atlas_upsample", trilinear_upsample_3d)(phi_96_raw, (side, side, side))
         phi_al, c_cube, _ = align_phase_circular_3d(phi_up, band_p[:, None])
         phi_192 = phi_al[:, 0] if emit_tifxyz else None
         phi_96_ref = (phi_96_raw - c_cube.view(-1, 1, 1, 1, 1))[:, 0]
@@ -809,6 +810,10 @@ def _stage1_worker(
             vit_attention_mode_override=cfg.get("vit_attention_mode"),
             ct_norm_override=cfg.get("ct_norm"),
         )
+        if cfg.get("low_memory"):
+            from vesuvius.neural_tracing.winding_models.atlas_surface.low_memory import enable_low_memory
+
+            enable_low_memory(model, fp32=bool(cfg["fp32"]), self_check=False)  # `run_volume_inference` ran the check
 
     z_band = ZarrWriter.open(cfg["band_zarr"], skip_empty=True)
     z_q = ZarrWriter.open(cfg["q_zarr"], skip_empty=True)
@@ -873,7 +878,8 @@ def _stage1_worker(
 
     if emit_tifxyz:
         n_tw = max(1, int(cfg["tifxyz_workers"]))
-        if gpu_id is not None and n_tw >= 1:
+        # With `low_memory`, use threads: slower, but each worker process would load PyTorch again.
+        if gpu_id is not None and n_tw >= 1 and not cfg.get("low_memory"):
             tif_pool = concurrent.futures.ProcessPoolExecutor(
                 max_workers=n_tw, mp_context=mp.get_context("spawn")
             )
@@ -2166,6 +2172,7 @@ def run_volume_inference(
     use_raw_model: bool = False,
     vit_attention_mode: str | None = None,
     ct_norm: str | None = None,
+    low_memory: bool = False,
     emit_tifxyz: bool = True,
     tifxyz_step: int = 2,
     tifxyz_min_band: float = 0.25,
@@ -2199,6 +2206,18 @@ def run_volume_inference(
         raise ValueError(f"Unsupported phase_dtype={phase_dtype!r}")
     if ct_norm is not None and str(ct_norm) not in CT_NORM_MODES:
         raise ValueError(f"Unsupported ct_norm={ct_norm!r}; expected one of {CT_NORM_MODES}")
+    if low_memory and not resume_from_stage2:
+        if reuse_stage2_sync:
+            raise ValueError(
+                "--low-memory with --reuse-stage2-sync also needs --resume-from-stage2. A new run computes new phase tiles, "
+                "and the signs and offsets in phase_sync.json belong to the tiles of an earlier run. To compute them again, "
+                "leave out --reuse-stage2-sync. To use the tiles of the earlier run, add --resume-from-stage2."
+            )
+        if any(g is not None for g in gpus or ()) and not torch.cuda.is_available():
+            raise ValueError(
+                f"--low-memory: CUDA isn't available, so the run can't use GPU {gpus[0]}. To run on the processor, add "
+                "--gpus cpu."
+            )
 
     t_all = time.time()
     out_p = Path(out_dir)
@@ -2265,6 +2284,49 @@ def run_volume_inference(
         f"candidate_tiles={len(specs)}",
         flush=True,
     )
+
+    low_memory_model = None
+    if resume_from_stage2:
+        if low_memory:
+            print("[low memory] resume_from_stage2 doesn't run the model, so the option saves no memory", flush=True)
+    elif low_memory:
+        from vesuvius.neural_tracing.winding_models.atlas_surface.low_memory import enable_low_memory, free_models
+
+        if model_override is not None:
+            raise ValueError("low_memory works with `ckpt`, not with `model_override`")
+        if batch_size != 1 or compile_model:
+            print(f"[low memory] using batch size 1 (not {batch_size}){' and no torch.compile' if compile_model else ''}", flush=True)
+        batch_size, compile_model = 1, False
+        # An active chunk needs 4 + 4 + 1 bytes for each voxel in `band`, and 5 * 4 + 4 + 1 bytes in `Q`. A surface job
+        # that waits holds a whole tile, with 2 + 1 + 1 bytes for each voxel.
+        chunks_mib = max(1, max_ram_chunks) * (9 + 25) * chunk_size**3 / 2**20
+        jobs_mib = max(6, tifxyz_workers * 3) * 4 * side**3 / 2**20 if emit_tifxyz else 0
+        print(
+            f"[low memory] at most, for each worker (calculated): --max-ram-chunks {max_ram_chunks}: {chunks_mib:.0f} MiB of "
+            f"active chunks | --reader-cache-mb {reader_cache_mb}: {reader_cache_mb} MiB | --tifxyz-workers "
+            f"{tifxyz_workers}: {jobs_mib:.0f} MiB of waiting jobs | --merge-workers {merge_workers}: memory not known",
+            flush=True,
+        )
+        # Load and check the model before the output group is created, because `overwrite` replaces the old output.
+        first = gpus[0] if gpus else (0 if torch.cuda.is_available() else None)
+        device = torch.device("cpu" if first is None else f"cuda:{int(first)}")
+        low_memory_model, _ = load_atlas_checkpoint(
+            ckpt,
+            device,
+            use_ema=not use_raw_model,
+            vit_attention_mode_override=vit_attention_mode,
+            ct_norm_override=ct_norm,
+        )
+        multiple = math.lcm(8, low_memory_model.pooled_phasor_grid or 1)
+        if side % multiple:
+            raise ValueError(f"low_memory: `side` must be a multiple of {multiple} for this checkpoint, got {side}")
+        autocast = torch.bfloat16 if device.type == "cuda" and not fp32 else None  # as in `predict_tile_batch`
+        if device.type == "cuda":
+            print("[low memory] warning: this option isn't tested on CUDA yet", flush=True)
+        enable_low_memory(low_memory_model, fp32=fp32, autocast=autocast)
+        if gpus and len(gpus) > 1:  # each worker process loads its own copy
+            low_memory_model = None
+            free_models()
 
     # Create output Zarr group & arrays (band uint8 @ full res; Q & phase @ half or full res)
     group_attrs = {
@@ -2360,6 +2422,7 @@ def run_volume_inference(
         "compile_model": bool(compile_model),
         "vit_attention_mode": vit_attention_mode,
         "ct_norm": ct_norm,
+        "low_memory": bool(low_memory),
         "fp32": bool(fp32),
         "side": int(side),
         "overlap": int(overlap),
@@ -2391,9 +2454,13 @@ def run_volume_inference(
         if n_workers == 1:
             s1_results = [
                 _stage1_worker(
-                    0, gpu_list[0], shards[0], shared_band_chunks, shared_q_chunks, worker_cfg, model_override=model_override
+                    0, gpu_list[0], shards[0], shared_band_chunks, shared_q_chunks, worker_cfg,
+                    model_override=model_override if low_memory_model is None else low_memory_model,
                 )
             ]
+            if low_memory:  # free the model before stages 2 and 3
+                low_memory_model = None
+                free_models()
         else:
             ctx = mp.get_context("spawn")
             with concurrent.futures.ProcessPoolExecutor(max_workers=n_workers, mp_context=ctx) as ex:
@@ -2553,6 +2620,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--use-raw-model", action="store_true", help="Use raw model weights instead of EMA")
     p.add_argument("--vit-attention-mode", default=None, help="Override vit_attention_mode from checkpoint cfg")
     p.add_argument("--ct-norm", default=None, choices=CT_NORM_MODES, help="Override vc_reader CT normalization mode from checkpoint cfg")
+    p.add_argument("--low-memory", action="store_true", help="Lower the memory peak of the model for each tile. Slower, for small boxes, and not tested on CUDA. The output differs slightly. Uses batch size 1. See 'Small computers' in configs/README.md. Without a CUDA GPU, add --gpus cpu")
     p.add_argument("--no-tifxyz", action="store_true", help="Skip per-cube tifxyz extraction")
     p.add_argument("--tifxyz-step", type=int, default=2, help="Voxel spacing for tifxyz contour grids (scale=1/step)")
     p.add_argument("--tifxyz-min-band", type=float, default=0.25, help="Minimum mean band prob to emit a tifxyz surface")
@@ -2601,6 +2669,7 @@ def main(argv: list[str] | None = None) -> None:
         use_raw_model=args.use_raw_model,
         vit_attention_mode=args.vit_attention_mode,
         ct_norm=args.ct_norm,
+        low_memory=args.low_memory,
         emit_tifxyz=not args.no_tifxyz,
         tifxyz_step=args.tifxyz_step,
         tifxyz_min_band=args.tifxyz_min_band,
