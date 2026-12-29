@@ -62,6 +62,7 @@ class VCDataset(Dataset):
             cache: bool = False,
             cache_size_mb: int = 256,
             io_threads: Optional[int] = None,  # Reader threads; 1 inside DataLoader workers
+            patch_halo: Tuple[int, int, int] = (0, 0, 0),
             ):
         """
         Dataset for nnUNet inference over a local or remote Zarr array or OME-Zarr group (level 0).
@@ -95,6 +96,7 @@ class VCDataset(Dataset):
                 Overlapping patches then reuse chunks instead of fetching them again.
                 Requires zarr 3.
             cache_size_mb: Size bound of that cache in megabytes (default 256).
+            patch_halo: Extra context read by the caller on each side (Z, Y, X) for occupancy checks.
         """
         self.input_path = input_path
         self.targets = targets
@@ -287,11 +289,7 @@ class VCDataset(Dataset):
                     else:
                          print(f"  Warning: No patch starting positions found in the Z-range [{z_start}, {z_end}) for part {self.part_id}.")
 
-            # Build per-patch non-empty mask from the input zarr's chunk occupancy.
-            # This lets us drop patches that fall entirely in empty regions of a sparse
-            # input without ever touching the underlying data; fallback to None leaves
-            # today's lazy min/max-based detection untouched.
-            self.non_empty_mask = self._build_non_empty_mask_from_chunks(use_path)
+            self.non_empty_mask = self._build_non_empty_mask_from_chunks(use_path, patch_halo)
 
 
     @staticmethod
@@ -333,7 +331,7 @@ class VCDataset(Dataset):
             data = image if has_channels else image[0]
         return torch.from_numpy(np.ascontiguousarray(data.astype(self._output_np_dtype)))
 
-    def _build_non_empty_mask_from_chunks(self, use_path):
+    def _build_non_empty_mask_from_chunks(self, use_path, patch_halo):
         if not self.skip_empty_patches or not self.all_positions:
             return None
         if use_path is None:
@@ -364,6 +362,7 @@ class VCDataset(Dataset):
             self.all_positions,
             tuple(self.patch_size),
             chunks_spatial,
+            halo=patch_halo,
         )
 
         if self.verbose:

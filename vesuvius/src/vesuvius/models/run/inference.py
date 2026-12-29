@@ -320,6 +320,7 @@ class Inferer():
     # Off unless __init__ is given in_memory_blend (class-level so partially built instances work too).
     in_memory_blend = None
     blender = None
+    _total_pad = (0, 0, 0)
 
     def __init__(self,
                  model_path: str = None,
@@ -873,6 +874,7 @@ class Inferer():
             verbose=self.verbose,
             mode='infer',
             skip_empty_patches=self.skip_empty_patches,
+            patch_halo=self._total_pad,
             anon=self.input_anon,
             bbox=self.bbox,
             cache=self.chunk_cache_mb > 0,

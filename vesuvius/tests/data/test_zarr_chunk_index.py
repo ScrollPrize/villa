@@ -181,24 +181,32 @@ def test_v3_array_with_nothing_stored_is_not_indexed(tmp_path):
         assert _index(tmp_path / "0") is None
 
 
-def test_v3_index_is_cached_until_the_metadata_changes(tmp_path, monkeypatch):
-    monkeypatch.setenv("VESUVIUS_CACHE_DIR", str(tmp_path / "cache"))
+@pytest.mark.parametrize("shards", [None, (8, 8, 8)])
+def test_local_v3_index_sees_new_chunks_without_metadata_changes(tmp_path, shards):
     path = tmp_path / "0"
-    _v3_volume(path)
-    first = _index(path, use_cache=True)
-    with monkeypatch.context() as patch:
-        patch.setattr(ZarrWriter, "stored_chunks", lambda self: pytest.fail("not read from the cache"))
-        np.testing.assert_array_equal(_index(path, use_cache=True), first)
-    array = ZarrWriter.open(path)
-    array.attrs["changed"] = True
+    array, _ = _v3_volume(path, shards=shards)
+    assert not _index(path, use_cache=True)[2, 2, 2]
     array[4, 4, 4] = 7
-    assert _index(path, use_cache=True).sum() == first.sum() + 1
+    assert _index(path, use_cache=True)[2, 2, 2]
 
 
-def test_dataset_reads_only_the_patches_the_v3_index_leaves(tmp_path, monkeypatch):
+def test_remote_v3_cache_is_specific_to_the_array(tmp_path, monkeypatch):
     monkeypatch.setenv("VESUVIUS_CACHE_DIR", str(tmp_path / "cache"))
+    monkeypatch.setenv(ENV_OVERRIDE_URL, str(tmp_path / "shared.npz"))
+    monkeypatch.setattr("vesuvius.data.zarr_chunk_index.is_remote", lambda url: True)
+    a, b = tmp_path / "a", tmp_path / "b"
+    _v3_volume(a)
+    array, _ = _v3_volume(b)
+    array[4, 4, 4] = 7
+    assert not _index(a, use_cache=True)[2, 2, 2]
+    assert _index(b, use_cache=True)[2, 2, 2]
+    monkeypatch.setattr(ZarrWriter, "stored_chunks", lambda self: pytest.fail("cache miss"))
+    assert _index(b, use_cache=True)[2, 2, 2]
+
+
+def test_dataset_reads_only_the_patches_the_v3_index_leaves(tmp_path):
     _, volume = _v3_volume(tmp_path / "0")
-    for num_parts in (1, 2):  # the parts together keep what a single run keeps
+    for num_parts in (1, 2):
         kept = []
         for part_id in range(num_parts):
             dataset = VCDataset(input_path=str(tmp_path / "0"), patch_size=(4, 4, 4), step_size=0.5, mode="infer",
@@ -206,8 +214,10 @@ def test_dataset_reads_only_the_patches_the_v3_index_leaves(tmp_path, monkeypatc
             mask = dataset.non_empty_mask
             assert mask is not None and not mask.all()
             for (z, y, x), keep in zip(dataset.all_positions, mask):
-                assert keep or not volume[z:z + 4, y:y + 4, x:x + 4].any()
+                assert keep == volume[z:z + 4, y:y + 4, x:x + 4].any()
             kept += [tuple(p) for p, keep in zip(dataset.all_positions, mask) if keep]
         assert len(kept) == len(set(kept))
-        single = set(kept) if num_parts == 1 else single
-        assert set(kept) == single
+        if num_parts == 1:
+            single = set(kept)
+        else:
+            assert set(kept) == single

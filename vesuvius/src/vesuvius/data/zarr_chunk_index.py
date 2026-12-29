@@ -7,8 +7,8 @@ marking which chunks actually exist on disk/S3. Chunks inside a shard are found
 from the shard's index, without reading their data. This lets callers pre-filter patches that fall entirely in
 empty regions of a sparse input volume without ever reading the underlying data.
 
-Also provides a disk cache keyed by the array's metadata document (`.zarray`,
-or `zarr.json` for v3), so repeat runs pay no listing cost after the first.
+Cache v2 by `.zarray` and immutable remote v3 arrays by URL and `zarr.json`.
+Local v3 writes can change occupancy without changing `zarr.json`.
 
 Cache lookup order (read): explicit override URL (env var
 ``VESUVIUS_CHUNK_OCCUPANCY_URL``) → sidecar next to the input array →
@@ -79,9 +79,13 @@ def _read_metadata(array_url: str, *, anon: bool = False) -> Optional[bytes]:
 
 
 def _zarray_signature(array_url: str, *, anon: bool = False) -> Optional[str]:
-    """A short stable signature of the array's metadata: the MD5 S3 lists as its ETag."""
+    """Return the occupancy cache key, or None to rebuild the index."""
     try:
         data = _read_metadata(array_url, anon=anon)
+        if data is not None and json.loads(data).get("zarr_format") == 3:
+            if not is_remote(array_url):
+                return None
+            data = array_url.rstrip("/").encode() + b"\0" + data
     except Exception:
         return None
     return None if data is None else hashlib.md5(data).hexdigest()
@@ -326,10 +330,7 @@ def build_chunk_occupancy(
             return cached
         print(f"  Chunk occupancy cache MISS for {array_url} (will build and cache)")
     elif use_cache:
-        print(
-            f"  Chunk occupancy cache skipped for {array_url} "
-            f"(could not read its metadata signature; no caching this run)"
-        )
+        print(f"  Chunk occupancy cache skipped for {array_url}")
     else:
         print(f"  Chunk occupancy cache disabled for {array_url}")
 
@@ -438,6 +439,7 @@ def compute_patch_non_empty_mask(
     positions,
     patch_size: Tuple[int, int, int],
     chunks_spatial: Tuple[int, int, int],
+    halo: Tuple[int, int, int] = (0, 0, 0),
 ) -> np.ndarray:
     """
     For each `(z, y, x)` patch origin in `positions`, test whether the patch
@@ -448,6 +450,7 @@ def compute_patch_non_empty_mask(
         positions: iterable of (z, y, x) patch start coordinates.
         patch_size: (pZ, pY, pX).
         chunks_spatial: per-spatial-axis chunk sizes of the underlying array.
+        halo: extra voxels read on each side of the patch along Z, Y, X.
 
     Returns:
         Boolean numpy array of length len(positions). True = non-empty.
@@ -455,17 +458,18 @@ def compute_patch_non_empty_mask(
     pZ, pY, pX = patch_size
     cZ, cY, cX = chunks_spatial
     gZ, gY, gX = occupancy.shape
+    hZ, hY, hX = halo
 
     n = len(positions)
     mask = np.zeros(n, dtype=bool)
 
     for i, (z, y, x) in enumerate(positions):
-        z0 = z // cZ
-        y0 = y // cY
-        x0 = x // cX
-        z1 = min(gZ, (z + pZ - 1) // cZ + 1)
-        y1 = min(gY, (y + pY - 1) // cY + 1)
-        x1 = min(gX, (x + pX - 1) // cX + 1)
+        z0 = max(0, (z - hZ) // cZ)
+        y0 = max(0, (y - hY) // cY)
+        x0 = max(0, (x - hX) // cX)
+        z1 = min(gZ, (z + pZ + hZ - 1) // cZ + 1)
+        y1 = min(gY, (y + pY + hY - 1) // cY + 1)
+        x1 = min(gX, (x + pX + hX - 1) // cX + 1)
         if z0 >= gZ or y0 >= gY or x0 >= gX:
             continue
         if occupancy[z0:z1, y0:y1, x0:x1].any():
