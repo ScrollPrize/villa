@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import sys
+import time
 from pathlib import Path
+from threading import Event
 from types import SimpleNamespace
 
 import numpy as np
@@ -457,18 +459,21 @@ def test_chunks_without_weight_are_not_written(tmp_path: Path) -> None:
     assert not (out / "0.0.0.0").exists() and (out / "0.2.2.2").exists()
 
 
-def test_an_error_while_finishing_blocks_ends_the_blend(tmp_path: Path, monkeypatch) -> None:
-    # Patches already queued still arrive: they must not complete a chunk whose sums were lost.
+@pytest.mark.parametrize("stage", ["_accumulate", "_finish"])
+def test_a_failed_patch_stops_queued_patches(tmp_path: Path, monkeypatch, stage) -> None:
     coords, logits = _patches(2)
     out = tmp_path / "out.zarr"
     blender = InMemoryBlender(coords, PATCH, 2, VOLUME)
     blender.prepare_output(str(out), finalize_config=FinalizeConfig(mode="binary"), verbose=False)
 
+    step = getattr(blender, stage)
+
     def fail(*args):
+        step(*args)
         raise MemoryError
 
     with monkeypatch.context() as patched, pytest.raises(MemoryError):
-        patched.setattr(blender, "_finish", fail)
+        patched.setattr(blender, stage, fail)
         for index, patch in enumerate(logits):
             blender.add(index, patch)
     written = _read(out)
@@ -479,16 +484,23 @@ def test_an_error_while_finishing_blocks_ends_the_blend(tmp_path: Path, monkeypa
     np.testing.assert_array_equal(_read(out), written)
 
 
-def test_a_failed_write_stops_the_blend(tmp_path: Path, monkeypatch) -> None:
-    coords, logits = _patches(2)
-    blender = InMemoryBlender(coords, PATCH, 2, VOLUME)
-    blender.prepare_output(str(tmp_path / "out.zarr"), verbose=False)
+@pytest.mark.parametrize("flush", [False, True])
+def test_a_failed_write_waits_for_other_chunks(tmp_path: Path, monkeypatch, flush) -> None:
+    coords = [(0, 0, 0)] * (2 if flush else 1)
+    blender = InMemoryBlender(coords, PATCH, 1, PATCH)
+    blender.prepare_output(str(tmp_path / "out.zarr"), chunk_size=(8, 16, 16), num_workers=2, verbose=False)
+    started, finished = Event(), Event()
 
-    def fail(*args):
-        raise OSError("disk full")
+    def write(store, key, data):
+        if key[1].start == 0:
+            assert started.wait(5)
+            raise OSError("disk full")
+        started.set()
+        time.sleep(0.05)
+        finished.set()
 
-    monkeypatch.setattr(ZarrWriter, "__setitem__", fail)
+    monkeypatch.setattr(ZarrWriter, "__setitem__", write)
     with pytest.raises(OSError, match="disk full"):
-        for index, patch in enumerate(logits):
-            blender.add(index, patch)
+        blender.add(0, np.ones((1, *PATCH), dtype=np.float16))
         blender.write(verbose=False)
+    assert finished.is_set()

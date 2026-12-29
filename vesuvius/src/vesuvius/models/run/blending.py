@@ -7,6 +7,7 @@ import traceback
 import warnings
 from collections import defaultdict
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
+from contextlib import contextmanager
 from itertools import product
 
 import numpy as np
@@ -1046,6 +1047,19 @@ class InMemoryBlender:
             change[chunk_last[cls._chunk_of(block, size, chunk)] + 1] -= values
         return int(np.cumsum(change).max())
 
+    @contextmanager
+    def _stop_on_error(self):
+        if self._output is None:
+            raise RuntimeError("prepare_output() must be called before blending.")
+        if self._failed:
+            raise RuntimeError("An earlier error stopped this blend; nothing more is written.")
+        try:
+            yield
+        except BaseException:
+            self._failed = True
+            self._workers.shutdown(cancel_futures=True)
+            raise
+
     def add(self, patch_index, patch_logits):
         """Accumulate one patch, (C, pZ, pY, pX), placed at `patch_coords[patch_index]`.
 
@@ -1054,15 +1068,14 @@ class InMemoryBlender:
         later one means those before it are not coming. A patch arriving after a block it overlaps
         was finished is an error.
         """
-        if self._output is None:
-            raise RuntimeError("prepare_output() must be called before patches are added.")
-        patch_index = int(patch_index)
-        self._finish_blocks(patch_index - 1)  # indices may have been left out: free before allocating
-        if np.any(patch_logits != 0):
-            self._accumulate(patch_index, patch_logits)
-        else:
-            self.patches_skipped_empty += 1
-        self._finish_blocks(patch_index)
+        with self._stop_on_error():
+            patch_index = int(patch_index)
+            self._finish_blocks(patch_index - 1)
+            if np.any(patch_logits != 0):
+                self._accumulate(patch_index, patch_logits)
+            else:
+                self.patches_skipped_empty += 1
+            self._finish_blocks(patch_index)
 
     def _accumulate(self, patch_index, patch_logits):
         start = self.coords[patch_index].tolist()
@@ -1148,12 +1161,9 @@ class InMemoryBlender:
 
     def _finish_blocks(self, passed):
         """Finish the blocks no patch after `passed` overlaps, and write the chunks they complete."""
-        if self._failed:  # the sums of the blocks it was finishing are gone
-            raise RuntimeError("An earlier error stopped this blend; nothing more is written.")
         if passed <= self._passed:
             return
         self._passed = passed
-        self._failed = True  # until all of this is done
         blocks = []
         while self._pending_blocks and self._last_patch[self._pending_blocks[-1]] <= self._passed:
             block = self._pending_blocks.pop()
@@ -1168,7 +1178,6 @@ class InMemoryBlender:
             if held:
                 chunks.append((chunk, held))
         self.chunks_written += sum(self._workers.map(self._write_chunk, chunks))
-        self._failed = False
 
     def _finish(self, sums):
         """A block's output values, whether it has any weight, and the first, lowest and highest of its logits."""
@@ -1217,7 +1226,8 @@ class InMemoryBlender:
 
         This never creates or clears the array: other parts may already have written their slabs.
         """
-        self._finish_blocks(len(self.coords))
+        with self._stop_on_error():
+            self._finish_blocks(len(self.coords))
         self._workers.shutdown()
         if verbose:
             print(f"Blended {self.patches_added} patches in memory ({self.patches_skipped_empty} empty) "
