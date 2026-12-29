@@ -103,7 +103,9 @@ From this directory. The reviewer comes from `--handle` and `--email`, or from
 the start's affine part is kept. With `--no-run` it only creates the pair.
 
 `run` starts jobs in the background and returns. In a batch job use `run PAIR --wait`: it works
-through the stages until a person is next, and exits 1 if one failed.
+through the stages until a person is next, and exits 1 if one failed. The Argo workflow `volreg`
+(infra repository) does that for many pairs at once, in S3; judge a synced copy of them, without
+`work/session/blocks`, in a server started with `--no-jobs`, and sync the answers back.
 
 A first run's session goes into a new pair after its capture check, before the hold-out
 set is drawn: its patches with their measurements and blocks, its fits (as `prior-<id>`,
