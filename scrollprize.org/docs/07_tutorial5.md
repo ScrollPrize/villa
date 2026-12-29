@@ -167,6 +167,21 @@ The filename prefixes must exactly match the segment folder name: a segment fold
 
 The ink detection pipeline lives in the [villa repository](https://github.com/ScrollPrize/villa), as the `ink_detection` subpackage of the `vesuvius` package. It uses [uv](https://docs.astral.sh/uv/getting-started/installation/) to manage its Python environment.
 
+:::info
+`uv sync --extra models` also compiles three C++ packages from the repository (`vc-reader`, `vc-object-store` and `volume-cartographer`), and `uv` cannot install the system libraries they need. Install those first, or the sync stops with a CMake `find_package` error. On Ubuntu 24.04 or newer, with the Universe repository enabled:
+
+```bash
+sudo apt-get update
+sudo apt-get install -y --no-install-recommends git ca-certificates build-essential pkg-config ninja-build \
+  nlohmann-json3-dev libboost-dev libceres-dev libeigen3-dev libsuitesparse-dev \
+  libopencv-dev libopencv-contrib-dev libblosc-dev libblosc2-dev libconcurrentqueue-dev \
+  libzstd-dev liblz4-dev libsqlite3-dev libcurl4-openssl-dev libssl-dev zlib1g-dev \
+  libtiff-dev libpng-dev libjpeg-dev
+```
+
+Compiling these packages takes a while: on a 2-core machine (a free Google Colab runtime) the first `uv sync --extra models` took a little over three hours. If the build is killed for running out of memory, limit the number of parallel compile jobs, for example with `CMAKE_BUILD_PARALLEL_LEVEL=4 uv sync --extra models`. The [volume-cartographer README](https://github.com/ScrollPrize/villa/blob/main/volume-cartographer/README.md#python-source-builds) covers other platforms. The environment uses Python 3.14, which `uv` downloads by itself.
+:::
+
 ```bash
 git clone https://github.com/ScrollPrize/villa.git
 cd villa/vesuvius
