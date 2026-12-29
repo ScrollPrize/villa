@@ -51,7 +51,9 @@ tr { cursor: pointer; } tr.sel td { background: color-mix(in srgb, var(--select)
       through the transform it was measured under, moved to its own measurement.</p>
   </section>
   <section>
-    <h2>Progress</h2>
+    <h2>Volumes</h2>
+    <div id="volumes"></div>
+    <h2 style="margin-top:10px">Progress</h2>
     <div class="bar"><div id="bar"></div></div>
     <div id="progress-text"></div>
     <div class="stretches" id="stretches"></div>
@@ -81,6 +83,7 @@ const answered = [];       // answers given since the page loaded, each with the
 async function load() {
   state = await call(`${API}/holdout?unit=${OCTANTS ? "octants" : "patches"}${reveal ? "&reveal=1" : ""}`);
   $("title").textContent = `${OCTANTS ? "Hold-out octants" : "Hold-out set"} · ${state.pair}`;
+  $("volumes").innerHTML = volumeTable(state.volumes);
   $("other-unit").href = OCTANTS ? "?" : "?unit=octants";
   $("other-unit").textContent = OCTANTS ? "judge whole patches" : "judge octants";
   const p = state.progress, a = p.answers;

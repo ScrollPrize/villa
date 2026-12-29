@@ -95,3 +95,13 @@ function barTable(s) {
     <tbody>${row("bend", s.scores.bend)}${row("affine", s.scores.affine)}</tbody></table>
     <div class="muted">fine voxels against the hold-out set · bar ${b.version} · the tick marks the limit</div>`;
 }
+
+// Which volume is coarse and which fine, how and when each was scanned, how reconstructed.
+function volumeTable(volumes) {
+  const colour = {coarse: "red", fine: "cyan"};
+  const time = t => t ? escapeHtml(t.replace("T", " ").replace("+00:00", " UTC")) : "–";
+  return `<table><thead><tr><th></th><th>voxel</th><th>energy</th><th>distance</th><th>scanned</th></tr></thead><tbody>${
+    volumes.map(v => `<tr style="cursor:auto"><td><b>${v.side}</b> <span class="muted">${v.which}, ${colour[v.side]}</span></td>
+      <td>${v.voxel_um} µm</td><td>${v.energy_kev ?? "–"} keV</td><td>${v.distance_m ?? "–"} m</td><td>${time(v.scanned)}</td></tr>
+      <tr style="cursor:auto"><td colspan="5">${escapeHtml(v.reconstruction ?? "reconstruction not recorded")}<br><small class="muted" style="overflow-wrap:anywhere">${escapeHtml(v.name)}</small></td></tr>`).join("")}</tbody></table>`;
+}

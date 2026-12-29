@@ -31,7 +31,9 @@
   </section>
   <section>
     <div id="revisit"></div>
-    <h2>Round</h2>
+    <h2>Volumes</h2>
+    <div id="volumes"></div>
+    <h2 style="margin-top:10px">Round</h2>
     <div id="round"></div>
     <div id="decision-box" hidden>
       <h2 style="margin-top:10px">Decision</h2>
@@ -58,6 +60,7 @@ async function load() {
   $("revisit").innerHTML = (state.revisit || []).map(r =>
     `<div class="revisit"><b>Open question</b> · ${escapeHtml(r.text)}</div>`).join("");
   if (!state.round) { $("round").innerHTML = `<p class="muted">No blind round yet: it is drawn once the fit is scored.</p>`; return; }
+  $("volumes").innerHTML = volumeTable(state.volumes);
   const items = state.round.items, answered = items.filter(i => i.choice !== null).length;
   $("count").textContent = `${answered} of ${items.length} answered`;
   $("round").innerHTML = `<table><tbody>${items.map((item, i) => `<tr data-i="${i}" style="cursor:pointer">

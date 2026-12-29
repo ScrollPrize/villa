@@ -45,6 +45,7 @@ from .. import engine
 from .. import record as rec
 from .. import stages as pipeline_stages
 from . import viewer
+from . import volume_info
 
 HERE = Path(__file__).resolve().parent
 PAGES = {"": "index.html", "holdout": "holdout.html", "blind": "blind.html"}
@@ -217,6 +218,7 @@ class Reviews:
         done = progress["lines_up"] >= target or not waiting
         scores = pipeline.work("scores.json")
         return {"pair": pipeline.record.read(rec.PAIR)["pair"], "octants": octants,
+                "volumes": volume_info.describe(pipeline.record.read(rec.PAIR)),
                 "answers": list(rec.ANSWERS), "units": units, "progress": progress,
                 "target": target, "next": following, "done": done,
                 "scores": json.loads(scores.read_text()) if scores.exists() and (done or reveal)
@@ -252,6 +254,7 @@ class Reviews:
         scores = pipeline.work("scores.json")
         return {
             "pair": pipeline.record.read(rec.PAIR)["pair"], "done": done,
+            "volumes": volume_info.describe(pipeline.record.read(rec.PAIR)),
             "round": {"id": round_["id"], "candidates": round_["candidates"] if done else None,
                       "items": [{"patch": item["patch"], "options": len(item["options"]),
                                  "choice": item["choice"]}

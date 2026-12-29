@@ -26,10 +26,16 @@ def scores(bend_median, affine_median):
             "scores": {"bend": one(bend_median), "affine": one(affine_median)}}
 
 
+OLD = "20261223155235-8.640um-1.2m-116keV-masked.zarr"
+NEW = "20261223111419-8.139um-1.6m-99keV-masked.zarr"
+
+
 @pytest.fixture
 def pairs(tmp_path):
     record = rec.Record(tmp_path / "pair-a")
-    record.write(rec.PAIR, {"pair": "A-to-B", "coarse_side": "fixed"})
+    record.write(rec.PAIR, {"pair": "A-to-B", "coarse_side": "fixed",
+                            "fixed": {"url": str(tmp_path / OLD), "voxel_um": 8.64},
+                            "moving": {"url": str(tmp_path / NEW) + "/", "voxel_um": 8.139}})
     record.refresh_holdout([{"id": f"p{index:04d}", "stretch": index % 5,
                              "origin_zyx": [index * 128, 0, 0], "centre_zyx": [0, 0, 0],
                              "fine_zyx": [0, 0, 0],
@@ -162,3 +168,32 @@ def test_a_count_can_only_grow(pairs):
     reviews.set_params("pair-a", "fit", {"passes": 1})      # passes may go down
     entry = next(s for s in reviews.pairs()["pairs"][0]["stages"] if s["name"] == "blind")
     assert entry["settings"][0] == {"key": "count", "label": "patches in a round", "value": 30, "min": 30}
+
+
+def test_the_pages_say_what_was_scanned_how_and_when(pairs, tmp_path):
+    reviews, _record = pairs
+    for name, metadata in (
+            (OLD, {"vc_tomography_record": {"vc_tomography": {
+                "projections": "https://example.org/S/projections/20250509011039",
+                "params": {"backprojector": "fbp", "filters": [
+                    {"type": "paganin", "delta_beta": 1000},
+                    {"type": "unsharp", "coeff": 4, "sigma": 1.2}]}}}}),
+            (NEW, {"tomo": {"acquisition": {"end_date": "2026-12-05T17:55:57.488470+01:00"},
+                            "processing": {"general": {"WorkFlowScheme": "nabu"},
+                                           "reconstruction": {"method": "GHBP"},
+                                           "preprocessing": {"phase": {"delta_beta": 1000.0}}}}})):
+        (tmp_path / name).mkdir()
+        (tmp_path / name / "metadata.json").write_text(json.dumps(metadata))
+    coarse, fine = reviews.holdout("pair-a")["volumes"]
+    assert coarse == {"side": "coarse", "which": "fixed", "name": OLD, "voxel_um": 8.64,
+                      "distance_m": 1.2, "energy_kev": 116.0, "scanned": "2025-05-09T01:10+00:00",
+                      "reconstruction": "vc_tomography FBP · Paganin δ/β 1000 · unsharp 4, σ 1.2"}
+    assert (fine["side"], fine["which"], fine["energy_kev"]) == ("fine", "moving", 99.0)
+    assert fine["scanned"] == "2026-12-05T16:55+00:00"
+    assert fine["reconstruction"] == "nabu GHBP · Paganin δ/β 1000"
+    assert reviews.blind("pair-a")["volumes"] == [coarse, fine]
+
+
+def test_a_volume_without_metadata_still_shows(pairs):
+    reviews, _record = pairs
+    assert [volume["scanned"] for volume in reviews.holdout("pair-a")["volumes"]] == [None, None]
