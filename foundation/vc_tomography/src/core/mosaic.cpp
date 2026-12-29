@@ -1361,7 +1361,9 @@ struct MosaicReconstruction::Impl {
         o.log = options.log;
         o.angle_subset_phase = angle_subset_phase;
         o.angle_grid_phase = angle_grid_phase;
-        o.angle_slot_origin = angle_slot_origin, o.angle_slot_step = angle_slot_step;
+        o.angle_slot_origin = angle_slot_origin;
+        o.angle_slot_step = angle_slot_step;
+        o.anchor_helix_start_deg = static_cast<int>(k) == anchor ? 0.0 : tiles[anchor].open->helix_start_deg;
         if (t.reduced) o.reduced = &*t.reduced;
         std::shared_ptr<Collector> c = collector;
         o.external_backprojector = [c](const FilterParams&) { return std::static_pointer_cast<ExternalBackprojector>(c); };

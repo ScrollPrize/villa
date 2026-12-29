@@ -167,7 +167,11 @@ double signed_recorded_angle_step(const std::vector<double>& a) {
 }
 
 int grid_angle_count(const std::vector<double>& a) {
-    const double count = std::nearbyint(360.0 / recorded_angle_step(a));
+    return grid_angle_count(recorded_angle_step(a));
+}
+
+int grid_angle_count(double step_deg) {
+    const double count = std::nearbyint(360.0 / step_deg);
     if (!(count >= 2 && count <= std::numeric_limits<int>::max())) throw Error("invalid number of grid angles");
     return static_cast<int>(count);
 }

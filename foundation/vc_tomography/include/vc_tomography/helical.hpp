@@ -140,6 +140,7 @@ double recorded_angle_step(const std::vector<double>& angles_deg);
 double signed_recorded_angle_step(const std::vector<double>& angles_deg);
 
 // number of grid angles: round(360 / mean encoder step), counting gaps as multiple steps
+int grid_angle_count(double step_deg);
 int grid_angle_count(const std::vector<double>& angles_deg);
 
 // Nearest-bin angular gridding. The reference splits every projection between the two grid angles around its own

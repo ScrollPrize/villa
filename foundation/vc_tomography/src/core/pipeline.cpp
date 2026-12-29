@@ -563,10 +563,10 @@ SliceReconstructor::SliceReconstructor(std::vector<ScanData> scans, ReconConfig 
         std::vector<SpanInfo> whole;
         for (const auto& s : I.scans) whole.push_back(make_span_info(s.traj, I.cfg.angular_tolerance_steps));
         whole_doable = doable_span(whole, I.place);
-        const int full = grid_angle_count(I.scans[0].traj.angles_deg);
+        const int full = grid_angle_count(I.slot_step);
         const double phase = I.cfg.angle_subset_phase ? *I.cfg.angle_subset_phase : vc_tomography::angle_grid_phase(I.scans[0].traj.angles_deg, full);
         I.subset_phase = phase;
-        for (auto& s : I.scans) {  // (every scan's exposures in the main scan's slots)
+        for (auto& s : I.scans) {
             const std::vector<int32_t> keep = angle_subset(s.traj.angles_deg, full, phase, I.cfg.angle_subsets, I.cfg.angle_subset, I.slot_step, I.slot_origin);
             if (keep.size() < 2) throw Error("angle_subset: no projections left");
             subset_z_origins.push_back(s.traj.z_translation_m.front());
