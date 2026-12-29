@@ -821,7 +821,8 @@ Acquisition read_acquisition(Session& session, Device device, const Log& log, bo
             said += fmt("%s%s %+.0f (%.2f, the other sense %.2f)", said.empty() ? "" : ", ", sc.name.c_str(), sense, found.score, found.other);
         }
         const CoarseAxis& chosen = sense > 0 ? axis[1] : sense < 0 ? axis[0] : likely;
-        if (chosen.score >= bar && window_width(chosen.axis, cols) > 0) sc.axis = chosen.axis;
+        sc.axis_from_opposite_profiles = chosen.score >= bar && window_width(chosen.axis, cols) > 0;
+        if (sc.axis_from_opposite_profiles) sc.axis = chosen.axis;
         say(log, fmt("  scan %d (%s): axis column about %.1f (profiles half a turn apart correlate %.2f%s)%s", k, sc.name.c_str(), chosen.axis, chosen.score,
                      bar < 0.2 ? fmt("; looked for within %.0f px of the motors' %.1f", near_motors, motors).c_str() : "", std::isnan(sc.axis) ? ": not taken as inside the field" : ""));
     }
@@ -899,8 +900,6 @@ Acquisition read_acquisition(Session& session, Device device, const Log& log, bo
             const double away = mosaic && known ? std::hypot(sc.on_stage[0] - middle[0] / known, sc.on_stage[1] - middle[1] / known) : 0.0;
             if (acq.anchor < 0 || away < nearest) acq.anchor = k, nearest = away;  // of scans at one place: the first
         }
-        // Where the profiles find no axis (opposite views that share a strip of a few dozen columns: the axis by
-        // the detector's edge), the first scan whose axis the motors put inside the field is taken there.
         for (int k = 0; k < S && acq.anchor < 0; ++k) {
             ScanLayout& sc = acq.scans[static_cast<std::size_t>(k)];
             const double motors = (cols - 1) / 2.0 + sc.across_beam;
@@ -1776,18 +1775,16 @@ std::string calibrate_geometry(const std::vector<std::string>& scans, const Opti
     // A helix may also have stationary turns at its ends. Use the recorded motion, not the scan label.
     const bool single_helix = acq.scans.size() == 1 && helix_of(acq.scans.front()) >= 0;
     const bool mosaic = acq.scans.size() > 1 && std::any_of(acq.scans.begin(), acq.scans.end(), [](const ScanLayout& sc) { return sc.moved_on_stage; });
-    // A scan beside the anchor whose axis lies outside its field is placed by the columns it shares with the others
-    // ("pair"). Where fewer than kLeastPairs of its patches register (a strip too narrow or without features, or
-    // planned at a wrong place), its place is not measured. Neither the motors nor a solve with the map stand in for
-    // it: on PHerc0841 and PHerc0846B the motors were 124 and 265 px off (doubled layers wherever only that scan
-    // reaches), and a solve with the map traded the map's terms with the anchor's axis column (PHerc0846B: 1757
-    // against 2133).
-    constexpr int kLeastPairs = 16;
-    if (!mosaic && acq.scans.size() > 1) {
+    if (!mosaic) {
+        constexpr int kLeastPairs = 16;
         const ScanLayout& anchor = acq.scans[static_cast<std::size_t>(acq.anchor)];
         for (int k = 0; k < static_cast<int>(acq.scans.size()); ++k) {
             const ScanLayout& sc = acq.scans[static_cast<std::size_t>(k)];
-            if (k == acq.anchor || axis_in_field(sc, acq.cols)) continue;
+            if (sc.axis_from_opposite_profiles) continue;
+            if (std::any_of(comparisons.begin(), comparisons.end(), [&](const Comparison& c) { return c.opposite && c.a.scan == k; })) continue;
+            // Same-direction pairs only measure differences between axes.
+            if (k == acq.anchor && !accepted.count("opposite"))
+                throw Error(fmt("geometry calibration: scan %s: no opposite views registered to measure the axis estimated by the motors at %.1f", sc.name.c_str(), sc.axis));
             const long long pairs = std::count_if(comparisons.begin(), comparisons.end(), [&](const Comparison& c) { return c.a.scan != c.b.scan && (c.a.scan == k || c.b.scan == k); });
             if (pairs >= kLeastPairs) continue;
             throw Error(fmt("geometry calibration: scan %s: only %lld patches register against the other scans (at least %d are needed), so its place is not measured "
