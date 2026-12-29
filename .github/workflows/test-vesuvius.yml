@@ -14,6 +14,9 @@ on:
 jobs:
   test-vesuvius-python:
     runs-on: ${{ matrix.os }}
+    # Passing jobs take 20 to 60 minutes; without a limit a blocked test runs
+    # into the 6 hour default.
+    timeout-minutes: 90
     strategy:
       matrix:
             # Limit the test matrix to ubuntu-latest for now, as other platforms may not
