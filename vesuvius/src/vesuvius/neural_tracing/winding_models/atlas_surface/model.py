@@ -81,7 +81,8 @@ def normalize_ct(
     """Normalize raw `(B, Z, Y, X)` or `(B, 1, Z, Y, X)` CT via `vc_reader.transforms.Normalize`.
 
     Supports `uint8`, `uint16`, and floating-point CT tensors on CPU or CUDA identically
-    between training, validation, and full-volume inference.
+    between training, validation, and full-volume inference. Other devices (e.g. MPS)
+    are normalized on CPU and returned on their original device.
     """
     x = ct[:, None] if ct.ndim == 4 else ct
     if x.ndim != 5:
@@ -93,13 +94,18 @@ def normalize_ct(
         x_in = x.detach()
         if x_in.dtype not in (torch.uint8, torch.float32, torch.float64):
             x_in = x_in.float()
+        device = x_in.device
+        if device.type not in ("cpu", "cuda"):
+            # vc_reader transforms run on CPU or CUDA only; round-trip other devices (e.g. MPS) through CPU.
+            x_in = x_in.cpu()
         x_in = x_in.contiguous()
         if use_mask:
             valid = (x_in > 0).contiguous()
             out = op.batch({"image": x_in, "valid": valid}, targets=_vc_masked_targets())["image"]
         else:
             out = op.batch(x_in)
-        return out.float() if out.dtype != torch.float32 else out
+        out = out.float() if out.dtype != torch.float32 else out
+        return out.to(device)
 
 
 # ---------------------------------------------------------------------------

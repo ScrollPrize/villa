@@ -365,6 +365,36 @@ def test_infer_volume_end_to_end_blending_spill_and_tifxyz(tmp_path):
     assert np.allclose(rp_f16[fg].astype(np.float32), rp[fg], atol=2e-2)
 
 
+class _DeviceAnalyticScrollModel(_AnalyticScrollModel):
+    """Same analytic outputs, returned on the input's device like a real model."""
+
+    def forward(self, x: torch.Tensor) -> dict[str, torch.Tensor]:
+        return {k: v.to(x.device) for k, v in super().forward(x).items()}
+
+
+@pytest.mark.skipif(not torch.backends.mps.is_available(), reason="needs Apple MPS")
+def test_infer_volume_mps_matches_cpu(tmp_path):
+    """`gpus=["mps"]` runs Stage 1 on the MPS device and writes the same fields as the CPU path."""
+    vol_shape = (55, 57, 59)
+    zpath, ct, fg, phi_true, band_true, Q_true = _make_synthetic_zarr_volume(tmp_path, vol_shape)
+    common = dict(
+        volume=str(zpath), volume_scale=0, side=32, overlap=8, chunk_size=32,
+        q_phase_half_res=False, q_dtype="float16", phase_dtype="float32",
+        batch_size=2, emit_tifxyz=False, max_ram_chunks=64, overwrite=True,
+    )
+    fields = {}
+    for name, gpus in (("cpu", None), ("mps", ["mps"])):
+        model = _DeviceAnalyticScrollModel(ct, phi_true, band_true, Q_true)
+        out = tmp_path / f"out_{name}"
+        IV.run_volume_inference(out_dir=out, model_override=model, gpus=gpus, **common)
+        assert model.dummy.device.type == name
+        fields[name] = {k: np.asarray(open_zarr(str(out / f"fields.zarr/{k}"))[:]) for k in ("band", "Q", "phase")}
+
+    assert np.array_equal(fields["mps"]["band"], fields["cpu"]["band"])
+    np.testing.assert_allclose(fields["mps"]["Q"].astype(np.float32), fields["cpu"]["Q"].astype(np.float32), atol=2e-3)
+    np.testing.assert_allclose(fields["mps"]["phase"], fields["cpu"]["phase"], atol=1e-3)
+
+
 def test_infer_volume_default_half_res_q_int8_and_phase(tmp_path):
     """Verify default mode: band @ full res uint8, Q @ half res int8, phase @ half res float32 + spill parity."""
     vol_shape = (55, 57, 59)
@@ -785,3 +815,15 @@ def test_normalize_ct_and_infer_training_parity(tmp_path):
 
 
 
+
+
+@pytest.mark.skipif(not torch.backends.mps.is_available(), reason="needs Apple MPS")
+def test_normalize_ct_mps_matches_cpu():
+    """normalize_ct accepts MPS tensors (vc_reader transforms are CPU/CUDA-only) and returns them on MPS."""
+    ct = torch.randint(0, 256, (2, 1, 16, 16, 16), dtype=torch.uint8)
+    ct[:, :, :4] = 0
+    for mode in ("zscore_nonzero", "zscore_masked", "robust"):
+        ref = normalize_ct(ct, mode=mode)
+        out = normalize_ct(ct.to("mps"), mode=mode)
+        assert out.device.type == "mps"
+        torch.testing.assert_close(out.cpu(), ref)
