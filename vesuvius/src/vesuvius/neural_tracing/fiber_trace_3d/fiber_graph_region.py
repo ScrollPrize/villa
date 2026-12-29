@@ -95,6 +95,9 @@ def fold_scale(config, box, points):
     started = time.monotonic()
     array = open_zarr(folds['path'])
     shape = np.asarray(array.shape[-3:], np.int64)
+    # The fold grid must be the volume's: one cell per `cell` voxels over the volume's own grid.
+    from .fiber_graph_store import require_volume_cell_grid, volume_shape_zyx
+    require_volume_cell_grid(volume_shape_zyx(config), shape, cell, 'The fold grid')
     margin = dilate + 1
     if box is None:  # the whole array
         lo, hi = np.zeros(3, np.int64), shape

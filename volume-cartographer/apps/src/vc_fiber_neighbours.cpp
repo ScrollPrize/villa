@@ -16,6 +16,7 @@
 //                   128/32/128, parallel scales 192/192/64, radius 384
 //   cell_size       cell size of the output's spatial index (default: the input's)
 //   workers         default 32
+//   volume_locator  with folds: the CT volume, whose grid the fold grid must cover (FiberPipelineVolume.hpp)
 //   folds           {path, dilate, cell, step}: a fold-detection uint8 array (p = v / 255) on a grid of `cell` voxels
 //                   (default 32), max-dilated by `dilate` cells (default 1); each neighbour sample's weight times
 //                   1 - p of the largest value on the segment between the fold cells of the query sample and of it
@@ -28,6 +29,7 @@
 // The run is read once (in parallel), the signed fibers form one field, and the
 // queries (Morton order of their first cell, for locality) go through one work
 // queue on all workers.
+#include "FiberPipelineVolume.hpp"
 #include "vc/fiber_tracer/FiberGapFalloff.hpp"
 #include "vc/fiber_tracer/FiberNeighbourNormals.hpp"
 #include "vc/fiber_tracer/FiberStripStore.hpp"
@@ -241,6 +243,9 @@ Json run(const Json& cfg)
         const int dilate = f.value("dilate", 1);
         foldStep = f.value("step", cell);
         if (!(foldStep > 0.)) throw std::invalid_argument("folds: step must be positive");
+        // The fold grid must be the volume's: one cell per `cell` voxels over the volume's own grid.
+        fiber_pipeline::requireVolumeCellGrid(fiber_pipeline::volumeShapeZYX(cfg.at("volume_locator").get<std::string>()),
+                                              f.at("path").get<std::string>(), cell, "The fold grid");
         std::array<double, 3> lo{1e300, 1e300, 1e300}, hi{-1e300, -1e300, -1e300};
         for (const auto& x : fieldSamples)
             for (int a = 0; a < 3; ++a) { lo[a] = std::min(lo[a], x.point[a]); hi[a] = std::max(hi[a], x.point[a]); }

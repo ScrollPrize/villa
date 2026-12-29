@@ -148,7 +148,9 @@ def _validated_umbilicus(document, volume):
     if not metadata['volume'].startswith(str(volume)+'-'):
         raise ValueError('Umbilicus/fiber volume coordinate frame mismatch')
     # Published control points are native L0 despite source_annotation mentioning L2.
-    points=np.array([[p[k] for k in ('x','y','z')] for p in document['control_points']],dtype=float)
+    # 'points' (vc_umbilicus) before 'control_points' (published document), as the native reader takes them.
+    rows=document['points'] if 'points' in document else document['control_points']
+    points=np.array([[p[k] for k in ('x','y','z')] for p in rows],dtype=float)
     if np.any(points<0) or np.any(points>=np.asarray(shape[::-1])):
         raise ValueError('Umbilicus coordinates outside native volume')
     return points,float(metadata['voxelsize_um'])/1000

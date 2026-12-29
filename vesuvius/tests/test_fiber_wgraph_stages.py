@@ -119,7 +119,11 @@ def test_generated_axial_columns_own_their_data_without_a_feature_file(tmp_path,
     axis.write_text(json.dumps(dict(metadata=dict(volume=uid(999)+'-scan',volume_width=100,
         volume_height=100,volume_slices=80,voxelsize_um=2.),control_points=[
             dict(x=0.,y=0.,z=0.),dict(x=0.,y=0.,z=79.)])))
-    native=dict(umbilicus=str(axis),axial_sample_spacing=16.,orient_normals=True,
+    # The stage reads the volume's grid from the volume itself: metadata is all it needs.
+    volume=tmp_path/'volume.zarr';volume.mkdir()
+    (volume/'.zarray').write_text(json.dumps(dict(zarr_format=2,shape=[80,100,100],chunks=[64,64,64],dtype='|u1',
+        compressor=None,fill_value=0,order='C',filters=None)))
+    native=dict(umbilicus=str(axis),volume_locator=str(volume),axial_sample_spacing=16.,orient_normals=True,
                 normal_prior_output=str(tmp_path/'must-not-create.json'))
     def forbidden(*args,**kwargs):raise AssertionError('Axial preparation must not stage numeric arrays')
     monkeypatch.setattr(np,'load',forbidden);monkeypatch.setattr(np,'save',forbidden)
@@ -218,3 +222,17 @@ def test_sign_stage_from_record_family_pins_no_classification_run(tmp_path,monke
     with pytest.raises(ValueError,match='no input run selector'):
         stages.run_stage('sign',dict(database=str(graph),result_store=str(tmp_path/'other.vcobj'),priors=str(priors),
                                      classification='record',input_run_uuid=result['run_uuid']))
+
+
+def test_stage_volume_shape_comes_from_the_volume_and_checks_cell_grids(tmp_path):
+    """No shape setting: the grid is read from the volume's metadata; a cell grid of another volume is refused."""
+    from vesuvius.neural_tracing.fiber_trace_3d.fiber_graph_store import require_volume_cell_grid, volume_shape_zyx
+    volume=tmp_path/'volume.zarr';volume.mkdir()
+    (volume/'.zarray').write_text(json.dumps(dict(zarr_format=2,shape=[33592,15761,15761],chunks=[64,64,64],dtype='|u1',
+        compressor=None,fill_value=0,order='C',filters=None)))
+    shape=volume_shape_zyx(dict(volume_locator=str(volume)))
+    assert shape==[33592,15761,15761]
+    with pytest.raises(ValueError,match='volume_locator'):volume_shape_zyx({})
+    require_volume_cell_grid(shape,[1050,493,493],32.,'The fold grid')
+    with pytest.raises(ValueError,match='The fold grid has the grid'):
+        require_volume_cell_grid(shape,[2369,1022,1022],32.,'The fold grid')

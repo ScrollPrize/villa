@@ -1,17 +1,13 @@
 {
  "version": 1,
  "common": {
-  "workers": ${THREADS}
+  "workers": ${THREADS},
+  "volume_locator": "${VOLUME_S3}"
  },
  "stages": {
   "hvb": {
    "native_config": {
     "umbilicus": "${UMBILICUS}",
-    "base_shape_zyx": [
-     75784,
-     32693,
-     32693
-    ],
     "axial_sample_spacing": 16.0
    },
    "devices": "${GPU}",

@@ -28,6 +28,27 @@ def configure_solver_sqlite(config):
         pagecache_bulk_bytes=int(config.get('sqlite_pagecache_bulk_bytes',0)))
 
 
+def volume_shape_zyx(config):
+    """The level-0 grid (z, y, x) of the stage's CT volume (``volume_locator``), from the volume's metadata.
+
+    No stage takes a shape as a setting: a stage that needs it reads it here and compares the grids its other inputs
+    state against it."""
+    from vc_reader.reader.zarr_group import ZarrGroup, open_node
+    locator=config.get('volume_locator')
+    if not locator:raise ValueError('This stage needs the CT volume locator (volume_locator)')
+    node=open_node(str(locator))  # a pyramid's level 0, or a root array (which is its own level 0)
+    shape=[int(v) for v in (node.level(0) if isinstance(node,ZarrGroup) else node).shape]
+    if len(shape)!=3:raise ValueError(f'Volume {locator}: level 0 is not a 3D array')
+    return shape
+
+
+def require_volume_cell_grid(volume_shape, grid_shape, cell, what):
+    """``grid_shape`` (z, y, x) must cover the volume with cells of ``cell`` voxels: ceil(volume / cell)."""
+    expected=[int(np.ceil(v/float(cell))) for v in volume_shape];grid=[int(v) for v in grid_shape]
+    if grid!=expected:
+        raise ValueError(f'{what} has the grid {grid} (z, y, x); cells of {cell} voxels over the volume {list(volume_shape)} give {expected}')
+
+
 def workflow_volume(config):
     """The measurement frame, or an explicit frame for already-prepared inputs.
 

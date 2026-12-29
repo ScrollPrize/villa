@@ -32,12 +32,6 @@
  "verbose": false,
  "out": "${RUN}/inspection/section",
  "device": ${GPU},
- "z_range": [
-  18300,
-  20100
- ],
- "turn_range": [
-  40,
-  50
- ]
+ "z_range": [${SECTION_Z_RANGE}],
+ "turn_range": [${SECTION_TURNS}]
 }
