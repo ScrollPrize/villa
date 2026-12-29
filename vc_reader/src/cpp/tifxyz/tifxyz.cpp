@@ -251,7 +251,8 @@ template<class F> void inParts(std::size_t count, std::size_t parts, const F& wo
     for (auto& t : threads) t.join();
     for (const auto& e : errors) if (e) std::rethrow_exception(e);
 }
-std::size_t hardwareThreads() { return std::max(1u, std::thread::hardware_concurrency()); }
+// The most threads one call starts: the hardware's, and 32 at most.
+std::size_t threadLimit() { return std::clamp<std::size_t>(std::thread::hardware_concurrency(), 1, 32); }
 }  // namespace
 
 Surface::Surface(std::int64_t rows, std::int64_t cols, std::vector<float> xyz, std::vector<std::uint8_t> mask, Metadata metadata, std::string location, bool keepCoordinates)
@@ -285,7 +286,7 @@ namespace {
 template<class Valid> std::optional<Bounds> boundsOf(std::size_t cells, const float* xyz, const Valid& valid)
 {
     // Per part of the vertices, then over the parts (the least and most of each are exact, in any order).
-    const std::size_t parts = hardwareThreads();
+    const std::size_t parts = threadLimit();
     std::vector<std::array<float, 6>> part(parts);
     std::vector<char> seen(parts, 0);
     inParts(cells, parts, [&](std::size_t first, std::size_t end, std::size_t k) {
@@ -671,7 +672,7 @@ void writeGrid(const std::filesystem::path& path, std::int64_t rows, std::int64_
         // at a time made from the vertices (with the tiles' zeros beyond the image's end, as a whole page has them)
         // and written in order; else the image whole.
         const char* names[4]{"x.tif", "y.tif", "z.tif", "mask.tif"};
-        const std::size_t files = options.mask ? 4 : 3, workers = options.workers ? options.workers : hardwareThreads(), share = std::max<std::size_t>(1, workers / files);
+        const std::size_t files = options.mask ? 4 : 3, workers = options.workers ? std::min(options.workers, threadLimit()) : threadLimit(), share = std::max<std::size_t>(1, workers / files);
         // A vertex is valid where given so and finite (as Surface has them); the others are written as -1.
         const auto valid = [&](std::size_t i) { const float* p = xyz + i * 3; return given[i] && std::isfinite(p[0]) && std::isfinite(p[1]) && std::isfinite(p[2]); };
         const auto value = [&](std::size_t f, std::size_t i, std::uint8_t* to) {

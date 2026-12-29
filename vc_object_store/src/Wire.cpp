@@ -284,13 +284,16 @@ void refuseTransforms(bool explicitTransforms, const char* what)
 Json selectionJson(const ObjectSelection& s)
 {
     refuseTransforms(bool(s.transforms), "object selection");
-    return Json{{"kind", opt(s.kind)}, {"tag", opt(s.tag)}, {"connected_to", opt(s.connectedTo)}, {"uuids", s.uuids},
-                {"edge_kinds", s.edgeKinds}, {"limit", opt(s.limit)}, {"offset", s.offset}, {"bbox", opt(s.bbox)},
-                {"family", opt(s.family)}, {"min_length", opt(s.minLength)}, {"order_by", s.orderBy},
-                {"after_uuid", opt(s.afterUuid)}, {"after_length", opt(s.afterLength)}, {"uuid_range", opt(s.uuidRange)},
-                {"include_retired", s.includeRetired}, {"coordinates", opt(s.coordinates)}, {"volume", opt(s.volume)},
-                {"target_scale", s.targetScale}, {"include_unbound", s.includeUnbound}, {"tag_groups", s.tagGroups},
-                {"without_tags", s.withoutTags}};
+    Json j{{"kind", opt(s.kind)}, {"tag", opt(s.tag)}, {"connected_to", opt(s.connectedTo)}, {"uuids", s.uuids},
+           {"edge_kinds", s.edgeKinds}, {"limit", opt(s.limit)}, {"offset", s.offset}, {"bbox", opt(s.bbox)},
+           {"family", opt(s.family)}, {"min_length", opt(s.minLength)}, {"order_by", s.orderBy},
+           {"after_uuid", opt(s.afterUuid)}, {"after_length", opt(s.afterLength)},
+           {"include_retired", s.includeRetired}, {"coordinates", opt(s.coordinates)}, {"volume", opt(s.volume)},
+           {"target_scale", s.targetScale}, {"include_unbound", s.includeUnbound}, {"tag_groups", s.tagGroups},
+           {"without_tags", s.withoutTags}};
+    // Sent only when set: a server that predates the key refuses a selection carrying it, and takes all others.
+    if (s.uuidRange) j["uuid_range"] = *s.uuidRange;
+    return j;
 }
 
 ObjectSelection selectionFrom(const Json& j)

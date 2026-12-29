@@ -199,7 +199,8 @@ struct WriteOptions {
     bool mask = true;  // write mask.tif (255 valid, 0 invalid)
     bool overwrite = false;
     std::optional<double> pixelUm;  // the TIFFs' resolution tags (micrometres per pixel); none without
-    std::size_t workers = 0;  // threads for x, y, z and the mask (written at once, tiles made in parallel); 0: the hardware's
+    std::size_t workers = 0;  // threads for x, y, z and the mask (written at once, tiles made in parallel), at most
+                              // min(32, the hardware's); 0: that limit
 };
 // Writes the directory through a temporary beside it. An existing `path` raises unless
 // `overwrite`, which publishes new files with rollback while retaining sibling artifacts. Metadata carries the extent of the valid
