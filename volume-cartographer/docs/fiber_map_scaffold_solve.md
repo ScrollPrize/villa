@@ -1,15 +1,15 @@
 # Scaffold winding solve (`vc_fiber_graph_solve`)
 
-Integer winding assignment for a manually annotated scaffold, with its
-residual analysis. The library is
+Integer winding assignment for a manually annotated scaffold, with the
+residual analysis the fiber map's approval workflow ranks by. The library is
 `vc_fiber_graph_solve` (`vc/fiber_graph/`); `vc_scaffold_solve` is its command
 line, and VC3D calls the same functions on a worker thread. Nothing in it is
 Qt, and nothing in it is Python: one solve, two callers.
 
 ## What a scaffold is here
 
-The annotated fibers of one vcobj store, their `fiber_branch` links, and the
-volume's umbilicus:
+The annotated fibers of one vcobj store, their `fiber_branch` links, their
+approval layers, and the volume's umbilicus:
 
 - fibers come from the store's `fiber` objects in UUID order, which is the
   solve's node order. A fiber's family is its record's `family`
@@ -17,6 +17,13 @@ volume's umbilicus:
   fibers carry no winding relation and are left out;
 - links carry their two anchor positions, `meta.adjacent`, `meta.auto` and
   their record approval state;
+- approvals come from each fiber's approval layer (`ext_fiber_approval*`,
+  `vc_object_store/docs/fiber-approval.md`): its current approved and broken
+  stretches per geometry/normals aspect, its normal points and the normals
+  shown when it was saved. A stretch marked broken in either aspect is
+  removed from every relation, like a gap. Broken geometry also splits the
+  fiber there: each part takes its own winding, and the per-fiber result
+  columns hold the longest part;
 - the umbilicus is the one mapping to the frame the fibers are annotated in,
   and the scroll's winding handedness is read from its `winding_handedness`
   meta. A store that states the handedness nowhere is an error: a mirrored
@@ -162,15 +169,29 @@ library states those exactly as the automatic pipeline does
   umbilicus the winding rises along a sheet. A fiber whose geometry carries no normal (fewer than three
   distinct points) fails the run: a solve has a normal for every fiber.
   The annotation fixes the normal where it states one, as an **axis**: the
-  annotator sees the cross-section and cannot know which of its two sides
-  faces outward.
-  A control point's `display_normal` with source `manual` holds the one chain
-  node at that control point on its axis.
+  annotator approves the cross-section they see and cannot know which of its
+  two sides faces outward.
+  A stretch approved for the normals aspect carries the normals that were
+  shown at its line points when it was approved (stored with the layer,
+  `vc_object_store/docs/fiber-approval.md`). Every chain node on the
+  stretch is held on that axis (the principal axis of the stored normals of
+  the line points nearest to it), and the stretch's line points come out with
+  the stored normals themselves. This holds for a stretch nobody corrected
+  too: approving it approves what was shown.
+  A normal point of the layer outside an approved stretch holds the chain
+  node at its position on the normal point's axis.
+  A control point's `display_normal` with source `manual` outside an approved
+  stretch holds the one chain node at that control point on its axis; without
+  an approval nothing says how far it reaches.
   Between held nodes the strip solve runs as everywhere else, and it faces the
   held nodes by continuity along the fiber, so a fiber has one facing. That
   facing is resolved like any other fiber's: by the neighbour normals (the
   volume's signed normals), or by the sign solve. No link states a facing: a
   link, adjacent or not, is a relation between windings only.
+  A stretch or normal point that no longer matches its line points (the line
+  moved) is not used. The run counts those
+  (`normal_approvals_stale`) and the dock's summary names them: approve the
+  stretch again.
   With a prediction bound (*variant B*) every chain node is also pulled
   towards the sheet axis the fiber-inference volume states there: the axes
   are sampled at the fibers' own vertices, which lie in the sheet, weighted
@@ -197,8 +218,8 @@ library states those exactly as the automatic pipeline does
   NaN separation, which asserts no arc but still witnesses an enclosure.
 - **signs**. The fibers the neighbour normals did not face are decided by the perpendicular crossings, with the native sign solve
   (`vc/fiber_tracer/FiberNormalSign.hpp`, `irls` or `ceres`), from the radial
-  prior of each fiber's own normals. A faced fiber's sign is held. A manual
-  normal fixes an axis and never a sign. The run records how many signs each source
+  prior of each fiber's own normals. A faced fiber's sign is held. An approved
+  or manual normal fixes an axis and never a sign. The run records how many signs each source
   decided, and how many anchored fibers the crossings disagreed with.
 - **relations**. A perpendicular crossing asserts the rounded separation plus
   the half winding between the two families, a parallel one the separation
@@ -208,7 +229,8 @@ library states those exactly as the automatic pipeline does
   sides that agree fixes its step exactly: the *enclosure* relation. Weights
   are `weights.perpendicular`, `weights.parallel` and `weights.enclosure`.
 
-- **sign** (`weights.sign`, 3 by default). The signed order of one
+- **sign** (`weights.sign`, 3 by default; times `weights.sign_approved_factor`,
+  10, where one of the two anchors lies on a stretch approved for normals). The signed order of one
   perpendicular crossing is a bound on its own: the V fiber lies outside the H
   fiber there, so the pair's H->V step is at least the crossing's transport,
   or inside, so it is at most that minus one. An enclosure needs a pair
@@ -392,23 +414,61 @@ about the umbilicus, `-1` against it. It is never inferred from the fibers.
 connected component at a time, each gauged to minimum winding 0. Fibers
 without a constraint keep their own component and winding 0.
 
-Nothing is held rigid: whether two statements contradict each other can only
-be said around a whole cycle.
+Nothing is held rigid. An approval makes a constraint heavier, never exact:
+whether two statements contradict each other can only be said around a whole
+cycle, and a cycle is rarely approved end to end.
+
+### Approved normals are faced first
+
+Before any winding is solved the stretches approved for normals are faced
+(`scaffoldFaceApprovedNormals`). A normals approval states an axis along a
+stretch, not which of its two sides is outward. Every perpendicular crossing
+whose two anchors lie on approved stretches carries the facing across (the two
+normals point the same way through the sheets), so the stretches the crossings
+connect are one object with one free sign. That sign is the one that agrees
+best with the signed normals of the resolved fiber volume around the object's
+stretches, each sample counting with cos^2 of its angle; a run without
+neighbour normals takes the radial prior of the sign solve instead.
+
+Crossings that contradict each other inside one object are an annotation
+error - every part of that loop was approved - and fail the run, naming the
+crossing that closed the contradiction. No winding is solved in this step.
+
+The fiber normals are then traced out from the approved stretches
+(`ScaffoldNormals::face`): each stretch takes its facing, the fiber before the
+first and after the last follows the nearest one, and between two stretches
+the solved normal is kept where the two agree. Where they do not, the solved
+normals hold a half turn between them: it is taken out evenly over the gap, in
+the direction that leaves the least turning. Whatever error this hides shows up
+as violated constraints of the solve. A faced fiber's sign is held by the sign
+solve (`ScaffoldSignSource::ApprovedPiece`); its faced normals are a cache row
+of their own, keyed by the fiber's inputs and the facing, and that is the row
+the run references. The run records `approved_normal_stretches`, `_objects`,
+`_crossings`, `_objects_faced_by_neighbours`, `_weakest_agreement` (the share
+of the weighted samples that agree, for the object where it is lowest) and
+`_gaps_unrolled`.
 
 ### Continuation links
 
-A fiber is not one node of the solve. It is cut into pieces of at most
-`continuation.interval_vx` (2,000 voxels), each of those cuts moved to the
-middle between the two
+A fiber is not one node of the solve. It is cut at both ends of every approved
+stretch (geometry or normals; an approved stretch is one node and never cut)
+and, in the fiber between them, into pieces of at most `continuation.interval_vx`
+(2,000 voxels), each of those cuts moved to the middle between the two
 constraints around it (`scaffoldContinuationArcs`). Every cut is a
 *continuation link*: a constraint of kind `continuation` that puts the two
 parts on the same winding at `continuation.weight` (10). So a fiber can break
 where the evidence asks for it, at a cost, and a break shows where to look.
+Broken geometry still cuts a fiber without a link.
 
 The per-fiber winding of a run is that of the fiber's longest part. A run
 stores every link (residual row kind 19: the place, the weight, and by how
 many windings the solve broke it), and a broken one is also a violated
 constraint.
+
+On the PHerc0332 scaffold (292 fibers, 10 stretches approved for normals in 7
+objects, all faced by the neighbour normals with every sample agreeing): 1,798
+continuation links, 1 broken; 412 of 4,570 constraints violated, 223.9
+weighted turns; 17.7 s for the whole run with 16 workers.
 
 ### Scope
 
@@ -486,13 +546,15 @@ vc_scaffold_solve config.json
 | `constraints.perpendicular_offset`, `.winding_scale`, `.enclosures` | `0.5`, `1`, `true` | relation conventions |
 | `weights.perpendicular`, `.parallel`, `.enclosure` | `1`, `0`, `0` | weight per measured arc |
 | `weights.sign` | `3` | weight per sign constraint (one per signed perpendicular crossing) |
+| `weights.sign_approved_factor` | `10` | factor on a sign constraint with an anchor on a stretch approved for normals |
+| `weights.reviewed` | `10` | weight of a separation a reviewer stated |
 | `weights.crossing_confidence` | `true` | scale a crossing's perpendicular, parallel and sign weight by the sign stage's term, dot² × min(1, 1/d²) |
 | `constraints.crossing_filter` | `true` | follow every perpendicular crossing through its two fibers' normal surfaces and apply the shared crossing rule (vc_object_store `geometry/FiberCrossingFilter.hpp`, the one the traced volume's sign and winding stages use): the sign solve drops crossings with nothing left or mixed relations, the constraints drop crossings with nothing left and those that disagree under the solved signs but have an agreeing crossing in the same encounter |
 | `constraints.distance_override` | — | a JSON file `{"crossing": [...], "distance": [...], "farther": [...]}`: separations in turns that replace the measured ones by crossing identity, and the crossings classed farther (they keep their measured separation, floored at their class: two steps beyond the adjacent one), e.g. a classifier's. A crossing it does not name keeps no separation (no distance constraint; its sign still counts), so a solve never mixes two sources of separations (vesuvius `docs/wgraph.md`, "Distances: measured or classifier, never both"). The same input as the traced volume's `distance_override`; which fiber lies outside still comes from the normals. The summary's `measured.distance_overrides` counts the crossings replaced |
 | (components) | — | A group of fibers held together by two-sided constraints (links, separations) that is tied to the others only by sign constraints from one side is not placed by them: it solves as a component of its own, like an unlinked part of the scaffold. Tied by sign constraints from both sides, it is placed with them. The summary's `solve.detached_sign_arcs` counts the sign constraints left out between components |
 | `winding.manifest` | — | the Lasagna normal dataset the separations are measured on; opened when the first separation has to be measured, so a run whose crossings are all cached does not open it |
 | `normals.twist_weight`, `.lateral_weight`, `.smoothing_sigma`, `.resample_spacing` | `300`, `1`, `64`, `64` | the strip solve, at the whole-volume pipeline's settings |
-| `normals.manual_display_normals` | `true` | whether manual control-point normals are held as axes |
+| `normals.manual_display_normals`, `.approved_pieces` | `true` | which annotated normals are held as axes |
 | `normals.source` | `neighbours` | `geometry` (variant A), `fused` (variant B) or `neighbours` |
 | `neighbours.sign_store`, `.sign_run` | `<store>.neighbour_signs.vcobj` | the volume's sign store a `neighbours` run reads its signed strip normals from (`sign_run` selects one of several runs); by default the store (or a link to it) beside the scaffold store that the dock reads too. A missing store fails the run |
 | `neighbours.weight`, `.sigma`, `.minimum_coverage` | `300`, `32`, `0.25` | the signed target's weight, its arc sigma, and the share of a fiber the field must cover to face it |
@@ -504,10 +566,11 @@ vc_scaffold_solve config.json
 | `include_untagged` | `false` | load the fibers without an H/V tag too |
 | `fibers` | all of them | restrict the run to these fiber UUIDs (the dock's scope) |
 | `lemon.backend`, `lemon.capacity_scale` | `cost_scaling`, `1000` | flow backend |
-| `continuation.enabled`, `.weight`, `.interval_vx` | `true`, `10`, `2000` | continuation links: a fiber may break about every interval |
+| `continuation.enabled`, `.weight`, `.interval_vx` | `true`, `10`, `2000` | continuation links: a fiber may break at the ends of its approved stretches and about every interval between them |
 | `max_alternative_paths` | `4` | redundancy cap |
 | `workers` | `1` | geometry packing threads |
 | `output`, `windings_output` | — | JSON summary / per-fiber windings |
+| `approvals` | `true` | `false` solves as if nothing had been approved, marked broken or reviewed |
 | `constraints_output` | — | the relations the solve was asked to satisfy, as columns: the two fibers (indices into `ids`), their arcs, kind, step, weight, measured separation, the point of each fiber there |
 | `crossings_output` | — | every measured crossing as measured, before any calibration: event index, identity (`crossing`), the two fibers and their families (`family_a`, `family_b`: 0 H, 1 V), arcs and anchor points, separation, signed order (`sign`, +1: fiber a inside), transport, whether the crossing filter took it out; every constraint of the solve; and each fiber's resampled line with its arc lengths. What a separation calibration is fitted on and what `fiber_winding_labels --scaffold-crossings` turns into a classifier's input |
 | `strips_output` (`directory`, `width_vx` 24, `step_vx` 16, `normal_length_vx` 160, `normal_spacing_vx` 64, `tifxyz` false) | — | every fiber as its own OBJ (`<family>_w<winding>_<uuid>.obj`): a thin strip lying in the sheet, the signed (inward) normal as vertex normal and as the side the faces front; beside it `<...>_normals.obj`, the same normals as spikes standing on the fiber. The strip has texture coordinates and names `<...>.jpg` as its texture (`<...>.mtl`); `tifxyz: true` also writes it as a tifxyz surface `<...>.tifxyz`, which `vc_render_tifxyz` renders into that texture |
@@ -548,8 +611,13 @@ VC3D writes them through its own checked request.
 
 A run that solved normals references, per fiber, the normals row it used
 (`ext_fiber_scaffold_run_normals`: run, fiber, fiber version, normals row).
-A reader follows that reference and nothing else: there is no search for a
-fiber's "current" normals, and no other normals stand in.
+`readScaffoldRunFiberNormals` follows that reference and nothing else: a
+stretch opened from a run shows that run's normals, and when the reference
+does not resolve - a run saved before runs referenced their normals, a row
+that is gone, a fiber edited since - the stretch is not opened and the reason
+is stated. There is no search for a fiber's "current" normals, and no other
+normals stand in. The same holds in the annotation views: solve normals whose
+line lies elsewhere than the open one (another volume or scale) are an error.
 
 `readScaffoldRuns`, `readScaffoldResiduals` and `readScaffoldWindings` read
 them back through any StoreReader; Python reads the same rows through
@@ -563,7 +631,7 @@ splits a fractional one into the two integers around it, weighted `1 -
 fraction` and `fraction` - faithful to the measurement, but the two halves
 assert different windings on the same pair, so one of them is always violated,
 its shortest cycle is its own sibling (two constraints) and the stretch
-between them has zero length. Nothing can be edited to fix that.
+between them has zero length. Nothing can be edited or approved to fix that.
 
 `ScaffoldSeparationMode` keeps both rules, as the Python reference stage does:
 `Split` is the automatic stage's, `Rounded` states one constraint at the
@@ -633,11 +701,13 @@ The crossing filter is not cached: its findings depend on the run's normals,
 so each run follows the perpendicular crossings through the two fibers'
 normal surfaces again. The two surfaces of a pair are intersected once for all
 of the pair's crossings (`fiberCrossingFindings` over a list of crossings),
-and each span asks only the other fiber's segments near it.
+each span asks only the other fiber's segments near it, and after the approved
+normals were faced only the crossings of a fiber with a turned stretch are
+followed again.
 
 The fiber map also keeps, for the store it is solving, what it read: each
 fiber as its version reads (`ScaffoldFiberReads`, `ScaffoldLoadOptions::reads`:
-an edited fiber is read again) and the cache
+an edited fiber is read again, the approval layers always are) and the cache
 rows (read on the first run, then added to by what each run saved). Rows
 another process wrote meanwhile are not seen until the store is opened again;
 they would only have saved work. Each run logs its seconds per part
@@ -645,8 +715,8 @@ they would only have saved work. Each run logs its seconds per part
 
 Measured on PHerc0332 (`objects-v22.vcobj`, 292 fibers, 16 workers,
 `vc_scaffold_solve`, everything cached, QuickBuild): the crossing filter took
-4.0 s before these changes and 0.35 s after, with an identical result; reading
-the fibers went from 1.4 s to 1.05 s,
+4.0 s and again 4.2 s after the facing before these changes, 0.35 s and 0.21 s
+after, with an identical result; reading the fibers went from 1.4 s to 1.05 s,
 and to 0.14 s with the reads of an earlier run kept.
 
 ## Stages, progress and cancellation
@@ -928,7 +998,8 @@ rounded separation is the weakest of the measured kinds: it asserts a whole
 number of windings from a measurement that lands between two of them, and
 7,890 of those 16,424 constraints disagree with the solve's compromise. The
 181 exact enclosure relations are the strongest, because they are integer
-bounds from both sides rather than a rounded measurement.
+bounds from both sides rather than a rounded measurement, and reading the
+ranking from the strongest evidence down is what the approval dock is for.
 
 What decides the quality of a scaffold's normals is the stiffness of the
 strip solve, not the normal source. The same run at three settings, all with
@@ -964,7 +1035,8 @@ relations leave 4 violated constraints and a weighted L1 of 6 turns, and the
 fused normals leave exactly the same four. One of them, a link violated by 3
 turns on a 7-hop cycle, is violated under every sign configuration measured,
 including the 32 % disagreement one; the 1-turn violations move when the
-signs improve.
+signs improve. A residual that survives the signs is the kind the approval
+dock is for.
 
 ## Comparing a scaffold solve with a traced volume's winding solve
 
