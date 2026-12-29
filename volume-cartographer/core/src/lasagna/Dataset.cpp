@@ -351,7 +351,12 @@ vcr::zarr::OpenedArray openLasagnaGroupArray(
     auto options = memoryCached ? vc::settings::volumeOpenOptions(group.isRemote())
                                 : vc::settings::uncachedVolumeOpenOptions(group.isRemote());
     options.activity = dataset.manifest().activity;
-    if (readerThreads) options.threads = readerThreads;
+    if (readerThreads) {
+        options.threads = readerThreads;
+        // A remote read holds one request slot while it waits for the network: fewer
+        // slots than readers would leave the readers queueing for a slot.
+        options.connections = std::max(options.connections, int(readerThreads));
+    }
     if (!group.isRemote())
         return vcr::zarr::openArray(lasagnaGroupSourceLocation(group), options);
     const auto& location = group.sourceLocation;

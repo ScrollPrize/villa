@@ -130,6 +130,8 @@ public:
     [[nodiscard]] std::pair<Block, Lease> use(const std::string& key, std::size_t decodeBytes, std::size_t scratchBytes, const Load& load);
     // Reserves scratch for a read that retains nothing.
     [[nodiscard]] Lease working(std::size_t nbytes);
+    // Counts `blocks` decoded without an entry (a read that uses each once) as misses.
+    void decoded(std::size_t blocks);
 private:
     struct State;
     [[nodiscard]] std::shared_ptr<State> state();

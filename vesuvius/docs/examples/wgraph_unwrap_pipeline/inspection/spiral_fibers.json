@@ -1,0 +1,32 @@
+{
+ "map": "${RUN}/inspection/map/levels/map_250.npz",
+ "cache": "${RUN}/inspection/cache-s16.vcfc",
+ "step": 16,
+ "sections": {
+  "width": 27648,
+  "overlap": 6144,
+  "only": []
+ },
+ "field": {
+  "spacing": 75,
+  "iterations": 4000,
+  "min_gradient": 0.1,
+  "focus": 4,
+  "rounds": 600,
+  "v_clearance": 0.1
+ },
+ "band": {
+  "stages": 5,
+  "levels": 2,
+  "level_band": true,
+  "moving_guide": true,
+  "joint": true,
+  "bend_change_cell": 64
+ },
+ "workers": ${THREADS},
+ "obj": false,
+ "verbose": false,
+ "out": "${RUN}/inspection/spiral",
+ "device": ${GPU},
+ "fibers": true
+}

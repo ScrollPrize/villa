@@ -136,8 +136,14 @@ struct Surface::Impl {
         const std::size_t n = std::size_t(v.rows) * v.cols;
         du.resize(n*3); dv.resize(n*3); duv.resize(n*3);
         Derivatives d{view(), v.rows, v.cols};
-        for(std::size_t i=0;i<n;++i)d.firstAt(int(i),du.data(),dv.data());
-        for(std::size_t i=0;i<n;++i)d.mixedAt(int(i),duv.data());
+        // Per vertex independent within each pass (mixed reads the first pass), in parts like pointsAt.
+        const std::size_t parts = std::clamp<std::size_t>(n / 65536, 1, 64);
+        resamplePool().parallel_for(parts, [&](std::size_t k) {
+            for (std::size_t i = n * k / parts; i < n * (k + 1) / parts; ++i) d.firstAt(int(i), du.data(), dv.data());
+        });
+        resamplePool().parallel_for(parts, [&](std::size_t k) {
+            for (std::size_t i = n * k / parts; i < n * (k + 1) / parts; ++i) d.mixedAt(int(i), duv.data());
+        });
         buildCoreDerivatives();
     }
 

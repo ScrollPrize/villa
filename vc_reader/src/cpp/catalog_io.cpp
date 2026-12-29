@@ -94,4 +94,25 @@ CatalogLoadResult loadCatalog(const std::string& source,const CatalogLoadOptions
         return {std::move(manifest),response.status==304,onDisk,std::move(warning)};
     }catch(const std::exception& e){if(cached)return {*cached,true,true,e.what()};throw;}
 }
+std::pair<int,std::string> catalogVolumeWindingHandedness(const std::string& volume) {
+    const auto loaded=loadCatalog();
+    const OpenDataSample* sample=nullptr;
+    const OpenDataVolume* found=nullptr;
+    for(const auto& candidate:loaded.manifest.samples)
+        if(const auto* entry=candidate.findVolume(volume)) {
+            if(found) throw std::runtime_error("the catalog lists volume "+volume+" under several samples");
+            sample=&candidate;
+            found=entry;
+        }
+    if(!found) throw std::runtime_error("the open-data catalog lists no volume "+volume);
+    const auto handedness=windingHandedness(found->orientation);
+    if(!handedness) {
+        std::string missing;
+        if(!found->orientation.zTopToBottom) missing+=" z_direction_is_top_to_bottom";
+        if(!found->orientation.leftHandedCoordinates) missing+=" left_handed_coordinates";
+        throw std::runtime_error("the open-data catalog does not orient volume "+sample->id+"/"+volume+
+                                 " (unset:"+missing+"); state the direction by hand with vc_winding_handedness --set +1 or --set -1");
+    }
+    return {*handedness,"catalog "+sample->id+"/"+volume};
+}
 }

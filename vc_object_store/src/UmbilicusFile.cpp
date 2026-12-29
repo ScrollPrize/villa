@@ -358,4 +358,11 @@ std::string importVolumeUmbilicus(ObjectStoreSession& session, const AttachmentI
     (void)session.submit(attachment, request);
     return record.uuid;
 }
+
+geometry::WindingSeam fiberCacheSeam(const geometry::FiberCacheInfo& info)
+{
+    const auto key = nlohmann::json::parse(info.key), provenance = nlohmann::json::parse(info.provenance);
+    const auto umbilicus = readUmbilicusFile(key.at("umbilicus").at("path").get<std::string>());
+    return geometry::WindingSeam(umbilicus.points, geometry::kFiberCacheSeamAngle, provenance.at("handedness").get<int>());
+}
 }
