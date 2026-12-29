@@ -103,11 +103,45 @@ std::string updateGeometryArrays(ObjectStore& db, WriteTxn& txn, const std::stri
                     proposedArray = target;
                     const size_t stride = scalarBytes * 3;
                     if (!idsName.empty()) {
+                        // A desired ID the object held before and no longer holds cannot come back
+                        // as a new row: it is restored from the revision that last held it, and the
+                        // coordinate step below then writes its desired values. IDs at or above the
+                        // next free one are new and cost no history read.
+                        std::optional<int64_t> nextId;
+                        std::optional<std::map<int64_t, std::pair<std::string, int64_t>>> retired;
+                        auto retiredRow = [&](int64_t id) -> const std::pair<std::string, int64_t>* {
+                            if (!nextId) nextId = db.nextGeometryPointId(txn, uuid, target.name);
+                            if (id >= *nextId) return nullptr;
+                            if (!retired) {
+                                retired.emplace();
+                                // A store that keeps no history has nothing to restore from: the ID
+                                // stays a new row, which the structural edit rejects.
+                                std::vector<GeometryRevision> history;
+                                try { history = db.geometryHistory(txn, uuid); } catch (const std::exception&) {}
+                                for (auto revision = history.rbegin(); revision != history.rend(); ++revision) {
+                                    const auto info = std::find_if(revision->arrays.begin(), revision->arrays.end(),
+                                        [&](const auto& a) { return a.name == idsName; });
+                                    const auto points = std::find_if(revision->arrays.begin(), revision->arrays.end(),
+                                        [&](const auto& a) { return a.name == target.name; });
+                                    if (revision->uuid == head || info == revision->arrays.end() || points == revision->arrays.end() ||
+                                        points->dtype != target.dtype || info->shape.empty()) continue;
+                                    std::vector<int64_t> ids(size_t(info->shape[0]));
+                                    detail::copyScalars<int64_t>(db.readGeometryArray(txn, revision->uuid, idsName, 0, info->shape[0] * 8), ids);
+                                    for (size_t row = 0; row < ids.size(); ++row) retired->emplace(ids[row], std::pair{revision->uuid, int64_t(row)});
+                                }
+                            }
+                            const auto found = retired->find(id);
+                            return found == retired->end() ? nullptr : &found->second;
+                        };
                         for (size_t i = 0; i < count; ++i) {
                             GeometrySequencePart part; part.count = 1;
                             if (const auto it = rows.find(newIds[i]); it != rows.end()) {
                                 part.revision = head; part.start = it->second;
                                 std::copy_n(old.bytes.begin() + it->second * stride, stride, proposedArray.bytes.begin() + i * stride);
+                            } else if (const auto* was = retiredRow(newIds[i])) {
+                                part.revision = was->first; part.start = was->second;
+                                const auto bytes = db.readGeometryArray(txn, was->first, target.name, was->second * int64_t(stride), int64_t(stride));
+                                std::copy_n(bytes.begin(), stride, proposedArray.bytes.begin() + i * stride);
                             } else {
                                 part.bytes.assign(target.bytes.begin() + i * stride, target.bytes.begin() + (i + 1) * stride);
                                 part.ids = {newIds[i]};

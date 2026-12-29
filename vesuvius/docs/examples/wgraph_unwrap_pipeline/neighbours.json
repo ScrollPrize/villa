@@ -1,0 +1,9 @@
+{
+ "database": "${RUN}/pass1/signs.vcobj",
+ "result_store": "${RUN}/neighbours.vcobj",
+ "folds": {
+  "path": "${FOLDS}",
+  "dilate": 1
+ },
+ "workers": ${THREADS}
+}

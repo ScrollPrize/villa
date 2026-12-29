@@ -73,7 +73,25 @@ def _coerce_action_default(*, a: argparse.Action, v: object) -> object:
 	return a.type(v)
 
 
+def _arg_key(key: object) -> str:
+	"""Spelling-independent name of an ``args`` key.
+
+	``apply_defaults_from_cfg_args`` accepts an option as ``model-init``,
+	``model_init`` or ``--model-init``; all of these name the same argument.
+	"""
+	return str(key).lstrip("-").replace("_", "-")
+
+
 def merge_cfgs(paths: list[str]) -> dict:
+	"""Merge JSON configs left to right; a later file wins.
+
+	Nested objects merge key by key. Under ``args``, keys are compared by
+	``_arg_key``, so ``model_init`` in a later file replaces ``model-init`` from
+	an earlier one (and the reverse), and the merged ``args`` holds one key per
+	argument, spelled as the file that set it last spelled it. A value set under
+	another spelling replaces the earlier value whole; a value set under the same
+	spelling merges with it as before.
+	"""
 	def _merge(a: object, b: object) -> object:
 		if isinstance(a, dict) and isinstance(b, dict):
 			out = dict(a)
@@ -85,6 +103,36 @@ def merge_cfgs(paths: list[str]) -> dict:
 			return out
 		return b
 
+	def _merge_args(a: object, b: object) -> object:
+		if not isinstance(b, dict):
+			return b
+		out = dict(a) if isinstance(a, dict) else {}
+		for k, v in b.items():
+			if k in out:
+				# Same spelling: nested values merge key by key, as before.
+				out[k] = _merge(out[k], v)
+				continue
+			name = _arg_key(k)
+			for old in [old for old in out if _arg_key(old) == name]:
+				# Another spelling of the same argument: the later layer's value
+				# replaces the earlier one whole. Values such as a stored-surface
+				# selector in ``tifxyz-init`` must reach the reader as written, not
+				# combined with the keys of an earlier reference.
+				del out[old]
+			out[k] = v
+		return out
+
+	def _merge_top(a: dict, b: dict) -> dict:
+		out = dict(a)
+		for k, v in b.items():
+			if k == "args":
+				out[k] = _merge_args(out.get(k), v)
+			elif k in out:
+				out[k] = _merge(out[k], v)
+			else:
+				out[k] = v
+		return out
+
 	merged: dict = {}
 	for pj in paths:
 		try:
@@ -95,7 +143,7 @@ def merge_cfgs(paths: list[str]) -> dict:
 			) from exc
 		if not isinstance(cfg, dict):
 			raise ValueError(f"json must contain an object at top-level: {pj}")
-		merged = _merge(merged, cfg)
+		merged = _merge_top(merged, cfg)
 	return merged
 
 

@@ -982,10 +982,10 @@
                 bool download_failed = false;
                 if (!ensure_local_file(rel, &pinned, &download_failed)) {
                     if (pin) return unavailable("could not be read");
-                    // With range reads a failed read is reported, never taken for an
-                    // empty region, whether the slice is read in parts or whole (as
-                    // one with no exact version is); a file not on the server is empty.
                     if (range_reads && download_failed) return unavailable("could not be downloaded");
+                    // Whole-file transfer failures are already logged by ensure_local_file.
+                    // Count them too so GrowPatch cannot save a surface without those constraints.
+                    if (download_failed) read_failures->fetch_add(1, std::memory_order_relaxed);
                     return null_entry(download_failed);
                 }
                 if (pinned && !pinned->token.empty() && !pin_slice(rel, {false, pinned->token}))

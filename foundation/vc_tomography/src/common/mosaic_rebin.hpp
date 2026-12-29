@@ -22,6 +22,53 @@ struct PlaceExposure {
     }
 };
 
+struct ReferenceRows {      // a reference's rows gathered on the canvas' rays (vc_tomography/mosaic.hpp)
+    const ReferenceView* views; const float* s; const float* w; const float* fan; double fan_rows; int n_ref, n; double rot_center, per_pixel; int taper, width; float part; float* out_s; float* out_w;
+    HR_HD void operator()(std::size_t i) const {
+        const std::size_t r = i / static_cast<std::size_t>(width);
+        const int j = static_cast<int>(i % static_cast<std::size_t>(width));
+        const ReferenceView v = views[r];
+        const double u = (j - v.centre) * per_pixel;
+        float sum_s = 0.f, sum_w = 0.f;
+        for (int side = 0; side < 2; ++side) {
+            const double col = side ? rot_center - u : rot_center + u;
+            if (!(col >= 0.0 && col <= static_cast<double>(n - 1))) continue;
+            int c0 = static_cast<int>(col);
+            if (c0 > n - 2) c0 = n - 2;
+            const float fc = static_cast<float>(col - c0);
+            float fall = 1.f;
+            const double end = col < n - 1 - col ? col : n - 1 - col;
+            if (end < taper) fall = 0.5f - 0.5f * cosf(3.14159265358979f * (static_cast<float>(end) + 0.5f) / static_cast<float>(taper));
+            double p = side ? v.opposite : v.direct;
+            if (fan) {   // the frame that recorded this column's ray at the row's angle: the column's fan further on
+                p += fan_rows * ((1. - fc) * fan[c0] + fc * fan[c0 + 1]);
+                if (p < 0) p += n_ref;
+                if (p >= n_ref) p -= n_ref;
+            }
+            int r0 = static_cast<int>(p);
+            const float fr = static_cast<float>(p - r0);
+            if (r0 >= n_ref) r0 -= n_ref;
+            const int r1 = r0 + 1 < n_ref ? r0 + 1 : 0;
+            const std::size_t a = static_cast<std::size_t>(r0) * n + c0, b = static_cast<std::size_t>(r1) * n + c0;
+            const float t00 = (1.f - fr) * (1.f - fc) * w[a], t01 = (1.f - fr) * fc * w[a + 1];
+            const float t10 = fr * (1.f - fc) * w[b], t11 = fr * fc * w[b + 1];
+            sum_w += fall * (t00 + t01 + t10 + t11);
+            sum_s += fall * (t00 * s[a] + t01 * s[a + 1] + t10 * s[b] + t11 * s[b + 1]);
+        }
+        out_s[i] += part * sum_s, out_w[i] += part * sum_w;
+    }
+};
+struct PlaceReference {     // the gathered reference into the canvas' sums at its share, its values through the relation
+    const float* ref_s; const float* ref_w; float air, gain, curve, share; float* sums; float* weights;
+    HR_HD void operator()(std::size_t i) const {
+        const float w = ref_w[i];
+        if (!(w > 0.f)) return;
+        const float h = ref_s[i] / w - air, sw = share * w;
+        sums[i] += sw * (gain * h + curve * h * h);
+        weights[i] += sw;
+    }
+};
+
 // Initialize the ordinary FBP with its complementary weight (focus < 0), then
 // accumulate one bounded regional FBP at a time without another full-size image.
 struct BlendRegion {

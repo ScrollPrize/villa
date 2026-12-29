@@ -13,7 +13,7 @@ pkg_check_modules(ZSTD REQUIRED IMPORTED_TARGET libzstd)
 if(@VC_OBJECT_STORE_BUILD_ADAPTERS@)
     find_dependency(OpenCV COMPONENTS core)
     find_dependency(TIFF)
-    find_dependency(CURL)
+    find_dependency(CURL 7.65)
 endif()
 # Only when the exported detectors link OpenMP: on macOS a build with the
 # Python module may have found none, and its detectors are then serial.

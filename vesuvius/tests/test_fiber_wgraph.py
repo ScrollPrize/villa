@@ -151,6 +151,8 @@ def test_native_extraction_accepts_tracer_store_without_import_dispatch(tmp_path
     cli.run_stage('extract',config)
     assert len(calls)==1
     (workflow,stage,binary,settings),kwargs=calls[0]
+    # The default profile has the extraction record every crossing's normal-surface findings.
+    assert settings['crossing_findings'] is True
     assert stage=='extract' and binary=='vc_fiber_constraints'
     assert settings['fibers']==str(source)
     assert 'source' not in settings  # No AFV importer or implicit converter.

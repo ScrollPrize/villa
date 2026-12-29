@@ -95,6 +95,12 @@ int interp_from_name(const std::string& name);
 namespace cpu {
 void backproject(const float* sino, const float* angles, float* slice, int n_angles, int n_det,
                  int ny, int nx, const BackprojectParams& p);
+// The transpose (adjoint) of backproject with the same parameters: a slice (ny, nx) -> rows (n_angles, n_det), each
+// computed pixel's value times scale spread onto the taps it reads, by the weights it reads them with, at the same
+// positions (the same arithmetic). <backproject(s), g> = <s, backproject_adjoint(g)> to rounding. Pixels that
+// backproject does not compute (clipped, outside the listed tiles) contribute nothing.
+void backproject_adjoint(const float* slice, const float* angles, float* sino, int n_angles, int n_det,
+                         int ny, int nx, const BackprojectParams& p);
 }  // namespace cpu
 
 #ifdef VC_TOMOGRAPHY_WITH_CUDA
@@ -102,6 +108,11 @@ namespace cuda {
 // device pointers (angles on the host: they are copied to the device internally)
 void backproject(const float* sino, const float* angles_host, float* slice, int n_angles,
                  int n_det, int ny, int nx, const BackprojectParams& p, void* stream = nullptr);
+// the transpose of cuda::backproject (positions computed as it computes them). The sums are kept in 64-bit fixed
+// point (units of max|slice| |scale| 2 ny nx / 2^62), so the result does not depend on the order of the additions:
+// the same on every run. The slice's values must be finite.
+void backproject_adjoint(const float* slice, const float* angles_host, float* sino, int n_angles,
+                         int n_det, int ny, int nx, const BackprojectParams& p, void* stream = nullptr);
 }  // namespace cuda
 #endif
 
@@ -111,6 +122,7 @@ void backproject(const float* sino, const float* angles_host, float* slice, int 
 // outside its reconstruction disk, (X - c)^2 + (Y - c)^2 > (disk_n / 2)^2 with c = (disk_n - 1) / 2, are 0.
 // With a mask the pixels whose mask element is 0 are 0: pixel (y, x) reads mask[(y + mask_oy) / mask_fy,
 // (x + mask_ox) / mask_fx], indices clamped to the (mask_ny, mask_nx) mask, so a mask coarser than the slice serves.
+// Every other pixel is at least kept_min, including NaNs.
 // src: (ny, nx) rows at a pitch of src_pitch elements; out: (ny, nx) packed.
 struct Uint8Window {
     // double: the kernels divide by float(hi - lo), the correctly rounded width of the window
@@ -118,6 +130,7 @@ struct Uint8Window {
     int disk_n = 0, x0 = 0, y0 = 0;
     const std::uint8_t* mask = nullptr;   // (mask_ny, mask_nx) packed, on the kernel's device
     int mask_ny = 0, mask_nx = 0, mask_fy = 1, mask_fx = 1, mask_oy = 0, mask_ox = 0;
+    std::uint8_t kept_min = 0;
 };
 
 namespace cpu {

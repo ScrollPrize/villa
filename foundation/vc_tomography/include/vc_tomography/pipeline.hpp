@@ -78,12 +78,11 @@ struct ReconConfig {
     // its own, with its share of the weight (sino.hpp rebalance_turns). They differ in angle by the turn's excess
     // over a whole number of steps and, with a rolling shutter, by the rows between them. The sinogram then has as
     // many rows as bins the chunk's projections span (at most 16 turns), and gridding, filters and backprojection
-    // cost in proportion. It needs the exact backprojector (fbp, bands): the others use nearest. The exposure arc
-    // (exposure_arc below) is not deconvolved with it.
+    // cost in proportion. It needs the exact backprojector (fbp, bands): the others use nearest.
     std::string angle_interp = "nearest";
     // continuous rotation: fraction of the angular step between projections swept during one exposure (0: none, or
     // step scans). > 0: that box blur along the angle is deconvolved in every sinogram (sino.hpp angular_fir).
-    // Not with angle_interp "views", where it is ignored (SliceReconstructor::exposure_arc_bins() is then 0).
+    // With views the filter uses measured angular spacings and only complete nonperiodic neighbourhoods.
     double exposure_arc = 0;
     // Rolling shutter: the detector's rows are read one after another while the sample turns, so the angle of a
     // recording depends on its row. rolling_shutter = the time from the read-out of the first row to that of the
@@ -209,7 +208,7 @@ struct OutputMask {
 // e.g. an OmeZarrWriter) that take each slice as the block of it that was computed, so that no whole slice is built:
 // slice y of the chunk is the sink's slice sink_z + y, the block in the coordinates of the ROI. The uint8 version is
 // to_uint8 (kernels.hpp) of each slice with the window [u8_lo, u8_hi], 0 outside the reconstruction disk with
-// u8_zero_outside and where u8_mask is 0; on CUDA it is converted on the device, so a uint8-only chunk downloads
+// u8_zero_outside and where u8_mask is 0, elsewhere at least u8_kept_min; on CUDA it is converted on the device, so a uint8-only chunk downloads
 // one byte per pixel.
 // Only the pixels that are needed are backprojected: those of `region` (slice coordinates; the rest of the output is
 // 0), and with uint8 slices alone, those within the bounds of what u8_mask keeps, and for the exact backprojector
@@ -224,6 +223,7 @@ struct SliceOutput {
     std::int64_t sink_z = 0;
     double u8_lo = 0.0, u8_hi = 1.0;
     bool u8_zero_outside = false;
+    std::uint8_t u8_kept_min = 0;
     OutputMask u8_mask;
     std::optional<SliceRoi> region;
 };

@@ -29,16 +29,45 @@ def losses(sign_logits, broken_logits, prior, i, j, dot, prior_weight, broken_pe
     return pair + prior_weight*outward + broken_penalty*broken, pair, outward, broken
 
 
-def metrics(u, v, a, i, j, dot):
+STRICT_MAX_ANGLE_DEGREES = 30.   # internal evaluation: nearly parallel normal axes ...
+STRICT_MAX_WINDING_DISTANCE = 1.  # ... on crossings less than one winding apart
+
+
+def winding_distance_factor(distance, mode):
+    """Per-event weight factor from the measured winding distance: ``inverse_square`` gives
+    min(1, 1/d^2) (1 within one winding, 1/4 at two, 1/9 at three); an unmeasured (NaN)
+    distance keeps 1. ``None`` disables the factor."""
     import torch
+    if mode is None:
+        return torch.ones_like(distance)
+    if mode != 'inverse_square':
+        raise ValueError('winding_distance_weight must be inverse_square or none')
+    d = distance.abs()
+    factor = torch.where(torch.isfinite(d) & (d > 1.), 1./(d*d).clamp_min(1e-12), torch.ones_like(d))
+    return factor
+
+
+def metrics(u, v, a, i, j, dot, distance=None, factor=None):
+    """Event-weighted agreement (weight |dot| times the winding-distance factor), plus the
+    unweighted internal evaluation over nearly parallel normals within one winding."""
+    import torch, math
     with torch.no_grad():
         s = torch.where(u >= 0, 1., -1.)
         kept = (v[i] < 0) & (v[j] < 0)
         wrong = dot*s[i]*s[j] < 0
-        weight = dot.abs()
+        weight = dot.abs() if factor is None else dot.abs()*factor
         denominator = weight.sum().clamp_min(1e-12)
         kept_weight = weight[kept].sum()
         retained_error = 100*weight[kept & wrong].sum()/kept_weight if kept_weight > 0 else None
+        strict = {}
+        if distance is not None:
+            close = dot.abs() > math.cos(math.radians(STRICT_MAX_ANGLE_DEGREES))
+            near = torch.isfinite(distance) & (distance.abs() < STRICT_MAX_WINDING_DISTANCE)
+            sel = close & near
+            selected = int(sel.sum())
+            strict = dict(strict_events=selected,
+                          strict_disagreement_percent=float(100*(wrong & sel).sum()/max(selected, 1)),
+                          strict_retained_disagreement_percent=float(100*(wrong & sel & kept).sum()/max(int((sel & kept).sum()), 1)))
         return dict(broken_fibers_percent=float(100*(v>=0).float().mean()),
                     expected_broken_percent=float(100*v.sigmoid().mean()),
                     retained_events_percent=float(100*kept.float().mean()) if kept.numel() else None,
@@ -46,16 +75,49 @@ def metrics(u, v, a, i, j, dot):
                     weighted_disagreement_retained_percent=float(retained_error) if retained_error is not None else None,
                     retained_disagreement_original_weight_percent=float(100*weight[kept & wrong].sum()/denominator),
                     outward_agreement=float((a*s).mean()),
-                    uncertain_signs_percent=float(100*((u.sigmoid()>.1)&(u.sigmoid()<.9)).float().mean()))
+                    uncertain_signs_percent=float(100*((u.sigmoid()>.1)&(u.sigmoid()<.9)).float().mean()),
+                    **strict)
 
 
-def prepare(config, *, graph=None, return_arrays=False, prior=None):
-    """Convert fixed evidence once; no geometry or model evaluation in optimization."""
+# Without signs a crossing can only be dropped. Nothing left: the partner passes the normal surface and
+# returns. Mixed: the encounter holds strong crossings of both relations, so it decides no sign.
+CROSSING_FIRST_PASS = ('nothing_left', 'mixed')
+
+
+def crossing_use(config, graph, dot, i, j, signs=None):
+    """The shared rule for the crossings of ``graph`` (vc_object_store ``fiber_crossing_use``): which
+    take part and with which dot, from the normal-surface findings the extraction stored with them.
+    Without ``signs`` the findings of ``crossing_filter_first_pass`` drop a crossing; with them only a
+    nothing-left crossing is dropped and a disagreeing one takes its closest agreeing crossing."""
+    from vc_object_store import CROSSING_FINDINGS, fiber_crossing_use
+    if not graph.has_crossing_findings:
+        raise ValueError('crossing_filter needs an extraction with crossing_findings; set crossing_filter to false to run without')
+    rules = tuple(config.get('crossing_filter_first_pass', CROSSING_FIRST_PASS))
+    if set(rules)-set(CROSSING_FINDINGS):
+        raise ValueError('Unknown crossing finding in crossing_filter_first_pass')
+    product = np.zeros(len(dot), np.int64) if signs is None else (np.asarray(signs)[i]*np.asarray(signs)[j]).astype(np.int64)
+    return fiber_crossing_use(np.ascontiguousarray(graph.crossing_findings, dtype=np.uint8),
+                              np.ascontiguousarray(graph.crossing_alternative, dtype=np.float64),
+                              np.ascontiguousarray(dot, dtype=np.float64), np.ascontiguousarray(product),
+                              unsigned_drop=sum(CROSSING_FINDINGS[rule] for rule in rules))
+
+
+def prepare(config, *, graph=None, return_arrays=False, prior=None, signs=None):
+    """Convert fixed evidence once; no geometry or model evaluation in optimization.
+
+    With ``crossing_filter`` the evidence depends on the pass (see ``crossing_use``): without ``signs``
+    it is the first, sign-free pass; with the whole-fiber ``signs`` of a first pass (per graph fiber,
+    +1/-1, 0 unknown) the second."""
     started = time.monotonic()
     db_path, prior_path = Path(config['database']), Path(config['priors'])
-    signature = dict(version=3, database_sha256=store_digest(db_path), priors_sha256=sha256_file(prior_path))
+    filtering = bool(config.get('crossing_filter'))
+    signature = dict(version=7, database_sha256=store_digest(db_path), priors_sha256=sha256_file(prior_path),
+                     crossing_filter=list(config.get('crossing_filter_first_pass', CROSSING_FIRST_PASS)) if filtering else None,
+                     distance_override=sha256_file(Path(config['distance_override'])) if config.get('distance_override') else None)
     cache = Path(config.get('tensor_cache',Path(config.get('output_root','.'))/'tensors.npz'))
     stamp = cache.with_suffix('.json')
+    if signs is not None and not return_arrays:
+        raise ValueError('A signed pass is prepared in memory')
     if not return_arrays and cache.exists() and stamp.exists() and json.loads(stamp.read_text())['signature'] == signature:
         return cache
     prior = json.loads(prior_path.read_text()) if prior is None else prior
@@ -74,18 +136,36 @@ def prepare(config, *, graph=None, return_arrays=False, prior=None):
     eligible = ~graph.parallel
     valid = eligible & graph.valid_a & graph.valid_b
     total = int(eligible.sum())
+    filtered = replaced = 0
+    if signs is not None and not filtering:
+        raise ValueError('A signed pass needs crossing_filter')
+    dot = np.sum(graph.normal_a*graph.normal_b, axis=1)
+    if filtering:
+        use = crossing_use(config, graph, dot, graph.i, graph.j, signs)
+        used = np.asarray(use['used'], bool)
+        filtered = int((valid & ~used).sum())
+        replaced = int((valid & used & np.asarray(use['replaced'], bool)).sum())
+        valid = valid & used
+        dot = np.asarray(use['dot'])
     event_ids = graph.event_ids[valid]
     indices = np.column_stack((graph.i[valid], graph.j[valid]))
-    dot = np.sum(graph.normal_a[valid]*graph.normal_b[valid], axis=1)
+    dot = dot[valid]
     dot=dot.astype(np.float32)
     if not np.isfinite(dot).all() or np.any(abs(dot)>1.000001):
         raise ValueError('Invalid normal dot products')
     dot=np.clip(dot,-1,1)
+    # Winding distance per event (NaN when there is none): the measured one, or only a
+    # distance_override's (constraint_distances); the solve can weight events by it and the
+    # strict metric selects on it.
+    from .fiber_wgraph_geometry import constraint_distances
+    distance=np.asarray(constraint_distances(config,graph)[valid],dtype=np.float32)
     data=dict(ids=ids,lengths=graph.lengths.copy() if return_arrays else graph.lengths,
-              prior=a,i=indices[:,0],j=indices[:,1],dot=dot,event_ids=event_ids)
+              prior=a,i=indices[:,0],j=indices[:,1],dot=dot,distance=distance,event_ids=event_ids)
     degree=np.bincount(indices.ravel(),minlength=len(ids))
     stats=dict(signature=signature,fibers=len(ids),perpendicular_events=total,
-               used_events=len(dot),invalid_events_skipped=total-len(dot),
+               used_events=len(dot),invalid_events_skipped=total-len(dot)-filtered,
+               crossing_filter_dropped=filtered,crossing_filter_replaced=replaced,
+               events_with_winding_distance=int(np.isfinite(distance).sum()),
                isolated_fibers=int((degree==0).sum()),tensor_bytes=0,
                seconds=time.monotonic()-started)
     if return_arrays:return data,stats
@@ -250,9 +330,12 @@ def solve_tensor_matrix(config,module):
     return summary
 
 
-def launch_tensor_solve(config,module,source):
-    """Shared managed CUDA launch for fixed-evidence optimization stages."""
-    from .managed_evaluation import launch_managed
+def freeze_solver_config(config,source):
+    """Record code provenance and freeze the stage configuration under output_root.
+
+    Shared by the managed CUDA launcher and in-process CPU solves so both
+    leave the same ``config.json``/``summary.json`` artifacts.
+    """
     repo=Path(__file__).resolve().parents[5]
     config=dict(config,code_provenance=dict(
         revision=subprocess.check_output(['git','rev-parse','HEAD'],cwd=repo,text=True).strip(),
@@ -264,6 +347,14 @@ def launch_tensor_solve(config,module,source):
     frozen=root/'config.json'
     if (root/'summary.json').exists(): raise FileExistsError('Completed output exists')
     atomic_write(frozen,config,durable=False)
+    return config,frozen
+
+
+def launch_tensor_solve(config,module,source):
+    """Shared managed CUDA launch for fixed-evidence optimization stages."""
+    from .managed_evaluation import launch_managed
+    config,frozen=freeze_solver_config(config,source)
+    root=Path(config['output_root'])
     command=[sys.executable,'-m',module,'--config',str(frozen)]
     rc=launch_managed(command,devices=config.get('devices','0'),settings=config['gpu_manager'])
     if rc: raise RuntimeError(f'Managed sign solver exited {rc}')

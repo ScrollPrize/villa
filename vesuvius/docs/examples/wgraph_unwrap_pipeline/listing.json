@@ -1,0 +1,27 @@
+{
+ "classification": "run",
+ "crossing_filter": true,
+ "database": "${RUN}/pass2/signs.vcobj",
+ "devices": "${GPU}",
+ "normal_dot_weight_power": 2,
+ "normal_sign": "run",
+ "optimizer": "irls",
+ "output_root": "${RUN}/listing.vcobj.work",
+ "result_store": "${RUN}/listing.vcobj",
+ "stage_mode": "winding_direct",
+ "umbilicus": "${UMBILICUS}",
+ "weights": {
+  "enclosure": 0.0,
+  "manual": 0.0,
+  "parallel": 0.1,
+  "perpendicular": 1.0,
+  "sign": 3.0
+ },
+ "winding_distance_weight": "inverse_square",
+ "workers": ${THREADS},
+ "gpu_manager": {
+  "cpu_cores": 16,
+  "exclusive": false,
+  "vram_bytes_per_gpu": 34359738368
+ }
+}

@@ -52,7 +52,7 @@ The API uses names, while schema 22 stores stable built-in integer codes. Unknow
 | `same-surface` | Two objects lie on the same winding/sheet: surface↔surface overlaps, fiber/track↔surface contacts. The detector default | Detectors (below), PCL ingestion |
 | `point-surface` | Point-collection points lying on a surface. Anchors retain point IDs and source XYZ | Point-collection–surface detector, PCL source links |
 | `crossing` | Two opposite-family tracks in one dataset share voxels; anchors use raw point indices and source XYZ | Track–track detector |
-| `fiber_branch` | A fiber branches into another at anchored control points. `meta.adjacent=True` marks an **adjacent** (next-winding) branch; absent/false is an **ordinary** (same-winding) branch | Fiber JSON import/export |
+| `fiber_branch` | A fiber branches into another at anchored control points. `meta.adjacent=True` marks an **adjacent** (next-winding) branch; absent/false is an **ordinary** (same-winding) branch. An adjacent branch between one H and one V fiber means the V fiber sits one winding inside the H fiber (`W_V = W_H - 1` with windings increasing outward, as VC3D's winding solver and the `vc_wgraph` manual-link arcs both read it); an adjacent branch between two fibers of the same family is an annotation error that constrains nothing. The stored H/V tags decide this; the umbilicus does not | Fiber JSON import/export |
 | `attachment` | A data object describes another object (growth corrections, fit results on a surface). **Not a graph link** — see below | `attachmentEdge`, document attachment |
 | `declared_reference` | An application-declared reference between objects | Application code |
 
@@ -315,10 +315,10 @@ service runs: a `ct_volume`, `normal_x_volume`/`normal_y_volume` or
 client-local path fails the request as an unreadable source; nothing is
 uploaded). The strip cache is the service's own
 (`vc_object_server --strip-cache`), and a request naming a `cache_directory`
-is refused. The reply comes when the detection is done, so two timeouts are
-set together: the service's `--request-deadline` and the client's link
-timeout (`HostedStoreOptions::linkTimeoutS`, Python `link_timeout_s`; both
-default to 300 s) must exceed the longest link. A client that gives up
+is refused. The reply comes when the detection is done, so the client's
+link timeout (`HostedStoreOptions::linkTimeoutS`, Python `link_timeout_s`;
+default 300 s) must exceed the longest link; the service applies no
+deadline while it works on the request. A client that gives up
 earlier retries with the same request UUID; the service keeps every link
 request in flight by its UUID, so the retry waits for the detection already
 running (or replays its receipt) instead of starting another, and a

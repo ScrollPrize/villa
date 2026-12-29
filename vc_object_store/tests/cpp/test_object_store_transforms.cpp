@@ -272,6 +272,21 @@ int main() try {
             require(volumeUmbilicus(LocalStoreReader(db,read),{"c"})->uuid==second.uuid&&db.objectByUuid(read,first.uuid)->retired,
                     "importing replaces the volume's umbilicus");
         }
+        {
+            // The winding direction and who states it, in a write transaction.
+            ObjectRecord stated;
+            {auto read=db.read();stated=volumeUmbilici(LocalStoreReader(db,read),"c").front();}
+            require(!umbilicusWindingHandedness(stated)&&umbilicusWindingHandednessSource(stated).empty(),"an umbilicus states no winding direction of its own");
+            {auto txn=db.write();setUmbilicusWindingHandedness(db,txn,stated,-1,"catalog S/c");txn.commit();}
+            auto read=db.read();const auto found=volumeUmbilicus(LocalStoreReader(db,read),{"c"});
+            require(found&&found->windingHandedness==-1&&found->windingHandednessSource=="catalog S/c","the winding direction is kept with its source");
+            bool refused=false;
+            try{auto txn=db.write();setUmbilicusWindingHandedness(db,txn,stated,2,"manual");}catch(const std::invalid_argument&){refused=true;}
+            require(refused,"a winding direction is +1 or -1");
+            refused=false;
+            try{auto txn=db.write();setUmbilicusWindingHandedness(db,txn,stated,1,"");}catch(const std::invalid_argument&){refused=true;}
+            require(refused,"a winding direction names who states it");
+        }
         auto elsewhere=first;elsewhere.uuid=vc::objects::util::newUuid();
         elsewhere.meta=R"({"coordinates":{"volume_uuid":"d","scale_factor":1}})";
         bool refused=false;
@@ -355,6 +370,16 @@ int main() try {
         importVolumeUmbilicus(session,attachment,"v",plain,1.0,"plain",{{"tool","test"}});
         found=volumeUmbilicus(session,attachment,{"v"});
         require(found&&found->name=="plain","importing again replaces the volume's umbilicus");
+        {
+            // The same as a checked request through a session.
+            ObjectRecord record;
+            session.readStore(attachment,[&](const StoreReader& reader,const auto&){record=volumeUmbilici(reader,"v").front();});
+            auto request=session.newRequest(attachment);
+            setUmbilicusWindingHandednessRequest(request,record,1,"manual");
+            session.submitDurably(attachment,request);
+            found=volumeUmbilicus(session,attachment,{"v"});
+            require(found&&found->windingHandedness==1&&found->windingHandednessSource=="manual","a request states the winding direction by hand");
+        }
         const auto malformed=readUmbilicusFile(write("bad.json",R"({"points":[[0,1,2]],"metadata":{"volume_width":-5}})"));
         require(umbilicusBinding(malformed,half,std::nullopt).refusal.has_value(),"malformed frame metadata is refused");
         require(umbilicusBinding(stamped,{{150,150,600},std::nullopt},std::nullopt).refusal.has_value(),
@@ -559,6 +584,9 @@ int main() try {
         VolumeAffine translation;
         translation(0, 3) = 10; translation(1, 3) = -3; translation(2, 3) = 20;
         masked.registerVolumeTransform(txn, "masked-source", "masked-target", translation, "masked grid regression");
+        VolumeAffine negative;
+        negative(0, 3) = -3; negative(1, 3) = -4; negative(2, 3) = -7;
+        masked.registerVolumeTransform(txn, "masked-source", "negative", negative, "masked fill");
         const auto uuid = masked.upsertObject(txn, record);
         vc::geometry::Surface shape{1, 2, {1, 1}, {{2, 4, 6}, {8, 10, 12}}};
         shape.validity = {0, 1};
@@ -571,6 +599,15 @@ int main() try {
                 editable.points == std::vector<float>{2,4,6,8,10,12} && visible.valid == editable.valid,
                 "shared surface materialization masks for display but preserves coordinates for editing");
         const auto transformed = GeometrySnapshot(reader).surface(selected).viewTransformedAt("masked-target");
+        const auto negativeView = GeometrySnapshot(reader).surface(selected).viewTransformedAt("negative");
+        auto filled = shape;
+        filled.validity.clear();
+        filled.points = {{-1, 0, -1}, {5, 6, 5}};
+        const auto saved = negativeView.canonicalSurface(filled);
+        require(saved.valid(0, 0) && saved.points[0] == shape.points[0], "negative display fill restores masked vertex");
+        const auto edits = negativeView.surfaceEdits(0, 0, 1, 1, {filled.points[0]});
+        require(edits.size() == 1 && edits[0].array == "valid" && edits[0].bytes == std::vector<uint8_t>{255},
+                "negative display fill needs only the mask edit when hidden coordinates match");
         const auto transformedVisible = readSurfaceGrid(reader, selected, &transformed);
         const auto transformedEditable = readSurfaceGrid(reader, selected, &transformed, false);
         require(transformedVisible.points == std::vector<float>{-1,-1,-1,18,7,32} &&

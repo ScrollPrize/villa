@@ -168,7 +168,7 @@ constexpr double kLow97[5] = {0.6029490182363579, 0.2668641184428723, -0.0782232
 
 // n samples at x[0], x[stride], ..: sample q of the result is the low-pass about x[2 q] (whole-sample symmetric at
 // both ends); (n + 1) / 2 samples at out[0], out[out_stride], ..
-void low_band(const double* x, std::size_t n, std::ptrdiff_t stride, double* out, std::ptrdiff_t out_stride) {
+void low_band(const double* x, std::size_t n, std::ptrdiff_t stride, double* out, std::ptrdiff_t out_stride, bool reversible) {
     const long last = static_cast<long>(n) - 1;
     const auto at = [&](long i) {
         if (last == 0) return x[0];
@@ -176,6 +176,17 @@ void low_band(const double* x, std::size_t n, std::ptrdiff_t stride, double* out
         if (i > last) i = 2 * last - i;
         return x[i * stride];
     };
+    if (reversible) {
+        const auto detail = [&](long i) { return at(i) - std::floor((at(i - 1) + at(i + 1)) * 0.5); };
+        if (n == 1) { *out = *x; return; }
+        double left = detail(1);
+        for (long i = 0; i <= last; i += 2) {
+            const double right = detail(i + 1);
+            out[(i / 2) * out_stride] = at(i) + std::floor((left + right + 2.0) * 0.25);
+            left = right;
+        }
+        return;
+    }
     for (long q = 0, i = 0; i <= last; ++q, i += 2) {
         double s = kLow97[0] * x[i * stride];
         for (int m = 1; m < 5; ++m) s = s + kLow97[m] * (at(i - m) + at(i + m));
@@ -185,10 +196,13 @@ void low_band(const double* x, std::size_t n, std::ptrdiff_t stride, double* out
 
 }  // namespace
 
-std::vector<float> at_resolution(const double* images, std::size_t n, int rows, int cols, int reduce, int chunk_rows, int* out_rows, int* out_cols) {
+std::vector<float> at_resolution(const double* images, std::size_t n, int rows, int cols, int reduce, int chunk_rows, int* out_rows, int* out_cols, bool reversible, int bit_depth) {
     if (reduce < 0 || rows < 1 || cols < 1 || chunk_rows < 1) throw Error("at_resolution: bad sizes");
-    if (reduce && (chunk_rows >> (reduce - 1)) < 1) throw Error("at_resolution: the chunks have fewer rows than 2^(reduce - 1)");
-    const int keep_rows = rows >> reduce;
+    const FrameGrid grid = FrameGrid::of(reduce, 1);
+    if (chunk_rows < rows && chunk_rows % grid.factor) throw Error("at_resolution: chunk boundaries must align with the reduced grid");
+    if (reversible && (bit_depth < 1 || bit_depth > 16)) throw Error("at_resolution: reversible detector counts require 1 to 16 bits");
+    const double max_count = reversible ? (1 << bit_depth) - 1 : 0;
+    const int keep_rows = grid.size(rows);
     int final_cols = cols;
     for (int l = 0; l < reduce; ++l) final_cols = (final_cols + 1) / 2;
     if (out_rows) *out_rows = keep_rows;
@@ -203,7 +217,7 @@ std::vector<float> at_resolution(const double* images, std::size_t n, int rows, 
         std::copy(images + static_cast<std::size_t>(im) * static_cast<std::size_t>(rows) * C,
                   images + (static_cast<std::size_t>(im) + 1) * static_cast<std::size_t>(rows) * C, x.begin());
         for (int level = 0; level < reduce; ++level) {
-            const std::size_t c = static_cast<std::size_t>(chunk_rows >> level);
+            const std::size_t c = static_cast<std::size_t>(1 + ((chunk_rows - 1) >> level));
             // down the rows, each chunk of rows alone
             std::size_t R2 = 0;
             for (std::size_t a = 0; a < R; a += c) R2 += (std::min(c, R - a) + 1) / 2;
@@ -212,18 +226,18 @@ std::vector<float> at_resolution(const double* images, std::size_t n, int rows, 
             for (std::size_t a = 0; a < R; a += c) {
                 const std::size_t len = std::min(c, R - a);
                 for (std::size_t k = 0; k < C; ++k)
-                    low_band(x.data() + a * C + k, len, static_cast<std::ptrdiff_t>(C), y.data() + at_row * C + k, static_cast<std::ptrdiff_t>(C));
+                    low_band(x.data() + a * C + k, len, static_cast<std::ptrdiff_t>(C), y.data() + at_row * C + k, static_cast<std::ptrdiff_t>(C), reversible);
                 at_row += (len + 1) / 2;
             }
             // along the columns
             const std::size_t C2 = (C + 1) / 2;
             x.assign(R2 * C2, 0.0);
-            for (std::size_t r = 0; r < R2; ++r) low_band(y.data() + r * C, C, 1, x.data() + r * C2, 1);
+            for (std::size_t r = 0; r < R2; ++r) low_band(y.data() + r * C, C, 1, x.data() + r * C2, 1, reversible);
             R = R2, C = C2;
         }
         float* o = out.data() + static_cast<std::size_t>(im) * static_cast<std::size_t>(keep_rows) * static_cast<std::size_t>(final_cols);
         for (std::size_t r = 0; r < static_cast<std::size_t>(keep_rows); ++r)
-            for (std::size_t k = 0; k < C; ++k) o[r * C + k] = static_cast<float>(x[r * C + k]);
+            for (std::size_t k = 0; k < C; ++k) o[r * C + k] = static_cast<float>(reversible ? std::clamp(x[r * C + k], 0.0, max_count) : x[r * C + k]);
     }
     return out;
 }

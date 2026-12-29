@@ -21,7 +21,7 @@ struct Dip {
     }
 };
 }
-RefillSolution fit_refill_shots(const double* x, std::size_t frames, int n_rows, double T, double E, int pre, const SolveOptions& options) {
+RefillSolution fit_refill_shots(const double* x, std::size_t frames, int n_rows, double T, double E, int pre, const SolveOptions& options, bool rows_from_middle) {
     fitting::validate(options);
     if (!x || n_rows < 20 || !std::isfinite(T) || !std::isfinite(E) || T <= 0 || E <= 0 || pre < 0 || static_cast<std::size_t>(pre) > frames)
         throw Error("fit_refill_shots: invalid dimensions, timing or pre-refill interval");
@@ -87,13 +87,17 @@ RefillSolution fit_refill_shots(const double* x, std::size_t frames, int n_rows,
         for (int o = -1; o <= 1; ++o)
             for (int b = 0; b < bands; ++b) {
                 const double vc = (b+.5)*20-.5;
-                data.push_back({time[j]+o*T,vc,(vc-(n_rows-1)*.5)/(n_rows*.5),index[j],raster,E,dip(out.shots[j]+o,b),out.noise});
+                const double centered = vc - (n_rows - 1) * .5;
+                const double timing_row = rows_from_middle ? std::fabs(centered) : vc;
+                data.push_back({time[j]+o*T,timing_row,centered/(n_rows*.5),index[j],raster,E,dip(out.shots[j]+o,b),out.noise});
             }
     double best = std::numeric_limits<double>::infinity();
-    for (double sign : {-1.,1.}) {
+    // A shot crossing a gate edge changes the active set of rows. A single
+    // starting speed can converge with the wrong rows on either side of it.
+    for (double fraction : {-.6, .6, -.9, .9, -.3, .3}) {
         std::array<double,8> q{}, start{};
         std::vector<double> amplitude(ns,9.);
-        q[0] = sign*.6*T/n_rows/1e-6; q[1] = std::log(3.);
+        q[0] = fraction*T/n_rows/1e-6; q[1] = std::log(3.);
         double start_cost = std::numeric_limits<double>::infinity();
         for (int t = 0; t < 42; ++t) {
             q[2] = (-1.3*T + t*T/16)/1e-3;

@@ -179,7 +179,12 @@ if(VC_TOMOGRAPHY_TOOLS)
   target_include_directories(vc_tomography_projections_zarr PRIVATE src)
   target_link_libraries(vc_tomography_projections_zarr PRIVATE vc_tomography vc_reader::reader HDF5::HDF5)
   target_compile_options(vc_tomography_projections_zarr PRIVATE -O2 -Wall -Wno-missing-field-initializers)
-  install(TARGETS vc_tomography_calibration vc_tomography_reconstruct vc_tomography_composite vc_tomography_projections_zarr RUNTIME DESTINATION "${VC_TOMOGRAPHY_TOOLS_DESTINATION}")
+  # vc_tomography_assemble: a volume written in parts (vc_tomography_reconstruct --part_of_z) made whole
+  add_executable(vc_tomography_assemble tools/vc_tomography_assemble.cpp)
+  target_link_libraries(vc_tomography_assemble PRIVATE vc_tomography)
+  target_compile_options(vc_tomography_assemble PRIVATE -O2 -Wall -Wextra)
+  install(TARGETS vc_tomography_calibration vc_tomography_reconstruct vc_tomography_composite vc_tomography_projections_zarr vc_tomography_assemble
+          RUNTIME DESTINATION "${VC_TOMOGRAPHY_TOOLS_DESTINATION}")
   include(CTest)
   if(BUILD_TESTING)
     add_test(NAME calibration_selftest COMMAND vc_tomography_calibration selftest)

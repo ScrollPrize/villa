@@ -24,8 +24,9 @@ def validate(path, fibers, all_measurements=False, *, header=None):
     source_ids = {r['id'] for r in fiber_catalog(fibers, graph.volume)}
     assert set(graph.ids) <= source_ids, 'Graph refers to missing source fibers'
     assert fibers_digest(path, graph.ids) == fibers_digest(fibers, graph.ids), 'Source fiber version mismatch'
-    expected = fiber_constraint_extension('')['columns']
-    assert graph.measurement_info['format_version'] == 4
+    current = fiber_constraint_extension('')
+    expected = current['columns']
+    assert graph.measurement_info['format_version'] == current['format_version'], 'Not the current compact measurement format'
     assert graph.measurement_info['columns'] == expected, 'Unexpected compact measurement schema'
     count = len(graph.event_ids)
     step = 1 if all_measurements else max(1, count//1000)

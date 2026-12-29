@@ -1,0 +1,6 @@
+{
+ "database": "signs.vcobj",
+ "support_output": "support/support.bin",
+ "support_spacing": 64.0,
+ "workers": 32
+}
