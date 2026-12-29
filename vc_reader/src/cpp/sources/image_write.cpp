@@ -1,6 +1,7 @@
 #include "vc_reader/publication.hpp"
 #include "vc_reader/image_write.hpp"
 #include "../chunk_io.hpp"
+#include "../rounding.hpp"
 #include "../utf8_path.hpp"
 #include "../thread_pool.hpp"
 
@@ -361,7 +362,7 @@ bool writeTiledTiff(const std::filesystem::path& path, const std::string& dtype,
         std::uint64_t denominator = 1000000000;
         while (denominator > 1 && value * double(denominator) >= 4294967295.) denominator /= 10;
         if (!(value > 0) || value >= 4294967295.) throw std::invalid_argument("writeTiledTiff: pixel size out of range");
-        perCentimeter = std::uint64_t(std::llround(value * double(denominator))) | denominator << 32;
+        perCentimeter = std::uint64_t(vcr::round_half_even(value * double(denominator))) | denominator << 32;
     }
     const std::uint64_t entries = pixelUm ? 15 : 12, arrays = ifd + 8 + entries * 20 + 8;
     std::vector<Entry> list = {{256, LONG, 1, std::uint64_t(cols)}, {257, LONG, 1, std::uint64_t(rows)}, {258, SHORT, 1, sample.bits}, {259, SHORT, 1, COMPRESSION_NONE},
