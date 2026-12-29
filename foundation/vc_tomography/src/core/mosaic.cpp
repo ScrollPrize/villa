@@ -1318,6 +1318,7 @@ struct MosaicReconstruction::Impl {
     double row_origin = 0, pixel_size_m = 0;
     std::optional<double> angle_subset_phase;
     std::optional<double> angle_grid_phase;
+    std::optional<double> angle_slot_origin, angle_slot_step;
     std::pair<int, int> doable{0, 0};
     std::shared_ptr<Collector> collector = std::make_shared<Collector>();
     std::unique_ptr<MosaicCanvas> canvas;
@@ -1360,6 +1361,7 @@ struct MosaicReconstruction::Impl {
         o.log = options.log;
         o.angle_subset_phase = angle_subset_phase;
         o.angle_grid_phase = angle_grid_phase;
+        o.angle_slot_origin = angle_slot_origin, o.angle_slot_step = angle_slot_step;
         if (t.reduced) o.reduced = &*t.reduced;
         std::shared_ptr<Collector> c = collector;
         o.external_backprojector = [c](const FilterParams&) { return std::static_pointer_cast<ExternalBackprojector>(c); };
@@ -1515,7 +1517,12 @@ MosaicReconstruction::MosaicReconstruction(const std::string& projections, const
             I.tiles[a].open.reset();
             I.open(a);
         }
-        if (sync_grid) I.angle_grid_phase = I.tiles[a].open->reconstructor->angle_grid_phase();
+        if (sync_grid) {
+            // (and the exposure slots the phases are of: a tile whose frames start later keeps the anchor's)
+            const SliceReconstructor& r = *I.tiles[a].open->reconstructor;
+            I.angle_grid_phase = r.angle_grid_phase();
+            I.angle_slot_origin = r.angle_slot_origin(), I.angle_slot_step = r.angle_slot_step();
+        }
         I.tile_params = for_tiles(I.n_angles);
     }
     I.collector->n_angles = I.n_angles, I.collector->cols = I.cols;

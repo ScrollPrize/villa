@@ -264,6 +264,8 @@ struct TileOptions {
     // Optional fixed phases passed into ReconConfig so MosaicReconstruction keeps every tile's subsetted angles and bins aligned.
     std::optional<double> angle_subset_phase;
     std::optional<double> angle_grid_phase;
+    std::optional<double> angle_slot_origin;
+    std::optional<double> angle_slot_step;
 };
 struct TileReconstruction {
     std::shared_ptr<SliceReconstructor> reconstructor;

@@ -130,10 +130,11 @@ def blob_scan(tmp_path, per_turn, shutter=0.0, travel=15.0, turns=4.0, skip=(), 
     """Gaussian blobs, the same at every height, in a helix of `per_turn` projections per turn that travels `travel`
     rows per turn: a slice is seen during nr / travel turns. Row v of a frame was recorded shutter x (v - middle) /
     (nr - 1) steps from the frame's angle. Returns the scan and the slice."""
-    p = np.delete(np.arange(int(round(turns * per_turn))), list(skip))
-    angles = p * (360.0 / per_turn) + 0.21 * 360 / NG
-    if jitter:      # the encoder's: up to `jitter` steps either way, independent from frame to frame
-        angles = angles + np.random.default_rng(3).uniform(-jitter, jitter, len(p)) * (360.0 / per_turn)
+    every = np.arange(int(round(turns * per_turn)))
+    angles = every * (360.0 / per_turn) + 0.21 * 360 / NG
+    if jitter:      # the encoder's: up to `jitter` steps either way, independent from frame to frame (a frame's own)
+        angles = angles + np.random.default_rng(3).uniform(-jitter, jitter, len(every)) * (360.0 / per_turn)
+    p, angles = np.delete(every, list(skip)), np.delete(angles, list(skip))
     z = p * (travel / per_turn)
     coord = np.arange(ND) - (ND - 1) / 2
     v = (np.arange(nr) - (nr - 1) / 2) / max(nr - 1, 1)
@@ -296,6 +297,31 @@ def test_an_odd_turn_keeps_a_row_per_exposure(tmp_path, device):
     dbg = r.reconstruct(h, h + 1, debug=True)
     assert dbg["weights"].max() <= 1 + 1e-5                           # (the detector's weights are at most 1)
     assert error(dbg["slices"][0], truth) < 1e-3
+
+
+def test_a_scan_whose_frames_start_later_keeps_the_rows_given_the_slots(tmp_path, device):
+    """the same odd turn with its first 150 frames left out (a mosaic tile whose frames on disk start later):
+    given the whole scan's phase and exposure slots (MosaicReconstruction passes the anchor's), each view lies in
+    the row the whole scan puts it in. Counted from its own first angle, the views move a row (150 frames on
+    the grid less 150 slots: 0.58 of a row, the jitter keeping a few): the grid is not 360 / step."""
+    whole, _ = blob_scan(tmp_path, NG + 1.5, turns=6.0, jitter=0.1)
+    later, _ = blob_scan(tmp_path, NG + 1.5, turns=6.0, jitter=0.1, skip=range(150), name="later")
+    r = recon(whole, device, n_grid=0)
+    shared = {k: r.info[k] for k in ("angle_grid_phase", "angle_slot_origin", "angle_slot_step")}
+    assert shared["angle_slot_step"] == pytest.approx(360.0 / (NG + 1.5), rel=1e-3)
+
+    def rows(rec, h):
+        dbg = rec.reconstruct(h, h + 1, debug=True)
+        used = dbg["weights"][:, 0, :].max(axis=1) > 0
+        return {dbg["first_bin"] + i: a for i, a in enumerate(dbg["angles"][0]) if used[i]}
+
+    lo, hi = recon(later, device, n_grid=0).info["doable"]
+    h = (max(lo, r.info["doable"][0]) + min(hi, r.info["doable"][1])) // 2
+    of_whole = rows(r, h)
+    for given, agree in ((shared, True), ({}, False)):
+        of_later = rows(recon(later, device, n_grid=0, **given), h)
+        same = [abs(a - of_whole[b]) < 1e-4 for b, a in of_later.items() if b in of_whole]
+        assert len(same) > 30 and (all(same) if agree else sum(same) < len(same) / 4), (given, sum(same), len(same))
 
 
 def test_view_arc_recovers_short_exposure(tmp_path, device):

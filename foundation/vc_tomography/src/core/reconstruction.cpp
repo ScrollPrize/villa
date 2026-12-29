@@ -981,6 +981,8 @@ TileReconstruction tile_reconstructor(const std::string& master, const std::stri
     cfg.fan_per_column = truth(member(p, "beam_divergence")) ? joined.fan() * f : 0.0;
     cfg.angle_subset_phase = o.angle_subset_phase;
     cfg.angle_grid_phase = o.angle_grid_phase;
+    cfg.angle_slot_origin = o.angle_slot_origin;
+    cfg.angle_slot_step = o.angle_slot_step;
     std::vector<ScanData> scans;
     scans.push_back(std::move(d));
     out.reconstructor = std::make_shared<SliceReconstructor>(std::move(scans), cfg);

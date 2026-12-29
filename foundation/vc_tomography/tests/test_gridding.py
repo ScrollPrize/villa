@@ -133,6 +133,14 @@ def test_angle_subsets_keep_every_nth_exposure_across_slips(per_turn):
     assert sorted(np.concatenate(by_slot).tolist()) == list(range(len(angles)))
     companion = angles + rng.uniform(-0.03, 0.03, len(angles)) * step
     assert all(np.array_equal(_core.angle_subset(companion, full, phase, 4, i, slot), by_slot[i]) for i in range(4))
+    # a companion (or a mosaic tile) whose frames start 150 later keeps the same exposures in the main scan's slots
+    # (origin: its first angle); counted from its own first angle it would keep the neighbours (the grid is not
+    # 360 / step)
+    later = companion[150:]
+    for origin, agree in ((angles[0], True), (None, False)):
+        kept = [np.asarray(_core.angle_subset(later, full, phase, 4, i, slot, origin)) + 150 for i in range(4)]
+        same = [np.array_equal(k, by_slot[i][by_slot[i] >= 150]) for i, k in enumerate(kept)]
+        assert all(same) if agree else not any(same)
 
 
 @pytest.mark.parametrize("sense", [-1, 1])
