@@ -154,15 +154,22 @@ struct AngleBins {
     std::vector<float> residual;
 };
 double angle_grid_phase(const std::vector<double>& angles_deg, int n_grid);   // f_0 - round(f_0)
-// Native per-view FBP may supply the measured step to number exposures for redundancy weighting.
-// In either case bin + residual is the recorded angle in units of the requested grid.
-// view_step_deg > 0: the bins are exposure slots, counted by that step from slot_origin_deg (on the grid there):
-// slot = origin * n_grid / 360 + (angle - origin) / view_step_deg. Origin and step are to be shared by every scan
-// (and tile) whose bins must agree, like the phase: counted from each scan's own first angle, the same recorded
-// angle would fall in another slot when a scan's frames start later, wherever the grid is not 360 / step (NaN:
-// the scan's own first angle).
+// view_step_deg > 0 (native per-view FBP; angle_subset): the bins are exposure slots, one per recorded exposure,
+// so that a turn that is not a whole number of steps (an odd or fractional turn on the grid) keeps one exposure per
+// row. The scan's last exposure is put in its slot on the shared grid, counted by view_step_deg from
+// slot_origin_deg (slot = origin * n_grid / 360 + (angle - origin) / view_step_deg, rounded against the phase;
+// NaN: the scan's own first angle), and the earlier ones are counted back from it by whole exposure periods: gaps
+// (dropped exposures) stay gaps, frames left out at the start change no other frame's bin, and a companion turned
+// by a fraction of a step (PHerc0358's TA, 3.45 frames) gets no two exposures in one row however close it sits to
+// the half-slot point. Origin, step and phase are to be shared by every scan (and tile) whose bins must agree.
+// Frames left out at the end: exposure_drift, subtracted from the phase. In either case bin + residual is the
+// recorded angle in units of the grid.
 AngleBins nearest_angle_bins(const std::vector<double>& angles_deg, int n_grid, double phase = 0, double view_step_deg = 0,
                              double slot_origin_deg = std::numeric_limits<double>::quiet_NaN());
+
+// What the frames [end, size) left out at a scan's end travel beyond whole exposure periods [periods]: subtracted
+// from the phase, the scan's last available exposure gets the slot it has with the whole record.
+double exposure_drift(const std::vector<double>& angles_deg, std::size_t end, double step_deg);
 
 // Angular binning (averaging groups of `angle_bin` temporally adjacent projections along the helix into one bin
 // on an `n_grid`-bin turn): `binned_angle_grid_phase` centers bin 0 on the first `angle_bin` projections so pairs

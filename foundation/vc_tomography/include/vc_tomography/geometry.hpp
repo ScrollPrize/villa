@@ -147,6 +147,9 @@ class Calibration {
     // ---- one scan of a joint calibration of any number of scans (a mosaic's tile), reconstructed alone
     // the scan the calibration's layout names so
     std::size_t scan_named(const std::string& name) const;
+    // scan s's turn about the axis against the first [deg] (parameters.scans[s].angle_offset_deg; 0: none), which
+    // scan_poses adds to its angles
+    double angle_offset_deg(std::size_t s) const;
     // the frames of its helix (without one: of its first stretch) the calibration was made on, among the scan's
     // projection frames: [first, end)
     std::array<std::size_t, 2> frames_on_disk(std::size_t scan) const;

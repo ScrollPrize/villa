@@ -566,9 +566,11 @@ SliceReconstructor::SliceReconstructor(std::vector<ScanData> scans, ReconConfig 
         const int full = grid_angle_count(I.slot_step);
         const double phase = I.cfg.angle_subset_phase ? *I.cfg.angle_subset_phase : vc_tomography::angle_grid_phase(I.scans[0].traj.angles_deg, full);
         I.subset_phase = phase;
-        for (auto& s : I.scans) {
-            const std::vector<int32_t> keep = angle_subset(s.traj.angles_deg, full, phase, I.cfg.angle_subsets, I.cfg.angle_subset, I.slot_step, I.slot_origin);
+        for (auto& s : I.scans) {  // (every scan's exposures in the main scan's slots)
+            const auto keep = angle_subset(s.traj.angles_deg, full, phase - s.slot_phase_offset, I.cfg.angle_subsets,
+                                           I.cfg.angle_subset, I.slot_step, I.slot_origin);
             if (keep.size() < 2) throw Error("angle_subset: no projections left");
+            s.slot_phase_offset += exposure_drift(s.traj.angles_deg, keep.back() + 1, I.slot_step);
             subset_z_origins.push_back(s.traj.z_translation_m.front());
             auto take = [&](auto& v) {
                 if (v.empty()) return;
@@ -734,14 +736,15 @@ SliceReconstructor::SliceReconstructor(std::vector<ScanData> scans, ReconConfig 
             // (exposure slots also where the grid, even for opposite views, is a step off the turn's 360 / step: an
             // odd number of projections per turn, PHerc0800's 15001.5 on 15002. By nearest angle alone, the slip of a
             // bin every turn or two puts two projections in one row and none in the next (a band of streaks). The
-            // rows are the exposures in order; bin + residual stays each one's recorded angle.)
-            // The slots are the main scan's (origin and step, every scan's the same) so that a scan whose frames
-            // start later puts its views in the same rows; of a subset, every angle_subsets-th one.
+            // rows are the exposures in order; bin + residual stays each one's recorded angle. The slots are the main
+            // scan's (origin and step, every scan's the same) so that a scan whose frames start later puts its views
+            // in the same rows; of a subset, every angle_subsets-th one.)
             if (I.views && I.cfg.angle_bin == 1) {
                 const double step = I.slot_step * I.cfg.angle_subsets;
                 if (std::fabs(360.0 / step - I.n_grid) <= 1.5) view_step = step;
             }
-            I.bins.push_back(nearest_angle_bins(s.traj.angles_deg, I.n_grid, phase, view_step, I.slot_origin));
+            const double scan_phase = view_step > 0 ? phase - s.slot_phase_offset / I.cfg.angle_subsets : phase;
+            I.bins.push_back(nearest_angle_bins(s.traj.angles_deg, I.n_grid, scan_phase, view_step, I.slot_origin));
             std::vector<double> prof(s.traj.det_rows, 0.0);
             for (int r = 0; r < s.traj.det_rows; ++r) {
                 for (int c = 0; c < s.traj.det_cols; ++c) prof[r] += s.weight[static_cast<std::size_t>(r) * s.traj.det_cols + c];

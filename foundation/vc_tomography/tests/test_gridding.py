@@ -143,6 +143,33 @@ def test_angle_subsets_keep_every_nth_exposure_across_slips(per_turn):
         assert all(same) if agree else not any(same)
 
 
+def test_fractional_companion_turn_preserves_exposure_gaps():
+    """a companion turned by 3.45 steps sits near the half-slot point of the main scan's phase: counted by exposure
+    periods, the jitter there keeps one exposure per slot, and a dropped exposure (period 3) stays a gap"""
+    periods = np.array([0, 1, 2, 4, 5, 6])
+    angles = periods + 3.45 + np.array([0, .05, 0, .05, 0, .05])
+    assert _core.angle_subset(angles, 360, 0., 4, 0, 1.) == [1, 4]
+    assert _core.angle_subset(angles, 360, 0., 4, 0, 1., 3.45) == [1, 4]
+
+
+@pytest.mark.parametrize("per_turn", [130.456, 129.495])
+def test_a_turned_companion_starting_later_keeps_every_nth_exposure(per_turn):
+    """a companion turned against the main scan by 3.45 steps (PHerc0358's TA) and with its first 150 frames left
+    out, in the main scan's slots: every subset keeps every 4th of its exposures, the four together all of them
+    once, and leaving out one more of its first frames keeps the same ones (seed 154 at 130.456: that frame moves
+    the exposures' mean offset across the half-slot point, where rounding about it renumbered every exposure)"""
+    rng = np.random.default_rng(154)
+    step, n = 360.0 / per_turn, int(12 * per_turn)
+    main = (np.arange(n) + rng.uniform(-0.15, 0.15, n)) * step
+    turned = (np.arange(n) + 3.45 + rng.uniform(-0.15, 0.15, n)) * step
+    full, phase, slot = int(round(per_turn)), 0.0, (main[-1] - main[0]) / (n - 1)
+    kept = [np.asarray(_core.angle_subset(turned[150:], full, phase, 4, i, slot, main[0])) for i in range(4)]
+    assert all(np.all(np.diff(k) == 4) for k in kept)
+    assert sorted(np.concatenate(kept).tolist()) == list(range(n - 150))
+    later = [np.asarray(_core.angle_subset(turned[151:], full, phase, 4, i, slot, main[0])) + 1 for i in range(4)]
+    assert all(np.array_equal(k[k >= 1], m) for k, m in zip(kept, later))
+
+
 @pytest.mark.parametrize("sense", [-1, 1])
 def test_subsets_sample_the_same_calibrated_height(tmp_path, device, sense):
     # Travel is +1/4 row per projection. A detector row v sees sample height v - sense * travel.

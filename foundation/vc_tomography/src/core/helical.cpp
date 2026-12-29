@@ -182,19 +182,32 @@ double angle_grid_phase(const std::vector<double>& a, int n_grid) {
     return f0 - std::nearbyint(f0);
 }
 
+double exposure_drift(const std::vector<double>& a, std::size_t end, double step_deg) {
+    if (!end || !(step_deg > 0)) return 0;
+    double drift = 0;
+    for (std::size_t i = end; i < a.size(); ++i) {
+        const double periods = (a[i] - a[i - 1]) / step_deg;
+        drift += periods - std::round(periods);
+    }
+    return drift;
+}
+
 AngleBins nearest_angle_bins(const std::vector<double>& a, int n_grid, double phase, double view_step_deg, double slot_origin_deg) {
     AngleBins out;
     const std::size_t n = a.size();
     out.bin.resize(n);
     out.residual.resize(n);
     const double per_deg = n_grid / 360.0;
-    const double origin = std::isfinite(slot_origin_deg) || a.empty() ? slot_origin_deg : a.front();
-    for (std::size_t p = 0; p < n; ++p) {
+    long b = 0;
+    if (view_step_deg > 0 && n) {
+        const double origin = std::isfinite(slot_origin_deg) ? slot_origin_deg : a.front();
+        const double last = origin * per_deg + (a.back() - origin) / view_step_deg;
+        b = static_cast<long>(std::ceil(last - phase - 0.5));
+    }
+    for (std::size_t p = n; p-- > 0;) {
         const double f = a[p] * per_deg;
-        // Native views use exposure slots for redundancy weighting. An encoder that slowly drifts
-        // past half a nominal bin still contributes one independent exposure per recorded step.
-        const double slot = view_step_deg > 0 ? origin * per_deg + (a[p] - origin) / view_step_deg : f;
-        const long b = static_cast<long>(std::floor((slot - phase) + 0.5));
+        if (!(view_step_deg > 0)) b = static_cast<long>(std::floor(f - phase + 0.5));
+        else if (p + 1 < n) b += std::lround((a[p] - a[p + 1]) / view_step_deg);
         out.bin[p] = static_cast<int32_t>(b);
         out.residual[p] = static_cast<float>(f - static_cast<double>(b));
     }
