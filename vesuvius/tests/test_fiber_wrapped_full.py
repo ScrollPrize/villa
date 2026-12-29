@@ -46,12 +46,12 @@ def test_normal_sources_share_explicit_published_winding_source(tmp_path):
         full.source_settings(c,'fallback')
 
 
-def test_extraction_is_full_volume_same_geometry_separate_caches(tmp_path):
+def test_extraction_is_full_volume_same_geometry_global_cache(tmp_path):
     c=config(tmp_path)
     a=full.extraction_settings(c,'lasagna');b=full.extraction_settings(c,'compound')
     assert a['fibers']==b['fibers']==str(tmp_path/'fibers.vcobj')
     assert a['full_volume'] is b['full_volume'] is True
-    assert a['remote_cache']!=b['remote_cache']
+    assert 'remote_cache' not in a and 'remote_cache' not in b  # the global VC3D cache root
     assert a['database']!=b['database']
     assert a['repetitions']==b['repetitions']==1
     assert 'minimum_xyz' not in a and 'fiber_ids' not in b

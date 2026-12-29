@@ -164,15 +164,29 @@ inline bool delta3d_lossless(const std::uint8_t* p, std::size_t n)
     return quant && *quant == vc_delta3d::kQuantizationLossless;
 }
 
+// The encoder's predictor by name: "fast" (the default), "medium", "slow", "slower" (smaller payloads, slower
+// encoding), or "delta" (the older D3D1 frames). Decoding needs no name: the payload records it.
+inline vc_delta3d::Predictor delta3d_predictor(const std::string& name)
+{
+    if (name.empty() || name == "fast") return vc_delta3d::Predictor::Fast;
+    if (name == "medium") return vc_delta3d::Predictor::Medium;
+    if (name == "slow") return vc_delta3d::Predictor::Slow;
+    if (name == "slower") return vc_delta3d::Predictor::Slower;
+    if (name == "delta") return vc_delta3d::Predictor::Delta;
+    throw std::invalid_argument("vc-delta3d: unknown predictor '" + name + "' (fast, medium, slow, slower or delta)");
+}
+
 // Lossless Delta3D. `channels` > 0 codes that many Z/Y/X fields, each on its own, in `layout` order.
 inline std::vector<std::uint8_t> encode_delta3d(const std::uint8_t* src, std::size_t n,
-                                                const std::array<int, 3>& shape, std::size_t itemsize, int channels = 0,
+                                                const std::array<int, 3>& shape, std::size_t itemsize,
+                                                const std::string& predictor = "fast", int channels = 0,
                                                 vc_delta3d::ChannelLayout layout = vc_delta3d::ChannelLayout::First)
 {
     const auto input = std::span(reinterpret_cast<const std::byte*>(src), n);
+    const auto p = delta3d_predictor(predictor);
     const auto out = channels > 0 ? vc_delta3d::compressChannels(input, shape, channels, layout, itemsize,
-                                                                 vc_delta3d::kQuantizationLossless)
-                                  : vc_delta3d::compress(input, shape, itemsize, vc_delta3d::kQuantizationLossless);
+                                                                 vc_delta3d::kQuantizationLossless, p)
+                                  : vc_delta3d::compress(input, shape, itemsize, vc_delta3d::kQuantizationLossless, p);
     std::vector<std::uint8_t> bytes(out.size());
     std::memcpy(bytes.data(), out.data(), out.size());
     return bytes;
@@ -186,6 +200,7 @@ struct EncodeOptions {
     int blocksize = 0;          // blosc
     float q = 8.0f;             // volcomp quantiser step (0: lossless)
     bool checksum = false;     // zstd frame checksum
+    std::string predictor = "fast";  // vc-delta3d encoder predictor (delta3d_predictor)
     std::string channel_axis;   // vc-delta3d: "first" (CZYX) or "last" (ZYXC) for 4-D chunks, "" for 3-D ones
 };
 
@@ -280,10 +295,10 @@ inline std::vector<std::uint8_t> encode(Codec codec, const EncodeOptions& o, con
             const bool last = o.channel_axis == "last";
             const std::size_t z = last ? 0 : 1;
             return encode_delta3d(src, n, {int(shape[z]), int(shape[z + 1]), int(shape[z + 2])}, itemsize,
-                                  int(shape[last ? 3 : 0]),
+                                  o.predictor, int(shape[last ? 3 : 0]),
                                   last ? vc_delta3d::ChannelLayout::Last : vc_delta3d::ChannelLayout::First);
         }
-        return encode_delta3d(src, n, {int(shape[0]), int(shape[1]), int(shape[2])}, itemsize);
+        return encode_delta3d(src, n, {int(shape[0]), int(shape[1]), int(shape[2])}, itemsize, o.predictor);
     case Codec::Volcomp: {
         if (n != VOLCOMP_LIB_CHUNK_BYTES || itemsize != 1)
             throw std::invalid_argument("volcomp stores 128^3 uint8 chunks");

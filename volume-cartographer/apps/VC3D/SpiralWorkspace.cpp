@@ -81,6 +81,7 @@
 #include <map>
 #include <set>
 #include <unordered_map>
+#include <utility>
 
 class SpiralLineDraftOverlay final : public ViewerOverlayControllerBase
 {
@@ -155,7 +156,7 @@ QImage maskOverlayToSurface(
 {
     if (image.isNull() || !surface) return {};
     image = image.convertToFormat(QImage::Format_ARGB32);
-    const cv::Mat_<cv::Vec3f>* points = surface->rawPointsPtr();
+    const cv::Mat_<cv::Vec3f>* points = std::as_const(*surface).rawPointsPtr();
     if (!points || points->cols != image.width() || points->rows != image.height())
         return {};
     for (int row = 0; row < points->rows; ++row) {
@@ -1379,9 +1380,7 @@ QComboBox* SpiralWorkspace::volumeSelectionControl() const
     return _panel ? _panel->volumeSelectionControl() : nullptr;
 }
 
-void SpiralWorkspace::synchronizeVolume(
-    const std::shared_ptr<Volume>& volume,
-    const std::optional<vcr::catalog::Affine>& navigationTransform)
+void SpiralWorkspace::synchronizeVolume(const std::shared_ptr<Volume>& volume)
 {
     const auto package = _mainState ? _mainState->vpkg() : nullptr;
     if (_state->vpkg() != package) {
@@ -1393,7 +1392,7 @@ void SpiralWorkspace::synchronizeVolume(
         return;
     }
     const bool hadFocus = _state->poi("focus") != nullptr;
-    _viewerManager->switchVolume(volume, navigationTransform);
+    _viewerManager->switchVolume(volume);
     if (volume && !hadFocus) {
         // switchVolume created a volume-center default; prefer the preview
         // focus when one is already loaded.

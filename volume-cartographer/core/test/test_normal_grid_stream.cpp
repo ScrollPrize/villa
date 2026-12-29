@@ -569,6 +569,22 @@ TEST_CASE("Range reads: a store whose tags do not name exact bytes has its slice
     CHECK(reader->readFailures() == 0);
 }
 
+TEST_CASE("Whole-file reads: a failed transfer is not an absent slice")
+{
+    Streamed s;
+    s.server.setHandler([&](const LoopbackHttpServer::Request& request) -> std::optional<LoopbackHttpServer::Response> {
+        if (request.path == "/ng/xy/" + gridName(5))
+            return LoopbackHttpServer::Response{503, "down", {}, false};
+        return std::nullopt;
+    });
+    NormalGridVolume reader(s.dir.string());
+    CHECK(reader.get_grid(0, 5) == nullptr);
+    CHECK(reader.readFailures() == 1);
+    CHECK(reader.get_grid(0, 4) != nullptr);
+    CHECK(reader.get_grid(0, 40) == nullptr);  // a 404 is an absent slice, not a failed transfer
+    CHECK(reader.readFailures() == 1);
+}
+
 TEST_CASE("Range reads: a slice read whole for want of an exact version is counted when its download fails")
 {
     // With range reads a failed read is reported, never taken for an empty

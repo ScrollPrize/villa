@@ -512,7 +512,7 @@ export function Landing() {
   const { counts = {} } = usePluginData("atlas-data") || {};
   const openById = Object.fromEntries(openPrizes.map((p) => [p.id, p]));
   const grandPrize2027 = openById["grand-prize-2027"];
-  const firstLetters = openById["first-letters-2027"];
+  const inkDetection = openById["3d-ink-detection"];
 
   return (
     <>
@@ -708,7 +708,7 @@ export function Landing() {
                 beforeImage="/img/ink/51002_crop/32.jpg"
                 afterImage="/img/ink/51002_crop/prediction.jpg"
                 prizes={[
-                  firstLetters && { ...firstLetters, title: "First Letters Prizes" },
+                  inkDetection,
                 ].filter(Boolean)}
                 linkText="Learn how to find a letter"
                 href="/tutorial5"

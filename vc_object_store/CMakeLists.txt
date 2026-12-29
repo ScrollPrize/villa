@@ -16,6 +16,19 @@ option(VC_OBJECT_STORE_BUILD_TESTS "Build object-store C++ regression tests" ${P
 option(VC_OBJECT_STORE_BUILD_BENCHMARKS "Build prepared-input storage diagnostics" OFF)
 option(VC_OBJECT_STORE_SHARED "Build the runtime libraries as shared libraries" OFF)
 option(VC_OBJECT_STORE_BUILD_SERVER "Build vc_object_server (Boost.Beast/Asio)" ON)
+option(VC_OBJECT_STORE_WITH_LEMON "Build the LEMON min-cost-flow winding solver when liblemon-dev is installed" ON)
+# CUDA: crossing-feature pooling (FiberCrossingStream) and the winding field solve; on where a CUDA compiler is found.
+include(CheckLanguage)
+check_language(CUDA)
+set(_vc_object_store_cuda_default OFF)
+if(CMAKE_CUDA_COMPILER AND VC_OBJECT_STORE_BUILD_LINKING)
+    set(_vc_object_store_cuda_default ON)
+endif()
+option(VC_OBJECT_STORE_WITH_CUDA "Pool crossing features and solve the winding field on CUDA devices" ${_vc_object_store_cuda_default})
+if(VC_OBJECT_STORE_WITH_CUDA)
+    enable_language(CUDA)
+    find_package(CUDAToolkit REQUIRED)
+endif()
 if(APPLE AND NOT DEFINED SQLite3_LIBRARY AND NOT DEFINED SQLite3_ROOT)
     # The system SQLite (/usr/lib/libsqlite3.dylib) cannot open a store
     # read-only once its -wal and -shm files are gone: a sealed store (the
@@ -60,15 +73,30 @@ endif()
 if(VC_OBJECT_STORE_BUILD_ADAPTERS)
     find_package(OpenCV REQUIRED COMPONENTS core)
 endif()
+if(VC_OBJECT_STORE_WITH_LEMON)
+    # Ubuntu's liblemon-dev ships lemonConfig.cmake (LEMON_INCLUDE_DIRS); the
+    # solver uses LEMON's header-only algorithms, so only headers are needed.
+    find_package(lemon CONFIG QUIET)
+    if(NOT LEMON_INCLUDE_DIRS)
+        find_path(LEMON_INCLUDE_DIRS lemon/network_simplex.h)
+    endif()
+    if(NOT LEMON_INCLUDE_DIRS OR NOT EXISTS "${LEMON_INCLUDE_DIRS}/lemon/network_simplex.h")
+        # Not packaged everywhere (macOS, MSYS2): the library then builds without the solver, and asking for
+        # it fails at run time with a message that names this option.
+        message(WARNING "LEMON headers not found (liblemon-dev): building without the LEMON min-cost-flow winding solver")
+        set(VC_OBJECT_STORE_WITH_LEMON OFF)
+    endif()
+endif()
 set(VC_OBJECT_STORE_DETECTORS_OPENMP OFF)
 if(VC_OBJECT_STORE_BUILD_LINKING)
     if(NOT VC_OBJECT_STORE_BUILD_ADAPTERS)
         message(FATAL_ERROR "Relationship detectors require adapters")
     endif()
-    if(APPLE AND VC_OBJECT_STORE_BUILD_PYTHON)
+    if((APPLE OR WIN32) AND VC_OBJECT_STORE_BUILD_PYTHON)
         # The Python module is imported next to torch, whose macOS wheels load
-        # their own libomp.dylib; linking Homebrew's libomp into it would put a
-        # second OpenMP runtime in the process (OMP Error #15 at import). So the
+        # their own libomp.dylib (Windows wheels libiomp5md.dll); linking
+        # Homebrew's or LLVM's libomp into it would put a second OpenMP runtime
+        # in the process (OMP Error #15 at import). So the
         # module links a serial copy of the detectors (TrackCrossings.cpp has a
         # serial path; see src/CMakeLists.txt), and the native tools and the
         # server keep OpenMP when it is found. Apple's clang finds it with a
@@ -111,11 +139,35 @@ endif()
 add_executable(vc_object_convert apps/vc_object_convert.cpp)
 target_link_libraries(vc_object_convert PRIVATE vc_object_migration)
 install(TARGETS vc_object_convert RUNTIME DESTINATION bin)
+# Listing and dropping extension tables: needed wherever stores are kept.
+add_executable(vc_object_extensions apps/vc_object_extensions.cpp)
+target_link_libraries(vc_object_extensions PRIVATE vc_objects)
+install(TARGETS vc_object_extensions RUNTIME DESTINATION bin)
+add_executable(vc_object_sync apps/vc_object_sync.cpp)
+target_link_libraries(vc_object_sync PRIVATE vc_objects)
+install(TARGETS vc_object_sync RUNTIME DESTINATION bin)
+if(VC_OBJECT_STORE_BUILD_TESTS)
+    # Argument checks of the command-line tools (exit codes and messages).
+    add_test(NAME object_store_sync_cli_usage COMMAND vc_object_sync)
+    set_tests_properties(object_store_sync_cli_usage PROPERTIES WILL_FAIL TRUE)
+    add_test(NAME object_store_sync_cli_missing_value
+             COMMAND vc_object_sync a.vcobj b.vcobj --kind fiber --author --dry-run)
+    set_tests_properties(object_store_sync_cli_missing_value PROPERTIES
+                         PASS_REGULAR_EXPRESSION "--author needs a value, not --dry-run")
+endif()
 if(VC_OBJECT_STORE_BUILD_SERVER)
     add_executable(vc_object_server_app apps/vc_object_server.cpp)
     set_target_properties(vc_object_server_app PROPERTIES OUTPUT_NAME vc_object_server)
     target_link_libraries(vc_object_server_app PRIVATE vc_object_server)
     install(TARGETS vc_object_server_app RUNTIME DESTINATION bin)
+    if(VC_OBJECT_STORE_BUILD_TESTS)
+        foreach(value 0 x 99999999999999999999)
+            add_test(NAME object_store_server_max_command_mib_${value}
+                     COMMAND vc_object_server_app missing.vcobj --max-command-mib ${value})
+            set_tests_properties(object_store_server_max_command_mib_${value} PROPERTIES
+                                 PASS_REGULAR_EXPRESSION "--max-command-mib must be a positive whole number of MiB")
+        endforeach()
+    endif()
 endif()
 if(VC_OBJECT_STORE_BUILD_TOOLS)
     if(NOT VC_OBJECT_STORE_BUILD_ADAPTERS)
@@ -150,6 +202,12 @@ if(VC_OBJECT_STORE_BUILD_LINKING)
 endif()
 if(VC_OBJECT_STORE_BUILD_SERVER)
     list(APPEND _vc_store_targets vc_object_server)
+endif()
+if(VC_OBJECT_STORE_WITH_LEMON)
+    list(APPEND _vc_store_targets vc_winding_lemon)
+endif()
+if(VC_OBJECT_STORE_WITH_CUDA)
+    list(APPEND _vc_store_targets vc_winding_field_cuda)
 endif()
 install(TARGETS ${_vc_store_targets} EXPORT vc_object_storeTargets
     ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR} LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}

@@ -3,10 +3,12 @@ buttons that drive the rest.
 
 It never reads a volume. What it shows comes from the record and the pictures the stages
 stored; what a person does is appended to the record's event log, under the reviewer the
-server was started for. Jobs it starts run as `volreg job`, as `volreg run` starts them.
+server was started for. Jobs it starts run as `volreg job`, as `volreg run` starts them;
+with `--no-jobs` it starts none, for pairs whose stages run on the cluster.
 
     python -m volreg.review.server PAIRS_DIR [--records DIR ...] [--port 8790] [--host 127.0.0.1]
         [--handle H --email E]       (or VOLREG_HANDLE, VOLREG_EMAIL)
+        [--no-jobs]
 
 `--records` adds folders of records to the fits page only, read-only: the first runs'
 migrated records, say, which have no pipeline to drive.
@@ -139,6 +141,8 @@ class Reviews:
         return params
 
     def run(self, name):
+        if not self.auto_advance:
+            raise ValueError("this server starts no jobs (--no-jobs)")
         _pipeline, started = cli.advance(self.pair_dir(name))
         return {"started": started}
 
@@ -482,9 +486,11 @@ def main(argv=None):
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--handle", default=os.environ.get("VOLREG_HANDLE"))
     parser.add_argument("--email", default=os.environ.get("VOLREG_EMAIL"))
+    parser.add_argument("--no-jobs", action="store_true",
+                        help="only record what a person does; the stages run elsewhere")
     args = parser.parse_args(argv)
     reviews = Reviews(args.pairs, rec.Reviewer(args.handle, args.email).as_json(),
-                      records=args.records)
+                      auto_advance=not args.no_jobs, records=args.records)
     server = ThreadingHTTPServer((args.host, args.port), handler_for(reviews))
     print(f"reviewing {args.pairs} as {args.handle} at http://{args.host}:{args.port}/", flush=True)
     server.serve_forever()

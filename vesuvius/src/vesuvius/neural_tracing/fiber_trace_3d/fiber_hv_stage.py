@@ -80,6 +80,8 @@ def axial_evidence(config, *, graph):
     if not isinstance(native,dict):native=json.loads(Path(native).read_text())
     umbilicus=config.get('umbilicus',native.get('umbilicus'))
     if not umbilicus:raise ValueError('Native axial priors require an umbilicus input')
+    from .fiber_graph_store import volume_shape_zyx
+    shape=volume_shape_zyx(dict(volume_locator=config.get('volume_locator',native.get('volume_locator'))))
     before=sha256_file(umbilicus);started=time.monotonic()
     ids,geometry=read_polyline_arrays(config['database'],graph.ids,volume=graph.volume,source_version=graph.source,
                                     workers=int(config.get('workers',32)),trusted_immutable='auto')
@@ -88,7 +90,7 @@ def axial_evidence(config, *, graph):
         fibers=len(ids),points=len(geometry.values))),flush=True)
     phase=time.monotonic()
     agreement=fiber_axial_prior_columns(geometry.offsets,geometry.values,str(umbilicus),graph.volume,
-        config.get('base_shape_zyx',native.get('base_shape_zyx')),float(native.get('axial_sample_spacing',16.)),
+        shape,float(native.get('axial_sample_spacing',16.)),
         int(config.get('workers',32)))
     # No point arrays survive this function. Only N scalar priors are needed
     # by the graph solve; all geometry and quadrature stay in native code.

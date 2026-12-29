@@ -47,6 +47,7 @@
 #include <limits>
 #include <map>
 #include <optional>
+#include <utility>
 #include <source_location>
 #include <unordered_map>
 
@@ -158,7 +159,7 @@ SafeFocusProjection validateSafeFocusProjection(
         return result;
     }
 
-    const cv::Mat_<cv::Vec3f>* points = surface.rawPointsPtr();
+    const cv::Mat_<cv::Vec3f>* points = std::as_const(surface).rawPointsPtr();
     if (!points || points->cols < 2 || points->rows < 2) {
         result.reason = "missing_surface_points";
         return result;
@@ -358,6 +359,8 @@ CChunkedVolumeViewer::CChunkedVolumeViewer(CState* state, ViewerManager* manager
     // frame, and only while it shows the live view.
     _view->setMeasurementFrameSource([this] { return measurementFrame(); });
 
+    if (_state)
+        connect(_state, &CState::referenceFrameChanged, this, &CChunkedVolumeViewer::onReferenceFrameChanged);
     connect(_view, &CVolumeViewerView::sendVolumeClicked, this, &CChunkedVolumeViewer::onVolumeClicked);
     connect(_view, &CVolumeViewerView::sendZoom, this, &CChunkedVolumeViewer::onZoom);
     connect(_view, &CVolumeViewerView::sendResized, this, &CChunkedVolumeViewer::onResized);
@@ -544,11 +547,6 @@ CChunkedVolumeViewer::CameraState CChunkedVolumeViewer::cameraState() const
     return state;
 }
 
-float CChunkedVolumeViewer::clampCameraScale(float scale)
-{
-    return std::clamp(scale, kMinScale, kMaxScale);
-}
-
 void CChunkedVolumeViewer::applyCameraState(const CameraState& state)
 {
     if (_closing) {
@@ -579,6 +577,46 @@ void CChunkedVolumeViewer::setPinnedSurfaceY(std::optional<float> surfaceY)
     // refreshes the measurement overlay.
     submitRender("camera pinned");
     emit overlaysUpdated();
+}
+
+Rect3D CChunkedVolumeViewer::worldBounds() const
+{
+    if (_volume && _state) return _state->volumeBounds(*_volume);
+    return {};
+}
+
+double CChunkedVolumeViewer::worldVoxelSizeUm() const
+{
+    const auto frame = _state ? _state->annotationVolume() : std::nullopt;
+    return frame && frame->voxelSizeUm ? *frame->voxelSizeUm : 0.0;
+}
+
+void CChunkedVolumeViewer::onReferenceFrameChanged()
+{
+    if (_closing) return;
+    // The volumes' placements moved: sample them where they now lie.
+    openLevels();
+    if (_overlayVolume) setOverlayVolume(_overlayVolume);
+    recalcPyramidLevel();
+    updateContentBounds();
+    _geometryDirty = true;
+    submitRender("reference frame changed");
+}
+
+void CChunkedVolumeViewer::openOverlayLevels()
+{
+    _overlayLevels.reset();
+    if (!_overlayVolume || !_state || !_state->openedVolumes())
+        return;
+    try {
+        // Placed over the base by both volumes' OME transforms (a 4x coarser prediction
+        // over a full-resolution CT); the base's grid when they declare the same frame.
+        _overlayLevels = std::make_shared<const vc3d::ViewerLevels>(
+            _volume ? vc3d::openOverlayLevels(*_state->openedVolumes(), *_overlayVolume, *_volume)
+                    : vc3d::openViewerLevels(*_state->openedVolumes(), *_overlayVolume));
+    } catch (const std::exception& e) {
+        Logger()->warn("overlay volume unavailable: {}", e.what());
+    }
 }
 
 void CChunkedVolumeViewer::openLevels()
@@ -671,6 +709,8 @@ void CChunkedVolumeViewer::OnVolumeChanged(std::shared_ptr<Volume> vol)
     _pendingLoad.reset();
     _loadError.clear();
     openLevels();
+    if (_overlayVolume)
+        openOverlayLevels();  // the overlay's placement depends on the base
     if (!_volume) {
         // No volume means submitRender() below will skip; drop the previous
         // volume's framebuffer so the view goes blank instead of showing it.
@@ -885,7 +925,7 @@ void CChunkedVolumeViewer::onSurfaceChangedImpl(const std::string& name, const s
         auto* quad = dynamic_cast<QuadSurface*>(surf.get());
         try {
             quad->ensureLoaded();
-            if (const cv::Mat_<cv::Vec3f>* points = quad->rawPointsPtr();
+            if (const cv::Mat_<cv::Vec3f>* points = std::as_const(*quad).rawPointsPtr();
                 points && !points->empty()) {
                 // Surface-UV (nominal) bounds of the grid: gridToSurface maps
                 // grid -> grid/scale - center.
@@ -988,10 +1028,8 @@ void CChunkedVolumeViewer::ensureDefaultSurface()
 {
     if (_surfWeak.lock() || !_volume || !isAxisAlignedView())
         return;
-    const auto shape = _volume->shapeXyz();
-    cv::Vec3f center(static_cast<float>(shape[0]) * 0.5f,
-                     static_cast<float>(shape[1]) * 0.5f,
-                     static_cast<float>(shape[2]) * 0.5f);
+    const auto bounds = worldBounds();
+    const cv::Vec3f center = (bounds.low + bounds.high) * 0.5f;
     cv::Vec3f normal;
     if (_surfName == "xy plane") normal = {0, 0, 1};
     else if (_surfName == "xz plane" || _surfName == "seg xz") normal = {0, 1, 0};
@@ -1016,10 +1054,11 @@ void CChunkedVolumeViewer::updateContentBounds()
     if (!plane)
         return;
 
-    const auto [w, h, d] = _volume->shapeXyz();
+    const auto bounds = worldBounds();
+    const auto &lo = bounds.low, &hi = bounds.high;
     const float corners[][3] = {
-        {0, 0, 0}, {float(w), 0, 0}, {0, float(h), 0}, {float(w), float(h), 0},
-        {0, 0, float(d)}, {float(w), 0, float(d)}, {0, float(h), float(d)}, {float(w), float(h), float(d)}
+        {lo[0], lo[1], lo[2]}, {hi[0], lo[1], lo[2]}, {lo[0], hi[1], lo[2]}, {hi[0], hi[1], lo[2]},
+        {lo[0], lo[1], hi[2]}, {hi[0], lo[1], hi[2]}, {lo[0], hi[1], hi[2]}, {hi[0], hi[1], hi[2]}
     };
     _contentMinU = _contentMinV = std::numeric_limits<float>::max();
     _contentMaxU = _contentMaxV = std::numeric_limits<float>::lowest();
@@ -1049,7 +1088,7 @@ void CChunkedVolumeViewer::updateScalebarScale()
     // No positive voxel size in the volume metadata: fall back to voxel units so
     // the bar still tracks zoom (an early return here would freeze the scalebar
     // at the view's default µm/px forever).
-    double voxel = _volume->voxelSize();
+    double voxel = worldVoxelSizeUm();
     const bool physical = voxel > 0.0;
     if (!physical)
         voxel = 1.0;
@@ -1817,7 +1856,7 @@ std::optional<CChunkedVolumeViewer::PendingRenderJob> CChunkedVolumeViewer::capt
         if (!_gridSurface || _gridSurfaceFor != quad || (needed & _gridWindow) != needed) {
             // Room to pan in, unless the next edit will replace it anyway.
             const cv::Size room = _geometryDirty ? cv::Size(0, 0) : cv::Size(needed.width / 4, needed.height / 4);
-            const auto* points = quad->rawPointsPtr();
+            const auto* points = std::as_const(*quad).rawPointsPtr();
             const cv::Rect grid(0, 0, points->cols, points->rows);
             _gridWindow = (needed.empty() ? cv::Rect(0, 0, 2, 2)
                                           : cv::Rect(needed.x - room.width, needed.y - room.height,
@@ -2335,12 +2374,7 @@ void CChunkedVolumeViewer::setOverlayVolume(std::shared_ptr<Volume> volume)
     _overlayVolume = std::move(volume);
     _overlayLevels.reset();
     if (_overlayVolume && _state && _state->openedVolumes()) {
-        try {
-            _overlayLevels = std::make_shared<const vc3d::ViewerLevels>(
-                vc3d::openViewerLevels(*_state->openedVolumes(), *_overlayVolume));
-        } catch (const std::exception& e) {
-            Logger()->warn("overlay volume unavailable: {}", e.what());
-        }
+        openOverlayLevels();
     }
     submitRender("overlay volume changed");
 }
@@ -2513,8 +2547,8 @@ void CChunkedVolumeViewer::adjustSurfaceOffset(float delta)
 {
     float maxZ = 10000.0f;
     if (_volume) {
-        const auto [w, h, d] = _volume->shapeXyz();
-        maxZ = static_cast<float>(std::max({w, h, d}));
+        const auto extent = worldBounds().high - worldBounds().low;
+        maxZ = std::max({extent[0], extent[1], extent[2]});
     }
     setZOffset(std::clamp(_zOff + delta, -maxZ, maxZ));
     _geometryDirty = true;
@@ -2599,7 +2633,7 @@ void CChunkedVolumeViewer::resetViewForCurrentContent()
     } else if (auto* quad = dynamic_cast<QuadSurface*>(surf.get())) {
         try {
             quad->ensureLoaded();
-            if (const cv::Mat_<cv::Vec3f>* points = quad->rawPointsPtr();
+            if (const cv::Mat_<cv::Vec3f>* points = std::as_const(*quad).rawPointsPtr();
                 points && !points->empty()) {
                 // Surface-UV (nominal) bounds of the grid: gridToSurface maps
                 // grid -> grid/scale - center.
@@ -3588,7 +3622,7 @@ void CChunkedVolumeViewer::refreshMeasurementOverlay()
         const double um = _volume
             ? volumeDistanceMicrometers(_measurement.first->volume,
                                         _measurement.second->volume,
-                                        _volume->voxelSize())
+                                        worldVoxelSizeUm())
             : std::numeric_limits<double>::quiet_NaN();
         if (std::isfinite(um)) {
             const QPointF mid = (*firstScene + *secondScene) * 0.5;

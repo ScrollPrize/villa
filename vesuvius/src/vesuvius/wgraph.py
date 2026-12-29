@@ -14,11 +14,11 @@ import re
 import time
 
 
-STAGES = ('import', 'extract', 'hvb', 'sign', 'winding', 'uv')
+STAGES = ('import', 'extract', 'hvb', 'sign', 'neighbours', 'winding', 'uv')
 STORE_KEYS = {
     'import': ('source', 'output'),
     'extract': ('fibers', 'database'),
-    **{stage: ('database', 'result_store') for stage in ('hvb', 'sign', 'winding', 'uv')},
+    **{stage: ('database', 'result_store') for stage in ('hvb', 'sign', 'neighbours', 'winding', 'uv')},
 }
 BUILTIN_PROFILES = Path(__file__).with_name('wgraph_profiles')
 
@@ -125,12 +125,22 @@ def _run_native(stage: str, config: dict):
     if stage == 'extract' and settings.get('umbilicus') and not settings.get('umbilicus_sha256'):
         from lasagna.inference_provenance import sha256_file
         settings['umbilicus_sha256'] = sha256_file(settings['umbilicus'])
-    binary = {'import': 'vc_object_import_afv', 'extract': 'vc_fiber_constraints'}[stage]
+    binary = {'import': 'vc_object_import_afv', 'extract': 'vc_fiber_constraints', 'neighbours': 'vc_fiber_neighbours'}[stage]
     return native_step(settings, stage, binary, settings, timeout=settings.get('native_timeout_seconds'))
 
 
+def _run_stream_import(config: dict):
+    from vesuvius.neural_tracing.fiber_trace_3d.fiber_stream_import import run
+    settings = {key: config[key] for key in ('output', 'report', 'volume', 'frame_template', 'workers', 'z_range') if key in config}
+    return run(dict(settings, tiles=config['source']))
+
+
 def run_stage(stage: str, config: dict):
-    if stage in ('import', 'extract'):
+    if stage == 'import':
+        from vesuvius.neural_tracing.fiber_trace_3d.fiber_stream_import import is_stream_tiles
+        if is_stream_tiles(config['source']):
+            return _run_stream_import(config)
+    if stage in ('import', 'extract', 'neighbours'):
         return _run_native(stage, config)
     from vesuvius.neural_tracing.fiber_trace_3d.fiber_wgraph_stages import run_stage as run_derived_stage
     return run_derived_stage(stage, config)
@@ -145,10 +155,19 @@ def parser() -> argparse.ArgumentParser:
         subcommand = subcommands.add_parser(stage, help=f'run the {stage} stage')
         subcommand.add_argument('profile', nargs='?', default='default', metavar='PROFILE_OR_JSON',
                                 help='named profile or arbitrary JSON configuration (default: default)')
-        subcommand.add_argument('-i', '--input', dest='input_path', metavar='FILE', help='override the input AFV/vcobj store')
+        subcommand.add_argument('-i', '--input', dest='input_path', metavar='FILE', help='override the input AFV, stream tile directory or vcobj store')
         subcommand.add_argument('-o', '--output', dest='output_path', metavar='FILE', help='override the new output vcobj store')
         subcommand.add_argument('--print-config', action='store_true', help='print resolved settings without running the stage')
     subcommands.add_parser('profiles', help='list available named profiles and their source files')
+    crossings = subcommands.add_parser('crossings', help='score solved windings against the crossing measurements')
+    crossings.add_argument('profile', metavar='JSON',
+                           help='JSON with graph_store, winding settings, solves {label: store} and optional focus/output')
+    scaffold = subcommands.add_parser('scaffold', help='score solved windings against a solved scaffold, every piece at its own best offset')
+    scaffold.add_argument('profile', metavar='JSON',
+                          help='JSON with reference {constraints, windings, pieces}, solves {label: store}, optional bands/per_winding/search/output')
+    handed = subcommands.add_parser('handedness', help="show or tag the scroll's winding direction on a store's umbilicus object")
+    handed.add_argument('-i', '--input', dest='input_path', metavar='FILE', required=True, help='vcobj store with an umbilicus object')
+    handed.add_argument('--set', dest='value', type=int, choices=(1, -1), help='tag the umbilicus with this winding handedness')
     return command
 
 
@@ -158,6 +177,24 @@ def main(argv=None) -> int:
     if args.stage == 'profiles':
         for name, path in sorted(available_profiles(args.profile_dir).items()):
             print(f'{name}\t{path}')
+        return 0
+    if args.stage == 'crossings':
+        from vesuvius.neural_tracing.fiber_trace_3d.fiber_crossing_eval import run as evaluate, tables
+        settings = json.loads(Path(args.profile).read_text() if Path(args.profile).exists() else args.profile)
+        for label, report in evaluate(settings).items():
+            print(tables(report, title=label))
+            print()
+        return 0
+    if args.stage == 'scaffold':
+        from vesuvius.neural_tracing.fiber_trace_3d.fiber_scaffold_eval import run as evaluate, tables
+        settings = json.loads(Path(args.profile).read_text() if Path(args.profile).exists() else args.profile)
+        print(tables(evaluate(settings)))
+        return 0
+    if args.stage == 'handedness':
+        from vesuvius.neural_tracing.fiber_trace_3d.fiber_graph_store import tag_store_handedness, store_handedness
+        if args.value is not None:
+            tag_store_handedness(args.input_path, args.value)
+        print(json.dumps(dict(store=args.input_path, winding_handedness=store_handedness(args.input_path, None))))
         return 0
     try:
         config = stage_config(args.stage, args.profile, input_path=args.input_path,

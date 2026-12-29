@@ -241,18 +241,25 @@ def test_cuda_torch_owned_outputs_and_other_stream():
             stream.synchronize();_reader._set_stream(0)
     np.testing.assert_array_equal(value.cpu(),np.tile([1,0,0],(64,1)))
     # Neither query validation nor destruction should drain an unrelated stream.
-    done=torch.cuda.Event()
-    with torch.cuda.stream(stream):
-        torch.cuda._sleep(500_000_000);done.record()
-    try:
-        c.interpolate(ids,s,out=out)
+    def voxel_queries():
         vox=VoxelSet(cuda.asarray(np.array([[0,0,0]],np.float32)),(4,4,4))
         assert vox.contains(cuda.asarray(np.array([[0,0,0]],np.float32))).shape == (1,)
         keys = torch.empty(8, device='cuda', dtype=torch.int64)
         assert vox.sorted_keys(capacity=8, out=keys) is keys
-        del vox;gc.collect()
+        return keys
+    # The first launch of a kernel loads it, which waits for running kernels; a full collection
+    # of the test process's heap can outlast the sleep kernel. Neither is the library's doing.
+    voxel_queries()
+    done=torch.cuda.Event()
+    gc.collect();gc.freeze()
+    with torch.cuda.stream(stream):
+        torch.cuda._sleep(500_000_000);done.record()
+    try:
+        c.interpolate(ids,s,out=out)
+        keys=voxel_queries()
+        gc.collect()
         assert not done.query()
-    finally: stream.synchronize()
+    finally: gc.unfreeze();stream.synchronize()
     np.testing.assert_array_equal(keys.cpu(), [0]+[np.iinfo(np.int64).max]*7)
 
 

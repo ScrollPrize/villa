@@ -130,6 +130,8 @@ public:
     [[nodiscard]] std::pair<Block, Lease> use(const std::string& key, std::size_t decodeBytes, std::size_t scratchBytes, const Load& load);
     // Reserves scratch for a read that retains nothing.
     [[nodiscard]] Lease working(std::size_t nbytes);
+    // Counts `blocks` decoded without an entry (a read that uses each once) as misses.
+    void decoded(std::size_t blocks);
 private:
     struct State;
     [[nodiscard]] std::shared_ptr<State> state();
@@ -332,6 +334,8 @@ public:
     // The one array this reads directly, when it is a Zarr array of exactly its spatial axes,
     // unencoded, with the array's own fill: samplers may go straight to it.
     [[nodiscard]] Array* directArray();
+    // A channel axis read in full and in stored order, with no time axis or encoding.
+    [[nodiscard]] bool wholeChannels();
     [[nodiscard]] bool isZarr();
     [[nodiscard]] const std::vector<std::string>& rawAxes();
     // The opened Zarr array, when there is one.
