@@ -522,16 +522,15 @@ struct CoarseMove {
     int move = 0;
     double score = 0;
 };
-CoarseProfile coarse_move_profile(Session& session, const Acquisition& acq, int j, int k) {
+CoarseProfile coarse_move_profile(Session& session, const Acquisition& acq, int j, int k, bool helix) {
     const ScanLayout& A = acq.scans[static_cast<std::size_t>(j)];
     const ScanLayout& B = acq.scans[static_cast<std::size_t>(k)];
     const int rows = acq.rows, cols = acq.cols, band = 256;
     const StretchLayout* sa = nullptr;
     const StretchLayout* sb = nullptr;
-    for (const bool helix : {false, true})
-        for (const StretchLayout& a : A.stretches)
-            for (const StretchLayout& b : B.stretches)
-                if (!sa && a.helix == helix && a.name == b.name && std::min(a.end, b.end) - std::max(a.first, b.first) > 64) sa = &a, sb = &b;
+    for (const StretchLayout& a : A.stretches)
+        for (const StretchLayout& b : B.stretches)
+            if (!sa && a.helix == helix && a.name == b.name && std::min(a.end, b.end) - std::max(a.first, b.first) > 64) sa = &a, sb = &b;
     if (!sa) return {};
     const std::int64_t first = std::max(sa->first, sb->first), end = std::min(sa->end, sb->end);
     std::vector<std::int64_t> frames;
@@ -941,8 +940,15 @@ Acquisition read_acquisition(Session& session, Device device, const Log& log, bo
         }
         const ScanLayout& other = acq.scans[static_cast<std::size_t>(ref)];
         const double motors = sc.across_beam - other.across_beam;
-        const CoarseProfile move_cp = coarse_move_profile(session, acq, ref, k);
+        // the frames at rest and those of the helix, whichever correlate better: a turn at rest can lie where the
+        // sample shows little (PHerc0841, PHerc0846B: 0.10 to 0.14 at rest, the move then not found)
+        CoarseProfile move_cp = coarse_move_profile(session, acq, ref, k, false);
         CoarseMove found = pick_coarse_move(move_cp, cols);
+        if (found.score < 0.2) {
+            const CoarseProfile in_helix = coarse_move_profile(session, acq, ref, k, true);
+            const CoarseMove there = pick_coarse_move(in_helix, cols);
+            if (there.score > found.score) move_cp = in_helix, found = there;
+        }
         double bar = 0.2;
         if (found.score < bar && std::isfinite(motors)) bar = 0.1, found = pick_coarse_move(move_cp, cols, motors, near_motors);
         if (found.score < bar && std::isfinite(motors)) {
