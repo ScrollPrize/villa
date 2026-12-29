@@ -446,7 +446,7 @@ struct Reconstruction::Impl {
         geometry_key = geometry_request();
     }
 
-    ScanData scan_data(std::size_t k) const {
+    ScanData scan_data(std::size_t k, std::size_t anchor) const {
         const calibration::Scan& scan = scans[k];
         const calibration::DarksFlats& reduced = intensity.reduced[k];
         const calibration::ScanPlacement& pl = intensity.placement[k];
@@ -467,6 +467,11 @@ struct Reconstruction::Impl {
         if (intensity.lit[1] > intensity.lit[0] && intensity.lit[1] - intensity.lit[0] < t.det_rows) t.row_first = intensity.lit[0], t.row_end = intensity.lit[1];
         d.control_A = whole ? scan.control_A : part_of(scan.control_A, run);
         d.flat_info.angles_deg.assign(scan.flats_unwrapped_angles_deg.begin(), scan.flats_unwrapped_angles_deg.end());
+        // (the frames' angles carry the scan's turn against the first, the flats' are the record's: turned the same,
+        // each frame keeps the flats it was recorded between)
+        if (geometry && !legacy())
+            if (const double turn = geometry->angle_offset_deg(k); turn != 0.0)
+                for (float& a : d.flat_info.angles_deg) a = static_cast<float>(a + turn);
         d.dark = reduced.dark;
         const std::size_t px = reduced.dark.size();
         d.flats.resize(reduced.flats.size());
@@ -489,6 +494,8 @@ struct Reconstruction::Impl {
             return d;
         }
         set_terms(t, terms[k], map);
+        if (run[1] < scan.unwrapped_angles_deg.size())
+            d.slot_phase_offset = exposure_drift(scan.unwrapped_angles_deg, run[1], recorded_angle_step(terms[anchor].angles_deg));
         t.z_translation_scale = terms[k].z_translation_scale;
         return d;
     }
@@ -527,11 +534,12 @@ struct Reconstruction::Impl {
         double width = intensity.merged_width;  // the columns the slices are made of
         const std::string only = lower(strip(text_of(member(params, "only_scan"))));
         if (only.empty()) {
-            for (std::size_t k = 0; k < scans.size(); ++k) data.push_back(scan_data(k));
+            for (std::size_t k = 0; k < scans.size(); ++k) data.push_back(scan_data(k, 0));
         } else {
             // The scan alone in its own columns, the axis where the merged frame has it against them. Every
             // projection's terms are counted from the axis, so they stay as they are.
-            ScanData d = scan_data(scan_named(only));
+            const std::size_t k = scan_named(only);
+            ScanData d = scan_data(k, k);
             axis -= static_cast<double>(d.traj.shift_x) - d.traj.x_readjustment;
             d.traj.shift_x = 0, d.traj.x_readjustment = 0;
             cfg.rot_center = static_cast<float>(axis);
@@ -991,6 +999,7 @@ TileReconstruction tile_reconstructor(const std::string& master, const std::stri
     }
     set_terms(tr, T, map);
     for (double a : scan.flats_unwrapped_angles_deg) d.flat_info.angles_deg.push_back(static_cast<float>(a - encoder_offset));
+    d.slot_phase_offset = exposure_drift(scan.unwrapped_angles_deg, before + out.end_frame, o.angle_slot_step.value_or(std::fabs(step_deg)));
     std::vector<ScanData> scans;
     scans.push_back(std::move(d));
     out.reconstructor = std::make_shared<SliceReconstructor>(std::move(scans), cfg);

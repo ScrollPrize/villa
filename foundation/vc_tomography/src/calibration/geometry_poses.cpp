@@ -421,6 +421,13 @@ std::vector<Poses> joint_poses(const Json& cal, int rows, const std::vector<std:
 
 }  // namespace
 
+double Calibration::angle_offset_deg(std::size_t s) const {
+    const Json& scans = member(member(*doc_, "parameters", "the geometry"), "scans", "the parameters");
+    if (!scans.is(Json::Array) || s >= scans.array.size()) throw Error("geometry: the calibration does not hold scan " + std::to_string(s));
+    const Json* offset = scans.array[s].find("angle_offset_deg");
+    return offset && offset->is(Json::Number) ? offset->number : 0.0;
+}
+
 std::size_t Calibration::scan_named(const std::string& name) const {
     const Json& placed = member(member(*doc_, "layout", "the geometry"), "scans", "the layout");
     if (!placed.is(Json::Array)) throw Error("geometry: the layout's scans are not a list");

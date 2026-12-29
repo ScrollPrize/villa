@@ -1925,7 +1925,7 @@ std::string calibrate_geometry(const std::vector<std::string>& scans, const Opti
             const int h = helix_of(sc);
             const Trajectory& t = sc.stretches[static_cast<std::size_t>(h >= 0 ? h : 0)].course;
             if (t.angle_deg.size() < 2) continue;
-            const double step = (t.angle_deg.back() - t.angle_deg.front()) / static_cast<double>(t.angle_deg.size() - 1);
+            const double step = signed_recorded_angle_step(t.angle_deg);  // (per exposure period, as the frames are: gaps counted)
             placed->array[k].put("angle_offset_deg", num(frames[k] * step));
             say(log, fmt("  scan %zu (%s) is turned against the anchor by %+.2f frames (%+.4f deg): the reconstruction turns it back", k, sc.name.c_str(), frames[k], frames[k] * step));
         }

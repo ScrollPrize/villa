@@ -31,6 +31,7 @@ struct ScanData {
     std::vector<float> weight;          // (rows, cols): weight map x horizontal apodisation
     std::shared_ptr<RawReader> reader;  // raw frames
     std::vector<int32_t> file_index, frame_index;  // per projection
+    double slot_phase_offset = 0;  // drift in exposure periods from the last available frame to the end of the record
 };
 
 struct ReconConfig {
