@@ -583,6 +583,11 @@ TEST_CASE("Whole-file reads: a failed transfer is not an absent slice")
     CHECK(reader.get_grid(0, 4) != nullptr);
     CHECK(reader.get_grid(0, 40) == nullptr);  // a 404 is an absent slice, not a failed transfer
     CHECK(reader.readFailures() == 1);
+    // query_nearest keeps the two apart as well.
+    CHECK(reader.query_nearest(cv::Point3f(0, 0, 5), 0) == nullptr);
+    CHECK_FALSE(reader.isAbsentSlice(0, 5));
+    CHECK(reader.query_nearest(cv::Point3f(0, 0, 40), 0) == nullptr);
+    CHECK(reader.isAbsentSlice(0, 40));
 }
 
 TEST_CASE("Range reads: a slice read whole for want of an exact version is counted when its download fails")

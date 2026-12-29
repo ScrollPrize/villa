@@ -75,6 +75,11 @@ namespace vc::core::util {
         // A slice's grid is immutable, so (volume, plane, slice) identifies its
         // contents even when the cache evicts and reloads the GridStore.
         int nearest_slice_index(const cv::Point3f& point, int plane_idx) const;
+        // Whether query_nearest asked for this slice and the store does not have
+        // it (a failed read is not that: see readFailures()). vc_gen_normalgrids
+        // writes a file for every slice, also for one without any sheet, so a
+        // slice inside the volume is absent only from an incomplete store.
+        bool isAbsentSlice(int plane_idx, int slice_idx) const;
         // Null when the store lacks the slice or fetching it failed; `fetch_failed`
         // tells the two apart, also for a failure cached earlier.
         std::shared_ptr<const GridStore> get_grid(int plane_idx, int slice_idx,
