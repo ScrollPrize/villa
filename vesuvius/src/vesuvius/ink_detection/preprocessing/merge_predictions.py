@@ -21,6 +21,7 @@ from vesuvius.ink_detection.preprocessing.staged_write import (
     discard_staged_output,
     publish_staged_output,
 )
+from vesuvius.tifxyz_label_transfer.core import close_memmap
 from vesuvius.utils.cli import HyphenUnderscoreParser
 
 
@@ -190,11 +191,8 @@ def prepare_prediction(path: Path) -> PreparedPrediction:
 
 def cleanup_prepared_predictions(predictions: Sequence[PreparedPrediction]) -> None:
     for prepared in predictions:
-        try:
-            if isinstance(prepared.array, np.memmap):
-                prepared.array.flush()
-        except Exception:
-            pass
+        # Windows cannot delete a file that is still mapped.
+        close_memmap(prepared.array)
         if prepared.cleanup_path is None:
             continue
         try:
@@ -364,11 +362,7 @@ def merge_prediction_files(files: Sequence[Path], output_path: Path, *, merge_me
         publish_staged_output(staged_output_path, output_path)
         staged_output_path = None
     finally:
-        if output_array is not None:
-            try:
-                output_array.flush()
-            except Exception:
-                pass
+        close_memmap(output_array)
         cleanup_prepared_predictions(prepared_predictions)
         if output_memmap_path is not None:
             try:
