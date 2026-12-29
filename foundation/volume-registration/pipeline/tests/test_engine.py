@@ -174,3 +174,16 @@ def test_run_through_tries_a_failing_stage_once(tmp_path):
 
     assert pipeline.run_through(launch, poll_s=0)["fit"] == FAILED
     assert ran == ["draw", "fit"]
+
+
+def test_a_stage_runs_after_another_without_resting_on_it(tmp_path):
+    pipeline = make(tmp_path)
+    stages = [replace(stage, needs=(), after=("draw",)) if stage.name == "fit" else stage
+              for stage in pipeline.stages.values()]
+    pipeline = Pipeline(tmp_path, stages)
+    assert pipeline.states()["fit"] == BLOCKED
+    pipeline.run_stage("draw")
+    assert pipeline.states()["fit"] == READY
+    pipeline.run_stage("fit")
+    pipeline = Pipeline(tmp_path, stages, {"draw": {"count": 11}})
+    assert pipeline.states()["draw"] == STALE and pipeline.states()["fit"] == DONE

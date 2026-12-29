@@ -11,7 +11,7 @@ stage is
     failed    its last job failed; the stamp keeps the error and the log
     ready     everything it needs is done, and it is automatic
     waiting   everything it needs is done, and a person is next
-    blocked   something it needs is not done
+    blocked   something it needs, or runs after, is not done
 
 A human stage is done when its answers say so (see `Stage.complete`); its digest is the
 digest of its `identity` -- what the person decided, and nothing else: the answers, not the
@@ -46,6 +46,9 @@ class Stage:
     name: str
     title: str
     needs: tuple = ()
+    # Stages that must be done before this one runs, though it does not rest on their output:
+    # a change to them never makes it stale.
+    after: tuple = ()
     # Automatic: `run(pair, params)` does the work and returns the paths it wrote, relative
     # to the pair. Human: None, and `complete(pair, params)` says whether the answers suffice.
     run: Optional[Callable] = None
@@ -176,6 +179,8 @@ class Pipeline:
                           DONE if stamp.get("inputs") == self.inputs(name) else STALE)
             else:
                 result = READY if needs_done else BLOCKED
+            if result in (READY, STALE) and any(self.state(other, memo) != DONE for other in stage.after):
+                result = BLOCKED
         memo[name] = result
         return result
 
