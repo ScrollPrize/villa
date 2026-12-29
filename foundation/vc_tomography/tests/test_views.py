@@ -126,12 +126,14 @@ def smooth_border(nr=NR, nd=ND, rows=5.0):
     return np.repeat((0.5 - 0.5 * np.cos(np.pi * t))[:, None], nd, 1).astype(np.float32)
 
 
-def blob_scan(tmp_path, per_turn, shutter=0.0, travel=15.0, turns=4.0, skip=(), gain=1.0, name="blobs", weight=None, nr=NR, exposure=0.):
+def blob_scan(tmp_path, per_turn, shutter=0.0, travel=15.0, turns=4.0, skip=(), gain=1.0, name="blobs", weight=None, nr=NR, exposure=0., jitter=0.):
     """Gaussian blobs, the same at every height, in a helix of `per_turn` projections per turn that travels `travel`
     rows per turn: a slice is seen during nr / travel turns. Row v of a frame was recorded shutter x (v - middle) /
     (nr - 1) steps from the frame's angle. Returns the scan and the slice."""
     p = np.delete(np.arange(int(round(turns * per_turn))), list(skip))
     angles = p * (360.0 / per_turn) + 0.21 * 360 / NG
+    if jitter:      # the encoder's: up to `jitter` steps either way, independent from frame to frame
+        angles = angles + np.random.default_rng(3).uniform(-jitter, jitter, len(p)) * (360.0 / per_turn)
     z = p * (travel / per_turn)
     coord = np.arange(ND) - (ND - 1) / 2
     v = (np.arange(nr) - (nr - 1) / 2) / max(nr - 1, 1)
@@ -146,7 +148,7 @@ def blob_scan(tmp_path, per_turn, shutter=0.0, travel=15.0, turns=4.0, skip=(), 
     offsets = exposure * (2 * np.pi / per_turn) * np.arange(-4, 5) / 9
     signal = sum(transmission(theta + dt) for dt in offsets) / len(offsets) if exposure else transmission(theta)
     raw = np.rint(50000 * gain * signal).astype(np.uint16)
-    scan = raw_scan(tmp_path / f"{name}_{per_turn}_{shutter}_{travel}_{len(skip)}_{gain}_{nr}.h5", raw, angles, z * .01,
+    scan = raw_scan(tmp_path / f"{name}_{per_turn}_{shutter}_{travel}_{len(skip)}_{gain}_{nr}_{jitter}.h5", raw, angles, z * .01,
                     weight=smooth_border(nr) if weight is None else weight)
     yy, xx = np.mgrid[:ND, :ND] - (ND - 1) / 2
     truth = sum(a * np.exp(-.5 * ((xx - x0) ** 2 + (yy - y0) ** 2) / s ** 2) for x0, y0, s, a in BLOBS)
@@ -279,6 +281,21 @@ def test_views_a_turn_apart_keep_their_angles(tmp_path, device, per_turn, shutte
     if device == "cuda":
         r = recon(scan, "cpu", rolling_shutter=shutter)
         np.testing.assert_allclose(chunk, r.reconstruct(h, h + 2), atol=2e-6, rtol=2e-4)
+
+
+def test_an_odd_turn_keeps_a_row_per_exposure(tmp_path, device):
+    """an odd number of projections per turn and a half (PHerc0800: 15001.5) on the even grid opposite views need
+    (here 129.5 on 130), with the encoder's jitter: the rows are the exposures in order, one projection each, as with
+    a turn of a whole number of steps. By nearest angle the grid's slip against the turn put two projections in one
+    row and none in the next wherever the jitter straddles the half-bin point (here 9 rows of this slice; 1 already
+    at 0.02 steps of jitter)."""
+    scan, truth = blob_scan(tmp_path, NG + 1.5, turns=6.0, jitter=0.1)
+    r = recon(scan, device, n_grid=0)
+    assert r.info["n_grid"] == NG + 2 and r.info["angle_interp"] == "views"
+    h = middle(r)
+    dbg = r.reconstruct(h, h + 1, debug=True)
+    assert dbg["weights"].max() <= 1 + 1e-5                           # (the detector's weights are at most 1)
+    assert error(dbg["slices"][0], truth) < 1e-3
 
 
 def test_view_arc_recovers_short_exposure(tmp_path, device):

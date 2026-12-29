@@ -563,8 +563,9 @@ SliceReconstructor::SliceReconstructor(std::vector<ScanData> scans, ReconConfig 
         const int full = grid_angle_count(I.scans[0].traj.angles_deg);
         const double phase = I.cfg.angle_subset_phase ? *I.cfg.angle_subset_phase : vc_tomography::angle_grid_phase(I.scans[0].traj.angles_deg, full);
         I.subset_phase = phase;
+        const double slot = recorded_angle_step(I.scans[0].traj.angles_deg);  // (every scan's exposures by the main scan's step)
         for (auto& s : I.scans) {
-            const std::vector<int32_t> keep = angle_subset(s.traj.angles_deg, full, phase, I.cfg.angle_subsets, I.cfg.angle_subset);
+            const std::vector<int32_t> keep = angle_subset(s.traj.angles_deg, full, phase, I.cfg.angle_subsets, I.cfg.angle_subset, slot);
             if (keep.size() < 2) throw Error("angle_subset: no projections left");
             subset_z_origins.push_back(s.traj.z_translation_m.front());
             auto take = [&](auto& v) {
@@ -728,9 +729,13 @@ SliceReconstructor::SliceReconstructor(std::vector<ScanData> scans, ReconConfig 
         I.grid_phase = phase;
         for (const auto& s : I.scans) {
             double view_step = 0;
+            // (exposure slots also where the grid, even for opposite views, is a step off the turn's 360 / step: an
+            // odd number of projections per turn, PHerc0800's 15001.5 on 15002. By nearest angle alone, the slip of a
+            // bin every turn or two puts two projections in one row and none in the next (a band of streaks). The
+            // rows are the exposures in order; bin + residual stays each one's recorded angle.)
             if (I.views && I.cfg.angle_bin == 1) {
                 const double step = recorded_angle_step(s.traj.angles_deg);
-                if (std::lround(360.0 / step) == I.n_grid) view_step = step;
+                if (std::fabs(360.0 / step - I.n_grid) <= 1.5) view_step = step;
             }
             I.bins.push_back(nearest_angle_bins(s.traj.angles_deg, I.n_grid, phase, view_step));
             std::vector<double> prof(s.traj.det_rows, 0.0);

@@ -2081,6 +2081,10 @@ NB_MODULE(_core, m) {
              "type"_a.none(), "value"_a.none(), "traceback"_a.none())
         .def_static("format", &ProgressBar::format, "n"_a, "total"_a, "elapsed"_a, "rate"_a, "desc"_a = "", "unit"_a = "it",
                     "postfix"_a = "", "width"_a = 80, "unicode"_a = true, "the meter text");
+    m.def("angle_subset", [](const std::vector<double>& angles_deg, int n_grid, double phase, int count, int index, double view_step_deg) {
+              return vc_tomography::angle_subset(angles_deg, n_grid, phase, count, index, view_step_deg);
+          }, "angles_deg"_a, "n_grid"_a, "phase"_a, "count"_a, "index"_a, "view_step_deg"_a = 0.0,
+          "the projections of subset `index` of `count` interleaved ones (helical.hpp angle_subset)");
     m.def("arc_deblur_taps", &arc_deblur_taps, "arc"_a, "radius"_a = 4,
           "Taps g[0..radius] of the inverse of an exposure arc of `arc` grid angles (1 / sinc(arc f), unit sum)");
     m.def("angular_fir", &angular_fir_py, "sino"_a, "taps"_a, "support"_a = nb::none(), "device"_a = "cpu", "view_bins"_a = nb::none(),

@@ -211,9 +211,9 @@ AngleBins binned_angle_bins(const std::vector<double>& a, int n_grid, int angle_
     return nearest_angle_bins(a, n_grid, phase);
 }
 
-std::vector<int32_t> angle_subset(const std::vector<double>& a, int n_grid, double phase, int count, int index) {
+std::vector<int32_t> angle_subset(const std::vector<double>& a, int n_grid, double phase, int count, int index, double view_step_deg) {
     if (count < 1 || index < 0 || index >= count) throw Error("angle_subset: index must be in [0, count)");
-    const AngleBins bins = nearest_angle_bins(a, n_grid, phase);
+    const AngleBins bins = nearest_angle_bins(a, n_grid, phase, view_step_deg);
     std::vector<int32_t> keep;
     for (std::size_t p = 0; p < a.size(); ++p) {
         const int r = bins.bin[p] % count;

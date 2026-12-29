@@ -168,7 +168,10 @@ AngleBins binned_angle_bins(const std::vector<double>& angles_deg, int n_grid, i
 // scan, e.g. the two halves whose shell correlation measures the scan's own signal-to-noise ratio): the indices of
 // the projections whose bin on the full angular grid (nearest_angle_bins, with the main scan's phase) is congruent to
 // `index` modulo `count`. Chosen by angle, not by projection number, so that every scan of a set keeps the same
-// angles in a subset.
-std::vector<int32_t> angle_subset(const std::vector<double>& angles_deg, int n_grid, double phase, int count, int index);
+// angles in a subset. view_step_deg > 0 (the main scan's recorded_angle_step): the bins are its exposure slots
+// (nearest_angle_bins), so that a subset keeps every count-th exposure also where a turn that is not a whole number
+// of steps makes the recorded angles slip by a bin against the grid; by nearest angle alone, the encoder's jitter
+// about the half-bin point there leaves gaps of 1 to 23 exposures instead of `count` (a band of streaks at one angle).
+std::vector<int32_t> angle_subset(const std::vector<double>& angles_deg, int n_grid, double phase, int count, int index, double view_step_deg = 0);
 
 }  // namespace vc_tomography
