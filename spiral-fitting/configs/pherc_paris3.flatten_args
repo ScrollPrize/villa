@@ -1,0 +1,1 @@
+--levels 128,64,32,16,8,4,2 --steps-scale 1,1,1,1,1,0.5,0.3 --handoff residual --config ../lasagna/configs/flatten_fast_nofilter_nosnap_reledge_stretchconf.json

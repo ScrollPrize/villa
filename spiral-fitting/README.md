@@ -654,6 +654,7 @@ VC3D's built-in presets (without the z window, which the run controls own).
 | `pherc_paris4` | PHercParis4, fit z 3500-18900 at level 2, 164 windings; drops the seven fibers in `configs/pherc_paris4_exclude_fibers.txt`, which step more than 0.4 turns around the umbilicus between consecutive vertices so that the solve reader refuses the whole load (the path is relative to `spiral-fitting/`, where the chain runs) |
 | `pherc0332` | PHerc0332, fit z 900-8100, 86 windings |
 | `pherc_paris3_lowz` | PHercParis3, the low-z slab the winding solve covers (fit z 1040-1916), 216 windings |
+| `pherc_paris3` | PHercParis3, the whole scroll (fit z 1040-16850): `pherc_paris3_lowz` with flow bounds radius 5000, the radial-fade umbilicus transform (the core is kinked twice) and the four fibers in `configs/pherc_paris3_exclude_fibers.txt` dropped (as for Paris 4); `configs/pherc_paris3.flatten_args` gives the chain its tall-export flatten arguments |
 
 A fit with a preset, by hand:
 
@@ -679,6 +680,11 @@ CUDA_VISIBLE_DEVICES=0,1,2,3 runners/run_chain.sh --tag s1 --preset pherc0332 \
   --inputs spiral-inputs.json --object-store winding.vcobj --cache cache-dir \
   --out-root out --nproc 4 --cpus 0-47 --python .venv/bin/python
 ```
+
+A preset can carry its own flatten arguments in `configs/<preset>.flatten_args`
+(one line); the chain uses them unless `--flatten-args` is given.
+`pherc_paris3` does, with the tall-export arguments below; the other presets
+flatten with the `flatten_fast.py` defaults.
 
 For tall exports (thousands of rows, e.g. a whole-height scroll), pass
 `--flatten-args "--levels 128,64,32,16,8,4,2 --steps-scale

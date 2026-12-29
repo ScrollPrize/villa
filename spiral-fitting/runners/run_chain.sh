@@ -27,7 +27,8 @@
 #   --python PY          interpreter (default: $PY, else python3); its environment (native libraries) must
 #                        already be set up
 #   --anneal-steps N     default 6000;  --pin-direct-steps N  default 200
-#   --flatten-args ARGS  extra flatten_fast.py arguments;  --voxel-um UM  override the chunk voxel size
+#   --flatten-args ARGS  extra flatten_fast.py arguments (default: the contents of the preset's
+#                        <preset>.flatten_args, if that file exists);  --voxel-um UM  override the chunk voxel size
 #   --stop-after STAGE   stop after this stage (also STOP_AFTER=fit in the environment)
 #   --from STAGE         start at this stage, reusing the outputs of the earlier ones in OUT (e.g. --from splice
 #                        on a finished chain)
@@ -42,7 +43,7 @@ usage() { sed -n '2,/^# The body/p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
 die() { echo "run_chain: $*" >&2; exit 2; }
 CODE=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 TAG= PRESET= OVR= IN= STORE= CACHE= OUT_ROOT= NPROC=1 CPU_LIST= THREADS= PYTHON=${PY:-python3}
-ANNEAL_STEPS=6000 PIN_DIRECT_STEPS=200 FLATTEN_ARGS= VOXEL_UM= STOP=${STOP_AFTER:-} FROM=fit
+ANNEAL_STEPS=6000 PIN_DIRECT_STEPS=200 FLATTEN_ARGS= FLATTEN_ARGS_SET=0 VOXEL_UM= STOP=${STOP_AFTER:-} FROM=fit
 SPLICE_STORE= SPLICE_SUFFIX=patches SPLICE_ARGS= SPLICE_BATCH=20000 SPLICE_WORKERS=8
 while [ $# -gt 0 ]; do
   [ $# -ge 2 ] || case $1 in -h|--help) ;; *) die "$1 needs a value";; esac
@@ -50,7 +51,7 @@ while [ $# -gt 0 ]; do
     --tag) TAG=$2;; --preset) PRESET=$2;; --overrides) OVR=$2;; --inputs) IN=$2;; --object-store) STORE=$2;;
     --cache) CACHE=$2;; --out-root) OUT_ROOT=$2;; --nproc) NPROC=$2;; --cpus) CPU_LIST=$2;; --threads) THREADS=$2;;
     --python) PYTHON=$2;; --anneal-steps) ANNEAL_STEPS=$2;; --pin-direct-steps) PIN_DIRECT_STEPS=$2;;
-    --flatten-args) FLATTEN_ARGS=$2;; --voxel-um) VOXEL_UM=$2;; --stop-after) STOP=$2;; --from) FROM=$2;;
+    --flatten-args) FLATTEN_ARGS=$2 FLATTEN_ARGS_SET=1;; --voxel-um) VOXEL_UM=$2;; --stop-after) STOP=$2;; --from) FROM=$2;;
     --splice-store) SPLICE_STORE=$2;; --splice-suffix) SPLICE_SUFFIX=$2;; --splice-args) SPLICE_ARGS=$2;;
     --splice-batch) SPLICE_BATCH=$2;; --splice-workers) SPLICE_WORKERS=$2;;
     -h|--help) usage;;
@@ -66,6 +67,8 @@ case " $STAGES " in *" $FROM "*) ;; *) die "--from $FROM is not one of: $STAGES"
 [ -z "$STOP" ] || case " $STAGES " in *" $STOP "*) ;; *) die "--stop-after $STOP is not one of: $STAGES";; esac
 [ -f "$PRESET" ] || PRESET=$CODE/configs/$PRESET.json
 [ -f "$PRESET" ] || die "no preset $PRESET"
+# A preset's flatten arguments: PRESET.flatten_args beside PRESET.json, unless --flatten-args is given.
+if [ $FLATTEN_ARGS_SET = 0 ] && [ -f "${PRESET%.json}.flatten_args" ]; then FLATTEN_ARGS=$(tr '\n' ' ' < "${PRESET%.json}.flatten_args"); fi
 [ -f "$IN" ] || die "no input manifest $IN"
 [ -e "$STORE" ] || die "no object store $STORE"
 [ -z "$OVR" ] || [ -f "$OVR" ] || die "no overrides file $OVR"
