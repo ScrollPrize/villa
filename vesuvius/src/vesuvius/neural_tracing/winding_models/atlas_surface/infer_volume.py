@@ -104,6 +104,20 @@ class TileSpec:
 # ---------------------------------------------------------------------------
 
 
+def _read_checkpoint(path: str | Path) -> dict[str, Any]:
+    """Map the file instead of reading it: a training checkpoint also holds weights and state that inference skips.
+
+    Don't write into the file while it loads. To replace it, write a new file and rename it, as `train.py` does.
+    """
+    try:
+        return torch.load(str(path), map_location="cpu", weights_only=False, mmap=True)
+    except RuntimeError as e:
+        # Files in the format before PyTorch 1.6, and some file systems, don't support mapping. The second call reads
+        # them, and reports the error of a damaged file.
+        print(f"[Atlas Infer] loading {path} with mmap failed ({e}); reading it without memory mapping", flush=True)
+        return torch.load(str(path), map_location="cpu", weights_only=False)
+
+
 def load_atlas_checkpoint(
     ckpt_path: str | Path,
     device: torch.device,
@@ -114,7 +128,7 @@ def load_atlas_checkpoint(
     ct_norm_override: str | None = None,
 ) -> tuple[AtlasV9Model, dict[str, Any]]:
     """Load any Atlas v9–v14 checkpoint (full or plane_axial_g2/g3) onto `device`."""
-    ck = torch.load(str(ckpt_path), map_location="cpu", weights_only=False)
+    ck = _read_checkpoint(ckpt_path)
     cfg = dict(ck.get("cfg", {}))
     attn_mode = (
         str(vit_attention_mode_override)
