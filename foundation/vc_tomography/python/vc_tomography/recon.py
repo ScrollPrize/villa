@@ -182,7 +182,7 @@ class HelicalRecon:
         progress: a vc_tomography.ProgressBar advanced by one per slice, its postfix the step in hand.
         mask: the uint8 slices are 0 where it is 0: a uint8 array of the output's shape, or a vc_tomography OutputMask
         (possibly coarser: ReferenceMask.read, the mask of a masked reference volume).
-        uint8_kept_min: the least value of the uint8 pixels that are kept (with 1, a 0 is masked out and nothing else).
+        uint8_kept_min: minimum value for computed uint8 pixels that pass the mask and any disk clipping.
         region = (x0, x1, y0, y1): only these pixels of the slice are computed; the rest of the output is 0. With
         uint8 slices alone and a mask, only the pixels within the bounds of what the mask keeps are computed.
         float32_to / uint8_to: an OmeZarrWriter that takes the float32 / uint8 slices as slices [z_to, z_to + n) of its

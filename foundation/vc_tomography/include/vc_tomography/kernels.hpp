@@ -122,7 +122,7 @@ void backproject_adjoint(const float* slice, const float* angles_host, float* si
 // outside its reconstruction disk, (X - c)^2 + (Y - c)^2 > (disk_n / 2)^2 with c = (disk_n - 1) / 2, are 0.
 // With a mask the pixels whose mask element is 0 are 0: pixel (y, x) reads mask[(y + mask_oy) / mask_fy,
 // (x + mask_ox) / mask_fx], indices clamped to the (mask_ny, mask_nx) mask, so a mask coarser than the slice serves.
-// Every other pixel is at least kept_min, NaN too: with 1, a 0 is a pixel that was masked out and nothing else.
+// Every other pixel is at least kept_min, including NaNs.
 // src: (ny, nx) rows at a pitch of src_pitch elements; out: (ny, nx) packed.
 struct Uint8Window {
     // double: the kernels divide by float(hi - lo), the correctly rounded width of the window

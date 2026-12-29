@@ -404,7 +404,6 @@ struct Run {
         manifest.put("chunk", Json::whole_number(chunk));
         manifest.put("format", Json::of(format));
         if (reference) manifest.put("reference_volume", reference_description(*reference));
-        if (u8_kept_min) manifest.put("uint8_kept_min", Json::whole_number(u8_kept_min));
         if (bbox) manifest.put("bbox_xyxy", ints_json({bbox->x0, bbox->x1, bbox->y0, bbox->y1}));
         Json vc_tomography_attrs = Json::dict();
         for (const char* k : {"created", "projections", "mode", "params", "provenance", "view_heights", "z", "roi_xyxy", "chunk"}) vc_tomography_attrs.set(k, *manifest.find(k));
@@ -1011,6 +1010,7 @@ int run(int argc, char** argv) {
                        .set("doable_view_heights", Json::list().add(Json::whole_number(run.lo)).add(Json::whole_number(run.hi)))
                        .set("doable_z", Json::list().add(Json::whole_number(0)).add(Json::whole_number(run.hi - run.lo)))
                        .set("slices", Json::list());
+    if (run.u8_kept_min) run.manifest.put("uint8_kept_min", Json::whole_number(run.u8_kept_min));
     if (range_mode) run.range_mode();
     else run.fractions_mode();
     say("done in " + fmt("%.0f", since(t0)) + "s -> " + outdir);

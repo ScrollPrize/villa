@@ -1855,7 +1855,7 @@ NB_MODULE(_core, m) {
           "disk=(n, x0, y0): the frames are the ROI at (x0, y0) of (n, n) slices, 0 outside their reconstruction disk "
           "(x - c)^2 + (y - c)^2 > (n // 2)^2, c = (n - 1) / 2; mask: the result is 0 where it is 0: a uint8 array of "
           "img's shape, or an OutputMask over the frames (possibly coarser); every other pixel is at least kept_min, "
-          "NaN too (with 1, a 0 is a pixel that was masked out and nothing else)");
+          "including NaNs");
 
     nb::class_<PyOutputMask>(m, "OutputMask",
                              "A mask of a chunk's uint8 slices, possibly coarser than them: output voxel (s, y, x) is 0 "

@@ -266,8 +266,11 @@ def test_reference_volume_masks_the_uint8_output(tmp_path, acquisition):
         plain, keep = tifffile.imread(tmp_path / "plain" / "uint8" / f"z{z:05d}.tif"), ref[z, 90:150, 100:164] > 0
         zeros += int((plain[keep] == 0).sum())
         np.testing.assert_array_equal(tifffile.imread(tmp_path / "floor" / "uint8" / f"z{z:05d}.tif"), np.where(keep, np.maximum(plain, 1), 0))
-    assert zeros        # (or this tests nothing)
+    assert zeros
     assert json.loads((tmp_path / "floor" / "manifest.json").read_text())["uint8_kept_min"] == 1
+    _run(tmp_path, acquisition, "--fractions", "0.5", "--uint8_only", "--reference_volume", str(tmp_path / "ref.zarr"),
+         "--u8_kept_min", "7", "--tag", "single")
+    assert json.loads((tmp_path / "single" / "manifest.json").read_text())["uint8_kept_min"] == 7
     p = _run(tmp_path, acquisition, *args, "--uint8_only", "--u8_kept_min", "1", "--tag", "nomask", check=False)
     assert p.returncode and "--reference_volume" in p.stderr
     p = _run(tmp_path, acquisition, *args, "--uint8_only", "--reference_volume", str(tmp_path / "ref.zarr"), "--u8_kept_min", "1", "--bbox", "110", "120",

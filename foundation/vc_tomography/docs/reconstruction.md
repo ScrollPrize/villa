@@ -282,10 +282,14 @@ chunks read from a remote volume. The reference may have up to 2 % more or fewer
 reconstruction (as when it was made with the recorded rather than the measured helical pitch); its slices are
 then spread evenly over the reconstruction's.
 
-Values at or below the window's lower end are 0 too, so by default a 0 does not say whether a voxel was masked out.
-`--u8_kept_min 1` gives every kept voxel at least the value 1: at level 0 a 0 then means masked out (or outside the
-reconstruction disk) and nothing else, which is why the option is refused together with `--bbox`. The coarser levels average blocks, so a block that is partly masked can still
-round to 0.
+By default, dark voxels can round to 0 even when the mask keeps them. `--u8_kept_min V` sets a minimum uint8
+value for kept voxels (integer from 0 to 255, default 0). With `--u8_kept_min 1`, a 0 in a reconstructed
+level-0 slice means the mask or disk clipping excluded the voxel. The option is incompatible with `--bbox`.
+Coarser levels average blocks, so a partly masked block can still round to 0.
+
+With `--allow_gaps`, missing slices stay 0 even when the assembled volume records a positive minimum.
+Only interpret zeros as exclusions within the `z` ranges in the group's `vc_tomography_parts` attribute.
+Each range `[start, end)` counts slices from the start of the volume.
 
 A mask made on a binned preview of the scan (rather than taken from a published volume) is written for this
 option by `vc_tomography.mask_container`: a Zarr group whose level 0 is the full-resolution grid's metadata alone
