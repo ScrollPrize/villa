@@ -1211,6 +1211,50 @@ def test_read_acquisition_binned_narrow_overlap(tmp_path, monkeypatch):
     assert not summary["scans"][1]["axis_in_field"] and summary["scans"][1]["coarse_axis"] == pytest.approx(axis_ta, abs=2.0)
 
 
+def test_layout_falls_back_to_the_motors(tmp_path, monkeypatch):
+    """Frames whose views do not register (noise alone: as where opposite views share a strip of a few dozen columns,
+    PHerc0800's HA 41 columns from the detector's edge): no axis is found from the profiles, so the first scan whose
+    axis the motors put inside the field is the anchor, its axis where they put it."""
+    import sys
+    module = sys.modules[__name__]
+    rows, cols, n = 256, 512, 66
+    monkeypatch.setattr(module, "ROWS", rows)
+    monkeypatch.setattr(module, "COLS", cols)
+    monkeypatch.setattr(module, "PER_TURN", n)
+    rng = np.random.default_rng(5)
+    angles = np.arange(n) * (2 * np.pi / n)
+    axis_ha, move = cols - 1 - 41.0, 450.0
+    dark_img = np.full((4, rows, cols), 290, dtype=np.uint16)
+    flat_img = np.full((4, rows, cols), 20290, dtype=np.uint16)
+
+    def make_scan(label, axis):
+        d = tmp_path / label
+        d.mkdir()
+        rest = rng.integers(9000, 11000, (n, rows, cols), dtype=np.uint16)
+        master = _write_record(d, rng, name="sample_" + label, frames={
+            "2.1": dark_img, "3.1": flat_img, "7.1": flat_img,
+            "4.1": rest, "5.1": np.zeros((1, rows, cols), np.uint16), "6.1": np.zeros((1, rows, cols), np.uint16),
+        })
+        with h5py.File(master, "r+") as f:
+            trigger = f["4.1/instrument/mrsrot_trig/data"]
+            trigger[:] = trigger[0] + np.rad2deg(angles)
+            for e in ("4.1", "5.1", "6.1"):
+                for where in ("positioners_start", "positioners_end"):
+                    f[f"{e}/instrument/{where}/yrot"][...] = (axis - (cols - 1) / 2.0) * 8.0e-3
+        (d / "scan0005" / "det3_0000.h5").unlink()
+        (d / "scan0006" / "det3_0000.h5").unlink()
+        return master
+
+    ha, ta = make_scan("HA", axis_ha), make_scan("TA", axis_ha + move)
+    said = []
+    acq = _core.geometry_read_acquisition(_core.CalibrationSession([str(ha), str(ta)]), "cpu", said.append)
+    summary = json.loads(acq.summary)
+    assert summary["anchor"] == 0 and summary["window_columns"] == 32
+    assert summary["scans"][0]["axis_in_field"] and summary["scans"][0]["coarse_axis"] == pytest.approx(axis_ha, abs=1e-6)
+    assert not summary["scans"][1]["axis_in_field"]
+    assert any("WARNING: scan 0 (HA): no scan's axis column is found from its frames" in line for line in said)
+
+
 def _repeating_helix(tmp_path, monkeypatch, rows=256, cols=256, per_turn=200):
     rng = np.random.default_rng(47)
     monkeypatch.setitem(globals(), "ROWS", rows)

@@ -1777,11 +1777,12 @@ std::string calibrate_geometry(const std::vector<std::string>& scans, const Opti
     const bool single_helix = acq.scans.size() == 1 && helix_of(acq.scans.front()) >= 0;
     const bool mosaic = acq.scans.size() > 1 && std::any_of(acq.scans.begin(), acq.scans.end(), [](const ScanLayout& sc) { return sc.moved_on_stage; });
     // A scan beside the anchor whose axis lies outside its field is placed by the columns it shares with the others
-    // ("pair"). Where fewer than kLeastPairs of its patches register (a strip too narrow or without features), its
-    // place is the record's motors' and held, those few patches are dropped, and the map is not solved: it would
-    // trade its terms with the anchor's axis column (PHerc0846B: 376 px).
+    // ("pair"). Where fewer than kLeastPairs of its patches register (a strip too narrow or without features, or
+    // planned at a wrong place), its place is not measured. Neither the motors nor a solve with the map stand in for
+    // it: on PHerc0841 and PHerc0846B the motors were 124 and 265 px off (doubled layers wherever only that scan
+    // reaches), and a solve with the map traded the map's terms with the anchor's axis column (PHerc0846B: 1757
+    // against 2133).
     constexpr int kLeastPairs = 16;
-    std::vector<std::string> unplaced;  // scans placed by the motors
     if (!mosaic && acq.scans.size() > 1) {
         const ScanLayout& anchor = acq.scans[static_cast<std::size_t>(acq.anchor)];
         for (int k = 0; k < static_cast<int>(acq.scans.size()); ++k) {
@@ -1789,21 +1790,14 @@ std::string calibrate_geometry(const std::vector<std::string>& scans, const Opti
             if (k == acq.anchor || axis_in_field(sc, acq.cols)) continue;
             const long long pairs = std::count_if(comparisons.begin(), comparisons.end(), [&](const Comparison& c) { return c.a.scan != c.b.scan && (c.a.scan == k || c.b.scan == k); });
             if (pairs >= kLeastPairs) continue;
-            const double motors = start.scans[static_cast<std::size_t>(acq.anchor)].axis + sc.across_beam - anchor.across_beam;
-            if (!std::isfinite(motors)) throw Error(fmt("geometry calibration: scan %s shares too few registered patches with the others (%lld) and the record's motors do not say where it lies", sc.name.c_str(), pairs));
-            say(log, fmt("  WARNING: scan %d (%s): %lld patches registered against the other scans (fewer than %d): placed by the record's motors (axis column %.1f, from the layout %.1f) and held; "
-                         "the detector map is not solved",
-                         k, sc.name.c_str(), pairs, kLeastPairs, motors, sc.axis));
-            start.scans[static_cast<std::size_t>(k)].axis = motors;
-            how.held.push_back("scan" + std::to_string(k) + ".axis");
-            comparisons.erase(std::remove_if(comparisons.begin(), comparisons.end(), [&](const Comparison& c) { return c.a.scan != c.b.scan && (c.a.scan == k || c.b.scan == k); }),
-                              comparisons.end());
-            unplaced.push_back(sc.name);
+            throw Error(fmt("geometry calibration: scan %s: only %lld patches register against the other scans (at least %d are needed), so its place is not measured "
+                            "(the layout put its axis column at %.1f, the record's motors at %.1f)",
+                            sc.name.c_str(), pairs, kLeastPairs, sc.axis, start.scans[static_cast<std::size_t>(acq.anchor)].axis + sc.across_beam - anchor.across_beam));
         }
     }
     if (single_helix && !share && !options.radial_map && !options.order) {
         how.observable_map = true;
-    } else if (!mosaic && unplaced.empty() && (options.radial_map || options.polynomial_order() > 0)) {
+    } else if (!mosaic && (options.radial_map || options.polynomial_order() > 0)) {
         fit_polynomial_map(acq, options.radial_map ? 3 : options.polynomial_order(), start, how);
         how.radial_map = options.radial_map;
     }
@@ -1913,11 +1907,6 @@ std::string calibrate_geometry(const std::vector<std::string>& scans, const Opti
     cal.set("row_time", Json::dict().set("seconds_per_row", num(row_time)).set("frame_period_s", num(acq.period_s)).set("frames_per_row", num(acq.row_time)).set("from_middle", Json::of_bool(acq.rows_from_middle)).set("measured", timing));
     if (share) cal.set("shared_detector", shared);
     if (radial.is(Json::Object)) cal.set("map_radial", radial);  // (what the map below is the terms of)
-    if (!unplaced.empty()) {
-        Json names = Json::list();
-        for (const std::string& n : unplaced) names.add(Json::of(n));
-        cal.set("placed_by_motors", names);  // too few patches against the others: held at the motors', no map solved
-    }
     cal.set("map", map).set("parameters", parameters).set("solution", solve).set("report", Json::parse(report_json(acq, told)));
     cal.set("comparisons", Json::dict().set("blocks", count(static_cast<long long>(planned.size() + (tiles ? tiles->blocks : 0)))).set("patch", count(patch * reduced_by)).set("accepted", counts));
     if (tiles) {
