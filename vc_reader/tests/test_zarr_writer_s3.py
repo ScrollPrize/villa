@@ -42,6 +42,7 @@ class FakeS3(http.server.BaseHTTPRequestHandler):
     secret: str
     fail_puts: list[int]
     methods: list[str]
+    sent: list[tuple[str, int]]  # the objects read and how many bytes of each
 
     def log_message(self, *args):
         pass
@@ -123,10 +124,12 @@ class FakeS3(http.server.BaseHTTPRequestHandler):
             data = self.objects[key]
             wanted = re.fullmatch(r"bytes=(\d*)-(\d*)", self.headers.get("Range", ""))
             if not wanted:
+                self.sent.append((key, len(data)))
                 return self._respond(200, data)
             first = int(wanted[1]) if wanted[1] else len(data) - int(wanted[2])
             last = int(wanted[2]) if wanted[1] and wanted[2] else len(data) - 1
             part = data[first:last + 1]
+            self.sent.append((key, len(part)))
             self.send_response(206)
             self.send_header("Content-Length", str(len(part)))
             self.send_header("Content-Range", f"bytes {first}-{last}/{len(data)}")
@@ -153,7 +156,7 @@ class FakeS3(http.server.BaseHTTPRequestHandler):
 
 @pytest.fixture
 def s3():
-    handler = type("Handler", (FakeS3,), {"objects": {}, "secret": KEYS.secret_access_key, "fail_puts": [], "methods": []})
+    handler = type("Handler", (FakeS3,), {"objects": {}, "secret": KEYS.secret_access_key, "fail_puts": [], "methods": [], "sent": []})
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -243,6 +246,39 @@ def test_v3_and_shards(s3, tmp_path, version, shards):
     _local_copy(s3, tmp_path / "copy", "v3/")
     data[0:2, 0:2] = 0
     np.testing.assert_array_equal(zarr.open_array(tmp_path / "copy", mode="r")[:], data)
+
+
+def test_finding_the_chunks_of_a_shard_reads_only_its_index(s3):
+    w = ZarrWriter.create("s3://bucket/big", shape=(256, 100), chunks=(32, 32), dtype="u1", version=3,
+                          shards=(128, 128), separator="/", compressor=None, auth=s3.auth)
+    w[0:64, 0:32] = 1
+    w[200, 99] = 2
+    index_bytes = 16 * 16 + 4
+    s3.sent.clear()
+    assert w.stored_chunks() == [(0, 0), (1, 0), (6, 3)]
+    assert [size for key, size in s3.sent if key.startswith("big/c/")] == [index_bytes] * 2
+    s3.sent.clear()
+    assert w.chunks_exist((0, 0), (1, 0)) and not w.chunks_exist((0, 0), (1, 1))
+    assert {size for key, size in s3.sent if key.startswith("big/c/")} == {index_bytes}
+    assert not w.chunk_exists((5, 0))
+    shard = s3.objects["big/c/1/0"]
+    s3.objects["big/c/1/0"] = shard[:-1] + bytes([shard[-1] ^ 1])
+    with pytest.raises(RuntimeError, match="CRC32C"):
+        w.stored_chunks()
+
+
+def test_a_listed_shard_that_cannot_be_found_is_not_taken_for_empty(s3):
+    w = ZarrWriter.create("s3://bucket/big", shape=(256, 100), chunks=(32, 32), dtype="u1", version=3,
+                          shards=(128, 128), separator="/", auth=s3.auth)
+    w[0, 0] = w[200, 99] = 1
+
+    class Unreadable(dict):  # still listed, but reading it is a 404
+        def __contains__(self, key):
+            return key != "big/c/1/0" and super().__contains__(key)
+
+    s3.objects = Unreadable(s3.objects)
+    with pytest.raises(RuntimeError, match="listed but cannot be found"):
+        w.stored_chunks()
 
 
 def test_writer_reads_the_store_not_the_caches(s3):

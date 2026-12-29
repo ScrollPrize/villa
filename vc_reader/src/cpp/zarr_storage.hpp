@@ -12,12 +12,42 @@
 
 namespace vcr {
 
+struct ShardIndex {
+    std::vector<std::uint8_t> bytes;
+    std::uint64_t total = 0, start = 0;
+    std::string etag;
+};
+
+inline void validate_range(const HttpResponse& response, std::uint64_t offset,
+                           std::uint64_t length, std::uint64_t total)
+{
+    unsigned long long first = 0, last = 0, size = 0;
+    if (std::sscanf(response.content_range.c_str(), "bytes %llu-%llu/%llu", &first, &last, &size) != 3 ||
+        first != offset || last < first || last-first+1 != length || size != total)
+        throw std::runtime_error("invalid HTTP Content-Range for shard read");
+}
+
+// A remote shard's index, in one ranged request; nullopt when there is no such shard.
+inline std::optional<ShardIndex> fetch_shard_index(HttpClient& http, const std::string& url, const ShardLayout& layout,
+                                                   std::uint64_t* received = nullptr)
+{
+    ShardIndex index;
+    auto response = http.get_range(url, index.bytes,
+        layout.indexEnd ? "-"+std::to_string(layout.indexBytes) : "0-"+std::to_string(layout.indexBytes-1), layout.indexBytes);
+    if (received) *received = response.bytes;
+    if (response.status == 404) return std::nullopt;
+    unsigned long long first = 0, last = 0, total = 0;
+    if (std::sscanf(response.content_range.c_str(), "bytes %llu-%llu/%llu", &first, &last, &total) != 3 || total < layout.indexBytes)
+        throw std::runtime_error("invalid HTTP shard index Content-Range");
+    index.start = layout.indexEnd ? total-layout.indexBytes : 0;
+    index.total = total;
+    index.etag = response.etag;
+    validate_range(response, index.start, layout.indexBytes, total);
+    layout.validate(index.bytes, index.total);
+    return index;
+}
+
 class ZarrStorage {
-    struct IndexData {
-        std::vector<std::uint8_t> bytes;
-        std::uint64_t total = 0, start = 0;
-        std::string etag;
-    };
 public:
     ZarrStorage(std::string root, std::string prefix, std::string separator, Index shards,
                 bool index_end, bool index_crc, std::size_t chunk_bytes, HttpClient* http,
@@ -149,14 +179,6 @@ private:
         }
         return {joinLocation(root_, prefix_ + shard_key), position};
     }
-    static void validate_range(const HttpResponse& response, std::uint64_t offset,
-                               std::uint64_t length, std::uint64_t total)
-    {
-        unsigned long long first = 0, last = 0, size = 0;
-        if (std::sscanf(response.content_range.c_str(), "bytes %llu-%llu/%llu", &first, &last, &size) != 3 ||
-            first != offset || last < first || last-first+1 != length || size != total)
-            throw std::runtime_error("invalid HTTP Content-Range for shard read");
-    }
 
     static bool local_read(const std::string& path, std::vector<std::uint8_t>& body,
                            std::optional<std::uint64_t> offset, std::size_t length, std::size_t maximum)
@@ -180,26 +202,18 @@ private:
         return true;
     }
 
-    std::shared_ptr<const IndexData> shard_index(const std::string& path)
+    std::shared_ptr<const ShardIndex> shard_index(const std::string& path)
     {
         std::lock_guard lock(index_mutex_);
         // Remote stores can reuse one index (at most 8 MiB).
         if (cached_path_ == path && cached_index_) return cached_index_;
-        auto index = std::make_shared<IndexData>();
         ++requests_;
         const NetworkActivity net(activity_);
-        auto response = http_->get_range(path, index->bytes,
-            layout_.indexEnd ? "-"+std::to_string(layout_.indexBytes) : "0-"+std::to_string(layout_.indexBytes-1), layout_.indexBytes);
-        bytes_ += response.bytes;
-        if (response.status == 404) return nullptr;
-        unsigned long long first = 0, last = 0, total = 0;
-        if (std::sscanf(response.content_range.c_str(), "bytes %llu-%llu/%llu", &first, &last, &total) != 3 || total < layout_.indexBytes)
-            throw std::runtime_error("invalid HTTP shard index Content-Range");
-        index->start = layout_.indexEnd ? total-layout_.indexBytes : 0;
-        index->total = total;
-        index->etag = response.etag;
-        validate_range(response, index->start, layout_.indexBytes, total);
-        layout_.validate(index->bytes, index->total);
+        std::uint64_t received = 0;
+        auto fetched = fetch_shard_index(*http_, path, layout_, &received);
+        bytes_ += received;
+        if (!fetched) return nullptr;
+        auto index = std::make_shared<const ShardIndex>(std::move(*fetched));
         if (layout_.indexBytes <= (8ull<<20)) {
             cached_path_ = path;
             cached_index_ = index;
@@ -215,6 +229,6 @@ private:
     ActivityMeter* activity_ = nullptr;  // the owning array's; may be null
     std::mutex index_mutex_;
     std::string cached_path_;
-    std::shared_ptr<const IndexData> cached_index_;
+    std::shared_ptr<const ShardIndex> cached_index_;
 };
 } // namespace vcr

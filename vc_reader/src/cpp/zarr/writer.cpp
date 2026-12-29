@@ -3,6 +3,7 @@
 #include "vc_reader/zarr_write.hpp"
 #include "vc_reader/array.hpp"
 #include "vc_reader/native/codecs.hpp"
+#include "vc_reader/native/thread_pool.hpp"
 #include "vc_reader/native/utf8_path.hpp"
 #include "format.hpp"
 #include "files.hpp"
@@ -13,6 +14,7 @@
 #include <charconv>
 #include <cstring>
 #include <fstream>
+#include <iterator>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -585,8 +587,7 @@ bool Writer::chunksExist(const Index& first, const Index& last) const
         if (first[i] > last[i]) throw std::invalid_argument("empty chunk box");
 
     std::string previous;
-    std::optional<TemporaryFile> local;
-    std::optional<LocalShard> shard;
+    std::optional<ShardIndex> shard;
     Index chunk = first;
     do {
         const auto key = impl_->chunkKey(chunk);
@@ -595,21 +596,12 @@ bool Writer::chunksExist(const Index& first, const Index& last) const
             continue;
         }
         if (!shard || previous != key) {
-            fs::path file = impl_->path / key;
-            if (impl_->store->remote()) {
-                const auto stored = impl_->store->read(key);
-                if (!stored) return false;
-                shard.reset();
-                if (!local) local.emplace();
-                atomicWrite(local->path, *stored);
-                file = local->path;
-            }
-            shard.emplace(file, *impl_->shards);
-            if (shard->index.empty()) return false;
+            shard = impl_->store->shardIndex(key, *impl_->shards);
+            if (!shard) return false;
             previous = key;
         }
         const auto position = impl_->shards->locate(chunk).second;
-        if (!impl_->shards->entry(shard->index, position, shard->total)) return false;
+        if (!impl_->shards->entry(shard->bytes, position, shard->total)) return false;
     } while (nextIndex(chunk, first, last));
     return true;
 }
@@ -622,7 +614,7 @@ std::vector<Index> Writer::storedChunks(bool strict) const
     Index grid(rank);
     for (std::size_t i = 0; i < rank; ++i)
         grid[i] = std::max<std::int64_t>(meta.shape[i] / meta.chunks[i] + (meta.shape[i] % meta.chunks[i] != 0), 1);
-    std::vector<Index> stored;
+    std::vector<Index> stored, shards;
     for (auto index : chunkKeyIndices(*impl_->store, prefix, meta.separator, rank, strict)) {
         if (strict) {
             for (std::size_t axis = 0; axis < rank; ++axis) {
@@ -639,23 +631,38 @@ std::vector<Index> Writer::storedChunks(bool strict) const
                 stored.push_back(std::move(index));
             continue;
         }
-        const auto& ratios = impl_->shards->ratios;
-        std::size_t count = 1;
+        bool inside = true;
         for (std::size_t i = 0; i < rank; ++i)
-            count *= std::size_t(ratios[i]);
-        for (std::size_t n = 0; n < count; ++n) {
+            inside &= index[i] >= 0 && index[i] <= (grid[i] - 1) / impl_->shards->ratios[i];
+        if (inside)
+            shards.push_back(std::move(index));
+    }
+    std::vector<std::vector<Index>> held(shards.size());
+    ThreadPool pool(std::min<std::size_t>(shards.size(), 16));
+    pool.parallel_for(shards.size(), [&](std::size_t s) {
+        const auto& ratios = impl_->shards->ratios;
+        const auto key = prefix + vcr::chunkKey(shards[s], meta.separator);
+        const auto shard = impl_->store->shardIndex(key, *impl_->shards);
+        if (!shard) {
+            if (impl_->store->remote()) throw std::runtime_error("shard " + key + " is listed but cannot be found");
+            return;  // removed since it was listed
+        }
+        for (std::size_t n = 0; n < impl_->shards->indexBytes / 16; ++n) {
+            if (!impl_->shards->entry(shard->bytes, n, shard->total)) continue;
             Index chunk(rank);
             auto rem = n;
             bool inside = true;
             for (std::size_t i = rank; i-- > 0;) {
-                chunk[i] = index[i] * ratios[i] + std::int64_t(rem % std::size_t(ratios[i]));
+                chunk[i] = shards[s][i] * ratios[i] + std::int64_t(rem % std::size_t(ratios[i]));
                 rem /= std::size_t(ratios[i]);
-                inside &= chunk[i] >= 0 && chunk[i] < grid[i];
+                inside &= chunk[i] < grid[i];
             }
-            if (inside && chunkExists(chunk))
-                stored.push_back(std::move(chunk));
+            if (inside)
+                held[s].push_back(std::move(chunk));
         }
-    }
+    });
+    for (auto& chunks : held)
+        std::move(chunks.begin(), chunks.end(), std::back_inserter(stored));
     std::sort(stored.begin(), stored.end());
     return stored;
 }

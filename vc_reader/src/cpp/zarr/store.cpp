@@ -8,6 +8,7 @@
 #include "vc_reader/native/utf8_path.hpp"
 #include "vc_reader/native/thread_pool.hpp"
 #include "files.hpp"
+#include "../zarr_storage.hpp"
 
 #include <algorithm>
 #include <filesystem>
@@ -104,6 +105,15 @@ bool Store::remote() const { return impl_->remote; }
 std::optional<std::string> Store::read(const std::string& name) const
 {
     return impl_->signedRequest([&] { return impl_->currentReader()(impl_->location, name); });
+}
+
+std::optional<ShardIndex> Store::shardIndex(const std::string& name, const ShardLayout& layout) const
+{
+    if (impl_->remote)
+        return impl_->signedRequest([&] { return fetch_shard_index(*impl_->client(), impl_->url(name), layout); });
+    LocalShard shard(utf8Path(impl_->location) / utf8Path(name), layout);
+    if (shard.index.empty()) return std::nullopt;
+    return ShardIndex{std::move(shard.index), shard.total, 0, {}};
 }
 
 void Store::write(const std::string& name, std::string_view data, Durability durability) const
