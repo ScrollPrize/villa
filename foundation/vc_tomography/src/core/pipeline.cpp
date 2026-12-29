@@ -228,6 +228,7 @@ struct SliceReconstructor::Impl {
     double recorded_step = 0;   // degrees between consecutive recorded projections of the main scan
     double subset_phase = 0;    // phase used by angle_subset (0 when angle_subsets == 1)
     double grid_phase = 0;      // phase used by nearest_angle_bins (0 when not nearest)
+    double slot_origin = 0, slot_step = 0;  // the exposure slots of both (ReconConfig::angle_slot_origin, _step)
     std::vector<float> arc_h;
     // context rows gridded from every projection that sees them (prepare_chunk_scan); the legacy reference grids
     // them from the projections of the chunk's own heights, as the reference does
@@ -531,6 +532,8 @@ SliceReconstructor::SliceReconstructor(std::vector<ScanData> scans, ReconConfig 
     if (I.scans.empty() || I.scans[0].traj.n() < 2) throw Error("SliceReconstructor: no scan");
     for (const auto& scan : I.scans) I.signed_steps.push_back(signed_recorded_angle_step(scan.traj.angles_deg));
     I.recorded_step = std::fabs(I.signed_steps.front());
+    I.slot_origin = I.cfg.angle_slot_origin ? *I.cfg.angle_slot_origin : I.scans[0].traj.angles_deg.front();
+    I.slot_step = I.cfg.angle_slot_step ? *I.cfg.angle_slot_step : I.recorded_step;
     // the scans' places across the beam: one per scan, or several scans above each other at one
     I.place.assign(I.scans.size(), 0);
     for (std::size_t s = 0, places = 0; s < I.scans.size(); ++s) {
@@ -560,11 +563,11 @@ SliceReconstructor::SliceReconstructor(std::vector<ScanData> scans, ReconConfig 
         std::vector<SpanInfo> whole;
         for (const auto& s : I.scans) whole.push_back(make_span_info(s.traj, I.cfg.angular_tolerance_steps));
         whole_doable = doable_span(whole, I.place);
-        const int full = grid_angle_count(I.scans[0].traj.angles_deg);
+        const int full = grid_angle_count(I.slot_step);
         const double phase = I.cfg.angle_subset_phase ? *I.cfg.angle_subset_phase : vc_tomography::angle_grid_phase(I.scans[0].traj.angles_deg, full);
         I.subset_phase = phase;
         for (auto& s : I.scans) {
-            const std::vector<int32_t> keep = angle_subset(s.traj.angles_deg, full, phase, I.cfg.angle_subsets, I.cfg.angle_subset);
+            const std::vector<int32_t> keep = angle_subset(s.traj.angles_deg, full, phase, I.cfg.angle_subsets, I.cfg.angle_subset, I.slot_step, I.slot_origin);
             if (keep.size() < 2) throw Error("angle_subset: no projections left");
             subset_z_origins.push_back(s.traj.z_translation_m.front());
             auto take = [&](auto& v) {
@@ -728,11 +731,17 @@ SliceReconstructor::SliceReconstructor(std::vector<ScanData> scans, ReconConfig 
         I.grid_phase = phase;
         for (const auto& s : I.scans) {
             double view_step = 0;
+            // (exposure slots also where the grid, even for opposite views, is a step off the turn's 360 / step: an
+            // odd number of projections per turn, PHerc0800's 15001.5 on 15002. By nearest angle alone, the slip of a
+            // bin every turn or two puts two projections in one row and none in the next (a band of streaks). The
+            // rows are the exposures in order; bin + residual stays each one's recorded angle.)
+            // The slots are the main scan's (origin and step, every scan's the same) so that a scan whose frames
+            // start later puts its views in the same rows; of a subset, every angle_subsets-th one.
             if (I.views && I.cfg.angle_bin == 1) {
-                const double step = recorded_angle_step(s.traj.angles_deg);
-                if (std::lround(360.0 / step) == I.n_grid) view_step = step;
+                const double step = I.slot_step * I.cfg.angle_subsets;
+                if (std::fabs(360.0 / step - I.n_grid) <= 1.5) view_step = step;
             }
-            I.bins.push_back(nearest_angle_bins(s.traj.angles_deg, I.n_grid, phase, view_step));
+            I.bins.push_back(nearest_angle_bins(s.traj.angles_deg, I.n_grid, phase, view_step, I.slot_origin));
             std::vector<double> prof(s.traj.det_rows, 0.0);
             for (int r = 0; r < s.traj.det_rows; ++r) {
                 for (int c = 0; c < s.traj.det_cols; ++c) prof[r] += s.weight[static_cast<std::size_t>(r) * s.traj.det_cols + c];
@@ -929,6 +938,10 @@ std::string SliceReconstructor::info_json() const {
         .set("angle_subsets", Json::whole_number(c.angle_subsets))
         .set("angle_subset", Json::whole_number(c.angle_subset))
         .set("angle_bin", Json::whole_number(c.angle_bin))
+        .set("angle_subset_phase", Json::of(angle_subset_phase()))
+        .set("angle_grid_phase", Json::of(angle_grid_phase()))
+        .set("angle_slot_origin", Json::of(angle_slot_origin()))
+        .set("angle_slot_step", Json::of(angle_slot_step()))
         .set("projections", counts)
         .text();
 }
@@ -949,6 +962,8 @@ const std::vector<float>& SliceReconstructor::fan_of_columns() const { return im
 std::string SliceReconstructor::angle_interp() const { return impl_->views ? "views" : impl_->nearest ? "nearest" : "linear"; }
 double SliceReconstructor::angle_subset_phase() const { return impl_->subset_phase; }
 double SliceReconstructor::angle_grid_phase() const { return impl_->grid_phase; }
+double SliceReconstructor::angle_slot_origin() const { return impl_->slot_origin; }
+double SliceReconstructor::angle_slot_step() const { return impl_->slot_step; }
 std::string SliceReconstructor::z_interp() const {
     return z_kernel_name(impl_->z_kernel);
 }

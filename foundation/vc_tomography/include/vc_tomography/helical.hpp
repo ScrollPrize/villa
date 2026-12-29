@@ -7,6 +7,7 @@
 // onto which a slice projects. Slices are reconstructed for h in [lo, hi).
 #include <cstdint>
 #include <utility>
+#include <limits>
 #include <vector>
 
 #include "vc_tomography/common.hpp"
@@ -139,6 +140,7 @@ double recorded_angle_step(const std::vector<double>& angles_deg);
 double signed_recorded_angle_step(const std::vector<double>& angles_deg);
 
 // number of grid angles: round(360 / mean encoder step), counting gaps as multiple steps
+int grid_angle_count(double step_deg);
 int grid_angle_count(const std::vector<double>& angles_deg);
 
 // Nearest-bin angular gridding. The reference splits every projection between the two grid angles around its own
@@ -154,7 +156,13 @@ struct AngleBins {
 double angle_grid_phase(const std::vector<double>& angles_deg, int n_grid);   // f_0 - round(f_0)
 // Native per-view FBP may supply the measured step to number exposures for redundancy weighting.
 // In either case bin + residual is the recorded angle in units of the requested grid.
-AngleBins nearest_angle_bins(const std::vector<double>& angles_deg, int n_grid, double phase = 0, double view_step_deg = 0);
+// view_step_deg > 0: the bins are exposure slots, counted by that step from slot_origin_deg (on the grid there):
+// slot = origin * n_grid / 360 + (angle - origin) / view_step_deg. Origin and step are to be shared by every scan
+// (and tile) whose bins must agree, like the phase: counted from each scan's own first angle, the same recorded
+// angle would fall in another slot when a scan's frames start later, wherever the grid is not 360 / step (NaN:
+// the scan's own first angle).
+AngleBins nearest_angle_bins(const std::vector<double>& angles_deg, int n_grid, double phase = 0, double view_step_deg = 0,
+                             double slot_origin_deg = std::numeric_limits<double>::quiet_NaN());
 
 // Angular binning (averaging groups of `angle_bin` temporally adjacent projections along the helix into one bin
 // on an `n_grid`-bin turn): `binned_angle_grid_phase` centers bin 0 on the first `angle_bin` projections so pairs
@@ -168,7 +176,11 @@ AngleBins binned_angle_bins(const std::vector<double>& angles_deg, int n_grid, i
 // scan, e.g. the two halves whose shell correlation measures the scan's own signal-to-noise ratio): the indices of
 // the projections whose bin on the full angular grid (nearest_angle_bins, with the main scan's phase) is congruent to
 // `index` modulo `count`. Chosen by angle, not by projection number, so that every scan of a set keeps the same
-// angles in a subset.
-std::vector<int32_t> angle_subset(const std::vector<double>& angles_deg, int n_grid, double phase, int count, int index);
+// angles in a subset. view_step_deg > 0 (the main scan's recorded_angle_step) and slot_origin_deg (the main
+// scan's first angle): the bins are its exposure slots (nearest_angle_bins), the same for every scan, so that a subset keeps every count-th exposure also where a turn that is not a whole number
+// of steps makes the recorded angles slip by a bin against the grid; by nearest angle alone, the encoder's jitter
+// about the half-bin point there leaves gaps of 1 to 23 exposures instead of `count` (a band of streaks at one angle).
+std::vector<int32_t> angle_subset(const std::vector<double>& angles_deg, int n_grid, double phase, int count, int index, double view_step_deg = 0,
+                                  double slot_origin_deg = std::numeric_limits<double>::quiet_NaN());
 
 }  // namespace vc_tomography

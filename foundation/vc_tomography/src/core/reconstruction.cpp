@@ -918,14 +918,12 @@ TileReconstruction tile_reconstructor(const std::string& master, const std::stri
 
     ScanData d;
     ScanTrajectory& tr = d.traj;
-    set_terms(tr, T, map);
     tr.z_translation_m = z;
     tr.pixel_size_m = pixel_size_m;
     tr.det_rows = rows;
     tr.det_cols = cols;
     tr.z_translation_scale = 1.0;
     d.control_A = control;
-    d.flat_info.angles_deg.assign(scan.flats_unwrapped_angles_deg.begin(), scan.flats_unwrapped_angles_deg.end());
     d.dark = dark;
     const std::size_t px = dark.size();
     d.flats.resize(flats.size());
@@ -981,6 +979,18 @@ TileReconstruction tile_reconstructor(const std::string& master, const std::stri
     cfg.fan_per_column = truth(member(p, "beam_divergence")) ? joined.fan() * f : 0.0;
     cfg.angle_subset_phase = o.angle_subset_phase;
     cfg.angle_grid_phase = o.angle_grid_phase;
+    cfg.angle_slot_origin = o.angle_slot_origin;
+    cfg.angle_slot_step = o.angle_slot_step;
+    double encoder_offset = 0;
+    out.helix_start_deg = scan.unwrapped_angles_deg.at(before);
+    if (cfg.angle_subsets > 1 && o.anchor_helix_start_deg) {
+        // Compare untrimmed starts because missing frames can span whole turns.
+        encoder_offset = 360.0 * std::floor((out.helix_start_deg - *o.anchor_helix_start_deg) / 360.0 + 0.5);
+        out.helix_start_deg -= encoder_offset;
+        for (double& a : T.angles_deg) a -= encoder_offset;
+    }
+    set_terms(tr, T, map);
+    for (double a : scan.flats_unwrapped_angles_deg) d.flat_info.angles_deg.push_back(static_cast<float>(a - encoder_offset));
     std::vector<ScanData> scans;
     scans.push_back(std::move(d));
     out.reconstructor = std::make_shared<SliceReconstructor>(std::move(scans), cfg);

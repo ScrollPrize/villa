@@ -264,11 +264,15 @@ struct TileOptions {
     // Optional fixed phases passed into ReconConfig so MosaicReconstruction keeps every tile's subsetted angles and bins aligned.
     std::optional<double> angle_subset_phase;
     std::optional<double> angle_grid_phase;
+    std::optional<double> angle_slot_origin;
+    std::optional<double> angle_slot_step;
+    std::optional<double> anchor_helix_start_deg;
 };
 struct TileReconstruction {
     std::shared_ptr<SliceReconstructor> reconstructor;
     double rot_center = 0;            // detector column of the rotation axis, in pixels of the frames read
     std::int64_t first_frame = 0, end_frame = 0;
+    double helix_start_deg = 0;
     geometry::Terms terms;            // as given to the reconstructor (reduced)
     double row_origin = 0;            // stored rows
     calibration::DarksFlats reduced;  // the darks and flats at full resolution (to pass on to another call)

@@ -115,6 +115,34 @@ def test_angle_subsets(tmp_path, device):
         recon(scan, device, angle_subsets=2, angle_subset=0, legacy_reference=True, **kw)
 
 
+@pytest.mark.parametrize("per_turn", [130.456, 129.495])
+def test_angle_subsets_keep_every_nth_exposure_across_slips(per_turn):
+    """a turn that is not a whole number of steps (the 2025 ESRF scans: 13000.456, 15001.495 projections per turn)
+    slips the recorded angles by a bin against the grid every few turns, and the encoder's jitter about the half-bin
+    point there makes nearest-angle bins irregular: by exposure slot a subset keeps every 4th projection throughout,
+    and a companion recorded at the same angles keeps the same ones"""
+    rng = np.random.default_rng(11)
+    step = 360.0 / per_turn
+    angles = (np.arange(int(12 * per_turn)) + rng.uniform(-0.15, 0.15, int(12 * per_turn))) * step
+    full, phase = int(round(per_turn)), 0.0                             # (grid_angle_count, angle_grid_phase)
+    by_angle = [np.asarray(_core.angle_subset(angles, full, phase, 4, i)) for i in range(4)]
+    assert any(len(set(np.diff(k))) > 1 for k in by_angle)            # (the irregular gaps this guards against)
+    slot = (angles[-1] - angles[0]) / (len(angles) - 1)                 # (recorded_angle_step)
+    by_slot = [np.asarray(_core.angle_subset(angles, full, phase, 4, i, slot)) for i in range(4)]
+    assert all(np.all(np.diff(k) == 4) for k in by_slot)
+    assert sorted(np.concatenate(by_slot).tolist()) == list(range(len(angles)))
+    companion = angles + rng.uniform(-0.03, 0.03, len(angles)) * step
+    assert all(np.array_equal(_core.angle_subset(companion, full, phase, 4, i, slot), by_slot[i]) for i in range(4))
+    # a companion (or a mosaic tile) whose frames start 150 later keeps the same exposures in the main scan's slots
+    # (origin: its first angle); counted from its own first angle it would keep the neighbours (the grid is not
+    # 360 / step)
+    later = companion[150:]
+    for origin, agree in ((angles[0], True), (None, False)):
+        kept = [np.asarray(_core.angle_subset(later, full, phase, 4, i, slot, origin)) + 150 for i in range(4)]
+        same = [np.array_equal(k, by_slot[i][by_slot[i] >= 150]) for i, k in enumerate(kept)]
+        assert all(same) if agree else not any(same)
+
+
 @pytest.mark.parametrize("sense", [-1, 1])
 def test_subsets_sample_the_same_calibrated_height(tmp_path, device, sense):
     # Travel is +1/4 row per projection. A detector row v sees sample height v - sense * travel.

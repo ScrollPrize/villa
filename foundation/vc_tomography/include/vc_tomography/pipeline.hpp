@@ -121,6 +121,11 @@ struct ReconConfig {
     // MosaicReconstruction passes the anchor tile's phases so every tile selects identical subsetted angles and bins.
     std::optional<double> angle_subset_phase;
     std::optional<double> angle_grid_phase;
+    // Optional fixed exposure slots for both (nearest_angle_bins: their origin [deg] and step [deg per recorded
+    // frame]; none: the first scan's first angle and recorded step, before subsetting). MosaicReconstruction passes
+    // the anchor tile's, with its phases.
+    std::optional<double> angle_slot_origin;
+    std::optional<double> angle_slot_step;
     // Noise splitting (0: none): two reconstructions with independent noise from every projection. The frames' noise
     // is independent from pixel to pixel and frame to frame with a variance that follows the level, gain x (counts
     // above the dark) + floor [counts^2]. A run adds to every raw sample noise_split_scale x that standard deviation
@@ -278,6 +283,8 @@ class SliceReconstructor {
     std::string angle_interp() const;          // the angular gridding in use: "views", "nearest" or "linear"
     double angle_subset_phase() const;         // phase used by angle_subset (0 when angle_subsets == 1)
     double angle_grid_phase() const;           // phase used by nearest_angle_bins (0 when not nearest)
+    double angle_slot_origin() const;          // exposure slots' origin [deg] (ReconConfig::angle_slot_origin)
+    double angle_slot_step() const;            // exposure slots' step [deg per recorded frame]
     std::string z_interp() const;              // the vertical kernel in use
     std::vector<int> projection_counts() const;   // projections in use, per scan (a subset: fewer than recorded)
     const ReconConfig& config() const;
