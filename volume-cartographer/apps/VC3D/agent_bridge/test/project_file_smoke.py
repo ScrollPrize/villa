@@ -133,43 +133,80 @@ def main() -> None:
 
 def requests_wait_for_an_open(address: str, root: Path, project: Path, shared: Path) -> None:
     """While one client opens a project or saves it to a new file, other requests
-    (its own and another client's) wait: each sees the project it leaves open."""
+    (its own and another client's) wait: each sees the project it leaves open, and
+    they run in the order they arrive, whichever client sent them."""
     source = "https://vesuvius-challenge-open-data.s3.us-east-1.amazonaws.com/metadata.json"
     cache = root / "reader-cache" / f"metadata-{hashlib.sha256(source.encode()).hexdigest()[:16]}.json"
     cache.parent.mkdir(parents=True, exist_ok=True)
     other = BridgeClient(address)
 
-    def during(method, params, expected: Path) -> None:
-        # Large enough that reading it outlasts the requests below. Written again
-        # each time, so it is not in memory.
-        padding = [{"n": i, "text": "x" * 40} for i in range(600_000)]
+    def write_cache(entries: int) -> None:
+        # Reading it outlasts the requests sent meanwhile. Written again each
+        # time, so it is not in memory.
+        padding = [{"n": i, "text": "x" * 40} for i in range(entries)]
         cache.write_text(json.dumps({"samples": {}, "padding": padding, "written": time.time()}))
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as opener:
-            opener.settimeout(60)
-            opener.connect(address)
 
-            def send(*requests):
-                opener.sendall(b"".join(
-                    json.dumps({"jsonrpc": "2.0", "id": i, "method": name, "params": arguments}).encode() + b"\n"
-                    for i, name, arguments in requests))
-                time.sleep(0.1)
+    def connect():
+        client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        client.settimeout(60)
+        client.connect(address)
+        return client
 
+    def send(client, *requests) -> None:
+        client.sendall(b"".join(
+            json.dumps({"jsonrpc": "2.0", "id": i, "method": name, "params": arguments}).encode() + b"\n"
+            for i, name, arguments in requests))
+        time.sleep(0.05)
+
+    def receive(client, count: int) -> list:
+        replies = []
+        with client.makefile("rb") as lines:
+            while len(replies) < count:
+                message = json.loads(next(lines))
+                if "id" in message:
+                    replies.append(message)
+        return replies
+
+    def during(method, params, expected: Path) -> None:
+        write_cache(600_000)
+        with connect() as opener:
             # One request in the same write as the open, one after it, one of another client.
-            send((1, method, params), (2, "state.get", {}))
-            send((3, "state.get", {}))
+            send(opener, (1, method, params), (2, "state.get", {}))
+            send(opener, (3, "state.get", {}))
             seen = [other.call("state.get", {}, timeout=60)[0]]
-            replies = []
-            with opener.makefile("rb") as lines:
-                while len(replies) < 3:
-                    message = json.loads(next(lines))
-                    if "id" in message:
-                        replies.append(message)
+            replies = receive(opener, 3)
         assert [reply["id"] for reply in replies] == [1, 2, 3], replies
         assert "result" in replies[0], replies[0]
         seen += [reply["result"] for reply in replies[1:]]
         assert [state["project"]["path"] for state in seen] == [str(expected)] * 3, (method, seen)
 
+    def in_order_of_arrival(attempt: int) -> None:
+        """An open of `project` and a Save As are followed by other clients' requests:
+        the copy is of `project`, not of the project they open."""
+        write_cache(600_000)
+        copy = root / f"ordered-{attempt}.vcproj"
+        with connect() as first, connect() as second, connect() as third, connect() as gone:
+            send(first, (1, "volume.open", {"path": str(project)}), (2, "project.save_as", {"path": str(copy)}))
+            # Dropped with its client.
+            send(gone, (1, "volume.open", {"path": str(shared)}))
+            gone.close()
+            send(third, (1, "state.get", {}))
+            send(second, (1, "volume.open", {"path": str(shared)}))
+            send(third, (2, "state.get", {}))
+            send(first, (3, "volume.open", {"path": str(project)}), (4, "state.get", {}))
+            replies = receive(first, 4) + receive(second, 1) + receive(third, 2)
+        assert all("result" in reply for reply in replies), replies
+        assert [reply["id"] for reply in replies] == [1, 2, 3, 4, 1, 1, 2], replies
+        _, saved, _, last, _, copied, opened = (reply["result"] for reply in replies)
+        assert saved["previousPath"] == str(project), saved
+        assert json.loads(copy.read_text())["name"] == json.loads(project.read_text())["name"], copy
+        paths = [state["project"]["path"] for state in (copied, opened, last)]
+        assert paths == [str(copy), str(shared), str(project)], paths
+
     try:
+        assert json.loads(project.read_text())["name"] != json.loads(shared.read_text())["name"]
+        for attempt in range(4):
+            in_order_of_arrival(attempt)
         during("volume.open", {"path": str(shared)}, shared)
         copy = root / "copied.vcproj"
         during("project.save_as", {"path": str(copy)}, copy)

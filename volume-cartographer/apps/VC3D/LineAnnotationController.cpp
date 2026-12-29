@@ -8884,11 +8884,23 @@ bool LineAnnotationController::ensureFiberInferenceDatasetForSession(
         const fs::path startDir = vpkg->path().empty()
             ? fs::path{}
             : vpkg->path().parent_path();
+        // The picker and the catalog load below run an event loop: a store update
+        // may close this session's pane meanwhile. Holding the session keeps it
+        // alive, and it is used afterwards only if its pane still holds it. One that
+        // no pane holds (the Fiber Map's automatic link) is held by its caller.
+        std::shared_ptr<LineAnnotationSession> owned;
+        for (const auto& pane : _panes)
+            if (pane.session.get() == &session) owned = pane.session;
+        const auto paneClosed = [&] {
+            return owned && std::none_of(_panes.begin(), _panes.end(), [&](const auto& pane) {
+                return pane.session == owned;
+            });
+        };
         auto picked = (_datasetPicker && !headless)
             ? _datasetPicker(_parentWidget, startDir)
             : std::optional<std::string>{};
         // Same rule as ensureDatasetForSession: the picker yielded.
-        if (stillValid && !stillValid()) {
+        if ((stillValid && !stillValid()) || paneClosed()) {
             return false;
         }
         if (!picked || picked->empty()) {
@@ -8926,30 +8938,21 @@ bool LineAnnotationController::ensureFiberInferenceDatasetForSession(
             try {
                 prepare();
             } catch (const vc::project::CatalogLookupError& error) {
-                // The Retry prompt runs an event loop: a store update may close
-                // this session's pane, or the project may change, meanwhile.
-                // Only a session a pane owns may wait on it; holding it keeps it
-                // alive, and it is used afterwards only if its pane still holds it.
-                std::shared_ptr<LineAnnotationSession> owned;
-                for (const auto& pane : _panes)
-                    if (pane.session.get() == &session) owned = pane.session;
+                // The project may change meanwhile as well.
                 const auto generation = _packageGeneration;
                 const auto sequence = _attachmentSequence;
                 QString loadError;
                 const auto loaded = vc3d::opendata::catalogForOpenDataLocations(
                     _parentWidget, tr("Fiber Inference Dataset"), {error.location()}, catalog,
-                    !headless && owned, &loadError);
-                const bool sessionOpen = std::any_of(_panes.begin(), _panes.end(), [&](const auto& pane) {
-                    return owned && pane.session == owned;
-                });
+                    !headless, &loadError);
                 if ((stillValid && !stillValid()) || !_state || _state->vpkg() != vpkg ||
                     _packageGeneration != generation || _attachmentSequence != sequence ||
-                    (owned && !sessionOpen)) {
+                    paneClosed()) {
                     return false;
                 }
                 if (!loaded) {
                     // A user who saw the Retry prompt cancelled it.
-                    if (headless || !owned) showError(loadError, headless);
+                    if (headless) showError(loadError, headless);
                     return false;
                 }
                 catalog = *loaded;

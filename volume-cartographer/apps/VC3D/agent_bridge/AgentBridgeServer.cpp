@@ -255,42 +255,55 @@ void AgentBridgeServer::onSocketReadyRead()
 
 void AgentBridgeServer::readRequests(QLocalSocket* socket)
 {
-    if (_requestsHeld)
-        return;  // openWithCatalog reads them when it is done
-
-    QByteArray& buffer = _buffers[socket];
+    const auto found = _buffers.find(socket);
+    if (found == _buffers.end())
+        return;  // dropped below for an oversized request
+    QByteArray& buffer = *found;
     buffer.append(socket->readAll());
 
+    // Queued even while requests are held, so that the queue has every client's
+    // requests in the order they arrived.
     int newlineIdx;
-    while (!_requestsHeld && (newlineIdx = buffer.indexOf('\n')) != -1) {
+    while ((newlineIdx = buffer.indexOf('\n')) != -1) {
         QByteArray line = buffer.left(newlineIdx);
         buffer.remove(0, newlineIdx + 1);
         if (line.endsWith('\r'))
             line.chop(1);
         // Reject a complete line whose own length exceeds the limit.
         if (line.size() > kMaxLineBytes) {
-            sendError(socket, QJsonValue(QJsonValue::Null), -32600,
-                      QStringLiteral("Invalid Request: request exceeds %1-byte limit")
-                          .arg(kMaxLineBytes));
-            _buffers.remove(socket);  // `buffer` dangles after this; do not touch it
-            socket->disconnectFromServer();
-            return;
+            _requests.push_back({socket, {}, true});
+            _buffers.erase(found);  // `buffer` dangles after this; do not touch it
+            return runRequests();
         }
         if (line.trimmed().isEmpty())
             continue;
-        processLine(socket, line);
+        _requests.push_back({socket, line});
     }
 
     // Bound the unterminated remainder: an oversized request that never sends a
     // newline must not grow memory without limit. Any residual over the bound is
     // a partial oversized line -- report it best-effort and drop only this client.
-    if (!_requestsHeld && buffer.size() > kMaxLineBytes) {
-        sendError(socket, QJsonValue(QJsonValue::Null), -32600,
-                  QStringLiteral("Invalid Request: request exceeds %1-byte limit")
-                      .arg(kMaxLineBytes));
-        _buffers.remove(socket);  // `buffer` dangles after this; do not touch it
-        socket->disconnectFromServer();
-        return;
+    if (buffer.size() > kMaxLineBytes) {
+        _requests.push_back({socket, {}, true});
+        _buffers.erase(found);  // `buffer` dangles after this; do not touch it
+    }
+    runRequests();
+}
+
+
+void AgentBridgeServer::runRequests()
+{
+    while (!_requestsHeld && !_requests.empty()) {
+        const Request request = std::move(_requests.front());
+        _requests.pop_front();
+        if (request.oversized) {
+            sendError(request.socket, QJsonValue(QJsonValue::Null), -32600,
+                      QStringLiteral("Invalid Request: request exceeds %1-byte limit")
+                          .arg(kMaxLineBytes));
+            request.socket->disconnectFromServer();
+        } else {
+            processLine(request.socket, request.line);
+        }
     }
 }
 
@@ -301,6 +314,7 @@ void AgentBridgeServer::onSocketDisconnected()
     if (!socket)
         return;
     _buffers.remove(socket);
+    std::erase_if(_requests, [socket](const Request& request) { return request.socket == socket; });
 
     // Drop any deferred responses still pending for this connection so their
     // timers do not fire against a dead socket and the (connection, method)
@@ -821,12 +835,9 @@ void AgentBridgeServer::openWithCatalog(std::function<CatalogPtr()> load,
                     data["detail"] = QString::fromUtf8(e.what());
                     completeDeferredError(token, -32010, "Internal error", data);
                 }
-                // The held requests, in order for each client. One of them may hold
-                // the rest again; a client may be dropped for an oversized line.
+                // The held requests; one of them may hold the rest again.
                 _requestsHeld = false;
-                for (auto* socket : _buffers.keys())
-                    if (_buffers.contains(socket))
-                        readRequests(socket);
+                runRequests();
             });
     // Without a catalog the open reports why it fails, or which volumes stay unopened.
     watcher->setFuture(QtConcurrent::run([load = std::move(load)]() -> CatalogPtr {

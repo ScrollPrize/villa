@@ -102,8 +102,10 @@ private:
     void writeRegistryFile();
     void removeRegistryFile();
 
-    // Dispatches the socket's complete lines, unless requests are held.
+    // Queues the socket's complete lines, then runs the queue.
     void readRequests(QLocalSocket* socket);
+    // Dispatches the queued requests in order, until one holds the rest.
+    void runRequests();
     void processLine(QLocalSocket* socket, const QByteArray& line);
     void dispatch(QLocalSocket* socket, const QJsonObject& request);
     void sendResponse(QLocalSocket* socket, const QJsonValue& id, const QJsonObject& result);
@@ -448,7 +450,15 @@ private:
     // before invoking a handler (so a handler can stash the caller).
     QHash<int, PendingDeferred> _pendingDeferred;
     int _nextDeferredToken = 1;
-    // openWithCatalog is loading: requests stay unread in their sockets and buffers.
+    // Requests of all clients in the order they arrived; a disconnected client's are
+    // removed. An oversized one is answered with an error and its client dropped.
+    struct Request {
+        QLocalSocket* socket;
+        QByteArray line;
+        bool oversized = false;
+    };
+    std::deque<Request> _requests;
+    // openWithCatalog is loading: the queue waits.
     bool _requestsHeld = false;
     QLocalSocket* _currentSocket = nullptr;
     QJsonValue _currentRequestId;
