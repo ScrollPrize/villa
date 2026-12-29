@@ -990,14 +990,15 @@ class Inferer():
             raise RuntimeError("In-memory blending needs the input volume shape, which the dataset does not expose.")
         coords = np.asarray(self.patch_start_coords_list, dtype=np.int64).reshape(-1, 3)
         z_range = getattr(self, '_blend_z_range', None)
-        needed = InMemoryBlender.required_bytes(coords, self.patch_size, self.num_classes, volume_shape, z_range)
+        needed = InMemoryBlender.required_bytes(coords, self.patch_size, self.num_classes, volume_shape, z_range,
+                                                self.in_memory_blend.get('chunk_size'))
         available = psutil.virtual_memory().available
         print(f"In-memory blending: the blend sums need {needed / 2**30:.1f} GiB "
               f"({available / 2**30:.1f} GiB available)")
         if needed > available:
             raise MemoryError(
                 f"In-memory blending needs {needed / 2**30:.1f} GiB for this region but only "
-                f"{available / 2**30:.1f} GiB is available. Use a smaller --bbox or more --num_parts, "
+                f"{available / 2**30:.1f} GiB is available. Use a smaller --bbox, "
                 f"or drop --blend_in_memory and blend the written logits with blend_and_finalize.")
         self.blender = InMemoryBlender(coords, self.patch_size, self.num_classes, volume_shape,
                                        sigma_scale=self.in_memory_blend.get('sigma_scale', 8.0),
@@ -1283,13 +1284,7 @@ class Inferer():
         )
 
     def _write_in_memory_blend(self):
-        config = self.in_memory_blend
-        self.blender.write(
-            config['output_path'],
-            chunk_size=config.get('chunk_size'),
-            finalize_config=config.get('finalize_config'),
-            verbose=self.verbose,
-        )
+        self.blender.write(verbose=self.verbose)
 
     def infer(self):
         try:
@@ -1407,7 +1402,8 @@ def build_parser():
     parser.add_argument('--blend_in_memory', type=str, default=None, metavar='OUTPUT_PATH',
                         help='Blend the patches in memory and write the finalized output Zarr here, '
                              'instead of writing logits_part_*.zarr for blend_and_finalize. Needs '
-                             '(num_classes + 1) * 4 bytes of RAM per voxel of the region the patches cover. '
+                             '(num_classes + 1) * 4 bytes of RAM per voxel where patches overlap ones still to come: '
+                             'a little more than one patch of Z slices of the region. '
                              'With --num_parts N, part --part_id blends and writes one chunk-aligned Z slab '
                              'of that region (running the patches that reach into it), so the parts are '
                              'independent jobs writing disjoint chunks of the same output; part 0 creates it.')
@@ -1525,7 +1521,11 @@ def main():
             # infer() already printed the exception and its traceback; do not
             # bury it under "cannot unpack non-iterable NoneType object".
             print("\n--- Inference Failed ---")
-            print("Inference raised the error shown above and wrote no output.")
+            if in_memory_blend is None:
+                print("Inference raised the error shown above and wrote no output.")
+            else:
+                print(f"Inference raised the error shown above. {args.blend_in_memory} is incomplete: "
+                      "it holds only the chunks finished before the error.")
             return 1
         logits_path, coords_path = result
 

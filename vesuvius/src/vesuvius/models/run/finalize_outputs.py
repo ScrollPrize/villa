@@ -86,7 +86,20 @@ def apply_finalization(logits_np, num_classes, config: FinalizeConfig):
 
     if is_empty:
         return None, True
+    output_np = finalize_values(logits_np, num_classes, config, all_finite)
+    return (None, True) if is_uniform_multiclass(output_np, config) else (output_np, False)
 
+
+def is_uniform_multiclass(output_np, config: FinalizeConfig):
+    """Whether a finalized multiclass chunk holds one single byte value, and so is not written."""
+    return config.mode != "binary" and bool(np.all(output_np == output_np.flat[0]))
+
+
+def finalize_values(logits_np, num_classes, config: FinalizeConfig, all_finite=False):
+    """The uint8 output of every voxel, by itself: part of a chunk gives that part of the chunk's output.
+
+    `all_finite` tells that the logits hold no NaN or infinity, which allows a faster softmax.
+    """
     # Blending leaves voxels no patch covered at logits exactly 0 in every
     # channel. With two or more channels softmax made those p = 0.5 (and
     # foreground at thresholds below 0.5), the halo of #1114 / #1875; write them
@@ -166,17 +179,12 @@ def apply_finalization(logits_np, num_classes, config: FinalizeConfig):
             output_np = np.concatenate([softmax_u8, argmax], axis=0)
         if uncovered is not None:
             output_np[:, uncovered] = 0
-
-        # Empty chunks were caught above; skip a finalized chunk only when
-        # every byte is identical, which is what the old path did after scaling.
-        if np.all(output_np == output_np.flat[0]):
-            return None, True
-        return output_np, False
+        return output_np
 
     output_np = np.clip(output_data * 255.0, 0, 255).astype(np.uint8)
     if uncovered is not None:
         output_np[:, uncovered] = 0
-    return output_np, False
+    return output_np
 
 
 def compute_finalized_shape(spatial_shape, num_classes, config: FinalizeConfig):
