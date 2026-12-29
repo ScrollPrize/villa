@@ -131,6 +131,8 @@ class Calibration {
     //                 col_per_row + along, row_per_col - along, axis + along x (the middle row's height - about_height).
     //                 The part about the direction across the beam (rows by the depth along the ray) and the spin
     //                 are not in the poses.
+    //     angle_deg   th + the scan's turn about the axis against the first (angle_offset_deg, where the calibration
+    //                 has one: it measures a turn from the scans' pairs). The terms above stay at the recorded th.
     //     the rows' timing: angle_deg_per_row the angle's step x the frames per row, and row_scale minus the
     //                 travel per frame x the frames per row about the middle row (the sample travels while the
     //                 rows are read). A timing that counts the rows from the middle to both ends is held for
