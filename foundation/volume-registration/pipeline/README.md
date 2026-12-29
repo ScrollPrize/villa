@@ -100,7 +100,10 @@ From this directory. The reviewer comes from `--handle` and `--email`, or from
 
 `new` starts a pair from a transform file (moving → fixed, the first runs' `dense/` or
 `discovered/` ones), its volumes from the manifest entry of the same name, and runs it. Only
-the start's affine part is kept.
+the start's affine part is kept. With `--no-run` it only creates the pair.
+
+`run` starts jobs in the background and returns. In a batch job use `run PAIR --wait`: it works
+through the stages until a person is next, and exits 1 if one failed.
 
 A first run's session goes into a new pair after its capture check, before the hold-out
 set is drawn: its patches with their measurements and blocks, its fits (as `prior-<id>`,

@@ -29,6 +29,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 import traceback
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -240,6 +241,24 @@ class Pipeline:
         for name in started:
             launch(name)
         return states, started
+
+    def run_through(self, launch, poll_s=1.0):
+        """Run stages until a person is next, everything is done or a stage failed, and return
+        the states then. `launch(name)` starts one and returns its process; the process must
+        not start the stages after it, which is done here. A stage that failed on what it needs
+        now is not tried again, and the ones beside it run to their end."""
+        jobs = {}
+        while True:
+            for name in [name for name, job in jobs.items() if job.poll() is not None]:
+                if jobs.pop(name).returncode and self.state(name) != FAILED:
+                    raise RuntimeError(f"the job of {name} ended without a result; see {self.log_path(name)}")
+            states = self.states()
+            for name in self.order:
+                if name not in jobs and not self.stages[name].human and states[name] in (READY, STALE):
+                    jobs[name] = launch(name)
+            if not jobs and RUNNING not in states.values():
+                return states
+            time.sleep(poll_s)
 
     def adopt_needs(self, name, reason):
         """After a change to what a stage needs (not to what it does), take its finished
