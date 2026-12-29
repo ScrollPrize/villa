@@ -167,7 +167,7 @@ class Votes:
     def each(self, p):
         d = self.shifts(p)
         inside = np.abs(d).max(1) <= self.rad
-        return np.array([s.ev(y, x) if i else 0.0 for s, (x, y), i in zip(self.spl, d, inside)])
+        return np.array([s.ev(y, x).item() if i else 0.0 for s, (x, y), i in zip(self.spl, d, inside)])
 
     def score(self, p):
         return float(self.each(p).sum())
@@ -383,7 +383,7 @@ def main():
     ap.add_argument("--radius", type=int, default=10, help="patch search radius, px")
     ap.add_argument("--patch", type=int, default=192)
     ap.add_argument("--step", type=int, default=32)
-    ap.add_argument("--full", action="store_true", help="let the tilt move too, if that raises the score by 3%")
+    ap.add_argument("--full", action="store_true", help="let the tilt move too, if that raises the score by 3%%")
     a = ap.parse_args()
     global REG
     R.MSI = a.msi

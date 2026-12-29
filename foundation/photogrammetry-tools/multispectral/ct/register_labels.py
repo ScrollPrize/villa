@@ -35,9 +35,10 @@ def run(fid, src, reg):
     inside = cv2.drawContours(np.zeros_like(body), cnt, -1, 1, -1) > 0
     ink = white & cv2.erode(inside.astype(np.uint8), np.ones((5, 5), np.uint8)).astype(bool)
     with Image.open(src / FILES[fid]) as t:
-        if getattr(t, "n_frames", 1) > 1:      # the letters are a separate layer (grey + alpha), not painted in
+        if getattr(t, "n_frames", 1) > 1:
             t.seek(1)
-            ink = np.array(t)[..., 0] > 96
+            layer = np.array(t)
+            ink = (layer[..., 0] > 96) & (layer[..., -1] > 0)
 
     a = reg / "ct" / "aligned" / fid
     ir = cv2.imread(str(a / f"{fid}_ir1050.tif"), cv2.IMREAD_UNCHANGED).astype(np.float32)
@@ -64,6 +65,7 @@ def run(fid, src, reg):
     sim = np.linalg.norm(P1[inl] @ A[:, :2].T + A[:, 2] - P2[inl], axis=1)
     H, W = mask.shape
     box = cv2.warpPerspective(ink.astype(np.float32), Hm, (W, H), flags=cv2.INTER_LINEAR) > 0.5
+    box &= mask
     out = reg / "ct" / "labels"
     out.mkdir(exist_ok=True)
     cv2.imwrite(str(out / f"{fid}_label_box.png"), box.astype(np.uint8) * 255)
@@ -71,17 +73,19 @@ def run(fid, src, reg):
     c2, _ = cv2.findContours(box.astype(np.uint8), cv2.RETR_LIST, cv2.CHAIN_APPROX_NONE)
     cv2.drawContours(chk, c2, -1, (0, 0, 255), 1)
     cv2.imwrite(str(out / f"{fid}_label_check.jpg"), cv2.resize(chk, None, fx=2, fy=2, interpolation=cv2.INTER_CUBIC), [cv2.IMWRITE_JPEG_QUALITY, 90])
-    # are the labelled pixels darker in IR than their surroundings?
     ring = cv2.dilate(box.astype(np.uint8), np.ones((9, 9), np.uint8)).astype(bool) & ~box & mask
+    background = np.median(ir[ring]) if ring.any() else 0
+    contrast = float(np.median(ir[box]) / background) if background else None
     info = {"id": fid, "label_px_per_box_px": float(1 / np.sqrt(abs(np.linalg.det(A[:, :2])))), "matches": len(good), "inliers": int(inl.sum()),
             "homography_residual_px": {"median": float(np.median(res)), "p90": float(np.percentile(res, 90))},
             "similarity_residual_px": {"median": float(np.median(sim)), "p90": float(np.percentile(sim, 90))},
             "rotation_deg": float(np.degrees(np.arctan2(A[1, 0], A[0, 0]))), "label_area_px": int(box.sum()),
-            "ir_median_in_label_over_ring": float(np.median(ir[box & mask]) / np.median(ir[ring])), "H_label_to_box": Hm.tolist()}
+            "ir_median_in_label_over_ring": contrast, "H_label_to_box": Hm.tolist()}
     (out / f"{fid}_label.json").write_text(json.dumps(info, indent=1))
+    ratio = f"{contrast:.2f}" if contrast is not None else "n/a"
     print(f"{fid}: label image {lab.shape[1]}x{lab.shape[0]}, one of its px = {1 / info['label_px_per_box_px']:.2f} box px, rotation {info['rotation_deg']:+.1f} deg; "
           f"{inl.sum()} inliers of {len(good)}; residual median/p90: homography {np.median(res):.2f}/{np.percentile(res, 90):.2f} px, "
-          f"similarity {np.median(sim):.2f}/{np.percentile(sim, 90):.2f} px; label {box.sum()} px; IR in label / ring round it {info['ir_median_in_label_over_ring']:.2f}")
+          f"similarity {np.median(sim):.2f}/{np.percentile(sim, 90):.2f} px; label {box.sum()} px; IR in label / ring round it {ratio}")
 
 
 if __name__ == "__main__":

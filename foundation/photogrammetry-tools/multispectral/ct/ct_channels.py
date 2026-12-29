@@ -98,7 +98,7 @@ def load(npz_path):
     u, v = np.meshgrid(np.arange(x0, x1), np.arange(y0, y1))
     cam = np.stack([(u - K[0, 2]) / K[0, 0] * depth, (v - K[1, 2]) / K[1, 1] * depth, depth], -1)
     xyz = (cam - tc) @ Rc                                   # Rc^T (cam - tc)
-    return dict(box=(x0, y0, x1, y1), depth=depth, mask=mask, channels=ch, xyz=xyz.astype(np.float64),
+    return dict(box=(x0, y0, x1, y1), ss=ss, depth=depth, mask=mask, channels=ch, xyz=xyz.astype(np.float64),
                 K=K, Rc=Rc, tc=tc)
 
 

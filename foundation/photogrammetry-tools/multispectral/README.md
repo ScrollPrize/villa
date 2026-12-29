@@ -245,7 +245,7 @@ PY_CT=/path/to/python ct/run_fragment.sh 1592 MSI OUT from-r1   # keep the hull 
 | 2 | `render_ct_view.py` | marches each multispectral pixel's ray through the CT at level 1 to the first papyrus surface; saves its depth and the CT values in 17 steps of 0.03 mm beneath |
 | 3 | `match_ct_ir.py --method outline` | moves the CT outline onto the multispectral outline in the image plane; coarse, to within a few pixels |
 | 4 | `match_ct_ir.py --method patches` | the fine fit, below; steps 2 and 4 repeat (up to four times) until a fit moves the image by under half a pixel |
-| 5 | `export_alignment.py`, `write_tifxyz.py` | the products |
+| 5 | `render_ct_view.py --ss 1`, `export_alignment.py`, `write_tifxyz.py` | casts one ray per pixel centre at the final pose and exports its first papyrus hit |
 
 - **Products** (`ct/aligned/<id>/`):
   - `<id>_xyz_voxels.npy`: float32 (H, W, 3), the level-0 voxel (x, y, z) of the surface each
