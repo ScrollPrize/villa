@@ -40,6 +40,49 @@ import AwardedTotal from '@site/src/components/AwardedTotal';
 
 Vesuvius Challenge has awarded **<AwardedTotal />** in prizes since the competition started in 2023! This page lists all the prizes awarded so far.
 
+### \$200,000 First Letters: PHerc. 125, 257, 1218 and 1545 (December, 2026)
+
+**Goal:** Find 10 letters within a 4 cm² area of a scroll where nothing has been read yet.
+
+<div className="flex flex-row flex-wrap">
+  <PrizeCard
+    href="https://scrollprize.substack.com/p/santa-brought-letters-first-letters"
+    prizeAmount="$50,000"
+    title="Winners"
+    description="Urim and Thummim (Seth Andrew Stewart and family) found writing in PHerc. 125, including “τὸν διακ̣ρίν̣[οντα”, most likely “the one who distinguishes / judges”"
+    mediaSrc="/img/firstletters/pherc0125-stewart.webp"
+    mediaAlt="Ink detected in PHerc. 125 by Seth Andrew Stewart and family, with the partial reading τὸν διακρίν[οντα"
+    wide
+  />
+  <PrizeCard
+    href="https://scrollprize.substack.com/p/santa-brought-letters-first-letters"
+    prizeAmount="$50,000"
+    title="Winner"
+    description="Priyank Aranke found writing in PHerc. 257, including “ἀληθ̣ὲϲ”, “true”"
+    mediaSrc="/img/firstletters/pherc0257-priyank.webp"
+    mediaAlt="Ink detected in PHerc. 257 by Priyank Aranke, with the partial reading ἀληθὲϲ"
+    wide
+  />
+  <PrizeCard
+    href="https://scrollprize.substack.com/p/santa-brought-letters-first-letters"
+    prizeAmount="$50,000"
+    title="Winner"
+    description="Priyank Aranke found writing in PHerc. 1218, including “ἐϲ̣τιν”, “is”, followed by a form of λαμβάνω, “to take, to receive”"
+    mediaSrc="/img/firstletters/pherc1218-priyank.webp"
+    mediaAlt="Ink detected in PHerc. 1218 by Priyank Aranke, with the partial readings ἐϲτιν and λαμβαν…"
+    wide
+  />
+  <PrizeCard
+    href="https://scrollprize.substack.com/p/santa-brought-letters-first-letters"
+    prizeAmount="$50,000"
+    title="Winners"
+    description="The Garden Variety (Otto Watson-Brown, Liam Warner and Nicola Bodill) found writing in PHerc. 1545, most likely “π̣άθη ψυχ̣ῆϲ”, “affections of the soul”"
+    mediaSrc="/img/firstletters/pherc1545-garden-variety.webp"
+    mediaAlt="Ink detected in PHerc. 1545 by The Garden Variety, with the reading πάθη ψυχῆϲ"
+    wide
+  />
+</div>
+
 ### \$50,000 First Letters: PHerc. 358 (December, 2026)
 
 **Goal:** Find 10 letters within a 4 cm² area of a scroll where nothing has been read yet.

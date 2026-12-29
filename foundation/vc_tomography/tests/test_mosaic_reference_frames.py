@@ -43,7 +43,7 @@ def _write(root, name, *, rows, cols, per_turn, rise, pixel_um, record_um=None, 
     stage height H [rows] sees the sample at above + (H - (v - (rows - 1) / 2)) pixel / P [tile rows]. record_um: the
     pixel its record states (default: the pixel it has). Returns the master and the height of the middle frame [rows]."""
     q = pixel_um / P
-    n = 4 * per_turn + 1
+    n = 4 * round(per_turn) + 1
     d = root / name / f"{name}_0001"
     d.mkdir(parents=True)
     angles = angle0 + np.arange(n) * 360.0 / per_turn
@@ -142,6 +142,33 @@ def _reference_slice(h, mid, ref_mid):
 # one height), 2.6 of the reference's rows off
 START = dict(ax=PLACE[0] + 3, ay=-PLACE[1] - 2, taper=8)
 BLEND = dict(taper=4, rebin_angles="measured", log=None)
+
+
+def test_mosaic_subset_keeps_matching_exposures(tmp_path):
+    per_turn = 129.495
+    step = 360 / per_turn
+    tile = dict(rows=ROWS, cols=COLS, per_turn=per_turn, rise=1 / 16, pixel_um=P)
+    a, mid = _write(tmp_path, "sample_2.4_T0-01", angle0=160, **tile)
+    b, _ = _write(tmp_path, "sample_2.4_T1-04", angle0=160 + 0.1 * step, place=(TILE_B, 0.0), **tile)
+    cal = _calibration([("T0-01", a, mid, None), ("T1-04", b, mid, (-TILE_B, 0.0))],
+                       rows=ROWS, cols=COLS, per_turn=round(per_turn), pixel_um=P)
+
+    scans = cal["layout"]["scans"]
+    with h5py.File(b) as f:
+        angles = f["4.1/measurement/mrsrot"][:]
+    angles[140] += 0.03 * step  # Starting here rounds the tile's grid up to 130.
+
+    def image(first, turns=0):
+        scans[1]["stretches"] = [dict(scans[0]["stretches"][0], first=first)]
+        with h5py.File(b, "r+") as f:
+            for key in ("4.1/measurement/mrsrot", "4.1/instrument/mrsrot_trig/data"):
+                f[key][:] = angles + 360 * turns
+        rec = mosaic.canvas_reconstruction(tmp_path, cal, device="cpu", params={"angle_subset": "0/2"}, log=None)
+        return rec.reconstruct(2, 3)
+
+    expected = image(0)
+    for first, turns in [(140, 0), (141, 0), (141, 10)]:
+        np.testing.assert_allclose(image(first, turns), expected, atol=1e-6)
 
 
 def test_mosaic_discovery_requires_a_single_master_per_matching_tile(tmp_path):

@@ -522,16 +522,15 @@ struct CoarseMove {
     int move = 0;
     double score = 0;
 };
-CoarseProfile coarse_move_profile(Session& session, const Acquisition& acq, int j, int k) {
+CoarseProfile coarse_move_profile(Session& session, const Acquisition& acq, int j, int k, bool helix) {
     const ScanLayout& A = acq.scans[static_cast<std::size_t>(j)];
     const ScanLayout& B = acq.scans[static_cast<std::size_t>(k)];
     const int rows = acq.rows, cols = acq.cols, band = 256;
     const StretchLayout* sa = nullptr;
     const StretchLayout* sb = nullptr;
-    for (const bool helix : {false, true})
-        for (const StretchLayout& a : A.stretches)
-            for (const StretchLayout& b : B.stretches)
-                if (!sa && a.helix == helix && a.name == b.name && std::min(a.end, b.end) - std::max(a.first, b.first) > 64) sa = &a, sb = &b;
+    for (const StretchLayout& a : A.stretches)
+        for (const StretchLayout& b : B.stretches)
+            if (!sa && a.helix == helix && a.name == b.name && std::min(a.end, b.end) - std::max(a.first, b.first) > 64) sa = &a, sb = &b;
     if (!sa) return {};
     const std::int64_t first = std::max(sa->first, sb->first), end = std::min(sa->end, sb->end);
     std::vector<std::int64_t> frames;
@@ -821,7 +820,8 @@ Acquisition read_acquisition(Session& session, Device device, const Log& log, bo
             said += fmt("%s%s %+.0f (%.2f, the other sense %.2f)", said.empty() ? "" : ", ", sc.name.c_str(), sense, found.score, found.other);
         }
         const CoarseAxis& chosen = sense > 0 ? axis[1] : sense < 0 ? axis[0] : likely;
-        if (chosen.score >= bar && window_width(chosen.axis, cols) > 0) sc.axis = chosen.axis;
+        sc.axis_from_opposite_profiles = chosen.score >= bar && window_width(chosen.axis, cols) > 0;
+        if (sc.axis_from_opposite_profiles) sc.axis = chosen.axis;
         say(log, fmt("  scan %d (%s): axis column about %.1f (profiles half a turn apart correlate %.2f%s)%s", k, sc.name.c_str(), chosen.axis, chosen.score,
                      bar < 0.2 ? fmt("; looked for within %.0f px of the motors' %.1f", near_motors, motors).c_str() : "", std::isnan(sc.axis) ? ": not taken as inside the field" : ""));
     }
@@ -899,6 +899,14 @@ Acquisition read_acquisition(Session& session, Device device, const Log& log, bo
             const double away = mosaic && known ? std::hypot(sc.on_stage[0] - middle[0] / known, sc.on_stage[1] - middle[1] / known) : 0.0;
             if (acq.anchor < 0 || away < nearest) acq.anchor = k, nearest = away;  // of scans at one place: the first
         }
+        for (int k = 0; k < S && acq.anchor < 0; ++k) {
+            ScanLayout& sc = acq.scans[static_cast<std::size_t>(k)];
+            const double motors = (cols - 1) / 2.0 + sc.across_beam;
+            if (!std::isfinite(motors) || window_width(motors, cols) <= 0) continue;
+            sc.axis = motors, acq.anchor = k;
+            say(log, fmt("  WARNING: scan %d (%s): no scan's axis column is found from its frames; taken where the record's motors put it, %.1f (%d columns from the detector's edge)",
+                         k, sc.name.c_str(), motors, static_cast<int>(std::min(motors, cols - 1 - motors))));
+        }
         if (acq.anchor < 0) throw Error("geometry calibration: no scan has its rotation axis inside the detector's field");
         for (int k = 0; k < S; ++k) acq.scans[static_cast<std::size_t>(k)].moved_on_stage = apart(acq.anchor, k) > 1.0;
     }
@@ -932,10 +940,22 @@ Acquisition read_acquisition(Session& session, Device device, const Log& log, bo
         }
         const ScanLayout& other = acq.scans[static_cast<std::size_t>(ref)];
         const double motors = sc.across_beam - other.across_beam;
-        const CoarseProfile move_cp = coarse_move_profile(session, acq, ref, k);
-        CoarseMove found = pick_coarse_move(move_cp, cols);
         double bar = 0.2;
+        CoarseProfile move_cp = coarse_move_profile(session, acq, ref, k, false);
+        CoarseMove found = pick_coarse_move(move_cp, cols);
+        if (found.score < bar) {
+            CoarseProfile in_helix = coarse_move_profile(session, acq, ref, k, true);
+            const CoarseMove there = pick_coarse_move(in_helix, cols);
+            // A weak helix peak near the motors misplaced PHerc0800 by 53 columns.
+            if (!move_cp.pairs || there.score >= bar) move_cp = std::move(in_helix), found = there;
+        }
         if (found.score < bar && std::isfinite(motors)) bar = 0.1, found = pick_coarse_move(move_cp, cols, motors, near_motors);
+        if (found.score < bar && std::isfinite(motors)) {
+            sc.axis = other.axis + motors;
+            say(log, fmt("  WARNING: scan %d (%s): its content was not found in scan %d (profiles at equal frames correlate %.2f); placed by the motors, %+.1f px from scan %d: axis column about %.1f",
+                         k, sc.name.c_str(), ref, found.score, motors, ref, sc.axis));
+            continue;
+        }
         if (found.score < bar) {
             say(log, fmt("  scan %d (%s): its content was not found in scan %d (profiles at equal frames correlate %.2f): its axis column is not known", k, sc.name.c_str(), ref, found.score));
             continue;
@@ -1760,6 +1780,23 @@ std::string calibrate_geometry(const std::vector<std::string>& scans, const Opti
     // A helix may also have stationary turns at its ends. Use the recorded motion, not the scan label.
     const bool single_helix = acq.scans.size() == 1 && helix_of(acq.scans.front()) >= 0;
     const bool mosaic = acq.scans.size() > 1 && std::any_of(acq.scans.begin(), acq.scans.end(), [](const ScanLayout& sc) { return sc.moved_on_stage; });
+    if (!mosaic) {
+        constexpr int kLeastPairs = 16;
+        const ScanLayout& anchor = acq.scans[static_cast<std::size_t>(acq.anchor)];
+        for (int k = 0; k < static_cast<int>(acq.scans.size()); ++k) {
+            const ScanLayout& sc = acq.scans[static_cast<std::size_t>(k)];
+            if (sc.axis_from_opposite_profiles) continue;
+            if (std::any_of(comparisons.begin(), comparisons.end(), [&](const Comparison& c) { return c.opposite && c.a.scan == k; })) continue;
+            // Same-direction pairs only measure differences between axes.
+            if (k == acq.anchor && !accepted.count("opposite"))
+                throw Error(fmt("geometry calibration: scan %s: no opposite views registered to measure the axis estimated by the motors at %.1f", sc.name.c_str(), sc.axis));
+            const long long pairs = std::count_if(comparisons.begin(), comparisons.end(), [&](const Comparison& c) { return c.a.scan != c.b.scan && (c.a.scan == k || c.b.scan == k); });
+            if (pairs >= kLeastPairs) continue;
+            throw Error(fmt("geometry calibration: scan %s: only %lld patches register against the other scans (at least %d are needed), so its place is not measured "
+                            "(the layout put its axis column at %.1f, the record's motors at %.1f)",
+                            sc.name.c_str(), pairs, kLeastPairs, sc.axis, start.scans[static_cast<std::size_t>(acq.anchor)].axis + sc.across_beam - anchor.across_beam));
+        }
+    }
     if (single_helix && !share && !options.radial_map && !options.order) {
         how.observable_map = true;
     } else if (!mosaic && (options.radial_map || options.polynomial_order() > 0)) {
@@ -1863,6 +1900,34 @@ std::string calibrate_geometry(const std::vector<std::string>& scans, const Opti
         else if (key == "roll" || key == "pitch" || key == "stage" || key == "about_height" || key == "scans") parameters.set(key, value);
         else if (key == "radial_map") radial = value;
         else solve.set(key, value);
+    }
+    // The scans' turns about the axis against the anchor. The model fits no frame offset between scans, and the
+    // record states none, but a scan can be turned: PHerc0358's TA holds what HA holds 3.45 frames later (the
+    // pairs' frames left, median -3.45; the other July 2025 pairs leave under 0.25). From the anchor along the pairs
+    // (at least 16 patches each) a scan is turned by its pair's median frames, in its helix' angle step; a turn
+    // under half a frame is left at none.
+    if (Json* placed = parameters.find("scans"); placed && placed->is(Json::Array)) {
+        const std::size_t S = acq.scans.size();
+        std::vector<double> frames(S, std::nan(""));
+        frames[static_cast<std::size_t>(acq.anchor)] = 0;
+        for (std::size_t pass = 0; pass < S; ++pass)
+            for (const GeometrySolution::Left& l : solution.left) {
+                if (l.kind != "pair" || l.scan_a < 0 || l.scan_b < 0 || l.scan_a == l.scan_b || l.n < 16 || !std::isfinite(l.median[0])) continue;
+                const auto a = static_cast<std::size_t>(l.scan_a), b = static_cast<std::size_t>(l.scan_b);
+                // (B's block holds A's content median frames further on: B is turned back by that many)
+                if (std::isfinite(frames[a]) && !std::isfinite(frames[b])) frames[b] = frames[a] - l.median[0];
+                else if (std::isfinite(frames[b]) && !std::isfinite(frames[a])) frames[a] = frames[b] + l.median[0];
+            }
+        for (std::size_t k = 0; k < S && k < placed->array.size(); ++k) {
+            if (!std::isfinite(frames[k]) || std::fabs(frames[k]) < 0.5) continue;
+            const ScanLayout& sc = acq.scans[k];
+            const int h = helix_of(sc);
+            const Trajectory& t = sc.stretches[static_cast<std::size_t>(h >= 0 ? h : 0)].course;
+            if (t.angle_deg.size() < 2) continue;
+            const double step = signed_recorded_angle_step(t.angle_deg);  // (per exposure period, as the frames are: gaps counted)
+            placed->array[k].put("angle_offset_deg", num(frames[k] * step));
+            say(log, fmt("  scan %zu (%s) is turned against the anchor by %+.2f frames (%+.4f deg): the reconstruction turns it back", k, sc.name.c_str(), frames[k], frames[k] * step));
+        }
     }
     Json cal = Json::dict();
     cal.set("step", Json::of(std::string("geometry"))).set("model", Json::of(std::string("joint"))).set("scans", names).set("scan_identities", identities).set("seconds", num(std::nearbyint(seconds_since(t_start) * 10) / 10));

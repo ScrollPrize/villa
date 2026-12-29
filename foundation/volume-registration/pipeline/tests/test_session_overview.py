@@ -19,10 +19,10 @@ CENTRE = np.array([167.5, 39.5, 103.5])
 
 
 def write_pyramid(path, data, levels=4):
-    group = zarr.open_group(str(path), mode="w")
+    group = zarr.open_group(str(path), mode="w", zarr_format=2)
     datasets = []
     for level in range(levels):
-        group.create_dataset(str(level), data=data, chunks=(64, 64, 64), compressor=None)
+        group.create_array(str(level), data=data, chunks=(64, 64, 64), compressors=None)
         datasets.append({"path": str(level), "coordinateTransformations": [
             {"type": "scale", "scale": [2.0 ** level] * 3}]})
         shape = tuple(size // 2 * 2 for size in data.shape)

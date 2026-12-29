@@ -217,12 +217,12 @@ std::optional<BoxClippedLineSegment> clipLineSegmentToHalfOpenBox(
             }
             continue;
         }
-        double near = (minimum[axis] - start[axis]) / delta[axis];
-        double far = (maximum[axis] - start[axis]) / delta[axis];
-        if (near > far)
-            std::swap(near, far);
-        begin = std::max(begin, near);
-        end = std::min(end, far);
+        double nearby = (minimum[axis] - start[axis]) / delta[axis];
+        double distant = (maximum[axis] - start[axis]) / delta[axis];
+        if (nearby > distant)
+            std::swap(nearby, distant);
+        begin = std::max(begin, nearby);
+        end = std::min(end, distant);
         if (!(end > begin + kEpsilon))
             return std::nullopt;
     }

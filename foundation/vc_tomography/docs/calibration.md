@@ -43,6 +43,10 @@ All parameters are solved together in one least-squares problem (Ceres, with a r
   pitch relative to the recorded one), and the scan's position and height relative to the first scan (the anchor).
 - **Per scan, after the main solve**: the small tilt of the sample between scans (tens to hundreds of
   microradians). The reconstruction applies the part of it about the beam direction.
+- **Per scan, from the comparisons**: a turn about the rotation axis against the anchor
+  (`parameters.scans[k].angle_offset_deg`), where the scans' pairs register at a median frame offset of half a frame
+  or more. The record states none, but PHerc0358's TA holds HA's content 3.45 frames later; without the turn the
+  layers where both scans contribute are doubled. The reconstruction turns the scan back.
 - **Detector roll**: the rotation of the detector about the beam.
 - **Rotation stage wobble**: the sample's height once per turn and the axis column twice per turn, shared by all
   scans on the stage.
