@@ -1896,6 +1896,34 @@ std::string calibrate_geometry(const std::vector<std::string>& scans, const Opti
         else if (key == "radial_map") radial = value;
         else solve.set(key, value);
     }
+    // The scans' turns about the axis against the anchor. The model fits no frame offset between scans, and the
+    // record states none, but a scan can be turned: PHerc0358's TA holds what HA holds 3.45 frames later (the
+    // pairs' frames left, median -3.45; the other July 2025 pairs leave under 0.25). From the anchor along the pairs
+    // (at least 16 patches each) a scan is turned by its pair's median frames, in its helix' angle step; a turn
+    // under half a frame is left at none.
+    if (Json* placed = parameters.find("scans"); placed && placed->is(Json::Array)) {
+        const std::size_t S = acq.scans.size();
+        std::vector<double> frames(S, std::nan(""));
+        frames[static_cast<std::size_t>(acq.anchor)] = 0;
+        for (std::size_t pass = 0; pass < S; ++pass)
+            for (const GeometrySolution::Left& l : solution.left) {
+                if (l.kind != "pair" || l.scan_a < 0 || l.scan_b < 0 || l.scan_a == l.scan_b || l.n < 16 || !std::isfinite(l.median[0])) continue;
+                const auto a = static_cast<std::size_t>(l.scan_a), b = static_cast<std::size_t>(l.scan_b);
+                // (B's block holds A's content median frames further on: B is turned back by that many)
+                if (std::isfinite(frames[a]) && !std::isfinite(frames[b])) frames[b] = frames[a] - l.median[0];
+                else if (std::isfinite(frames[b]) && !std::isfinite(frames[a])) frames[a] = frames[b] + l.median[0];
+            }
+        for (std::size_t k = 0; k < S && k < placed->array.size(); ++k) {
+            if (!std::isfinite(frames[k]) || std::fabs(frames[k]) < 0.5) continue;
+            const ScanLayout& sc = acq.scans[k];
+            const int h = helix_of(sc);
+            const Trajectory& t = sc.stretches[static_cast<std::size_t>(h >= 0 ? h : 0)].course;
+            if (t.angle_deg.size() < 2) continue;
+            const double step = (t.angle_deg.back() - t.angle_deg.front()) / static_cast<double>(t.angle_deg.size() - 1);
+            placed->array[k].put("angle_offset_deg", num(frames[k] * step));
+            say(log, fmt("  scan %zu (%s) is turned against the anchor by %+.2f frames (%+.4f deg): the reconstruction turns it back", k, sc.name.c_str(), frames[k], frames[k] * step));
+        }
+    }
     Json cal = Json::dict();
     cal.set("step", Json::of(std::string("geometry"))).set("model", Json::of(std::string("joint"))).set("scans", names).set("scan_identities", identities).set("seconds", num(std::nearbyint(seconds_since(t_start) * 10) / 10));
     // what the frames were that it was measured on (the values below are in stored pixels whatever they were)
