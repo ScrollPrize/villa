@@ -1086,4 +1086,8 @@ def save_overlay_and_print_satisfaction(
             z_direction_is_top_to_bottom=z_direction_is_top_to_bottom,
             tracks=tracks,
             run_tag=run_tag, name=suffix, progress=progress,
+            # The bent cylinder's tilted slices reach the volume window
+            # from the whole flow domain's s range.
+            row_z_range=((float(flow_min_corner_spiral_zyx[0]), float(flow_max_corner_spiral_zyx[0]))
+                         if getattr(spiral_and_transform, 'umbilicus_bent', False) else None),
         )

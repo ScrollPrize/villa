@@ -826,10 +826,15 @@ class MeshGrid:
 
 @torch.inference_mode()
 def build_mesh_grid(slice_to_spiral_transform, dr_per_winding, cfg, z_begin, z_end,
-                    num_windings, progress=None):
+                    num_windings, progress=None, row_z_range=None):
     """The MeshGrid of windings 0 .. ``num_windings`` - 1, transformed chunk
     by chunk (MESH_GRID_CHUNK points) on the model's device into the host
-    grid; with half thicknesses unless ``output_half_thickness`` is off."""
+    grid; with half thicknesses unless ``output_half_thickness`` is off.
+    Rows are spiral z (canonical slices) over [z_begin, z_end) widened by
+    model_flow_bounds_z_margin, or over ``row_z_range`` when given (the
+    bent-cylinder umbilicus transform, whose tilted slices reach the volume
+    window from beyond it); cells outside the volume window [z_begin,
+    z_end) are -1 either way."""
     grid_spacing = cfg['output_step_size']
     z_margin = cfg['model_flow_bounds_z_margin']
     spiral_yxs_by_winding = get_spiral_yxs(num_windings, dr_per_winding, grid_spacing, group_by_winding=True,
@@ -837,7 +842,10 @@ def build_mesh_grid(slice_to_spiral_transform, dr_per_winding, cfg, z_begin, z_e
     num_thetas_by_winding = [len(yxs_for_winding) for yxs_for_winding in spiral_yxs_by_winding]
     spiral_yxs = torch.cat(spiral_yxs_by_winding, dim=0)
     z0 = z_begin - z_margin
-    spiral_zs = torch.arange(z0, z_end + z_margin, grid_spacing, dtype=torch.float32, device=spiral_yxs.device)
+    row_end = z_end + z_margin
+    if row_z_range is not None:
+        z0, row_end = row_z_range
+    spiral_zs = torch.arange(z0, row_end, grid_spacing, dtype=torch.float32, device=spiral_yxs.device)
     # The whole grid (z rows by the windings' thetas side by side) lives on
     # the host; each chunk of its flattened points is built, transformed and
     # range-masked on the model's device, then copied into place.
@@ -986,6 +994,7 @@ def save_mesh(
     run_tag=None,
     name='mesh',
     progress=None,
+    row_z_range=None,
 ):
     """Write one tifxyz per winding in the export layout (surface_orientation)
     for ``z_direction_is_top_to_bottom``. Unless ``output_half_thickness`` is
@@ -993,7 +1002,7 @@ def save_mesh(
     min_winding_idx, max_winding_idx = capped_winding_range(winding_range, cfg)
     print(f'save_mesh {name}: winding range [{min_winding_idx}, {max_winding_idx})')
     grid = build_mesh_grid(slice_to_spiral_transform, dr_per_winding, cfg, z_begin, z_end,
-                           max_winding_idx, progress=progress)
+                           max_winding_idx, progress=progress, row_z_range=row_z_range)
     out_dir = mesh_out_dir(out_path, name, run_tag)
     os.makedirs(out_dir, exist_ok=True)
     output_total = 2 * len(grid.num_thetas_by_winding)

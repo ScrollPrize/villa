@@ -343,7 +343,8 @@ def dirichlet(ctx, transform, dr, points, seed=0x5D1):
             for size in sizes:
                 values.append(float(get_symmetric_dirichlet_loss(
                     transform, dr, ctx.shell_outer_winding_idx, size, cfg=ctx.config,
-                    z_begin=ctx.z_begin, z_end=ctx.z_end)))
+                    z_begin=ctx.z_begin, z_end=ctx.z_end,
+                    spiral_z_remap=getattr(ctx, 'spiral_z_remap', None))))
     if len(set(sizes)) == 1:
         return float(np.mean(values))  # equal chunks: as before
     return float(np.average(values, weights=sizes))

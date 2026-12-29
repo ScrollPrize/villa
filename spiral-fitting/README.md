@@ -516,6 +516,44 @@ fixed-point then Newton steps and differentiated implicitly. The table
 `(z, u, u_bar)` is a model buffer, so a checkpoint keeps the axis it was
 trained with.
 
+`bent` places the fade in slices tilted perpendicular to the smoothed axis,
+like a cylinder bent along it. The centreline is `C(s) = (s, u_bar(s))`,
+parameterised by z, so on the axis canonical `s` is still volume z. Canonical
+slice `s` becomes the plane through `C(s)` perpendicular to the tangent `T(s)`:
+
+    X = C(s) + R(s) [0, p + w(|p|) delta(s)]
+
+`R(s)` is the minimal rotation from z-hat to `T(s)`, so it has no twist about
+the vertical. `delta(s)` is the in-plane offset of the point where the
+umbilicus `u` crosses that plane: each umbilicus sample is carried into the
+frame and resampled by `s`. The fit refuses an umbilicus whose crossings do
+not advance along the centreline.
+
+On a vertical centreline `R` is the identity and the transform is the radial
+fade exactly. Neighbouring slices meet at radius 1 / curvature on the inside
+of a bend. The fit therefore refuses a centreline whose curvature times
+`max(model_flow_bounds_radius, R + max|delta|)` exceeds 0.8 over the flow
+domain, and also applies the fade's own bound to `delta`. The inverse solves
+for the plane through a point by Newton steps and differentiates the solution
+implicitly, then inverts the fade in that plane. Both tables are model
+buffers.
+
+The tilted slices reach the z window from beyond it. Because of this:
+
+- The flow domain (and so the gap lattice) covers every slice whose plane
+  meets the model z range within the flow radius, plus
+  `model_flow_bounds_z_margin`. This is logged at startup.
+- Before the symmetric Dirichlet and Lasagna-normal samples are drawn, each is
+  moved to the slice that reaches its sampled volume height. The flow is
+  ignored for this.
+- Lasagna samples outside the window are dropped.
+- The gap-lattice penalties sample the widened slice range.
+- Exported mesh rows are still canonical slices, now tilted cross-sections, and
+  span the whole flow domain. Cells outside the z window are -1, so rows near
+  the window's ends are partly invalid.
+
+The fiber winding coordinate is corrected into the bent frame as for the fade.
+
 #### Constraint cut
 
 One badly violated crossing can tie a mislabelled group of fibers into the

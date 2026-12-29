@@ -213,7 +213,8 @@ def dense_normals_value(ctx, transform, dr, points, seed=0x5D2):
                 for name, value in iter_lasagna_losses(
                         transform, dr, ctx.lasagna_volume, ctx.shell_outer_winding_idx,
                         size, compute_spacing=False, compute_normals=True,
-                        cfg=ctx.config, z_begin=ctx.z_begin, z_end=ctx.z_end):
+                        cfg=ctx.config, z_begin=ctx.z_begin, z_end=ctx.z_end,
+                        spiral_z_remap=getattr(ctx, 'spiral_z_remap', None)):
                     if name == 'dense_normals':
                         values.append(float(value))
                         sizes.append(size)

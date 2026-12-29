@@ -671,6 +671,328 @@ def _check_loaded_umbilicus_fade(module, incompatible_keys):
     module.check_umbilicus_fade_invertible()
 
 
+# The bent-cylinder umbilicus transform refuses a centreline whose curvature
+# times the largest in-plane radius it must serve exceeds this (neighbouring
+# cross-sections, perpendicular to the centreline, meet at radius
+# 1 / curvature on the inside of a bend; the margin keeps the Jacobian
+# factor 1 - curvature * radius >= 1 - this).
+UMBILICUS_BENT_MAX_CURVATURE_RADIUS = 0.8
+# Newton steps of the inverse's solve for the cross-section through a point
+# (before the final, gradient-carrying step).
+UMBILICUS_BENT_NEWTON_STEPS = 12
+# The inverse's Newton steps use a derivative of g of at least this fraction
+# of its straight-axis value (see UmbilicusFrameTransform._newton_step).
+UMBILICUS_BENT_MIN_SLOPE = 0.15
+# The crossings of the umbilicus with the cross-sections must advance along
+# the centreline at least this fast (ds/dz) for delta(s) to be single-valued.
+UMBILICUS_BENT_MIN_CROSSING_RATE = 0.05
+
+
+def umbilicus_frame_offset(slope_yx, v_zyx, transpose=False):
+    """``(R - I) v`` (``(R^T - I) v`` with ``transpose``) for R the minimal
+    rotation taking z-hat to the centreline tangent T = (1, slope) / n
+    (``slope_yx`` [..., 2] = du_bar/dz, n = |(1, slope)|; ``v_zyx`` [..., 3]).
+
+    R = I + K + K^2 / (1 + c) with K the cross-product matrix of
+    k = z-hat x T and c = z-hat . T (Rodrigues for unit vectors): it rotates
+    about the horizontal axis perpendicular to the tilt, so the frame has no
+    twist about the vertical, and with a zero slope it is exactly the
+    identity (the offset is exactly zero), which is what makes the bent
+    transform reduce bit for bit to the radial fade on a vertical axis."""
+    n = torch.sqrt(1. + (slope_yx * slope_yx).sum(dim=-1, keepdim=True))
+    # k = z-hat x T = (0, -T_x, T_y) in zyx components.
+    zero = torch.zeros_like(n)
+    k = torch.cat([zero, -slope_yx[..., 1:2] / n, slope_yx[..., 0:1] / n], dim=-1)
+    if transpose:
+        k = -k
+    kv = torch.linalg.cross(k, v_zyx, dim=-1)
+    kkv = torch.linalg.cross(k, kv, dim=-1)
+    return kv + kkv / (1. + 1. / n)
+
+
+class UmbilicusFrameTransform(pyro.distributions.transforms.Transform):
+    """The bent cylinder's frame: canonical (s, Y) -> volume
+
+        X = C(s) + R(s) [0, Y - u_bar(s)] = (s, Y) + (R(s) - I) [0, Y - u_bar(s)],
+
+    C(s) = (s, u_bar(s)) the centreline, parameterised by z, and R(s) the
+    minimal rotation from z-hat to its tangent (umbilicus_frame_offset):
+    the canonical slice s becomes the plane through C(s) perpendicular to
+    the centreline. ``table`` is [N, 7]: s, u_bar (yx), u_bar' (yx),
+    u_bar'' (yx), read by linear interpolation.
+
+    The inverse finds the plane through X, the root of
+    g(s) = (X_z - s) + (X_yx - u_bar(s)) . u_bar'(s) (= n (X - C) . T), by
+    Newton steps from s = X_z without gradients and one Newton step with
+    gradients from the detached root (the implicit-function gradient), then
+    Y = X_yx + ((R^T - I)(X - C(s)))_yx. It is a diffeomorphism where
+    curvature * |Y - u_bar| < 1 (check_umbilicus_bent_invertible)."""
+
+    domain = pyro.distributions.constraints.real_vector
+    codomain = domain
+
+    def __init__(self, table, event_dim=2, cache_size=0):
+        super().__init__(cache_size=cache_size)
+        self._event_dim = event_dim
+        self._s = table[:, :1].contiguous()
+        self._columns = table[:, 1:].contiguous()
+        # d/ds of the interpolated u_bar and u_bar' (per segment), so the
+        # inverse's Newton steps and implicit gradient are those of the
+        # interpolated map itself.
+        self._segment_slopes = (
+            (self._columns[1:, :4] - self._columns[:-1, :4]) / (self._s[1:] - self._s[:-1]))
+
+    def _axis(self, s):
+        columns = interp1d(s.contiguous(), self._s, self._columns)
+        return columns[..., 0:2], columns[..., 2:4], columns[..., 4:6]
+
+    def _axis_derivatives(self, s):
+        index = torch.clamp(torch.searchsorted(self._s.squeeze(-1), s.contiguous()) - 1,
+                            0, len(self._segment_slopes) - 1)
+        slopes = self._segment_slopes[index]
+        return slopes[..., 0:2], slopes[..., 2:4]
+
+    def _call(self, input_zyx):
+        s = input_zyx[..., 0]
+        u_bar, slope, _ = self._axis(s)
+        offset_yx = input_zyx[..., 1:] - u_bar
+        v = torch.cat([torch.zeros_like(s)[..., None], offset_yx], dim=-1)
+        return input_zyx + umbilicus_frame_offset(slope, v)
+
+    def _newton_step(self, s, x_zyx):
+        u_bar, slope, _ = self._axis(s)
+        d_u_bar, d_slope = self._axis_derivatives(s)
+        offset = x_zyx[..., 1:] - u_bar
+        g = (x_zyx[..., 0] - s) + (offset * slope).sum(dim=-1)
+        n2 = 1. + (slope * slope).sum(dim=-1)
+        # dg ~ -n2 (1 - curvature-term); kept at most -n2 * UMBILICUS_BENT_MIN_SLOPE
+        # so steps far from the root (or beyond the guarded radius, where
+        # planes may meet) stay bounded; not active at a root inside the
+        # guarded radius (there dg ~ -n2 (1 - curvature * radius)).
+        dg = -1. - (d_u_bar * slope).sum(dim=-1) + (offset * d_slope).sum(dim=-1)
+        dg = torch.minimum(dg, -UMBILICUS_BENT_MIN_SLOPE * n2)
+        return s - g / dg
+
+    def plane_coordinate(self, input_zyx):
+        """s, the canonical slice whose plane passes through each volume
+        point (with the implicit gradient when gradients are enabled)."""
+        with torch.no_grad():
+            x0 = input_zyx.detach()
+            s = x0[..., 0]
+            for _ in range(UMBILICUS_BENT_NEWTON_STEPS):
+                s = self._newton_step(s, x0)
+        return self._newton_step(s, input_zyx)
+
+    def _inverse(self, input_zyx):
+        s = self.plane_coordinate(input_zyx)
+        u_bar, slope, _ = self._axis(s)
+        v = torch.cat([(input_zyx[..., 0] - s)[..., None], input_zyx[..., 1:] - u_bar], dim=-1)
+        yx = input_zyx[..., 1:] + umbilicus_frame_offset(slope, v, transpose=True)[..., 1:]
+        return torch.cat([s[..., None], yx], dim=-1)
+
+
+class BentUmbilicusTransform(pyro.distributions.transforms.Transform):
+    """The bent-cylinder umbilicus placement: the radial fade inside the
+    canonical slice, then the frame (UmbilicusFrameTransform) that tilts
+    each slice perpendicular to the smoothed centreline u_bar:
+
+        X = C(s) + R(s) [0, p + w(|p|) delta(s)],
+
+    with delta(s) the in-plane offset from the centreline of the point where
+    the (shear-smoothed) umbilicus crosses the plane of slice s. ``fade_table``
+    is the fade's [N, 5] (s, u_bar + delta, u_bar); ``frame_table`` the
+    frame's [N, 7]. On a vertical centreline it is the radial fade exactly."""
+
+    domain = pyro.distributions.constraints.real_vector
+    codomain = domain
+
+    def __init__(self, fade_table, frame_table, radius, event_dim=2, cache_size=0):
+        super().__init__(cache_size=cache_size)
+        self._event_dim = event_dim
+        self.fade = RadialFadeUmbilicusTransform(fade_table, radius, event_dim=event_dim)
+        self.frame = UmbilicusFrameTransform(frame_table, event_dim=event_dim)
+
+    def _call(self, input_zyx):
+        return self.frame(self.fade(input_zyx))
+
+    def _inverse(self, input_zyx):
+        return self.fade.inv(self.frame.inv(input_zyx))
+
+
+def _extend_linear(zs, values, query):
+    """``values`` (float64 [N, k], samples at increasing ``zs``) at
+    ``query``: linear interpolation inside, the end segments' lines
+    outside (as interp1d extrapolates)."""
+    out = np.stack([np.interp(query, zs, values[:, i]) for i in range(values.shape[1])], -1)
+    lo, hi = query < zs[0], query > zs[-1]
+    if lo.any():
+        slope = (values[1] - values[0]) / (zs[1] - zs[0])
+        out[lo] = values[0] + (query[lo] - zs[0])[:, None] * slope
+    if hi.any():
+        slope = (values[-1] - values[-2]) / (zs[-1] - zs[-2])
+        out[hi] = values[-1] + (query[hi] - zs[-1])[:, None] * slope
+    return out
+
+
+def umbilicus_bent_frame_table(curve_zyx, axis_sigma, s_lo, s_hi):
+    """The frame table [N, 7] (s, u_bar, u_bar', u_bar'') at unit spacing
+    over [floor(s_lo), ceil(s_hi)]: u_bar is the radial fade's axis (the
+    Gaussian smoothing, sigma ``axis_sigma``, of ``curve_zyx``, nearest-edge
+    padded, exactly as umbilicus_fade_table smooths it), u_bar' and u_bar''
+    its Gaussian-derivative filters; beyond the curve u_bar continues along
+    its end segments (as the fade's interpolation extrapolates it) with
+    that segment's slope and zero second derivative."""
+    curve = torch.as_tensor(curve_zyx, dtype=torch.float32).cpu().numpy().astype(np.float64)
+    zs = curve[:, 0]
+    spacing = np.diff(zs)
+    if not len(spacing) or not np.allclose(spacing, spacing[0]):
+        raise ValueError('the umbilicus curve for the bent-cylinder axis must be evenly sampled in z')
+    step = float(spacing[0])
+    sigma = float(axis_sigma) / step
+    axis = [scipy.ndimage.gaussian_filter1d(curve[:, 1:], sigma=sigma, axis=0, order=order,
+                                            mode='nearest') / step ** order
+            for order in range(3)]
+    # The smoothed axis as the fade stores it (float32), so the centreline is
+    # the fade's axis bit for bit at the curve's samples.
+    axis[0] = axis[0].astype(np.float32).astype(np.float64)
+    s = np.arange(np.floor(s_lo), np.ceil(s_hi) + 1, dtype=np.float64)
+    u_bar = _extend_linear(zs, axis[0], s)
+    slope = np.stack([np.interp(s, zs, axis[1][:, i]) for i in range(2)], -1)
+    second = np.stack([np.interp(s, zs, axis[2][:, i]) for i in range(2)], -1)
+    for outside, a, b in ((s < zs[0], 0, 1), (s > zs[-1], -2, -1)):
+        if outside.any():
+            slope[outside] = (axis[0][b] - axis[0][a]) / (zs[b] - zs[a])
+            second[outside] = 0.
+    return torch.from_numpy(np.concatenate([s[:, None], u_bar, slope, second], -1).astype(np.float32))
+
+
+def umbilicus_bent_fade_table(curve_zyx, frame_table, s_lo, s_hi):
+    """The fade table [N, 5] (s, u_bar + delta, u_bar) on ``frame_table``'s
+    s samples in [``s_lo``, ``s_hi``]: each sample of the umbilicus
+    (``curve_zyx``, unit z spacing, smoothed as the shear smooths it) is
+    carried into canonical (s, Y) by the frame's inverse, and Y is resampled
+    by s (float64). Refuses (ValueError) an umbilicus whose crossings do not
+    advance along the centreline (ds/dz < UMBILICUS_BENT_MIN_CROSSING_RATE),
+    where delta would not be single-valued, or do not cover [s_lo, s_hi].
+    The frame table should cover the curve's z range."""
+    curve = torch.as_tensor(curve_zyx, dtype=torch.float32)
+    u = smoothed_umbilicus_yx(curve)
+    points = torch.cat([curve[:, :1], u], dim=-1).to(torch.float64)
+    frame = UmbilicusFrameTransform(frame_table.to(torch.float64))
+    with torch.no_grad():
+        canonical = frame.inv(points).numpy()
+    rate = np.diff(canonical[:, 0]) / np.diff(points[:, 0].numpy())
+    if not len(rate) or rate.min() < UMBILICUS_BENT_MIN_CROSSING_RATE:
+        worst = int(np.argmin(rate)) if len(rate) else 0
+        raise ValueError(
+            'bent-cylinder umbilicus transform: the umbilicus does not cross the tilted '
+            f'cross-sections monotonically (ds/dz = {float(rate[worst]) if len(rate) else 0:.3f} '
+            f'at z = {float(points[worst, 0]):.1f}); raise model_umbilicus_fade_axis_sigma_fraction')
+    keep = (frame_table[:, 0] >= float(s_lo)) & (frame_table[:, 0] <= float(s_hi))
+    s = frame_table[keep, 0].to(torch.float64).numpy()
+    if canonical[0, 0] > s[0] or canonical[-1, 0] < s[-1]:
+        raise ValueError('bent-cylinder umbilicus transform: the umbilicus curve does not cross '
+                         f'every cross-section in [{float(s_lo):.0f}, {float(s_hi):.0f}]')
+    y = np.stack([np.interp(s, canonical[:, 0], canonical[:, 1 + i]) for i in range(2)], -1)
+    return torch.cat([frame_table[keep, :1], torch.from_numpy(y.astype(np.float32)),
+                      frame_table[keep, 1:3]], dim=-1).contiguous()
+
+
+def umbilicus_bent_curvature(frame_table):
+    """The centreline's curvature at each frame-table sample (float32 [N]):
+    |T'| / |C'| for C(s) = (s, u_bar(s)), T = C' / |C'|."""
+    slope, second = frame_table[:, 3:5].double(), frame_table[:, 5:7].double()
+    n2 = 1. + (slope * slope).sum(-1)
+    # |C' x C''| / |C'|^3 with C' = (1, a), C'' = (0, b).
+    c1 = torch.cat([torch.ones_like(n2)[:, None], slope], -1)
+    c2 = torch.cat([torch.zeros_like(n2)[:, None], second], -1)
+    return (torch.linalg.cross(c1, c2, dim=-1).norm(dim=-1) / n2.pow(1.5)).float()
+
+
+def check_umbilicus_bent_invertible(fade_table, frame_table, fade_radius, flow_radius,
+                                    s_lo=None, s_hi=None):
+    """Refuse (ValueError) bent-cylinder tables whose cross-sections would
+    meet within the radius they serve: max curvature * r_guard over the
+    samples in [``s_lo``, ``s_hi``] above UMBILICUS_BENT_MAX_CURVATURE_RADIUS,
+    with r_guard = max(``flow_radius``, ``fade_radius`` + max |delta|) the
+    largest in-plane radius |Y - u_bar| of the flow domain; and the fade's
+    own bound (check_umbilicus_fade_invertible) on delta. Returns
+    (curvature bound, fade bound)."""
+    def within(s):
+        inside = torch.ones_like(s, dtype=torch.bool)
+        if s_lo is not None:
+            inside &= s >= float(s_lo)
+        if s_hi is not None:
+            inside &= s <= float(s_hi)
+        if not inside.any():
+            raise ValueError('bent-cylinder umbilicus table does not cover the flow domain')
+        return inside
+
+    fade_rows = fade_table[within(fade_table[:, 0])]
+    fade_bound = check_umbilicus_fade_invertible(fade_rows, fade_radius)
+    delta = (fade_rows[:, 1:3] - fade_rows[:, 3:5]).norm(dim=-1).max()
+    s = frame_table[:, 0]
+    inside = within(s)
+    r_guard = max(float(flow_radius), float(fade_radius) + float(delta))
+    curvature = umbilicus_bent_curvature(frame_table)[inside]
+    worst = int(curvature.argmax())
+    bound = float(curvature[worst]) * r_guard
+    if not np.isfinite(bound) or bound > UMBILICUS_BENT_MAX_CURVATURE_RADIUS:
+        raise ValueError(
+            'bent-cylinder umbilicus transform would not be safely invertible: the centreline\'s '
+            f'curvature {float(curvature[worst]):.3g} at s = {float(s[inside][worst]):.1f} times the '
+            f'radius served {r_guard:.0f} is {bound:.3f} (at most '
+            f'{UMBILICUS_BENT_MAX_CURVATURE_RADIUS} allowed); raise '
+            'model_umbilicus_fade_axis_sigma_fraction')
+    return bound, fade_bound
+
+
+def umbilicus_bent_tables(curve_zyx, axis_sigma, s_lo, s_hi, pad):
+    """(fade table, frame table) of the bent-cylinder transform: the fade
+    table over [s_lo - pad, s_hi + pad], the frame table over
+    [s_lo - 2 pad, s_hi + 2 pad]. ``curve_zyx`` (the umbilicus at unit z
+    spacing over the fade's range: the axis is smoothed over it exactly as
+    the fade smooths it) is continued along its end segments to
+    [s_lo - 1.5 pad, s_hi + 1.5 pad] for the umbilicus crossings."""
+    curve = torch.as_tensor(curve_zyx, dtype=torch.float32).cpu()
+    frame_table = umbilicus_bent_frame_table(curve, axis_sigma, s_lo - 2 * pad, s_hi + 2 * pad)
+    zs = curve[:, 0].numpy().astype(np.float64)
+    step = float(zs[1] - zs[0])
+    lo = np.floor(s_lo - 1.5 * pad)
+    hi = np.ceil(s_hi + 1.5 * pad)
+    before = np.arange(zs[0] - step, lo - 0.5 * step, -step)[::-1]
+    after = np.arange(zs[-1] + step, hi + 0.5 * step, step)
+    query = np.concatenate([before, zs, after])
+    yx = curve[:, 1:].numpy().astype(np.float64)
+    extended = np.concatenate([_extend_linear(zs, yx, before), yx, _extend_linear(zs, yx, after)])
+    inside = (query >= lo) & (query <= hi)
+    extended_curve = torch.from_numpy(
+        np.concatenate([query[inside, None], extended[inside]], -1).astype(np.float32))
+    return (umbilicus_bent_fade_table(extended_curve, frame_table, s_lo - pad, s_hi + pad),
+            frame_table)
+
+
+def umbilicus_bent_spiral_z_range(curve_zyx, axis_sigma, z_lo, z_hi, radius):
+    """[s_lo, s_hi]: the canonical slices whose tilted planes reach the
+    volume between heights ``z_lo`` and ``z_hi`` within ``radius`` of the
+    centreline (planes through points on circles of that radius around
+    u_bar at both heights, and the axis points), as integers."""
+    frame_table = umbilicus_bent_frame_table(curve_zyx, axis_sigma, z_lo - 2 * radius,
+                                             z_hi + 2 * radius)
+    frame = UmbilicusFrameTransform(frame_table.double())
+    angle = torch.linspace(0, 2 * np.pi, 145, dtype=torch.float64)[:-1]
+    ring = torch.stack([torch.sin(angle), torch.cos(angle)], -1) * float(radius)
+    ring = torch.cat([torch.zeros(1, 2, dtype=torch.float64), ring])
+    s = []
+    for z in (float(z_lo), float(z_hi)):
+        u_bar = frame._axis(torch.tensor([z], dtype=torch.float64))[0]
+        points = torch.cat([torch.full((len(ring), 1), z, dtype=torch.float64), u_bar + ring], -1)
+        with torch.no_grad():
+            s.append(frame.plane_coordinate(points))
+    s = torch.cat(s)
+    return int(np.floor(float(s.min()))), int(np.ceil(float(s.max())))
+
+
 class SpiralAndTransform(nn.Module):
 
     def __init__(self, flow_integration_steps, flow_integration_solver, flow_min_corner_zyx, flow_max_corner_zyx, umbilicus_zyx, config, spiral_outward_sense='CW', umbilicus_curve_zyx=None):
@@ -693,6 +1015,7 @@ class SpiralAndTransform(nn.Module):
         # buffer so a checkpoint restores the exact axis it was trained with
         # whatever umbilicus curve the loader passes.
         self.umbilicus_fade_radius = None
+        self.umbilicus_bent = False
         mode = config.get('model_umbilicus_transform', 'shear')
         if mode == 'radial_fade':
             radius = float(config['model_flow_bounds_radius'])
@@ -700,6 +1023,23 @@ class SpiralAndTransform(nn.Module):
             self.register_buffer('umbilicus_fade_table', umbilicus_fade_table(
                 umbilicus_zyx, radius * float(config['model_umbilicus_fade_axis_sigma_fraction']),
                 umbilicus_curve_zyx))
+            self.check_umbilicus_fade_invertible()
+            self.register_load_state_dict_post_hook(_check_loaded_umbilicus_fade)
+        elif mode == 'bent':
+            # The bent cylinder: the fade's axis u_bar becomes the centreline
+            # the canonical slices are tilted perpendicular to; both tables
+            # are persistent buffers, like the fade's. They cover the flow
+            # domain's s range plus the flow radius (points outside it are
+            # read on the tables' end lines).
+            radius = float(config['model_flow_bounds_radius'])
+            self.umbilicus_fade_radius = radius * float(config['model_umbilicus_fade_radius_fraction'])
+            self.umbilicus_bent = True
+            fade_table, frame_table = umbilicus_bent_tables(
+                umbilicus_zyx if umbilicus_curve_zyx is None else umbilicus_curve_zyx,
+                radius * float(config['model_umbilicus_fade_axis_sigma_fraction']),
+                float(flow_min_corner_zyx[0]), float(flow_max_corner_zyx[0]), radius)
+            self.register_buffer('umbilicus_fade_table', fade_table.to(umbilicus_zyx.device))
+            self.register_buffer('umbilicus_bent_frame_table', frame_table.to(umbilicus_zyx.device))
             self.check_umbilicus_fade_invertible()
             self.register_load_state_dict_post_hook(_check_loaded_umbilicus_fade)
         elif mode != 'shear':
@@ -745,6 +1085,13 @@ class SpiralAndTransform(nn.Module):
 
     @property
     def umbilicus_fade_enabled(self):
+        """The radial fade alone (not the bent cylinder)."""
+        return self.umbilicus_fade_radius is not None and not self.umbilicus_bent
+
+    @property
+    def umbilicus_frame_differs_from_shear(self):
+        """Whether the umbilicus placement is not the shear (so the fiber
+        winding coordinate needs a frame correction)."""
         return self.umbilicus_fade_radius is not None
 
     @property
@@ -753,13 +1100,41 @@ class SpiralAndTransform(nn.Module):
         (the outermost step of spiral -> slice)."""
         if self.umbilicus_fade_radius is None:
             return self.shear_umbilicus_transform
+        if self.umbilicus_bent:
+            return BentUmbilicusTransform(
+                self.umbilicus_fade_table, self.umbilicus_bent_frame_table,
+                self.umbilicus_fade_radius)
         return RadialFadeUmbilicusTransform(self.umbilicus_fade_table, self.umbilicus_fade_radius)
+
+    @torch.no_grad()
+    def spiral_z_for_volume_z(self, spiral_zyx, steps=6):
+        """Canonical sample points with their z replaced by the slice s whose
+        (bent) plane puts the point at volume height z under the umbilicus
+        placement alone (the flow is ignored): how the canonical-space
+        samplers keep sampling the volume's z window uniformly. The points
+        unchanged for the shear and the fade, whose slices are horizontal."""
+        if not self.umbilicus_bent:
+            return spiral_zyx
+        transform = self.umbilicus_transform
+        target = spiral_zyx[..., 0]
+        s = target.clone()
+        for _ in range(steps):
+            here = transform(torch.cat([s[..., None], spiral_zyx[..., 1:]], dim=-1))[..., 0]
+            ahead = transform(torch.cat([(s + 1.)[..., None], spiral_zyx[..., 1:]], dim=-1))[..., 0]
+            s = s - (here - target) / (ahead - here).clamp(min=0.05)
+        return torch.cat([s[..., None], spiral_zyx[..., 1:]], dim=-1)
 
     def check_umbilicus_fade_invertible(self):
         """check_umbilicus_fade_invertible over the flow domain's z range;
-        the contraction bound (None for the shear)."""
+        the contraction bound (None for the shear); for the bent cylinder
+        check_umbilicus_bent_invertible's (curvature bound, fade bound)."""
         if self.umbilicus_fade_radius is None:
             return None
+        if self.umbilicus_bent:
+            return check_umbilicus_bent_invertible(
+                self.umbilicus_fade_table, self.umbilicus_bent_frame_table,
+                self.umbilicus_fade_radius, float(self.cfg['model_flow_bounds_radius']),
+                float(self.flow_min_corner_zyx[0]), float(self.flow_max_corner_zyx[0]))
         return check_umbilicus_fade_invertible(
             self.umbilicus_fade_table, self.umbilicus_fade_radius,
             float(self.flow_min_corner_zyx[0]), float(self.flow_max_corner_zyx[0]))

@@ -1549,6 +1549,30 @@ class FitContext:
         return torch.from_numpy(np.concatenate(
             [zs[:, None], self.umbilicus(zs)], axis=-1).astype(np.float32))
 
+    def _bent_spiral_z_range(self, z_lo, z_hi):
+        """The canonical slices (integers) whose bent planes reach the
+        volume between ``z_lo`` and ``z_hi`` within the flow radius
+        (transforms.umbilicus_bent_spiral_z_range)."""
+        from transforms import umbilicus_bent_spiral_z_range
+        radius = float(self.config['model_flow_bounds_radius'])
+        return umbilicus_bent_spiral_z_range(
+            self._umbilicus_curve_zyx(),
+            radius * float(self.config['model_umbilicus_fade_axis_sigma_fraction']),
+            z_lo, z_hi, radius)
+
+    def _set_spiral_z_range(self):
+        """spiral_z_begin / spiral_z_end, the canonical z range the
+        canonical-space losses sample for the volume window [z_begin,
+        z_end): the window itself, but with the bent cylinder the slices
+        that reach it (whose samples are remapped onto the window's heights
+        by spiral_z_remap where they reach the volume)."""
+        self.spiral_z_begin, self.spiral_z_end = self.z_begin, self.z_end
+        self.spiral_z_remap = None
+        if self.config.get('model_umbilicus_transform', 'shear') == 'bent':
+            lo, hi = self._bent_spiral_z_range(self.z_begin, self.z_end)
+            self.spiral_z_begin, self.spiral_z_end = min(lo, self.z_begin), max(hi + 1, self.z_end)
+            self.spiral_z_remap = lambda zyx: self.spiral_and_transform.spiral_z_for_volume_z(zyx)
+
     def _measure_fiber_seam_offset(self):
         """c, the solve's seam against Spiral's theta = 0 under the step-0
         transform, and w_s at the kept fiber points (set_seam_offset); then
@@ -1562,9 +1586,9 @@ class FitContext:
         model = self.spiral_and_transform
         theta0 = undeformed_theta(model, self.fiber_solve.zyx)
         frame_correction = None
-        if model.umbilicus_fade_enabled:
+        if model.umbilicus_frame_differs_from_shear:
             # The solve's w is an angle around the umbilicus line; re-express
-            # it in the radial fade's step-0 frame by the angle each point
+            # it in the radial fade's (or bent cylinder's) step-0 frame by the angle each point
             # turns between the shear's step-0 frame and the fade's, so the
             # seam offset, the sheet labels and the loss targets relate to
             # the fade exactly as they relate to the shear.
@@ -2297,11 +2321,22 @@ class FitContext:
                     )
 
         self.flow_field_radius = self.config['model_flow_bounds_radius']
+        flow_z_lo, flow_z_hi = self.model_z_begin, self.model_z_end
+        self._set_spiral_z_range()
+        if self.config.get('model_umbilicus_transform', 'shear') == 'bent':
+            # The bent cylinder's tilted slices reach the volume window from
+            # beyond it: the flow domain covers every slice that reaches the
+            # model z range within the flow radius.
+            model_lo, model_hi = self._bent_spiral_z_range(self.model_z_begin, self.model_z_end)
+            flow_z_lo, flow_z_hi = min(flow_z_lo, model_lo), max(flow_z_hi, model_hi)
+            print(f'bent-cylinder umbilicus: slices [{flow_z_lo}, {flow_z_hi}) reach the model z range '
+                  f'[{self.model_z_begin}, {self.model_z_end}); losses sample slices '
+                  f'[{self.spiral_z_begin}, {self.spiral_z_end}) for the window')
         self.flow_min_corner_spiral_zyx = torch.tensor(
-            [self.model_z_begin - self.config['model_flow_bounds_z_margin'], -self.flow_field_radius, -self.flow_field_radius], dtype=torch.int64,
+            [flow_z_lo - self.config['model_flow_bounds_z_margin'], -self.flow_field_radius, -self.flow_field_radius], dtype=torch.int64,
             device=self.device)
         self.flow_max_corner_spiral_zyx = torch.tensor(
-            [self.model_z_end + self.config['model_flow_bounds_z_margin'], self.flow_field_radius, self.flow_field_radius], dtype=torch.int64,
+            [flow_z_hi + self.config['model_flow_bounds_z_margin'], self.flow_field_radius, self.flow_field_radius], dtype=torch.int64,
             device=self.device)
 
         self.num_training_steps = self.config['optimizer_num_training_steps']
@@ -3245,7 +3280,8 @@ class FitContext:
                     get_symmetric_dirichlet_loss(
                         transform, dr, self.shell_outer_winding_idx,
                         self.config['sample_count_regularisation_points'],
-                        cfg=self.config, z_begin=self.z_begin, z_end=self.z_end)
+                        cfg=self.config, z_begin=self.z_begin, z_end=self.z_end,
+                        spiral_z_remap=self.spiral_z_remap)
                 if self.lasagna_volume is not None and (
                         (self.dense_normals_enabled
                          and self.config['loss_weight_dense_normals'] > 0)
@@ -3258,7 +3294,8 @@ class FitContext:
                             compute_normals=(
                                 self.dense_normals_enabled
                                 and self.config['loss_weight_dense_normals'] > 0),
-                            cfg=self.config, z_begin=self.z_begin, z_end=self.z_end):
+                            cfg=self.config, z_begin=self.z_begin, z_end=self.z_end,
+                            spiral_z_remap=self.spiral_z_remap):
                         pass
                 if self._winding_model_mode_active():
                     preview_generator = torch.Generator(device=dr.device)
@@ -3614,6 +3651,7 @@ class FitContext:
                     self.shell_outer_winding_idx,
                     self.config['sample_count_regularisation_points'],
                     cfg=self.config, z_begin=self.z_begin, z_end=self.z_end,
+                    spiral_z_remap=self.spiral_z_remap,
                 ) * self.config['loss_weight_sym_dirichlet'],
             })
 
@@ -3634,6 +3672,7 @@ class FitContext:
                     self.dense_normals_enabled
                     and self.config['loss_weight_dense_normals'] > 0),
                 cfg=self.config, z_begin=self.z_begin, z_end=self.z_end,
+                spiral_z_remap=self.spiral_z_remap,
             ):
                 weight = (
                     self.config['loss_weight_dense_normals']
@@ -3699,8 +3738,8 @@ class FitContext:
                 self.spiral_and_transform,
                 self.shell_outer_winding_idx,
                 self.config,
-                self.z_begin,
-                self.z_end,
+                self.spiral_z_begin,
+                self.spiral_z_end,
                 # Metrics are only reported every 200 steps; their .item()
                 # reads each stall on the full GPU queue.
                 with_metrics=iteration % 200 == 0,
@@ -3741,7 +3780,7 @@ class FitContext:
                     self.config['sample_count_gap_surface_smoothness_points'],
                     self.config['model_gap_expander_logit_resolution'],
                     self.config['loss_gap_smoothness_norm'],
-                    z_begin=self.z_begin, z_end=self.z_end,
+                    z_begin=self.spiral_z_begin, z_end=self.spiral_z_end,
                     order=self.config['loss_gap_surface_smoothness_order'])
                 * gap_surface_smoothness_weight)})
 

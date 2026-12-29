@@ -59,7 +59,7 @@ def filter_known_config_keys(values, allowed, *, label, warn=print):
 _ENUMS = {
     "model_flow_integration_solver": ["rk4"],
     "model_flow_field_type": ["cartesian", "cylindrical", "bspline", "bspline_cylindrical"],
-    "model_umbilicus_transform": ["shear", "radial_fade"],
+    "model_umbilicus_transform": ["shear", "radial_fade", "bent"],
     "track_radius_target": ["mean", "median"],
     "dense_spacing_mode": ["grad_mag", "winding_model"],
     "loss_gap_smoothness_norm": ["l2", "l1"],
@@ -506,7 +506,9 @@ class Config:
         # How the canonical frame is placed on the umbilicus: "shear" (a
         # per-slice translation by the umbilicus) or "radial_fade" (the core
         # follows the umbilicus, the outer walls a heavily smoothed axis; see
-        # transforms.RadialFadeUmbilicusTransform). The fade radius and the
+        # transforms.RadialFadeUmbilicusTransform) or "bent" (the fade inside
+        # slices tilted perpendicular to that smoothed axis, a bent cylinder;
+        # see transforms.BentUmbilicusTransform). The fade radius and the
         # axis' Gaussian sigma are fractions of model_flow_bounds_radius.
         self.model_umbilicus_transform = "shear"
         self.model_umbilicus_fade_radius_fraction = 0.75

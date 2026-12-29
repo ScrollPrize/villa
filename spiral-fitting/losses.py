@@ -421,7 +421,7 @@ def get_fiber_direction_loss(transform, samples, num_points, epsilon, device):
 
 
 
-def sample_spiral_surface_frame(dr_per_winding, outer_winding_idx, num_points, z_begin, z_end):
+def sample_spiral_surface_frame(dr_per_winding, outer_winding_idx, num_points, z_begin, z_end, spiral_z_remap=None):
     # Sample points from discrete spiral windings embedded in spiral yx (over the z-ROI) and return
     # each point's orthonormal in-surface frame in spiral space: e1 = z-axis, e2 = the winding tangent.
     # Winding indices are sampled with probability proportional to their approximate circumference,
@@ -435,6 +435,10 @@ def sample_spiral_surface_frame(dr_per_winding, outer_winding_idx, num_points, z
     radius = (winding_idx + theta / (2 * torch.pi)) * dr_per_winding.detach()
     z = torch.empty([num_points], device=device).uniform_(float(z_begin), float(z_end - 1))
     spiral_zyx = torch.stack([z, torch.sin(theta) * radius, torch.cos(theta) * radius], dim=-1)
+    if spiral_z_remap is not None:
+        # The bent cylinder: z becomes the canonical slice that reaches the
+        # sampled volume height (SpiralAndTransform.spiral_z_for_volume_z).
+        spiral_zyx = spiral_z_remap(spiral_zyx)
 
     dr_dtheta = dr_per_winding.detach() / (2 * torch.pi)
     tangent_y = torch.cos(theta) * radius + torch.sin(theta) * dr_dtheta
@@ -446,7 +450,7 @@ def sample_spiral_surface_frame(dr_per_winding, outer_winding_idx, num_points, z
 
 
 
-def iter_lasagna_losses(slice_to_spiral_transform, dr_per_winding, lasagna_volume, outer_winding_idx, num_points, epsilon=None, compute_spacing=True, compute_normals=True, *, cfg, z_begin, z_end):
+def iter_lasagna_losses(slice_to_spiral_transform, dr_per_winding, lasagna_volume, outer_winding_idx, num_points, epsilon=None, compute_spacing=True, compute_normals=True, *, cfg, z_begin, z_end, spiral_z_remap=None):
     # Sample points uniformly over the spiral cylinder (a disk of radius
     # dr_per_winding * outer_winding_idx in spiral yx, over the z-ROI). Two losses are computed:
     #   (normals) the spiral radial covector at each sample is pulled back to scroll space via
@@ -491,6 +495,13 @@ def iter_lasagna_losses(slice_to_spiral_transform, dr_per_winding, lasagna_volum
     z = torch.empty([num_points], device=device).uniform_(float(z_begin), float(z_end - 1))
     sin_theta, cos_theta = torch.sin(theta), torch.cos(theta)
     spiral_zyx = torch.stack([z, sin_theta * radius, cos_theta * radius], dim=-1)
+    if spiral_z_remap is not None:
+        # The bent cylinder (SpiralAndTransform.spiral_z_for_volume_z): each
+        # sample's canonical slice is the one that reaches its sampled
+        # volume height; samples that still land outside the volume window
+        # [z_begin, z_end) are dropped below.
+        z = spiral_z_remap(spiral_zyx)[:, 0]
+        spiral_zyx = torch.stack([z, sin_theta * radius, cos_theta * radius], dim=-1)
     radius_inner = radius - dr / 2
     radius_outer = radius + dr / 2
     spiral_inner = torch.stack([z, sin_theta * radius_inner, cos_theta * radius_inner], dim=-1)
@@ -509,6 +520,8 @@ def iter_lasagna_losses(slice_to_spiral_transform, dr_per_winding, lasagna_volum
     yi = sample_zyx[:, 1] - y_origin
     xi = sample_zyx[:, 2] - x_origin
     in_bounds = (zi >= 0) & (zi < z_size) & (yi >= 0) & (yi < y_size) & (xi >= 0) & (xi < x_size)
+    if spiral_z_remap is not None:
+        in_bounds &= (scroll_mid[:, 0] >= float(z_begin)) & (scroll_mid[:, 0] < float(z_end))
     zi = zi.clamp(0, z_size - 1)
     yi = yi.clamp(0, y_size - 1)
     xi = xi.clamp(0, x_size - 1)
@@ -603,7 +616,7 @@ def iter_lasagna_losses(slice_to_spiral_transform, dr_per_winding, lasagna_volum
     yield 'dense_normals', normals_loss
 
 
-def get_symmetric_dirichlet_loss(slice_to_spiral_transform, dr_per_winding, outer_winding_idx, num_points, epsilon=None, *, cfg, z_begin, z_end):
+def get_symmetric_dirichlet_loss(slice_to_spiral_transform, dr_per_winding, outer_winding_idx, num_points, epsilon=None, *, cfg, z_begin, z_end, spiral_z_remap=None):
     # In-surface symmetric Dirichlet energy of the spiral<->scroll map, evaluated at points sampled
     # uniformly over the spiral cylinder (see sample_spiral_surface_frame).
     # At each point we take the orthonormal in-surface frame (e1, e2) in spiral space, map it to scroll
@@ -618,7 +631,8 @@ def get_symmetric_dirichlet_loss(slice_to_spiral_transform, dr_per_winding, oute
     if epsilon is None:
         epsilon = cfg['model_sym_dirichlet_finite_difference_epsilon']
 
-    spiral_zyx, e1, e2 = sample_spiral_surface_frame(dr_per_winding, outer_winding_idx, num_points, z_begin, z_end)
+    spiral_zyx, e1, e2 = sample_spiral_surface_frame(dr_per_winding, outer_winding_idx, num_points, z_begin, z_end,
+                                                     spiral_z_remap=spiral_z_remap)
 
     spiral_shift_1 = spiral_zyx + e1 * epsilon
     spiral_shift_2 = spiral_zyx + e2 * epsilon
