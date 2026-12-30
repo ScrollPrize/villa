@@ -9,6 +9,9 @@
     "boost-program-options",
     "boost-graph",
     "boost-geometry",
+    "boost-asio",
+    "boost-beast",
+    "concurrentqueue",
     {
       "name": "ceres",
       "features": [
@@ -31,6 +34,7 @@
     "tiff",
     "zlib",
     "blosc",
+    "blosc2",
     "zstd",
     "lz4",
     "libpng",
