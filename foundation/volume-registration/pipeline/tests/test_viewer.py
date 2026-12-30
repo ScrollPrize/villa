@@ -42,3 +42,14 @@ def test_the_unit_centre_lands_on_its_own_measurement():
         assert np.allclose(dense.apply(matrix, np.asarray(entry["fine_zyx"], float)), entry["centre_zyx"])
         assert state["position"] == entry["centre_zyx"]
         assert judged["visible"] and not current["visible"] and "f002" in current["name"]
+
+
+def test_a_compressed_volume_opens_in_the_viewer_that_decodes_it():
+    session = FakeSession()
+    url = "https://vesuvius-challenge-open-data.s3.amazonaws.com/S/coarse.vcd3d.zarr/"
+    session.state["fixed"]["url"] = url
+    held = {"patches": [{"id": "p0001", "measured_under": "start",
+                         "centre_zyx": [100, 200, 300], "fine_zyx": [403, 798, 1205]}]}
+    link = viewer.unit_link(session, held, "p0001")
+    assert link.startswith(viewer.VCD3D_VIEWER + "#!")
+    assert state_of(link)["layers"][0]["source"][0]["url"] == "zarr://" + url

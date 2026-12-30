@@ -215,7 +215,7 @@ void standardNormalStorage(const vo::ObjectCollection& store,const vo::Collectio
     const auto schema=std::find_if(tables.begin(),tables.end(),[](const auto& table){
         return table.name==vo::kFiberConstraintTable;
     });
-    require(schema!=tables.end()&&schema->formatVersion==4&&schema->columns.size()==8&&schema->indexes.empty(),"compact format 4 has eight columns and no measurement indexes");
+    require(schema!=tables.end()&&schema->formatVersion==vo::kFiberConstraintFormat&&schema->columns.size()==9&&schema->indexes.empty(),"compact format 5 has nine columns and no measurement indexes");
     require(std::none_of(tables.begin(),tables.end(),[](const auto& table){
         return table.name=="ext_fiber_graph_solve_normal_frames";
     }),"piece corrections must not be required by a published graph");
@@ -489,7 +489,7 @@ void roundTrip(size_t shards,bool packed){
     noCopiedObjects(store,store.uuid(txn));
     const auto definitions=store.extensionTables(txn);
     for(const auto& definition:definitions)if(definition.name==vo::kFiberConstraintTable){
-        require(definition.formatVersion==4,"native compact measurement format4");
+        require(definition.formatVersion==vo::kFiberConstraintFormat,"native compact measurement format 5");
         const auto metadata=Json::parse(definition.provisioning);
         require(metadata.at("coordinate_space")=="synthetic/volume"&&metadata.at("endpoint_order")=="canonical","coordinate frame metadata");
         require(metadata.at("normal_source_sha256").get<std::string>().size()==64,"compact normal-source identity");

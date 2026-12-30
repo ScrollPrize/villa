@@ -453,8 +453,8 @@ last control point, in the annotation frame (voxels). The open tails the
 optimizer extrapolates past the end control points (the extrapolation
 distance, on both sides) are not counted: they are not annotated fiber, and
 they would swamp a short fiber. It is shown in centimetres when the
-annotation frame's voxel size is known (the volume package's metadata,
-through `annotationFrame().voxelSizeUm`) and in voxels otherwise; the unit
+reference frame's voxel size is known (`CState::referenceVoxelSizeUm()`,
+the reference volume's metadata) and in voxels otherwise; the unit
 is never guessed. Centimetres show two decimals everywhere. The shared
 formatting lives in `FiberLengthDisplay.hpp`.
 

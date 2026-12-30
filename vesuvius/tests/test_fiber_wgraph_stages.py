@@ -119,7 +119,11 @@ def test_generated_axial_columns_own_their_data_without_a_feature_file(tmp_path,
     axis.write_text(json.dumps(dict(metadata=dict(volume=uid(999)+'-scan',volume_width=100,
         volume_height=100,volume_slices=80,voxelsize_um=2.),control_points=[
             dict(x=0.,y=0.,z=0.),dict(x=0.,y=0.,z=79.)])))
-    native=dict(umbilicus=str(axis),axial_sample_spacing=16.,orient_normals=True,
+    # The stage reads the volume's grid from the volume itself: metadata is all it needs.
+    volume=tmp_path/'volume.zarr';volume.mkdir()
+    (volume/'.zarray').write_text(json.dumps(dict(zarr_format=2,shape=[80,100,100],chunks=[64,64,64],dtype='|u1',
+        compressor=None,fill_value=0,order='C',filters=None)))
+    native=dict(umbilicus=str(axis),volume_locator=str(volume),axial_sample_spacing=16.,orient_normals=True,
                 normal_prior_output=str(tmp_path/'must-not-create.json'))
     def forbidden(*args,**kwargs):raise AssertionError('Axial preparation must not stage numeric arrays')
     monkeypatch.setattr(np,'load',forbidden);monkeypatch.setattr(np,'save',forbidden)
@@ -183,3 +187,52 @@ def test_actual_cuda_hvb_and_sign_write_native_result_stores_without_tensor_file
     with CollectionReader(str(signed)) as store:
         assert len(store.objects('fiber'))==2
         assert len(store.fiber_constraints()['edge_uuid'])==1
+
+
+def test_sign_stage_from_record_family_pins_no_classification_run(tmp_path,monkeypatch):
+    """`classification: record` selects the H/V fibers from the store; no hvb run exists or is pinned."""
+    graph=measured_store(tmp_path,[(0,10,20,False,.5)],isolated_ids=[30])
+    ids=np.asarray(list(map(uid,[10,20,30])))
+    with CollectionReader(str(graph)) as store:source=store.source
+    priors=tmp_path/'priors.json'
+    priors.write_text(json.dumps(dict(format='fiber-outward-priors',source_store=source,
+                                      source_ids=ids.tolist(),agreement=[1,1,1])))
+    seen={}
+    def managed(config,module,source_file):
+        return stages._run_direct_stage(config['workflow_stage'],config)
+    def existing_solver(config,stage,*,data,stats,return_solution):
+        assert stage=='normal_sign' and config['fixed_keep']
+        seen['keep']=data['keep'].tolist()
+        return dict(runs=[dict(converged=True)]),dict(ids=ids,broken=data['keep']<=.5,
+            normal_sign=np.array([-1,1,1]),sign_probability=np.array([.1,.9,.8]))
+    from vesuvius.neural_tracing.fiber_trace_3d import fiber_wrapped_stages as wrapped
+    monkeypatch.setattr(normal,'launch_tensor_solve',managed)
+    monkeypatch.setattr(wrapped,'solve_stage',existing_solver)
+    sign=tmp_path/'sign.vcobj'
+    result=stages.run_stage('sign',dict(database=str(graph),result_store=str(sign),priors=str(priors),
+                                        classification='record',record_family='any'))
+    assert result['input_run_uuid'] is None and seen['keep']==[1.,1.,1.]  # fixture fibers are all tagged
+    signs=stages._fiber_rows(sign,result['run_uuid'])
+    assert [signs[fid]['normal_sign'] for fid in ids]==[-1,1,1]
+    with CollectionReader(str(sign)) as store:
+        definition=next(t for t in store.extension_tables() if t['name']==stages.PREFIX+'inputs')
+        columns=[c['name'] for c in definition['columns']]
+        inputs=[dict(zip(columns,row)) for row in store.extension_rows(definition['name'])]
+    assert all(row['input_run_uuid'] is None for row in inputs)
+    with pytest.raises(ValueError,match='no input run selector'):
+        stages.run_stage('sign',dict(database=str(graph),result_store=str(tmp_path/'other.vcobj'),priors=str(priors),
+                                     classification='record',input_run_uuid=result['run_uuid']))
+
+
+def test_stage_volume_shape_comes_from_the_volume_and_checks_cell_grids(tmp_path):
+    """No shape setting: the grid is read from the volume's metadata; a cell grid of another volume is refused."""
+    from vesuvius.neural_tracing.fiber_trace_3d.fiber_graph_store import require_volume_cell_grid, volume_shape_zyx
+    volume=tmp_path/'volume.zarr';volume.mkdir()
+    (volume/'.zarray').write_text(json.dumps(dict(zarr_format=2,shape=[33592,15761,15761],chunks=[64,64,64],dtype='|u1',
+        compressor=None,fill_value=0,order='C',filters=None)))
+    shape=volume_shape_zyx(dict(volume_locator=str(volume)))
+    assert shape==[33592,15761,15761]
+    with pytest.raises(ValueError,match='volume_locator'):volume_shape_zyx({})
+    require_volume_cell_grid(shape,[1050,493,493],32.,'The fold grid')
+    with pytest.raises(ValueError,match='The fold grid has the grid'):
+        require_volume_cell_grid(shape,[2369,1022,1022],32.,'The fold grid')

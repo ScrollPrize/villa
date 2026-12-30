@@ -36,7 +36,10 @@ struct ArrayMeta {
     std::size_t chunkBytes() const;
     // .zarray of the same array stored uncompressed (the decoded-cache layout).
     Json decodedZarray() const;
-    // .zarray of the decoded chunks stored with lossless Delta3D (as VC3D writes them).
+    // The channel_axis of 4-D vc-delta3d chunks, as the compressor states it; empty for other codecs and ranks.
+    std::string delta3dChannelAxis() const;
+    // .zarray of the decoded chunks stored with lossless Delta3D (as VC3D writes them). 4-D chunks of a
+    // vc-delta3d source with a channel_axis keep that axis and the source's dtype.
     Json delta3dZarray() const;
 };
 

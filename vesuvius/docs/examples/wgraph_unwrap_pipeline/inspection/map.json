@@ -1,0 +1,15 @@
+{
+ "cache": "${RUN}/inspection/cache-s128.vcfc",
+ "out": "${RUN}/inspection/map",
+ "cells": [
+  8000,
+  4000,
+  2000,
+  1000,
+  500,
+  250
+ ],
+ "device": ${GPU},
+ "workers": ${THREADS},
+ "sheet_spacing": 1000
+}

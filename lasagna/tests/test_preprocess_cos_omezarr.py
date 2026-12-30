@@ -1850,7 +1850,7 @@ class PreprocessCosOmezarrTests(unittest.TestCase):
 			run_tiled_inference_3d(
 				adapter.load_model(device=torch.device("cpu")), np.ones((4, 8, 8), dtype=np.uint8),
 				crop_slices=(0, 4, 0, 8, 0, 8), device=torch.device("cpu"),
-				model_adapter=adapter, output_adapter=SpawnFileOutputAdapter(td, delay_s=0.1),
+				model_adapter=adapter, output_adapter=SpawnFileOutputAdapter(td, rendezvous_workers=2),
 				products=(product,), output_regions_zyx={"identity": (0, 0, 0, 4, 8, 8)},
 				full_output_shapes_zyx={"identity": (4, 8, 8)}, tile_size=4,
 				overlap=0, border=0, tmp_dir=td, flush_workers=2,

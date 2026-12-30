@@ -1,93 +1,50 @@
 """Reading OME-Zarr volumes: every pyramid level with its scale, and voxel boxes with retries.
 
-From `transform_utils.py` and `blob_snap.py`, unchanged.
+Zarr v2 stores (OME-NGFF 0.4) and v3 ones (0.5), among them the sharded vc-delta3d volumes
+of the atlas; installing `vc-delta3d[zarr]` registers their codec with zarr.
 """
 
+import re
 import time
+from urllib.parse import urlsplit
 
 import numpy as np
 import zarr
+from zarr.storage import FsspecStore
 
-
-############ TODO REMOVE AND FIX ON SERVER SIDE ############
-import fsspec
-
-
-# Monkey patch the HTTP filesystem to convert 500 errors to 404 for missing chunks
-try:
-    from fsspec.implementations.http import HTTPFileSystem
-
-    original_raise_not_found = HTTPFileSystem._raise_not_found_for_status
-except (ImportError, AttributeError):
-    # Fallback for older fsspec versions
-    original_raise_not_found = (
-        fsspec.implementations.http.HTTPFileSystem._raise_not_found_for_status
-    )
-
-
-def patched_raise_not_found_for_status(self, response, url):
-    """Convert 500 errors to 404 for missing Zarr chunks."""
-    if response.status == 500 and "zarr" in url.lower():
-        # Treat 500 as missing chunk (404) for Zarr URLs
-        from aiohttp.client_exceptions import ClientResponseError
-
-        raise ClientResponseError(
-            request_info=response.request_info,
-            history=response.history,
-            status=404,  # Convert 500 to 404
-            message="Not Found (converted from 500)",
-            headers=response.headers,
-        )
-    else:
-        return original_raise_not_found(self, response, url)
-
-
-# Apply the patch
-try:
-    from fsspec.implementations.http import HTTPFileSystem
-
-    HTTPFileSystem._raise_not_found_for_status = patched_raise_not_found_for_status
-except (ImportError, AttributeError):
-    # Fallback for older fsspec versions
-    fsspec.implementations.http.HTTPFileSystem._raise_not_found_for_status = (
-        patched_raise_not_found_for_status
-    )
-############ TODO REMOVE AND FIX ON SERVER SIDE ############
-
-
-# The public stores intermittently answer a chunk request with a server error even though
-# the chunk is there and reads fine a moment later, so a read is retried before it counts
-# as a failure. Treating those as missing data instead would quietly replace real voxels
-# with the fill value, which is far worse than waiting.
+REWRITER_HOST = "zarr.aws.ash2txt.org"
 PATCH_READ_ATTEMPTS = 3
 PATCH_READ_RETRY_DELAY_S = 0.25
 
 
-def sanity_check_zarr_store(store):
-    """Check if the store is a valid OME-ZARR file."""
-    try:
-        # Basic functionality checks
-        assert store is not None
-        assert hasattr(store, "keys")
-        assert hasattr(store, "attrs")
-    except AssertionError as e:
-        raise ValueError(f"Invalid OME-ZARR file: {store.path}") from e
+async def _check_rewriter_response(response):
+    # The rewriter can report missing chunks as 500. Other errors must reach read_patch.
+    if (response.status == 500 and re.search(r"/\d+[./]\d+[./]\d+$", response.url.path)
+            and (await response.read()).startswith(b"Storage error: File not found:")):
+        raise FileNotFoundError(str(response.url))
 
 
+def multiscales(group):
+    """The group's OME-NGFF multiscales: under `ome` from 0.5 on, at the top before."""
+    attributes = group.attrs.asdict()
+    return attributes.get("ome", attributes)["multiscales"]
 
 
 def open_volume_levels(path: str) -> list:
     """Open every resolution level of an OME-Zarr volume, with its downsampling factor.
 
     Returns [(array, scale), ...] finest first, where `scale` is how many level-0 voxels
-    one voxel of that level spans. Anisotropic levels are not useful to the callers here
-    and are dropped; a store with no readable multiscale metadata comes back as level 0
-    alone, which is what the callers did before this existed.
+    one voxel of that level spans. The metadata gives a level's scale in the axes' unit --
+    voxels in some stores, micrometres in others -- so it is taken relative to the first
+    level's. Anisotropic levels are not useful to the callers here and are dropped; a store
+    with no readable multiscale metadata comes back as level 0 alone.
     """
-    store = zarr.open(path, mode="r")
-    sanity_check_zarr_store(store)
+    options = None
+    if urlsplit(str(path)).hostname == REWRITER_HOST:
+        options = {"raise_for_status": _check_rewriter_response}
+    store = zarr.open_group(path, mode="r", storage_options=options)
     try:
-        datasets = store.attrs["multiscales"][0]["datasets"]
+        datasets = multiscales(store)[0]["datasets"]
     except (KeyError, IndexError, TypeError):
         return [(store["0"], 1.0)]
 
@@ -106,18 +63,27 @@ def open_volume_levels(path: str) -> list:
             continue
     if not levels:
         return [(store["0"], 1.0)]
-    return sorted(levels, key=lambda level: level[1])
-
-
+    levels.sort(key=lambda level: level[1])
+    finest = levels[0][1]
+    # Rounded, since 17.28 / 8.64 need not be exactly 2, and a session finds its level again
+    # by its scale.
+    return [(array, round(scale / finest, 6)) for array, scale in levels]
 
 
 def by_z_range(array):
     """Whether a box of `array` can be read as byte ranges: a zarr v2 array behind fsspec
     whose chunks are stored raw (no compressor, no filter) in C order. Then the planes
     z0..z1 of a chunk are one contiguous run of bytes."""
-    store = getattr(array, "store", None)
-    return (isinstance(store, zarr.storage.FSStore) and array._compressor is None
-            and not array._filters and array.order == "C")
+    metadata = array.metadata
+    return (isinstance(array.store, FsspecStore) and metadata.zarr_format == 2
+            and metadata.compressor is None and not metadata.filters and metadata.order == "C")
+
+
+def blocking(fs):
+    """The blocking twin of a zarr store's asynchronous filesystem (fsspec keeps one of each)."""
+    if hasattr(fs, "sync_fs"):          # a wrapper around a filesystem that only blocks
+        return fs.sync_fs
+    return type(fs)(**{**fs.storage_options, "asynchronous": False})
 
 
 def read_z_ranges(array, lo, hi):
@@ -128,20 +94,19 @@ def read_z_ranges(array, lo, hi):
     lo, hi = np.asarray(lo, int), np.asarray(hi, int)
     chunk = np.asarray(array.chunks)
     plane = int(np.prod(chunk[1:])) * array.dtype.itemsize
-    store = array.store
+    base = "/".join(part.rstrip("/") for part in (array.store.path, array.path) if part)
     first, last = lo // chunk, -(-hi // chunk)
-    out = np.full(tuple(hi - lo), array.fill_value, array.dtype)
+    out = np.full(tuple(hi - lo), 0 if array.fill_value is None else array.fill_value, array.dtype)
     places, urls, starts, ends = [], [], [], []
     for index in np.ndindex(*(last - first)):
         index = first + np.asarray(index)
         corner = index * chunk
         a, b = np.maximum(lo, corner), np.minimum(hi, corner + chunk)
-        key = store._normalize_key(array._chunk_key(tuple(int(i) for i in index)))
-        urls.append(f"{store.path.rstrip('/')}/{key}")
+        urls.append(f"{base}/{array.metadata.encode_chunk_key(tuple(int(i) for i in index))}")
         starts.append(int(a[0] - corner[0]) * plane)
         ends.append(int(b[0] - corner[0]) * plane)
         places.append((a, b, corner))
-    found = store.fs.cat_ranges(urls, starts, ends, on_error="return")
+    found = blocking(array.store.fs).cat_ranges(urls, starts, ends, on_error="return")
     for (a, b, corner), data, start, end in zip(places, found, starts, ends):
         if isinstance(data, FileNotFoundError):
             continue

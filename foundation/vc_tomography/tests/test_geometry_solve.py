@@ -698,16 +698,11 @@ def test_the_reconstructions_poses_are_the_models():
         G.scan_poses(dict(cal, parameters=dict(cal["parameters"], scans=cal["parameters"]["scans"][:1])), angles, heights)
 
 
-def test_the_poses_hold_a_scans_tilt_about_the_beam():
-    """A scan that holds the sample tilted against the first (its rotation's x and y, about the sample's origin at
-    about_height). A point of the sample is put through the independent projection of the tilted scan, and the pixel
-    through the calibration's poses: it is the point's own distance across the beam and its own slice, but for the
-    tilt's part about the direction across the beam, which moves the rows by the point's depth along the ray (no
-    pose holds that). Without the tilt in the poses both are off."""
-    rng = np.random.default_rng(16)
+def _two_scans_calibrated(tilt, about):
+    """two helical scans, the second moved, tilted by `tilt` about the height `about`; the calibration that holds
+    them (its parameters as solved: the truth), with their recorded angles and heights"""
     stretches = [("rest1", PER_TURN), ("helix", 4 * PER_TURN), ("rest2", PER_TURN)]
     shared = dict(roll=TRUTH["roll"], height_once=TRUTH["height_once"], axis_twice=TRUTH["axis_twice"])
-    tilt, about = (4e-4, -3e-4, 0.0), -350.0
     first = Scan(stretches, index=0, axis=TRUTH["axis"], axial_scale=TRUTH["axial_scale"], height=TRUTH["height"], **shared)
     second = Scan(stretches, index=1, axis=TRUTH["axis"] + 230.0, axis_slope=-2e-4, axial_scale=3.1e-3, height=TRUTH["height"] - 1.3, d=(7.0, -4.0), rotation=tilt, about=about, **shared)
     scans = (first, second)
@@ -720,6 +715,18 @@ def test_the_poses_hold_a_scans_tilt_about_the_beam():
                parameters=dict(roll=TRUTH["roll"], stage=dict(height_once=list(TRUTH["height_once"]), axis_twice=list(TRUTH["axis_twice"])), about_height=about, scans=held))
     angles = [np.concatenate([st["angle_deg"] for st in sc.stretches]) for sc in scans]
     heights = [np.concatenate([st["rows"] for st in sc.stretches]) for sc in scans]
+    return second, offsets, held, cal, angles, heights
+
+
+def test_the_poses_hold_a_scans_tilt_about_the_beam():
+    """A scan that holds the sample tilted against the first (its rotation's x and y, about the sample's origin at
+    about_height). A point of the sample is put through the independent projection of the tilted scan, and the pixel
+    through the calibration's poses: it is the point's own distance across the beam and its own slice, but for the
+    tilt's part about the direction across the beam, which moves the rows by the point's depth along the ray (no
+    pose holds that). Without the tilt in the poses both are off."""
+    rng = np.random.default_rng(16)
+    tilt, about = (4e-4, -3e-4, 0.0), -350.0
+    second, offsets, held, cal, angles, heights = _two_scans_calibrated(tilt, about)
     poses, left_out = G.scan_poses(cal, angles, heights)
     level = dict(cal, parameters=dict(cal["parameters"], scans=[held[0], dict(held[1], rotation=[0.0, 0.0, 0.0])]))
     plain, nothing = G.scan_poses(level, angles, heights)
@@ -751,6 +758,22 @@ def test_the_poses_hold_a_scans_tilt_about_the_beam():
             else:
                 without = max(without, abs(u - s), abs(h - (p[2] + origin)))
     assert worst < 2e-3 < 0.05 < deep and without > 0.15
+
+
+def test_the_poses_turn_a_scan_back_by_its_angle_offset():
+    """A scan turned about the axis against the anchor (angle_offset_deg: PHerc0358's TA holds what HA holds 3.45
+    frames later): its frame recorded at the angle a holds the sample at a + offset, so its poses' angles are the
+    recorded ones plus the offset and nothing else of them changes; the anchor's poses, and the scan's own frame
+    (a rigid motion of its volume), are untouched."""
+    _, _, held, cal, angles, heights = _two_scans_calibrated((0.0, 0.0, 0.0), 0.0)
+    plain, _ = G.scan_poses(cal, angles, heights)
+    turned = dict(cal, parameters=dict(cal["parameters"], scans=[held[0], dict(held[1], angle_offset_deg=0.1035)]))
+    poses, _ = G.scan_poses(turned, angles, heights)
+    assert np.allclose(poses[1]["angle_deg"], plain[1]["angle_deg"] + 0.1035, rtol=0, atol=1e-9)
+    for k in plain[1]:
+        if k != "angle_deg":
+            assert np.array_equal(np.asarray(poses[1][k]), np.asarray(plain[1][k])), k
+    assert all(np.array_equal(np.asarray(poses[0][k]), np.asarray(plain[0][k])) for k in plain[0])
 
 
 def test_a_tiles_own_views_under_a_pitched_axis():
