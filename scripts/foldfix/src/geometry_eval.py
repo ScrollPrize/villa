@@ -35,7 +35,7 @@ JUNE = Path.home() / ("workspace/vesuvius-builds/foldfix-gate/june-mesh/"
 sys.path.insert(0, str(HERE))
 from localizer import quad_signals  # noqa: E402
 
-_FIT = HERE / "vendor" / "scrollphase_repair_3135" / "fit.py"
+_FIT = HERE.parent / "vendor" / "scrollphase_repair_3135" / "fit.py"
 if not _FIT.exists():
     _FIT = HERE / "scrollphase_repair_3135" / "fit.py"
 spec = importlib.util.spec_from_file_location("fit3135", _FIT)

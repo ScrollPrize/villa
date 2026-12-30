@@ -27,7 +27,7 @@ from harmonic import harmonic_fill  # noqa: E402
 
 JUNE = Path.home() / ("workspace/vesuvius-builds/foldfix-gate/june-mesh/"
                       "20260623143441-on-20260411134726-2.4um.tifxyz")
-_FIT = HERE / "vendor" / "scrollphase_repair_3135" / "fit.py"
+_FIT = HERE.parent / "vendor" / "scrollphase_repair_3135" / "fit.py"
 if not _FIT.exists():
     _FIT = HERE / "scrollphase_repair_3135" / "fit.py"
 spec = importlib.util.spec_from_file_location("fit3135", _FIT)

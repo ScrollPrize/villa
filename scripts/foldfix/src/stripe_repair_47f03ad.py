@@ -1,3 +1,15 @@
+# Third-party code — attribution and license notice.
+#
+# This file is the Cubic Hermite stripe-repair implementation from
+# ScrollPrize/villa PR #3120 (commit 47f03ad), authored by leroyality.
+# It is included in FoldFix verbatim for reproduction of the #3120
+# output on the June PHercParis4 mesh.
+#
+# The Vesuvius Challenge villa repository is MIT-licensed
+# (Copyright 2024 Vesuvius Challenge). This file remains under that
+# MIT license and copyright; it is NOT covered by the FoldFix package
+# LICENSE (Nick Savage / Everything Savage LLC), which applies to
+# FoldFix's own files only. See NOTICE.md.
 """Curvature-preserving C1 Cubic Hermite strip & seam-gap repair for tifxyz meshes.
 
 Addresses ScrollPrize/villa Issue #2923:

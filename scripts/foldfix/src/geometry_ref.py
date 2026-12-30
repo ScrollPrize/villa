@@ -1,3 +1,10 @@
+# Fetched reference — provenance note.
+#
+# This file was fetched as a reference during the FoldFix build and is
+# recorded as a "fetched reference" in RESULTS.md. It is not imported
+# by any FoldFix pipeline script and no FoldFix result depends on it.
+# No license is asserted over this file by the FoldFix package LICENSE;
+# see NOTICE.md.
 """Frame construction, ray sampling, and independent bounds on exported quads."""
 
 from __future__ import annotations
