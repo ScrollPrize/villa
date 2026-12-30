@@ -1,0 +1,61 @@
+{
+  "method": "plate",
+  "anchors": "A",
+  "mask": "mask_final.npz",
+  "regions": [
+    {
+      "component": 1,
+      "method": "plate",
+      "anchors": "A",
+      "window_rows": [
+        1597,
+        1612
+      ],
+      "window_cols": [
+        8056,
+        8075
+      ],
+      "hole_knots": 40,
+      "aux_hole_knots": 8,
+      "mask_knots": 32,
+      "fill_vs_hermite_max_vx": 7.743794967148897,
+      "fill_vs_hermite_mean_vx": 3.845719211605617
+    },
+    {
+      "component": 2,
+      "method": "plate",
+      "anchors": "A",
+      "window_rows": [
+        1583,
+        1637
+      ],
+      "window_cols": [
+        6960,
+        7019
+      ],
+      "hole_knots": 264,
+      "aux_hole_knots": 240,
+      "mask_knots": 24,
+      "fill_vs_hermite_max_vx": 10.095118260982954,
+      "fill_vs_hermite_mean_vx": 4.85435503878528
+    },
+    {
+      "component": 3,
+      "method": "plate",
+      "anchors": "A",
+      "window_rows": [
+        1608,
+        1622
+      ],
+      "window_cols": [
+        5906,
+        5921
+      ],
+      "hole_knots": 56,
+      "aux_hole_knots": 0,
+      "mask_knots": 56,
+      "fill_vs_hermite_max_vx": 11.664052115660567,
+      "fill_vs_hermite_mean_vx": 4.071808536427121
+    }
+  ]
+}

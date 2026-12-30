@@ -1,0 +1,112 @@
+{
+  "excluded_degenerate_quads": [
+    [
+      2374,
+      5329
+    ],
+    [
+      2374,
+      5330
+    ],
+    [
+      2374,
+      5331
+    ],
+    [
+      2374,
+      5332
+    ],
+    [
+      2374,
+      5333
+    ],
+    [
+      2374,
+      5334
+    ],
+    [
+      2374,
+      5335
+    ],
+    [
+      2374,
+      5336
+    ],
+    [
+      2374,
+      5337
+    ]
+  ],
+  "regions": [
+    {
+      "component": 902,
+      "component_vertices": 1216,
+      "seed_quad_rows": [
+        1613,
+        1614,
+        1615,
+        1616
+      ],
+      "reversed_quad_rows": [
+        1614,
+        1615,
+        1616
+      ],
+      "band_quad_rows": [
+        1613,
+        1616
+      ],
+      "mask_vertices": 40,
+      "mask_vertex_rows": [
+        1613,
+        1617
+      ],
+      "mask_vertex_cols": [
+        5910,
+        5917
+      ]
+    },
+    {
+      "component": 933,
+      "component_vertices": 960,
+      "seed_quad_rows": [
+        1604
+      ],
+      "reversed_quad_rows": [],
+      "band_quad_rows": [
+        1604,
+        1604
+      ],
+      "mask_vertices": 16,
+      "mask_vertex_rows": [
+        1604,
+        1605
+      ],
+      "mask_vertex_cols": [
+        8062,
+        8069
+      ]
+    },
+    {
+      "component": 934,
+      "component_vertices": 32,
+      "seed_quad_rows": [
+        1610
+      ],
+      "reversed_quad_rows": [],
+      "band_quad_rows": [
+        1610,
+        1610
+      ],
+      "mask_vertices": 16,
+      "mask_vertex_rows": [
+        1610,
+        1611
+      ],
+      "mask_vertex_cols": [
+        6986,
+        6993
+      ]
+    }
+  ]
+}

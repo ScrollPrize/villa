@@ -1,0 +1,12 @@
+{
+  "input_valid_vertices": 19554616,
+  "input_valid_moved_in_fixed": 0,
+  "input_valid_bit_identical": 19554616,
+  "changed_outside_mask_vs_hermite": 0,
+  "mask_vertices": 112,
+  "mask_vertices_changed_vs_hermite": 112,
+  "filled_vertices_hermite": 718376,
+  "filled_vertices_fixed": 718376,
+  "still_invalid_fixed": 1747776,
+  "mask_subset_of_filled": true
+}

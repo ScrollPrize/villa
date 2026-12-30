@@ -1,0 +1,43 @@
+{
+  "base_mask_vertices": 72,
+  "final_mask_vertices": 112,
+  "extra_vertices_vs_stage2": 40,
+  "regions": [
+    {
+      "component": 1,
+      "mask_vertices": 32,
+      "mask_vertex_rows": [
+        1603,
+        1606
+      ],
+      "mask_vertex_cols": [
+        8062,
+        8069
+      ]
+    },
+    {
+      "component": 2,
+      "mask_vertices": 24,
+      "mask_vertex_rows": [
+        1609,
+        1611
+      ],
+      "mask_vertex_cols": [
+        6986,
+        6993
+      ]
+    },
+    {
+      "component": 3,
+      "mask_vertices": 56,
+      "mask_vertex_rows": [
+        1612,
+        1618
+      ],
+      "mask_vertex_cols": [
+        5910,
+        5917
+      ]
+    }
+  ]
+}
