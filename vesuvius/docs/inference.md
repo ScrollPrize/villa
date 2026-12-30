@@ -86,24 +86,29 @@ and PHerc. 0814, with the probabilities cut at 0.2. The reference is the surface
 predicts on the registered 2.4 um scan (a separate model on PHerc. 0139, the same model on
 PHerc. 0814), not a hand label:
 
-| Test-time augmentation | Sigma scale | Network runs | Merged sheets per cm² | Missed surface | False surface |
-| --- | --- | --- | --- | --- | --- |
-| none (`--disable_tta`) | 8 | 1x | 20.5 | 14.8% | 12.9% |
-| none (`--disable_tta`) | 4 | 1x | 11.5 | 15.5% | 11.2% |
-| `alternating` | 4 | 1x | 9.3 | 15.3% | 10.0% |
-| `mirroring` (default) | 8 | 8x | 8.7 | 15.3% | 9.9% |
-| `mirroring` | 4 | 8x | 5.7 | 16.2% | 8.9% |
+| Test-time augmentation | Sigma scale | Network runs | Merged sheets per cm² | Holes per cm² | Missed surface | False surface |
+| --- | --- | --- | --- | --- | --- | --- |
+| none (`--disable_tta`) | 8 | 1x | 22.2 | 179.0 | 15.3% | 13.9% |
+| none (`--disable_tta`) | 4 | 1x | 12.2 | 169.0 | 16.0% | 12.2% |
+| `alternating` | 4 | 1x | 10.3 | 163.7 | 15.6% | 10.9% |
+| `mirroring` (default) | 8 | 8x | 10.4 | 156.5 | 15.7% | 10.9% |
 
-These numbers come from a separate implementation that normalizes each patch by z-score and counts the
-patch index from the corner of each box. `vesuvius.predict` uses the CT normalization stored with this
-model. On one 576 voxel cube the two agree with a Dice of 0.99.
+Missed surface is reference with no prediction within 2 voxels, a hole is one connected piece of it,
+and false surface is prediction more than 4 voxels from the reference. One box holds most of the drop
+in merged sheets. If eight runs per patch are affordable, use `mirroring` with a sigma scale of 4: in a
+separate implementation it had the fewest merged sheets, holes and false surface.
 
-At the same cut the other four rows mark 7% to 14% fewer voxels than the first, so choose
-`--threshold_value` again after changing these settings.
+At the same cut the other three rows mark 8% to 11% fewer voxels than the first, so choose
+`--threshold_value` again after changing these settings. With the default cut of 0.5 they miss more
+surface unless the cut is lowered.
+
+On 24 boxes of the public surface labels (six scrolls) the gain was smaller: missed surface, false
+surface and filled gaps together fell by about 3% at the same number of marked voxels, and nearly all
+of that came from the wider window.
 
 The index is counted in the grid of the whole volume, so `--num_parts`, `--bbox` and
-`--batch_size` do not change which way a patch is mirrored. It only helps where patches overlap:
-with `--overlap 0` most voxels are predicted once, in one orientation.
+`--batch_size` do not change which way a patch is mirrored. Alternating only helps where patches
+overlap: with `--overlap 0` most voxels are predicted once, in one orientation.
 
 Mirroring moves the voxels of a direction output, such as surface normals, but does not turn the
 directions. `alternating` therefore refuses models with a target whose name or `task_type` contains
