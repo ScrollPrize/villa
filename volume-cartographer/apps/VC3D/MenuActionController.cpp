@@ -839,7 +839,7 @@ void MenuActionController::beginOpenDataSampleOpenTask(
     // Create the project and its sample store, then populate them in the worker.
     const auto author = interactive ? objectStoreAuthor() : CState::storeAuthor();
     const auto projectPath = newProject ? newProject->path
-                                        : vc3d::opendata::sampleProjectPath(vc3d::projectsDirectory().toStdString(), sample);
+                                        : vc3d::opendata::sampleProjectPath(vc3d::qStringToPath(vc3d::projectsDirectory()), sample);
     const auto projectName = newProject ? newProject->name : (sample.id.empty() ? std::string("Open Data Sample") : sample.id);
     const bool populateProject = !std::filesystem::exists(projectPath);
     QString setupError;
