@@ -4,7 +4,7 @@ This release targets a local CPU workflow. The measured environment used 64-bit 
 
 ## Offline checks
 
-Run `python verify.py` to check all listed SHA-256 digests, compare the wheel to the source files, reconstruct the five geometry summary tables from per-case counts and verify the CT bound arithmetic. The manifest excludes only itself. The ZIP digest is supplied separately with the download.
+Run `python verify.py` to check all listed SHA-256 digests, compare the wheel to the source files, reconstruct the five geometry summary tables from per-case counts and verify the CT bound arithmetic. The manifest excludes only itself; `verify.py` additionally tolerates FIXES.md (the audit record) and fails on any other unlisted file. The ZIP digest is supplied separately with the download.
 
 Run `python verify.py --full` after installing the project dependencies. To test the wheel specifically use `python verify.py --full --installed` in the environment with the wheel installed. This also performs the following checks.
 

@@ -48,3 +48,48 @@ lost, as RESULTS.md states precisely). The automatic method's own
 per-region record (74 improved / 15 tied / 38 lost) is fully derivable
 from the included `evidence/summary/regions.csv`. The number as
 stated is accurate for the pin trial, so the text stands.
+
+## Addendum — 2026-12-29, Knights go-getter framing fixes (1095)
+
+The audit above verified every recomputable number digit-for-digit and
+required no text fixes on that standard. Knights' hostile framing pass
+(KNIGHTS-TO-TIGHTS-1095) then found emphasis and scope problems the
+digit audit did not cover. Each was re-verified first-hand against the
+shipped tables before editing (per-region records recounted from
+`regions.csv`: automatic 74/15/38, pin 86/19/22; winding shares
+recomputed from `evidence/reading/winding.csv`). Applied:
+
+- SUBMISSION.md Failures bullet now states the automatic method's own
+  losses first (38 of 127 regions; w058 −152 within-3 / +208 severe;
+  extension −1,238 / +374) before the simulated pin's 22.
+- Selection framing: "127 of 736 eligible boxes with complete cached
+  M7 support (569 excluded for missing cached blocks, 40 for benchmark
+  overlap)" in README.md and SUBMISSION.md.
+- Ink headline carries its construction: retrospective per-winding
+  oracle thresholds, no deployable cutoff measured; T041 share 64.4%
+  and PHerc. 1447 share +466 (3.9%) stated next to +11,867; pooled AP
+  0.7782 vs 0.7706 with the 3-of-6 winding split stated.
+- w062 concentration (+4,718 of +6,365) and the w058 automatic
+  regression stated in README.md; Euclidean +3,530 beside the normal
+  +6,365.
+- Simulated-pin bullet carries the sign-accuracy bar (>87.5%) and the
+  center comparator's better RMS/worst case.
+- Freeze wording downgraded to "author-attested, not independently
+  timestamped" in README.md, RESULTS.md and verification/PROTOCOL.md;
+  the dangling `verification/transfer/transfer.py` pointer removed
+  from PROTOCOL.md (the file is not in the package).
+- `verify.py` scope stated precisely in README.md (one-case replay +
+  recount + offline audits; the 3,615-row replay is a separate
+  cached-input command), and `hashes()` now fails on unlisted files
+  (allowlist: SHA256SUMS itself and this file).
+- SUBMISSION.md no longer calls itself a draft; README.md links villa
+  PR #3228; `NOTICE` added scoping the MIT license to code only
+  (derived data keep their source terms, see SOURCES.md).
+- SHA256SUMS regenerated for the changed files (NOTICE now listed);
+  `verify.py` passes.
+
+Not applied: the included-vs-excluded covariate table (a data
+addition, not a framing fix) and the orientation-reversal tests/UI
+anchoring (code work) — recorded here as open items from the same
+review.
+

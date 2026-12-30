@@ -56,7 +56,7 @@ All 108 historical controls matched. These are retrospective pixel-ranking measu
 
 ## Evidence trail
 
-- [Protocol](verification/PROTOCOL.md) and [reading plan](verification/READING-PLAN.md). The correction was frozen before scoring the new cases. The downstream check and support study are separate from the primary endpoints.
+- [Protocol](verification/PROTOCOL.md) and [reading plan](verification/READING-PLAN.md). The correction was frozen before scoring the new cases (author-attested; the plan is recorded with the release and is not independently timestamped). The downstream check and support study are separate from the primary endpoints.
 - [All per-case changes](evidence/summary/regions.csv), [paired sensitivity](evidence/summary/paired.csv), [sign thresholds](evidence/summary/sign.csv) and [comparison plates](evidence/plates/README.md).
 - [Replay instructions](verification/REPLAY.md). All 3,615 score rows were matched on cached M7 inputs and archived guided coordinates. The original guided solver was not independently rerun across the entire collection during the final audit.
 - [Known issue](evidence/issue3076/README.md) and [support bound](evidence/support/README.md). Both are diagnostic checks. Neither certifies the correct layer.

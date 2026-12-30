@@ -61,6 +61,18 @@ def hashes():
                 (ROOT / name).read_bytes() == w.read(name[4:]),
                 "wheel source mismatch " + name,
             )
+    allowed_unlisted = {"SHA256SUMS", "FIXES.md"}
+    for p in sorted(ROOT.rglob("*")):
+        if not p.is_file() or p.is_symlink():
+            continue
+        rel = p.relative_to(ROOT).as_posix()
+        parts = rel.split("/")
+        if ".git" in parts or "__pycache__" in parts:
+            continue
+        require(
+            rel in paths or rel in allowed_unlisted,
+            "unlisted file " + rel,
+        )
     print(
         f"PASS   {len(paths)} file checksums   wheel matches the included source",
         flush=True,

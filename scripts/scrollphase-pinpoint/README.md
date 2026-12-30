@@ -8,7 +8,7 @@ Start with [START-HERE.html](START-HERE.html) in an extracted copy of the releas
 
 ## The result worth checking first
 
-On 127 newly masked 64 × 64 regions of PHerc. 1447, **automatic Pinpoint put 6,365 more mesh positions within three voxels of the reference** than Repair. It reduced deviations greater than ten voxels by **867**. On a separate known-ink check it recovered **11,867 additional labeled pixels at the same 69,518 false calls**, with gains in five of six windings. These counts are reproducible from the included tables and anonymized decision records.
+On 127 newly masked 64 × 64 regions of PHerc. 1447 — 127 of 736 eligible boxes with complete cached M7 support (569 excluded for missing cached blocks, 40 for benchmark overlap) — **automatic Pinpoint put 6,365 more mesh positions within three voxels of the reference** than Repair (within three voxels in 3D: +3,530). It reduced deviations greater than ten voxels by **867**. The gain is concentrated in winding w062 (+4,718 of the +6,365); on w058 the automatic method regressed (−152 within three voxels, severe deviations +208). On a separate known-ink check it recovered **11,867 additional labeled pixels at the same 69,518 false calls**, with gains in five of six windings. That ink comparison is retrospective: its thresholds are fitted per winding and per method on the labeled pixels (oracle thresholds; no deployable cutoff was measured). 64.4% of the ink gain is one winding (PHerc. 814 T041, +7,641); the gain on PHerc. 1447 itself is +466 (3.9%). Threshold-free AP is 0.7782 for automatic Pinpoint vs 0.7706 for Repair pooled, and automatic AP loses on three of the six windings. These counts are reproducible from the included tables and anonymized decision records.
 
 One *simulated* depth observation per region reduced deviations above ten voxels from **9,438 to 5,857** against Repair. A person must still find the right layer in CT. On the supplementary group of 54 regions the automatic method alone increased the severe count, from 2,080 to 2,454. This is a tool for reviewed edits. Keep the original and compare alternatives.
 
@@ -21,7 +21,7 @@ One *simulated* depth observation per region reduced deviations above ten voxels
 | Automatic plus simulated selected measurement | 462,435 | 88.90% | 5,857 | 410,272 |
 | Same correction rounded to the UI's half voxel | 462,411 | 88.89% | 5,850 | 410,165 |
 
-See [results and limitations](RESULTS.md), [technical method](METHOD.md), [the known-ink check](evidence/reading/README.md) and the [submission draft](SUBMISSION.md). The endpoints measure agreement with a published surface or labels. We make no claim of finding new text.
+See [results and limitations](RESULTS.md), [technical method](METHOD.md), [the known-ink check](evidence/reading/README.md) and the [submission](SUBMISSION.md). Pinpoint 0.1.0 is filed as [ScrollPrize/villa PR #3228](https://github.com/ScrollPrize/villa/pull/3228). The endpoints measure agreement with a published surface or labels. We make no claim of finding new text.
 
 ## Try it
 
@@ -81,7 +81,7 @@ python verification/w058.py w058-work --cache pinpoint-inputs --fetch --test-exp
 ## Evidence and verification
 
 - [Geometry](verification/REPLAY.md) includes acquisition instructions, exclusions, the saved full-precision M7 profiles for one real gap, and an optional full upstream comparison. The default `python verification/replay.py` checks all 15 methods on that gap.
-- [Summary tables](evidence/summary/) cover 241 regions across four cohorts. `python verification/counts.py` recounts all 3,615 rows and the CT bounds using the standard library. The pre-score plan is in [PROTOCOL.md](verification/PROTOCOL.md). Use cohort **and** case as the key.
+- [Summary tables](evidence/summary/) cover 241 regions across four cohorts. `python verification/counts.py` recounts all 3,615 rows and the CT bounds using the standard library. `python verify.py --full` runs the one-case geometry replay, the table recount and the offline audits; the full 3,615-row replay is a separate cached-input command (see [REPLAY.md](verification/REPLAY.md)). The pre-score plan is in [PROTOCOL.md](verification/PROTOCOL.md); the plan is recorded with the release and the freeze is author-attested, not independently timestamped. Use cohort **and** case as the key.
 - [Reading](evidence/reading/REPLAY.md) separates an offline audit of labeled calls from the optional, computationally expensive V3 prediction replay. The latter needs external model and scan files. [READING-PLAN.md](verification/READING-PLAN.md) specifies the downstream check.
 - [CT support](evidence/support/README.md) describes 65 review windows, the verified export, the proof and the interactive view. [Three visual comparisons](evidence/plates/README.md) include a failure case.
 - [Provenance](SOURCES.md) identifies software, data and their separate licenses. This package contains derived examples, results, a complete synthetic test and instructions for retrieving original inputs. The full scans, external checkpoints and external comparator source stay with their publishers.
