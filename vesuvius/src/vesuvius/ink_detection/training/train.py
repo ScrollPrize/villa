@@ -757,6 +757,8 @@ def _run_training(request: TrainingRequest) -> int:
     benchmark_started_at = None
     benchmark_data_wait_seconds = 0.0
     benchmark_measured_steps = 0
+    # Warmup is counted from this run's first step, so resumed runs warm up too.
+    benchmark_warmup_end = start_step + config.benchmark.warmup_steps
     if config.benchmark.enabled and config.benchmark.warmup_steps == 0:
         if accelerator.device.type == "cuda":
             torch.cuda.synchronize(accelerator.device)
@@ -905,10 +907,10 @@ def _run_training(request: TrainingRequest) -> int:
                             ema_value.copy_(model_value)
 
         if config.benchmark.enabled:
-            if step >= config.benchmark.warmup_steps:
+            if step >= benchmark_warmup_end:
                 benchmark_data_wait_seconds += fetch_seconds
                 benchmark_measured_steps += 1
-            if step + 1 == config.benchmark.warmup_steps:
+            if step + 1 == benchmark_warmup_end:
                 if accelerator.device.type == "cuda":
                     torch.cuda.synchronize(accelerator.device)
                     torch.cuda.reset_peak_memory_stats(accelerator.device)
@@ -1259,11 +1261,20 @@ def _run_training(request: TrainingRequest) -> int:
             write_sampling_audit(step + 1)
 
     accelerator.wait_for_everyone()
-    if config.benchmark.enabled:
+    benchmark_output_path = Path(
+        config.benchmark.output_path or config.out_dir / "benchmark_summary.json"
+    )
+    if config.benchmark.enabled and benchmark_measured_steps == 0:
+        # Remove an earlier run's summary so it is not read as this run's result.
+        if accelerator.is_main_process:
+            benchmark_output_path.unlink(missing_ok=True)
+        accelerator.print(
+            f"benchmark skipped: no steps left to measure after "
+            f"{config.benchmark.warmup_steps} warmup steps from step {start_step}"
+        )
+    elif config.benchmark.enabled:
         if accelerator.device.type == "cuda":
             torch.cuda.synchronize(accelerator.device)
-        if benchmark_started_at is None:
-            raise RuntimeError("benchmark timer never started")
         summary = benchmark_summary(
             elapsed_seconds=time.perf_counter() - benchmark_started_at,
             measured_steps=benchmark_measured_steps,
@@ -1288,14 +1299,10 @@ def _run_training(request: TrainingRequest) -> int:
             }
         )
         if accelerator.is_main_process:
-            output_path = (
-                config.benchmark.output_path
-                or config.out_dir / "benchmark_summary.json"
-            )
-            with Path(output_path).open("w", encoding="utf-8") as stream:
+            with benchmark_output_path.open("w", encoding="utf-8") as stream:
                 json.dump(summary, stream, indent=2, sort_keys=True)
                 stream.write("\n")
-            accelerator.print(f"benchmark_summary={output_path}")
+            accelerator.print(f"benchmark_summary={benchmark_output_path}")
     return 0
 
 
