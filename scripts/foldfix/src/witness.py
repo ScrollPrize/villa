@@ -1,4 +1,9 @@
-"""FoldFix stage 2 — witness proof.
+"""FoldFix witness proof.
+
+Default pairing is the stage-3 final configuration behind the published
+report (evidence/witness_report.json): mask_final.npz (112 knots) against
+the dilated plate output in out_plateA_d1. (Earlier stage-2 defaults —
+mask.npz and june_fixed — reproduce the superseded stage-2 report.)
 
 Compares, vertex by vertex over the full grid:
   input vs fixed:  every vertex valid in the June INPUT must be
@@ -28,11 +33,11 @@ def plane(source, name):
             return np.asarray(im, dtype=np.float32)
     if source == "hermite":
         return np.load(HERE / "june_repaired_47f03ad" / f"{name}.npy")
-    return np.load(HERE / "june_fixed" / f"{name}.npy")
+    return np.load(HERE / "out_plateA_d1" / f"{name}.npy")
 
 
 def main():
-    mask = np.load(HERE / "mask.npz")["mask"]
+    mask = np.load(HERE / "mask_final.npz")["mask"]
     valid_in = np.ones(mask.shape, bool)
     valid_h = np.ones(mask.shape, bool)
     valid_f = np.ones(mask.shape, bool)
