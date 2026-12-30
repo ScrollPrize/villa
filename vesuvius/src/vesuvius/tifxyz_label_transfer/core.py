@@ -234,6 +234,7 @@ class MappingStats:
     seam_filled_pixels: int = 0
     seam_blocked_pixels: int = 0
     inherited_filled_pixels: int = 0
+    skipped_pixels: int = 0
     distance_sum: float = 0.0
     distance_min: float = math.inf
     distance_max: float = 0.0
@@ -282,6 +283,8 @@ class MappingStats:
             if self.target_surface_valid
             else 0.0
         )
+        if self.skipped_pixels:
+            coverage = None
         result = {
             "target_pixels": self.target_pixels,
             "target_surface_valid_pixels": self.target_surface_valid,
@@ -289,6 +292,7 @@ class MappingStats:
             "seam_filled_pixels": self.seam_filled_pixels,
             "seam_blocked_pixels": self.seam_blocked_pixels,
             "inherited_filled_pixels": self.inherited_filled_pixels,
+            "skipped_pixels": self.skipped_pixels,
             "mapping_coverage": coverage,
             "distance_mean": (
                 self.distance_sum / self.mapped_pixels
@@ -1353,11 +1357,14 @@ def transfer_array(
             [
                 Tuple[int, int, int, int],
                 Sequence[NDArray],
-                NDArray[np.uint8],
+                Optional[NDArray[np.uint8]],
             ],
             None,
         ]
     ] = None,
+    skip_empty_label_tiles: bool = False,
+    sparse_block_size: int = 512,
+    sparse_max_active_fraction: Optional[float] = 0.60,
 ) -> Tuple[
     Optional[NDArray],
     Optional[NDArray[np.uint8]],
@@ -1384,8 +1391,39 @@ def transfer_array(
     With ``materialize_output=False``, ``tile_callback`` receives
     ``(bounds, labels, validity)`` in row-major order without full output arrays.
     ``rasterizer="auto"`` uses vc_reader with prepared surface geometry.
+
+    With ``skip_empty_label_tiles=True``, target tiles whose entire reachable
+    source UV support falls outside non-``fill_value`` source blocks skip native
+    rasterization. Label outputs are reset to ``fill_value``, matching dense
+    transfer into ``fill_value``-initialized buffers. Skipped tiles have no
+    geometry: if any tile is skipped, the returned validity is ``None``,
+    ``tile_callback`` receives ``None`` validity for skipped tiles, and
+    ``MappingStats.skipped_pixels`` counts their pixels, which makes
+    ``mapping_coverage`` unavailable. This requires ``fill_seams=False``,
+    ``label_offset_yx=(0.0, 0.0)``, and ``valid_output=None`` /
+    ``distance_output=None``.
     """
 
+    if skip_empty_label_tiles:
+        if fill_seams:
+            raise ValueError(
+                "skip_empty_label_tiles requires fill_seams=False"
+            )
+        if tuple(label_offset_yx) != (0.0, 0.0):
+            raise ValueError(
+                "skip_empty_label_tiles requires label_offset_yx=(0.0, 0.0)"
+            )
+        if valid_output is not None:
+            raise ValueError(
+                "skip_empty_label_tiles omits geometric validity on skipped "
+                "tiles and cannot be used with an explicit valid_output"
+            )
+        if distance_output is not None:
+            raise ValueError(
+                "skip_empty_label_tiles cannot be used with distance_output"
+            )
+
+    caller_supplied_output = output is not None
     label = np.asarray(source_label)
     if label.ndim != 2:
         raise ValueError(f"source label must be 2D; got shape {label.shape}")
@@ -1614,6 +1652,32 @@ def transfer_array(
 
     from .native import NativeRasterizer, resolve_rasterizer
 
+    scheduled_tiles: Optional[set[Tuple[int, int, int, int]]] = None
+    if skip_empty_label_tiles:
+        from .sparse_gate import occupied_label_blocks, plan_nonzero_label_tiles
+
+        occupied_blocks = occupied_label_blocks(
+            all_labels,
+            block_size=sparse_block_size,
+            fill_value=fill_value,
+        )
+        sparse_plan = plan_nonzero_label_tiles(
+            uv_rows,
+            uv_cols,
+            uv_valid,
+            source_stored_shape=source.shape,
+            label_shape=label.shape,
+            output_shape=resolved_shape,
+            occupied_blocks=occupied_blocks,
+            tile_size=tile_size,
+            block_size=sparse_block_size,
+            label_offset_yx=label_offset_yx,
+            fill_seams=fill_seams,
+            max_active_fraction=sparse_max_active_fraction,
+        )
+        if not sparse_plan.used_dense_fallback:
+            scheduled_tiles = set(sparse_plan.tiles)
+
     resolve_rasterizer(rasterizer)
     native_rasterizer = NativeRasterizer(
         target_fields=(target.x, target.y, target.z),
@@ -1649,7 +1713,6 @@ def transfer_array(
         Optional[NDArray[np.uint8]],
     ]:
         row_start, row_end, col_start, col_end = tile
-        native = native_rasterizer.rasterize(tile)
         tile_shape = row_end - row_start, col_end - col_start
         if materialize_output:
             assert output is not None
@@ -1662,6 +1725,13 @@ def transfer_array(
             tile_valid = valid_output[
                 row_start:row_end, col_start:col_end
             ]
+            if skip_empty_label_tiles:
+                for current_output in tile_labels[
+                    0 if caller_supplied_output else 1 :
+                ]:
+                    current_output[...] = np.asarray(
+                        fill_value, dtype=current_output.dtype
+                    ).item()
         else:
             tile_labels = [
                 np.full(
@@ -1674,6 +1744,19 @@ def transfer_array(
                 for current_label in all_labels
             ]
             tile_valid = np.zeros(tile_shape, dtype=np.uint8)
+        if scheduled_tiles is not None and tile not in scheduled_tiles:
+            return (
+                tile_valid.size,
+                0,
+                np.empty(0, dtype=np.float64),
+                0,
+                0,
+                0,
+                tile,
+                tile_labels if not materialize_output else None,
+                None,
+            )
+        native = native_rasterizer.rasterize(tile)
         tile_valid[...] = native.validity
         sampled_rows, sampled_cols = np.nonzero(
             native.source_indices >= 0
@@ -1740,8 +1823,10 @@ def transfer_array(
         stats.seam_filled_pixels += seams
         stats.seam_blocked_pixels += blocked
         stats.inherited_filled_pixels += inherited
+        if scheduled_tiles is not None and tile_bounds not in scheduled_tiles:
+            stats.skipped_pixels += target_pixels
         if tile_callback is not None:
-            if streamed_labels is None or streamed_validity is None:
+            if streamed_labels is None:
                 raise RuntimeError("streaming tile payload was not produced")
             tile_callback(tile_bounds, streamed_labels, streamed_validity)
         tiles_done += 1
@@ -1756,4 +1841,6 @@ def transfer_array(
         _resolve_worker_count(workers, len(tiles)),
         on_result=on_tile_done,
     )
+    if stats.skipped_pixels:
+        valid_output = None
     return output, valid_output, distance_output, stats
