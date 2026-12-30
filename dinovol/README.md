@@ -588,25 +588,6 @@ requires two global views. The kernel regression command above checks both
 projection tiles, FP16/BF16 gradients, a bounded allocation budget for all three
 Sinkhorn reduction modes, and distributed reductions with an empty local shard.
 
-### Local benchmark launcher
-
-`dinovol_2/bench_speed.py` is a machine-specific launcher using the paths defined
-in that file and GPU 6. On the configured benchmark host, run:
-
-```bash
-python -m dinovol_2.bench_speed launch
-python -m dinovol_2.bench_speed status
-```
-
-Each launch creates a fresh `run-*` directory under `BENCH_ROOT`, next to the
-source `RUN_DIR`, with its own config, checkpoints, log, and PID file. It resumes
-explicitly from `RUN_DIR/checkpoint_step_160000.pt`; the source checkpoint is read
-in place, and the source config, logs, and other checkpoints are preserved.
-The seed checkpoint must exist before launch. `status` reads the latest launch
-recorded in `BENCH_ROOT/latest-run.txt`. Earlier benchmark directories are kept,
-including when a later launch fails. The launcher does not stop existing GPU
-processes; choose a free GPU before running it.
-
 ### CUDA data pipeline
 
 Dinovol requires the sibling `../vc_reader` package built with CUDA, a CUDA-capable
@@ -1031,12 +1012,6 @@ For HR adaptation, add weighted crop variants:
     ]
   }
 }
-```
-
-To sanity-check one batch end to end:
-
-```bash
-uv run python -m dinovol_2.verify dinovol_2/example_config.json --no-amp
 ```
 
 ## Point-supervised pretraining
