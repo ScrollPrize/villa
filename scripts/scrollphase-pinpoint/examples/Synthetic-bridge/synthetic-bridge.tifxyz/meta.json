@@ -1,0 +1,25 @@
+{
+  "authoring_tool": "scrollphase-repair",
+  "bbox": [
+    [
+      20.0,
+      86.46183776855469,
+      20.0
+    ],
+    [
+      136.0,
+      114.82501220703125,
+      168.0
+    ]
+  ],
+  "format": "tifxyz",
+  "name": "synthetic-bridge.tifxyz",
+  "scale": [
+    0.25,
+    0.25
+  ],
+  "target_volume": "simulation",
+  "type": "seg",
+  "uuid": "635cb9eb-3ec3-5504-83a7-513b6a238678",
+  "voxel_size_um": 8.64
+}

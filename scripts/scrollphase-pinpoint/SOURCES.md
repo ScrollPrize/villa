@@ -1,0 +1,20 @@
+# Data, software and reuse
+
+The [MIT license](LICENSE) covers original Scrollphase Pinpoint software and the included MIT Scrollphase Repair code. It does not replace the licenses on external datasets, models, source code or derived images. Keep this notice with the package. For the real examples and their derivatives retain [CC BY-NC 4.0](https://creativecommons.org/licenses/by-nc/4.0/) and applicable original terms. Seek separate permissions for uses those terms do not cover. No endorsement by the data providers is implied.
+
+## Software
+
+- Nick Savage, Scrollphase Pinpoint 0.1.0, 30 December 2026. Includes original review software, the geometric correction, the directional support bound, a synthetic two-sheet simulation and verification scripts. Generation and testing used AI assistance. The synthetic example uses the project's seeded simulation and contains no scan data.
+- Scrollphase Repair contributors, [Repair 1.0.0 at 4e83e01](https://github.com/sa6ag9/villa/tree/4e83e014d2f341dd7cb43d24fea304ebfd9cbe56/scripts/scrollphase-repair). The files in [the embedded Repair module](src/scrollphase_pinpoint/_repair/) retain their original MIT notice through the root license. Some verification utilities adapt its CT sampler and reader loader.
+- [salasana7, papyrus-repair](https://github.com/salasana7/papyrus-repair/tree/bae01dea0e894d54e7e5ff9cf4f21455c4dad67d) supplied the benchmark layout, annotated data and guided comparator. The release includes measured comparator outputs for the offline example. Its independent implementation stays upstream. Review its terms and source before the optional upstream run.
+- Python dependencies are listed in [pyproject.toml](pyproject.toml). The included wheel bundles the project code and review template. Dependencies are installed separately and retain their own licenses.
+
+## Real scans and measured derivatives
+
+- [Vesuvius Challenge and EduceLab](https://registry.opendata.aws/vesuvius-challenge-herculaneum-scrolls/) provided the public CT volumes, M7 predictions and catalogue mesh. See the [PHerc. 1447 source manifest](evidence/support/ct.json), [w058 viewer object digests](examples/ct-blocks.json), [geometry catalog](verification/sources/catalog.json), and [reading source record](evidence/reading/sources.json). Voxel sizes and scan identifiers must stay associated with each volume.
+- [Youssef Nader and collaborators](https://huggingface.co/datasets/YoussefMoNader/ink-8um-pherc1447-surfaces/tree/7e4d918712a8d8642a6fdeee45b80217c1e98317) supplied the refined PHerc. 1447 surfaces. The offline case uses a 72 × 72 w058 crop, derived predictions and normalized profiles. The visual plates use CT resampling, geometric intersections, fixed display contrast and annotations. The exported crop has locally created metadata and one explicitly marked test copy has 13 positions removed.
+- GreenTomato5 supplied [PHerc. 814 and 841 mesh charts](https://huggingface.co/datasets/GreenTomato5/herculaneum-winding-meshes/tree/04b7eab94d59c24b09968c7c84757c7d7e54de23) and [strips, labels and masks](https://huggingface.co/datasets/GreenTomato5/herculaneum-strips/tree/7c359aeee0cc6584ca9f2395c57f09da1185d6dc). The 841 chart called T040 in its batch corresponds to whole-scroll T065.
+- Domenico Russo's [Reader V3](https://huggingface.co/domenicor046/reader-v3/tree/aee1d64bced4eb35546348f3d276b9e2a0b99c46) and the [Villa architecture](https://github.com/ScrollPrize/villa/tree/main/ink-detection) remain external. Git blob IDs and adapted hashes are in [roster.json](evidence/reading/roster.json). Exact inputs and derived rank records are described in the [reading replay](evidence/reading/REPLAY.md).
+- [Villa issue #3076](https://github.com/ScrollPrize/villa/issues/3076) supplied a reported XYZ point to inspect. The new figure and measurements were computed directly from published charts and CT. No claimed repair of that issue is implied.
+
+The release includes no private credentials, raw scan acquisition archives, upstream network checkpoint or unrelated First Letters material.

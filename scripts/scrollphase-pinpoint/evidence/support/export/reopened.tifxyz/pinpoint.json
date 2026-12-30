@@ -1,0 +1,36 @@
+{
+  "box": [
+    4,
+    4,
+    64,
+    64
+  ],
+  "changed": 13,
+  "choice": {
+    "action": "reopen",
+    "depth": 0,
+    "patch": "94170fc234944a7153204584c72c43b49caa9f63f8cfe886074e870307ebb89c",
+    "review": "d933eee9654612b5f155cfaa0efe7cb1779a5b970d0dc0a2af220fef4bd0e996",
+    "schema": "pinpoint-choice-1"
+  },
+  "exterior": 1088,
+  "exterior_sha256": "00c6844f6cbe105778ab28d2e64e731ba0e650269503026bf7e2ec03d0c496f4",
+  "input_unchanged": true,
+  "result": {
+    "meta": "0ed4f14d01c8108f5c680dca9f806b4717bf467a04c38658b6ced0c5bdb44283",
+    "shape": [
+      72,
+      72
+    ],
+    "vertices": "94170fc234944a7153204584c72c43b49caa9f63f8cfe886074e870307ebb89c"
+  },
+  "source": {
+    "meta": "5e9449083cc57b560f82ff14ff2e10097e1c760dc67bf38e296cb6071fefec6e",
+    "shape": [
+      72,
+      72
+    ],
+    "vertices": "87fd9e15a9019f059a2a23d349599b39c5b764f95ce8fdd4eeb3b36dc4346583"
+  },
+  "unresolved": 13
+}

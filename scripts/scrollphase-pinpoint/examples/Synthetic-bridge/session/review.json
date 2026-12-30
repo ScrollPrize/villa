@@ -1,0 +1,187 @@
+{
+  "assigned": null,
+  "box": [
+    7,
+    5,
+    24,
+    20
+  ],
+  "limits": {
+    "blocked": "d54f02b97ed5bc2a642756268b41d4b8f7a077e73224e1580d22436834a14db5",
+    "cutoff": 64.89639667129516,
+    "largest": 0,
+    "min_unresolved": 0,
+    "must_decrease": 0,
+    "must_increase": 0,
+    "negative": "8ffb7de79826a152dd49338deaeff1eaaa263b5d10067913d6b86fe64f3cb0eb",
+    "neither": 0,
+    "positive": "30eb999ac4425484d84fe06612734489f5a7c96ebc9fb14c8c6876462c120a42"
+  },
+  "manual_threshold": null,
+  "original": {
+    "meta": "53940f803727c8707a0ff79a4b2bab163bb168976acd7830d8ac3b9728ad1e15",
+    "shape": [
+      38,
+      30
+    ],
+    "vertices": "9f3963b289052e8626b754a1bb4763dc3c767aa5d4b52b24d837cccf1d70a157"
+  },
+  "predicted": {
+    "baseline": "31d1d7a159bacaa21d5b752a3f5ba030a93b5658fa1ad4c6db0e730ef1ef4244",
+    "fallback": null,
+    "mask": "1750ebfd528e4da040772a4acdea54a32584e20c3fab206096c1c94b3a3a5076",
+    "method": "pinpoint-01",
+    "pin": [
+      13,
+      12
+    ],
+    "priority": 2.194765299639044,
+    "proposal": "eca6278f0f3f5c7b4361a17f1b0f2fa5e2ff733f1352b35eef64332a5887f57c",
+    "rays": "419d790456344be80174f527fd44eec3b91f5cee367076ecc7b25699e437d478",
+    "width": 3.4375
+  },
+  "reach": {
+    "counts": [
+      62,
+      63,
+      64,
+      62,
+      63,
+      63,
+      63,
+      62,
+      59,
+      58,
+      56,
+      55,
+      54,
+      53,
+      50,
+      49,
+      45,
+      43,
+      40,
+      38,
+      35,
+      32,
+      32,
+      29,
+      28,
+      25,
+      21,
+      13,
+      12,
+      7,
+      4,
+      4,
+      2,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      2,
+      4,
+      14,
+      23,
+      27,
+      30,
+      36,
+      39,
+      44,
+      46,
+      51,
+      54,
+      57,
+      60,
+      63,
+      65,
+      65,
+      67,
+      72,
+      74,
+      75,
+      77,
+      80,
+      82,
+      83,
+      86,
+      88,
+      88,
+      88,
+      89,
+      90,
+      90,
+      91,
+      95,
+      96,
+      96,
+      97,
+      97,
+      100,
+      100,
+      102,
+      102,
+      103,
+      104,
+      106,
+      108,
+      110
+    ],
+    "cutoff": 64.89639667129516,
+    "excluded": 0,
+    "index": [
+      13,
+      12
+    ],
+    "largest": 0,
+    "levels": "9880d1dbb6d30662093a80ee77d3a06d42fefdacb9b9026f9d5c988373c72b77",
+    "mask": "d54f02b97ed5bc2a642756268b41d4b8f7a077e73224e1580d22436834a14db5",
+    "observed": 480,
+    "unreachable": 0,
+    "weak": 0
+  },
+  "schema": "pinpoint-review-1",
+  "selected": [
+    16,
+    13
+  ],
+  "volume": {
+    "ct": {
+      "32:72:24:158:122:134": "9b6ee8ddd0a8cf50e6c2c54cc10c69f1419118fb6cc6b679f15721d086bfbf6b",
+      "39:74:30:150:116:127": "64516b3c9b622552e8ded5eea1c97e09d35067fc7b2f5cdd8993fa4c5f7e9521",
+      "46:63:37:143:127:121": "77e5924b469e7b59c1befea846293542c6bd5488b000c9e8ff4f0934ad26656b"
+    },
+    "ct_layout": {
+      "format": "NPY",
+      "shape": [
+        190,
+        192,
+        156
+      ]
+    },
+    "m7": {
+      "41:19:29:151:172:129": "d193e1c81988453864a89e1f48af0174a3c9206f4b45a91f2060e1adb066bf96"
+    },
+    "m7_layout": {
+      "format": "NPY",
+      "shape": [
+        190,
+        192,
+        156
+      ]
+    }
+  }
+}

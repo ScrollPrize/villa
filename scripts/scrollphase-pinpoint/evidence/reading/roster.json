@@ -1,0 +1,57 @@
+{
+  "koine_machines/models/hybrid_3d2d.py": {
+    "original_git_blob": "126d447659614acc3bdb5ae79e940b1f1979b65d",
+    "path": "ink-detection/koine_machines/models/hybrid_3d2d.py",
+    "sha256": "6d160c95353b231db0376d463588b099a7fe41aac88ede5783ce40b16f48b14f"
+  },
+  "koine_machines/models/make_model.py": {
+    "original_git_blob": "8d70fc0de9bca464b5e9a23d1bbe8a5f4f6bc06f",
+    "path": "ink-detection/koine_machines/models/make_model.py",
+    "sha256": "58e021ac7f237057a7e7174f67fd5d4aab7ce9964c6351ba4096614fad020b79"
+  },
+  "koine_machines/models/resnet3d.py": {
+    "original_git_blob": "ae2a31be591ecd95787f289d8a0005b0bc564b59",
+    "path": "ink-detection/koine_machines/models/resnet3d.py",
+    "sha256": "8878a00c97038d5f927b4b4a7b00ba39ddc0dce523f0444936268fa6bc75a886"
+  },
+  "vesuvius/image_proc/intensity/normalization.py": {
+    "original_git_blob": "fce2954003324937c91c24c3f5f862457cced538",
+    "path": "vesuvius/src/vesuvius/image_proc/intensity/normalization.py",
+    "sha256": "61727be786424da9dc95117ab90a20b1044b37a7443daa7653e7e9d3efe895a2"
+  },
+  "vesuvius/models/build/activations.py": {
+    "original_git_blob": "08210f4b3d1c6dd3d3fc87e8c81bd68e193846ce",
+    "path": "vesuvius/src/vesuvius/models/build/activations.py",
+    "sha256": "84bf263acf131433c2d77a0f86e7a4d03c8ecd79e842962d35a7596603541000"
+  },
+  "vesuvius/models/build/build_network_from_config.py": {
+    "original_git_blob": "dce6fee471e36d1611c986de4ef7862041a8417f",
+    "path": "vesuvius/src/vesuvius/models/build/build_network_from_config.py",
+    "sha256": "4803b73f97b547a049452a257966afc2f10c6606381be14ac43d71ffef71a769"
+  },
+  "vesuvius/models/build/decoder.py": {
+    "original_git_blob": "68d4633c09d25a268479c4aaaf84d413db399ffa",
+    "path": "vesuvius/src/vesuvius/models/build/decoder.py",
+    "sha256": "1549a1d59396fa6c0c983c59ec98557b69f93b47a6312d0e0c470132bcbcdd72"
+  },
+  "vesuvius/models/build/encoder.py": {
+    "original_git_blob": "76b7852509ce67dd18caa510b4cb9e8bd381c4af",
+    "path": "vesuvius/src/vesuvius/models/build/encoder.py",
+    "sha256": "a0c7375c50934e3beb4333e395338f85c795cd64c9ec6e614bc171b0b89c9c47"
+  },
+  "vesuvius/models/build/resblocks.py": {
+    "original_git_blob": "09587cbc56bfb7d4aab9e1e03d6505b49e98b6c2",
+    "path": "vesuvius/src/vesuvius/models/build/resblocks.py",
+    "sha256": "32b1b014e824b96109788a5209e70a6be1bbb062ac9efbc67dda0cf086e7065a"
+  },
+  "vesuvius/models/build/simple_conv_blocks.py": {
+    "original_git_blob": "5276d20fd3857336dff726fc5b9ee4d587c962e6",
+    "path": "vesuvius/src/vesuvius/models/build/simple_conv_blocks.py",
+    "sha256": "44db0cd8811613a1b6d2788a279d07b381b90604a8c8966e0b481424b890ea51"
+  },
+  "vesuvius/models/utilities/utils.py": {
+    "original_git_blob": "fdc86152162b6a9f990e49899d9245fb87e67b47",
+    "path": "vesuvius/src/vesuvius/models/utilities/utils.py",
+    "sha256": "63ba098067e263618b01f21d790f7817a8b7e23863d9ca463cd5a69070838571"
+  }
+}

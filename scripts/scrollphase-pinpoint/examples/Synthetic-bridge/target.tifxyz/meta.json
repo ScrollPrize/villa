@@ -1,0 +1,25 @@
+{
+  "authoring_tool": "scrollphase-repair",
+  "bbox": [
+    [
+      20.0,
+      86.46183776855469,
+      20.0
+    ],
+    [
+      136.0,
+      102.90853881835938,
+      168.0
+    ]
+  ],
+  "format": "tifxyz",
+  "name": "target.tifxyz",
+  "scale": [
+    0.25,
+    0.25
+  ],
+  "target_volume": "simulation",
+  "type": "seg",
+  "uuid": "fb4848eb-7e8f-59a9-9daf-1de3402091cc",
+  "voxel_size_um": 8.64
+}
