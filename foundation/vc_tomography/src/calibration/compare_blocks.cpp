@@ -440,7 +440,7 @@ FlatField flat_field_of(const DarksFlats& d, std::vector<double>* mean_flat) {
     if (n >= 2) {
         std::vector<const float*> ptrs(n);
         for (std::size_t k = 0; k < n; ++k) ptrs[k] = d.flats.data() + k * np;
-        for (const OccludedFlat& bad : check_occluded_flats(ptrs, d.dark.data(), np).occluded) keep[bad.index] = false;
+        for (const OccludedFlat& bad : check_occluded_flats(ptrs, d.dark.data(), d.rows, d.cols).occluded) keep[bad.index] = false;
     }
     ff.dark = d.dark;
     ff.gain.assign(np, 0.f);

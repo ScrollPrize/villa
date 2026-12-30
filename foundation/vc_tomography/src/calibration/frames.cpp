@@ -221,7 +221,7 @@ FlatField make_flat_field(Frames& frames, std::vector<double>* mean_flat) {
                 norm[k][p] = ff.dark[p] + static_cast<float>((st.mean[p] - ff.dark[p]) * scale);
             ptrs[k] = norm[k].data();
         }
-        for (const OccludedFlat& bad : check_occluded_flats(ptrs, ff.dark.data(), np).occluded) keep[bad.index] = false;
+        for (const OccludedFlat& bad : check_occluded_flats(ptrs, ff.dark.data(), ff.rows, ff.cols).occluded) keep[bad.index] = false;
     }
     std::vector<double> flat(np, 0.0);
     double n_flat = 0;
