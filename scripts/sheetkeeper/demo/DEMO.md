@@ -142,7 +142,8 @@ every arm, rates undefined, as pre-committed):**
 Per-cube rate (leave-out): SheetKeeper **21,715** interventions per
 verified cm² vs Baseline B **123,504** — the arms verified exactly the
 same area (same quads fully correct; areas are measured on the truth
-surface), so the entire difference is presentation count.
+surface), so the entire difference is presentation count. On the
+leave-out cube alone that is a reduction of **82.4%** (16 vs 91).
 Area-weighted headline across both cubes: 43,430 vs 238,864 per cm²,
 a reduction of **81.8%** (Knights' harness comparison,
 `status=defined`). The 17 incorrect elements are carved vertices both

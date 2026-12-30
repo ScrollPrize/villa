@@ -174,7 +174,8 @@ byte-identical to its source; nothing was reimplemented.
 - Results (June window, 2026-12-29): leave-out interventions
   **16 (SheetKeeper) vs 91 (Baseline B) vs 68 (Baseline A proxy)** at
   identical verified area 0.000737 cm² (79/96 elements correct, 17
-  incorrect, both tool arms); area-weighted reduction **81.8%**.
+  incorrect, both tool arms); leave-out reduction **82.4%** (16 vs 91);
+  pooled two-cube area-weighted reduction **81.8%**.
   Main window: 16 vs 85 vs 62, verified area 0 in all arms (no
   labels), rates undefined. GT span refused in all hypotheses by the
   seam score (0.021), topology prior accepting — the honest split.
