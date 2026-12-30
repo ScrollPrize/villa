@@ -13,7 +13,9 @@ two exceptions. With a pyramid input or ``--mask-path``, ``infer.py`` skips
 patches that look empty at low resolution, and the server does not. Patches
 computed in different batches can round differently, so with ``--batch-size``
 above 1 a preview can differ from the TIFF, or from an earlier preview of the
-same view, by a gray level at a few pixels.
+same view, by a gray level at a few pixels. The default of 1 has no such
+difference; on CUDA it runs 8 separate batch-1 forward calls per launch, from
+one recorded CUDA graph (``SinglePatchPasses``).
 
 Run it with::
 
@@ -54,8 +56,10 @@ import argparse
 import json
 import logging
 import math
+import os
 import threading
-from collections import OrderedDict
+from collections import OrderedDict, deque
+from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -78,12 +82,14 @@ from vesuvius.ink_detection.inference.infer import (
     ConfiguredModel,
     FlatBlockDataset,
     FlatPatchReader,
+    ThreadedBatchLoader,
     clip_block_to_roi,
     compute_chunk_contribution_counts,
     compute_importance_map_2d,
     configure_model,
     feed_patch,
     iter_blocks,
+    logits_to_probabilities,
     normalize_probability_sums,
     probabilities_to_uint8,
     resolve_blend_mode,
@@ -106,6 +112,9 @@ DEFAULT_MAX_UPLOAD_MB = 1024.0
 MAX_CANVAS_SIDE = 1 << 24  # far above any segment; bounds the grid a request schedules
 MAX_KEY_CHARS = 200
 LISTEN_BACKLOG = 128
+PASSES_PER_REPLAY = 8  # batch-1 passes in one recorded CUDA graph
+MAX_QUEUED_REPLAYS = 4  # bounds the pinned memory that holds results
+LOADER_THREADS = min(4, os.cpu_count() or 1)
 VARIANTS = {"f": "forward", "r": "reverse"}
 FORMATS = ("u8", "f32", "png")
 UPLOAD_DTYPES = {"uint8": np.dtype("<u1"), "uint16": np.dtype("<u2")}
@@ -225,6 +234,121 @@ class _TileSink:
         self.tiles[(y0 + self.origin_y, x0 + self.origin_x)] = None
 
 
+class SinglePatchPasses:
+    """Batch-1 forward passes on CUDA without the per-patch waiting.
+
+    ``run_block_inference`` at batch size 1 leaves a GPU mostly idle: Python
+    launches the network's kernels one by one for each patch, then waits for
+    its result before it prepares the next patch. Here every patch still gets
+    its own batch-1 forward call, so the kernels and their inputs are the same,
+    but ``PASSES_PER_REPLAY`` passes are recorded once as a CUDA graph and
+    launched together, patches are prepared ahead by threads, and results are
+    copied to pinned memory while later passes run.
+
+    ``record`` compares the graph with plain forward calls bit for bit and
+    drops it on any difference; the passes then run eagerly, still queued.
+    """
+
+    def __init__(
+        self,
+        model: torch.nn.Module,
+        *,
+        patch_zyx: tuple[int, int, int],
+        device: torch.device,
+        amp_dtype: torch.dtype | None,
+    ) -> None:
+        self.model = model
+        self.device = device
+        self.amp_dtype = amp_dtype
+        self.inputs = torch.zeros((PASSES_PER_REPLAY, 1, *patch_zyx), device=device)  # BCZYX
+        self._graph: Any = None
+        self._graph_output: torch.Tensor | None = None
+
+    def _eager(self) -> torch.Tensor:
+        """One forward call per patch of ``self.inputs``, as ``run_block_inference`` makes at batch size 1."""
+
+        cuda = self.device.type == "cuda"
+        with torch.autocast("cuda", dtype=self.amp_dtype) if cuda else nullcontext():
+            return torch.cat([
+                logits_to_probabilities(self.model(image_BCZYX), image_hw=tuple(image_BCZYX.shape[-2:]))[:, 0]
+                for image_BCZYX in self.inputs.split(1)
+            ])
+
+    @torch.inference_mode()
+    def record(self) -> bool:
+        """Record the passes as a CUDA graph; False if it is unavailable or not bit-identical."""
+
+        try:
+            self._eager()  # one-time setup (cuDNN plans) belongs outside the recording
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                output = self._eager()
+            # The recording saw zeros, so this also checks that a replay reads its inputs anew.
+            generator = torch.Generator().manual_seed(0)
+            self.inputs.copy_(torch.randn(self.inputs.shape, generator=generator))
+            graph.replay()
+            if not torch.equal(output, self._eager()):
+                raise RuntimeError("the recorded passes differ from plain forward calls")
+        except RuntimeError as exc:
+            LOGGER.warning("Running without a CUDA graph, which is slower: %s", exc)
+            return False
+        self._graph, self._graph_output = graph, output
+        LOGGER.info("Running %d batch-1 passes per CUDA graph; the check against plain calls was bit-identical",
+                    PASSES_PER_REPLAY)
+        return True
+
+    def _launch(self) -> tuple[torch.Tensor, Any]:
+        """Queue the passes on ``self.inputs``; the host copy is ready after the returned event."""
+
+        cuda = self.device.type == "cuda"
+        if self._graph is None:
+            output = self._eager()
+        else:
+            self._graph.replay()
+            output = self._graph_output
+        # The next replay overwrites the graph's output, so copy it now, in stream order.
+        host = torch.empty(output.shape, dtype=output.dtype, pin_memory=cuda)
+        host.copy_(output, non_blocking=cuda)
+        return host, torch.cuda.current_stream(self.device).record_event() if cuda else None
+
+    @torch.inference_mode()
+    def run(self, dataset: FlatBlockDataset, accumulator: _TileSink, weight_map: np.ndarray) -> None:
+        """Feed every patch of ``dataset`` to ``accumulator``, as ``run_block_inference`` does."""
+
+        queued: deque[tuple[list[Block], torch.Tensor, Any]] = deque()
+        blocks: list[Block] = []
+
+        def launch() -> None:
+            nonlocal blocks
+            queued.append((blocks, *self._launch()))
+            blocks = []
+
+        def collect() -> None:
+            done, host, event = queued.popleft()
+            if event is not None:
+                event.synchronize()
+            for block, probability in zip(done, host.numpy()):
+                feed_patch(accumulator, block, probability, weight_map)
+
+        loader = ThreadedBatchLoader(dataset, batch_size=1, num_threads=LOADER_THREADS, prefetch_batches=4)
+        for image_BCZYX, metadata in loader:
+            *values, nonempty = metadata[0].tolist()
+            if not nonempty:
+                feed_patch(accumulator, Block(*values), None, weight_map)
+                continue
+            # Queued after the passes that read the previous contents of this slot.
+            self.inputs[len(blocks)].copy_(image_BCZYX[0], non_blocking=self.device.type == "cuda")
+            blocks.append(Block(*values))
+            if len(blocks) == PASSES_PER_REPLAY:
+                launch()
+                if len(queued) > MAX_QUEUED_REPLAYS:
+                    collect()
+        if blocks:  # the unused slots hold older patches, whose results are ignored
+            launch()
+        while queued:
+            collect()
+
+
 def _single(query: Mapping[str, Sequence[str]], name: str, default: str | None = None) -> str | None:
     values = query.get(name)
     if not values:
@@ -288,6 +412,7 @@ class PreviewEngine:
         max_upload_mb: float = DEFAULT_MAX_UPLOAD_MB,
         model_name: str = "model",
         voxel_um: float | None = None,
+        single_patch_passes: SinglePatchPasses | None = None,
     ) -> None:
         if batch_size <= 0:
             raise ValueError("batch_size must be positive")
@@ -311,6 +436,7 @@ class PreviewEngine:
             patch_size=(self.patch, self.patch), mode=self.blend_mode
         ).numpy()
         self.batch_size = int(batch_size)
+        self.single_patch_passes = single_patch_passes
         self.max_view_px = int(max_view_px)
         self.max_upload_mb = float(max_upload_mb)
         self.max_upload_bytes = int(round(self.max_upload_mb * 2**20))
@@ -519,6 +645,10 @@ class PreviewEngine:
             patch_size=self.patch,
             preprocessing=self.configured.preprocessing,
         )
+        sink = _TileSink((sy0, sx0))
+        if self.single_patch_passes is not None:
+            self.single_patch_passes.run(dataset, sink, self.weight_map)
+            return sink.tiles
         loader = DataLoader(
             dataset,
             batch_size=self.batch_size,
@@ -527,7 +657,6 @@ class PreviewEngine:
             pin_memory=self.device.type == "cuda",
             drop_last=False,
         )
-        sink = _TileSink((sy0, sx0))
         run_block_inference(
             loader=loader,
             model=self.configured.model,
@@ -676,6 +805,16 @@ def load_engine(args: argparse.Namespace) -> PreviewEngine:
         compile_model=args.compile,
         compile_mode=args.compile_mode,
     )
+    passes = None
+    if device.type == "cuda" and args.batch_size == 1 and not args.compile:
+        # torch.compile records its own graphs, so a compiled model keeps the plain loop.
+        passes = SinglePatchPasses(
+            model,
+            patch_zyx=(configured.input_depth, configured.patch_size, configured.patch_size),
+            device=device,
+            amp_dtype=configured.amp_dtype,
+        )
+        passes.record()
     return PreviewEngine(
         replace(configured, model=model),
         device=device,
@@ -688,6 +827,7 @@ def load_engine(args: argparse.Namespace) -> PreviewEngine:
         max_upload_mb=args.max_upload_mb,
         model_name=args.name or Path(args.checkpoint).stem,
         voxel_um=args.voxel_um,
+        single_patch_passes=passes,
     )
 
 
@@ -707,7 +847,9 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--blend-mode", choices=("auto", "constant", "gaussian", "hann"), default="auto")
     parser.add_argument("--amp-dtype", choices=("auto", "default", "fp16", "bf16"), default="auto",
                         help="CUDA autocast dtype, as in infer.py; auto uses the checkpoint's.")
-    parser.add_argument("--batch-size", type=int, default=1)
+    parser.add_argument("--batch-size", type=int, default=1,
+                        help="Patches per forward call. Above the default of 1, a few pixels can differ "
+                             "from infer.py's by a gray level.")
     parser.add_argument("--max-view-px", type=int, default=DEFAULT_MAX_VIEW_PX,
                         help="Largest view (w * h) answered; larger views get 413.")
     parser.add_argument("--max-upload-mb", type=float, default=DEFAULT_MAX_UPLOAD_MB,

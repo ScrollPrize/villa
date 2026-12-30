@@ -175,7 +175,11 @@ pyramid input or `--mask-path`, `infer.py` skips patches that are empty in a
 low-resolution occupancy scan, and the server does not, so the two can differ
 there. Patches computed in different batches can round differently, so with
 `--batch-size` above 1 a preview can differ from the TIFF, or from an earlier
-preview of the same view, by a gray level at a few pixels.
+preview of the same view, by a gray level at a few pixels. The default of 1 has
+no such difference. On CUDA it still sends 8 patches at a time: at startup the
+server records 8 separate batch-1 forward calls as one CUDA graph, and it uses
+the graph only if its output equals plain batch-1 calls bit for bit on that
+card. Otherwise it logs a warning and makes plain calls, which is slower.
 `torch.compile` is off unless `--compile` is given. `--cache-mb` caps the patch cache (default 256 MiB),
 `--max-view-px` the view size and `--max-upload-mb` (default 1024 MiB) the
 layer upload a view may need: every patch that touches the view, at 2 bytes

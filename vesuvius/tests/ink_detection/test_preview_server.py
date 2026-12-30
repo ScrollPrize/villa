@@ -210,6 +210,101 @@ def test_preview_equals_flat_inference_roi_in_f32_and_u8(view):
     assert expected.any() or view == (60, 44, 1, 1)
 
 
+def single_patch_engine(configured, device="cpu"):
+    """An engine that queues batch-1 passes, and those passes."""
+
+    device = torch.device(device)
+    passes = preview_server.SinglePatchPasses(
+        configured.model, patch_zyx=(configured.input_depth, configured.patch_size, configured.patch_size),
+        device=device, amp_dtype=configured.amp_dtype,
+    )
+    return preview_server.PreviewEngine(configured, device=device, single_patch_passes=passes), passes
+
+
+def use_fake_cuda_graph(monkeypatch, passes, error=0.0):
+    """Give CPU tests a CUDA graph's contract: recording computes nothing, and every
+    replay reads the same input tensor and overwrites the same output tensor."""
+
+    eager = passes._eager
+    recording = []
+
+    class FakeGraph:
+        replays = 0
+
+        def replay(self):
+            self.replays += 1
+            self.output.copy_(eager()).add_(error)
+
+    @contextmanager
+    def record_into(graph):
+        recording.append(graph)
+        yield
+        recording.pop()
+
+    def call():
+        result = eager()
+        if recording:
+            recording[-1].output = result.fill_(float("nan"))
+        return result
+
+    monkeypatch.setattr(torch.cuda, "CUDAGraph", FakeGraph)
+    monkeypatch.setattr(torch.cuda, "graph", record_into)
+    monkeypatch.setattr(passes, "_eager", call)
+
+
+@pytest.mark.parametrize("graph", ["none", "faithful", "off by one bit"])
+def test_queued_batch_one_passes_equal_flat_inference(monkeypatch, graph):
+    """Queued passes give infer.py's bits, with a recorded graph or without one."""
+
+    configured = tiny_configured()
+    stack = random_stack()  # holds all-zero patches, which must be skipped and not shift the others
+    height, width = CANVAS_HW
+    expected = villa_roi_reference(configured, stack, (0, height, 0, width))
+    batches = []
+    configured.model.register_forward_pre_hook(lambda module, args: batches.append(args[0].shape[0]))
+    engine, passes = single_patch_engine(configured)
+    monkeypatch.setattr(preview_server, "MAX_QUEUED_REPLAYS", 1)  # results are also collected between launches
+    if graph != "none":
+        use_fake_cuda_graph(monkeypatch, passes, error=0.0 if graph == "faithful" else 2.0**-24)
+        assert passes.record() == (graph == "faithful")  # a graph that differs at all is dropped
+    with serving(engine) as port:
+        result, headers = fetch(port, stack, (0, 0, width, height))
+        shifted, _ = fetch(port, stack, (3, 5, 20, 9), key="again")
+    np.testing.assert_array_equal(result, expected)
+    np.testing.assert_array_equal(shifted, villa_roi_reference(configured, stack, (5, 14, 3, 23)))
+    assert set(batches) == {1}  # never a larger batch
+    nonempty = sum(stack[:, b.y0 : b.y0 + PATCH, b.x0 : b.x0 + PATCH].any()
+                   for b in infer.iter_blocks(CANVAS_HW, PATCH, STRIDE))
+    assert nonempty < int(headers["X-Tiles"].split(",")[0])
+    assert nonempty > 2 * preview_server.PASSES_PER_REPLAY
+    assert nonempty % preview_server.PASSES_PER_REPLAY  # the last replay is partly unused
+    if graph == "faithful":
+        assert passes._graph.replays > 1 + nonempty // preview_server.PASSES_PER_REPLAY
+
+
+@pytest.mark.cuda
+@pytest.mark.parametrize("amp_dtype", [None, torch.float16, torch.bfloat16])
+def test_recorded_cuda_passes_equal_batch_one_byte_for_byte(monkeypatch, amp_dtype):
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA is unavailable")
+    torch.manual_seed(7)
+    model = make_model(InkConfig.from_mapping(config_mapping("vesuvius_unet_3d_stem_2d", depth=DEPTH, side=PATCH)))
+    configured = infer.ConfiguredModel(
+        model=TargetModel(model).eval().cuda(), patch_size=PATCH, input_depth=DEPTH,
+        preprocessing="tifxyz_robust", amp_dtype=amp_dtype,
+    )
+    stack = random_stack()
+    view = (0, 0, CANVAS_HW[1], CANVAS_HW[0])
+    with serving(preview_server.PreviewEngine(configured, device=torch.device("cuda"))) as port:
+        expected, _ = fetch(port, stack, view)
+    monkeypatch.setattr(preview_server, "MAX_QUEUED_REPLAYS", 1)
+    engine, passes = single_patch_engine(configured, "cuda")
+    assert passes.record()
+    with serving(engine) as port:
+        result, _ = fetch(port, stack, view)
+    assert result.tobytes() == expected.tobytes() and expected.any()
+
+
 def test_uint16_upload_equals_flat_inference_on_uint16():
     configured = tiny_configured()
     stack = random_stack(np.uint16, seed=3)
