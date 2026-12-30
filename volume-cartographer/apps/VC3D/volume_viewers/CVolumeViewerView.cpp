@@ -17,6 +17,7 @@
 #include <cmath>
 #include <limits>
 #include <algorithm>
+
 #include "vc/core/util/PlaneSurface.hpp"
 
 
@@ -373,11 +374,16 @@ void CVolumeViewerView::wheelEvent(QWheelEvent *event)
         return;
     }
 
+    // Ctrl and Shift both arrive in WM_MOUSEWHEEL's own key-state bits (Alt
+    // does not, which is why that was tried first and dropped - see the PR
+    // notes), so the event's own modifiers() is all that's needed here.
+    Qt::KeyboardModifiers modifiers = event->modifiers();
+
     // macOS turns Shift+scroll into a horizontal scroll gesture at the system
     // level, so the delta arrives on the x axis with y left at zero.
     const QPoint angleDelta = event->angleDelta();
     int delta = angleDelta.y();
-    if (delta == 0 && event->modifiers().testFlag(Qt::ShiftModifier)) {
+    if (delta == 0 && modifiers.testFlag(Qt::ShiftModifier)) {
         delta = angleDelta.x();
     }
 
@@ -385,9 +391,9 @@ void CVolumeViewerView::wheelEvent(QWheelEvent *event)
     // step under another: the line annotation current cut binds Shift and
     // Ctrl+Shift to different motions, so a remainder carried across the change
     // would fire the wrong one.
-    if (event->modifiers() != _wheelAccumModifiers) {
+    if (modifiers != _wheelAccumModifiers) {
         _wheelAccum = 0;
-        _wheelAccumModifiers = event->modifiers();
+        _wheelAccumModifiers = modifiers;
     }
     _wheelAccum += delta;
     constexpr int kStepThreshold = 120;  // one notch = one step
@@ -399,7 +405,7 @@ void CVolumeViewerView::wheelEvent(QWheelEvent *event)
     _wheelAccum -= steps * kStepThreshold;
 
     QPointF vp_loc = viewport()->mapFromGlobal(event->globalPosition());
-    sendZoom(steps, vp_loc, event->modifiers());
+    sendZoom(steps, vp_loc, modifiers);
     event->accept();
 }
 

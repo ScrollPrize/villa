@@ -570,6 +570,7 @@ std::vector<HelpRow> helpRows()
         { kSectionMouseControls, "Pan (if enabled)", HelpKeyType::Literal, nullptr, nullptr, "Middle Drag" },
         { kSectionMouseControls, "Zoom in/out (when editing: adjust tool radius)", HelpKeyType::Literal, nullptr, nullptr, "Mouse Wheel" },
         { kSectionMouseControls, "Pan through slices", HelpKeyType::Literal, nullptr, nullptr, "Shift+Scroll Wheel" },
+        { kSectionMouseControls, "Move shared focus point (all slice views follow)", HelpKeyType::Literal, nullptr, nullptr, "Ctrl+Shift+Scroll Wheel" },
 
         { kSectionSliceStep, keypress::SliceStepDecrease.description, HelpKeyType::KeyPress, nullptr, &keypress::SliceStepDecrease, nullptr },
         { kSectionSliceStep, keypress::SliceStepIncrease.description, HelpKeyType::KeyPress, nullptr, &keypress::SliceStepIncrease, nullptr },
