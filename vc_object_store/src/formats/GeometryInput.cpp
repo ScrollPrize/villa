@@ -28,8 +28,10 @@ void deriveSourceUuid(Json& root, const std::string& kind, const std::string& ke
 ObjectRecord sourceObject(const Json& root, const std::string& kind, const fs::path& source)
 {
     ObjectRecord result;
-    result.uuid = uuid(root); result.kind = kind; result.name = source.stem().string();
-    result.storageKind = "file"; result.storageRef = fs::absolute(source).lexically_normal().string();
+    // A folder given as "NAME/" normalizes to a path whose last part is empty.
+    const auto path = fs::absolute(source).lexically_normal();
+    result.uuid = uuid(root); result.kind = kind; result.name = (path.has_filename() ? path : path.parent_path()).stem().string();
+    result.storageKind = "file"; result.storageRef = path.string();
     result.formatVersion = root.value("version", int64_t(1));
     result.name = root.value("name", result.name);
     if (root.contains("tags") && root.at("tags").is_array())

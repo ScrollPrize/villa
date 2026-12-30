@@ -87,6 +87,14 @@ int main() try
         require(object.tags == std::vector<std::string>{"approved"}, "meta.json status tags become record tags");
     }
 
+    // A shell's "patches/*/" ends every folder in a slash; the name is the folder's all the same.
+    for (const auto* end : {"", "/", "//", "/."}) {
+        auto named = ObjectStore::create(directory.path / (util::newUuid() + ".vcobj"), options);
+        require(ingestGeometrySource(named, "surface", source.string() + end).ingested == 1, "folder path ingests");
+        auto read = named.read();
+        require(named.selectObjects(read, {})[0].name == "segment", "a surface is named by its folder");
+    }
+
     std::vector<uint8_t> expectedValid(rows * cols, 255);
     expectedValid[3 * cols + 4] = 0;
     require(array(db, uuid, "valid") == expectedValid, "mask page 0 becomes per-vertex validity");
