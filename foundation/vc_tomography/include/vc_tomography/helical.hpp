@@ -7,6 +7,7 @@
 // onto which a slice projects. Slices are reconstructed for h in [lo, hi).
 #include <cstdint>
 #include <utility>
+#include <limits>
 #include <vector>
 
 #include "vc_tomography/common.hpp"
@@ -74,6 +75,8 @@ struct SpanInfo {
 
 // float compare tolerance: angular_tolerance_steps (5 in the reference)
 SpanInfo make_span_info(const ScanTrajectory& t, double angular_tolerance_steps);
+// For a projection subset, keep the full trajectory's vertical origin.
+SpanInfo make_span_info(const ScanTrajectory& t, double angular_tolerance_steps, double z_origin_m);
 
 // intersection over scans (same z direction assumed): [lo, hi) with hi EXCLUSIVE,
 // i.e. heights lo..hi-1 can be reconstructed (the reference never uses the last valid height)
@@ -131,18 +134,18 @@ std::pair<int, int> chunk_projections(const ScanTrajectory& t, const SpanInfo& s
 int max_chunk_projections(const ScanTrajectory& t, const SpanInfo& s, int lo, int hi, int rows, int margin,
                           bool full_context = false, bool padded_rows = false, bool may_miss = false);
 
-// the angle per recorded frame [deg]: the upper median of |a[i+1] - a[i]|, which skipped frames do not stretch;
+// the angle per recorded frame [deg]: total angular travel divided by the inferred number of frame intervals;
 // throws for fewer than two frames
 double recorded_angle_step(const std::vector<double>& angles_deg);
+double signed_recorded_angle_step(const std::vector<double>& angles_deg);
 
-// number of grid angles: round(360 / |mean step|) over the whole scan
+// number of grid angles: round(360 / mean encoder step), counting gaps as multiple steps
+int grid_angle_count(double step_deg);
 int grid_angle_count(const std::vector<double>& angles_deg);
 
 // Nearest-bin angular gridding. The reference splits every projection between the two grid angles around its own
 // (weights 1 - alpha, alpha): an average of neighbouring views wherever the recorded angles sit off the grid. Here
-// each projection goes whole into one bin, and consecutive projections into consecutive bins:
-//   bin[0] = round(f_0 - phase),  bin[p + 1] = bin[p] + round(f_{p+1} - f_p),   f = angle / (360 / n_grid)
-// (unwrapped; a skipped projection leaves its bin empty, a step below half a bin shares one). `residual` = f - bin is
+// each projection goes whole into round(f - phase), where f = angle * n_grid / 360. The residual f - bin gives
 // where the projection really is, in bins from its bin's nominal angle: the backprojection uses bin + residual.
 // The rule does not depend on the chunk. `phase`: the main scan's angle_grid_phase, so that companions recorded at
 // the same angles get the same bins.
@@ -151,7 +154,22 @@ struct AngleBins {
     std::vector<float> residual;
 };
 double angle_grid_phase(const std::vector<double>& angles_deg, int n_grid);   // f_0 - round(f_0)
-AngleBins nearest_angle_bins(const std::vector<double>& angles_deg, int n_grid, double phase = 0);
+// view_step_deg > 0 (native per-view FBP; angle_subset): the bins are exposure slots, one per recorded exposure,
+// so that a turn that is not a whole number of steps (an odd or fractional turn on the grid) keeps one exposure per
+// row. The scan's last exposure is put in its slot on the shared grid, counted by view_step_deg from
+// slot_origin_deg (slot = origin * n_grid / 360 + (angle - origin) / view_step_deg, rounded against the phase;
+// NaN: the scan's own first angle), and the earlier ones are counted back from it by whole exposure periods: gaps
+// (dropped exposures) stay gaps, frames left out at the start change no other frame's bin, and a companion turned
+// by a fraction of a step (PHerc0358's TA, 3.45 frames) gets no two exposures in one row however close it sits to
+// the half-slot point. Origin, step and phase are to be shared by every scan (and tile) whose bins must agree.
+// Frames left out at the end: exposure_drift, subtracted from the phase. In either case bin + residual is the
+// recorded angle in units of the grid.
+AngleBins nearest_angle_bins(const std::vector<double>& angles_deg, int n_grid, double phase = 0, double view_step_deg = 0,
+                             double slot_origin_deg = std::numeric_limits<double>::quiet_NaN());
+
+// What the frames [end, size) left out at a scan's end travel beyond whole exposure periods [periods]: subtracted
+// from the phase, the scan's last available exposure gets the slot it has with the whole record.
+double exposure_drift(const std::vector<double>& angles_deg, std::size_t end, double step_deg);
 
 // Angular binning (averaging groups of `angle_bin` temporally adjacent projections along the helix into one bin
 // on an `n_grid`-bin turn): `binned_angle_grid_phase` centers bin 0 on the first `angle_bin` projections so pairs
@@ -165,7 +183,11 @@ AngleBins binned_angle_bins(const std::vector<double>& angles_deg, int n_grid, i
 // scan, e.g. the two halves whose shell correlation measures the scan's own signal-to-noise ratio): the indices of
 // the projections whose bin on the full angular grid (nearest_angle_bins, with the main scan's phase) is congruent to
 // `index` modulo `count`. Chosen by angle, not by projection number, so that every scan of a set keeps the same
-// angles in a subset.
-std::vector<int32_t> angle_subset(const std::vector<double>& angles_deg, int n_grid, double phase, int count, int index);
+// angles in a subset. view_step_deg > 0 (the main scan's recorded_angle_step) and slot_origin_deg (the main
+// scan's first angle): the bins are its exposure slots (nearest_angle_bins), the same for every scan, so that a subset keeps every count-th exposure also where a turn that is not a whole number
+// of steps makes the recorded angles slip by a bin against the grid; by nearest angle alone, the encoder's jitter
+// about the half-bin point there leaves gaps of 1 to 23 exposures instead of `count` (a band of streaks at one angle).
+std::vector<int32_t> angle_subset(const std::vector<double>& angles_deg, int n_grid, double phase, int count, int index, double view_step_deg = 0,
+                                  double slot_origin_deg = std::numeric_limits<double>::quiet_NaN());
 
 }  // namespace vc_tomography

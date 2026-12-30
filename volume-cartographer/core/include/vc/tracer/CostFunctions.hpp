@@ -114,7 +114,7 @@ struct DistLoss2D {
 };
 
 struct StraightLoss {
-    StraightLoss(float w) : _w(w) {};
+    StraightLoss(float w, double cos_th = kStraightAngleCosThreshold) : _w(w), _cos_th(cos_th) {};
     static constexpr double kStraightAngleCosThreshold = 0.86602540378443864676; // cos(30°); deviations beyond 30° incur penalty
     template <typename T>
     bool operator()(const T* const a, const T* const b, const T* const c, T* residual) const {
@@ -137,8 +137,8 @@ struct StraightLoss {
         T dot = (d1[0]*d2[0] + d1[1]*d2[1] + d1[2]*d2[2])/(sqrt(l1_sq)*sqrt(l2_sq));
         
 
-        if (dot <= T(kStraightAngleCosThreshold)) {
-            T penalty = T(kStraightAngleCosThreshold)-dot;
+        if (dot <= T(_cos_th)) {
+            T penalty = T(_cos_th)-dot;
             residual[0] = T(_w)*(T(1)-dot) + T(_w*8)*penalty*penalty;
         } else
             residual[0] = T(_w)*(T(1)-dot);
@@ -147,10 +147,42 @@ struct StraightLoss {
     }
 
     float _w;
+    double _cos_th;
 
-    static ceres::CostFunction* Create(float w = 1.0)
+    static ceres::CostFunction* Create(float w = 1.0, double cos_th = kStraightAngleCosThreshold)
     {
-        return new ceres::AutoDiffCostFunction<StraightLoss, 1, 3, 3, 3>(new StraightLoss(w));
+        return new ceres::AutoDiffCostFunction<StraightLoss, 1, 3, 3, 3>(new StraightLoss(w, cos_th));
+    }
+};
+
+struct NormalOffsetPriorLoss {
+    NormalOffsetPriorLoss(const cv::Vec3d& p_pred, const cv::Vec3d& n_ref, double deadzone, double w)
+        : _p(p_pred), _n(n_ref), _deadzone(deadzone), _w(w) {}
+    template <typename T>
+    bool operator()(const T* const p, T* residual) const {
+        T dx = p[0] - T(_p[0]);
+        T dy = p[1] - T(_p[1]);
+        T dz = p[2] - T(_p[2]);
+        T signed_n = dx * T(_n[0]) + dy * T(_n[1]) + dz * T(_n[2]);
+        T abs_n = ceres::abs(signed_n);
+        // Keep a small inner restoring slope inside the deadzone so slight in-plane
+        // compression in DIST cannot buckle a flat candidate out of plane from RNG jitter.
+        const T inner = T(0.1 * _w) * signed_n;
+        if (abs_n <= T(_deadzone)) {
+            residual[0] = inner;
+        } else {
+            const T sign = (signed_n >= T(0.0)) ? T(1.0) : T(-1.0);
+            residual[0] = inner + sign * T(_w) * (abs_n - T(_deadzone));
+        }
+        return true;
+    }
+    cv::Vec3d _p;
+    cv::Vec3d _n;
+    double _deadzone;
+    double _w;
+    static ceres::CostFunction* Create(const cv::Vec3d& p_pred, const cv::Vec3d& n_ref, double deadzone, double w) {
+        return new ceres::AutoDiffCostFunction<NormalOffsetPriorLoss, 1, 3>(
+            new NormalOffsetPriorLoss(p_pred, n_ref, deadzone, w));
     }
 };
 
@@ -358,8 +390,10 @@ struct NormalConstraintPlane {
      const float cache_radius_snap_ = 1.0f;
      const float roi_radius_ = 64.0f;
      const float query_radius_ = roi_radius_ + 16.0f;
-     const double snap_trig_th_ = 4.0;
-     const double snap_search_range_ = 16.0;
+     const double snap_trig_th_;
+     const double snap_search_range_;
+     const double max_snap_seg_turn_cos_;
+     const bool coast_on_no_snap_;
  
      NormalConstraintPlane(const vc::core::util::NormalGridVolume& normal_grid_volume,
                            int plane_idx,
@@ -368,15 +402,23 @@ struct NormalConstraintPlane {
                            bool direction_aware = false,
                            int z_min = -1,
                            int z_max = -1,
-                           bool invert_dir = false)
+                           bool invert_dir = false,
+                           double snap_search_range = 16.0,
+                           double max_snap_seg_turn_cos = -1.0,
+                           bool coast_on_no_snap = false,
+                           double snap_trig_th = 4.0)
          : normal_grid_volume(normal_grid_volume),
            plane_idx(plane_idx),
            w_normal(w_normal),
            w_snap(w_snap),
-           direction_aware_(direction_aware),
            z_min(z_min),
            z_max(z_max),
-           invert_dir(invert_dir) {}
+           invert_dir(invert_dir),
+           snap_trig_th_(snap_trig_th),
+           snap_search_range_(snap_search_range),
+           max_snap_seg_turn_cos_(max_snap_seg_turn_cos),
+           coast_on_no_snap_(coast_on_no_snap),
+           direction_aware_(direction_aware) {}
 
     template <typename T>
     bool operator()(const T* const pA, const T* const pB1, const T* const pB2, const T* const pC, T* residual) const {
@@ -646,6 +688,15 @@ struct NormalConstraintPlane {
                 }
                 cv::Point2f normal(-tangent.y, tangent.x);
 
+                // Under merger lock, reject outlier bridge segments tilted beyond max_seg_turn_deg
+                // relative to the current quad's slice normal so Y-junction bridges cannot hijack normal_loss.
+                if (max_snap_seg_turn_cos_ > -0.99) {
+                    double cur_dot = std::abs(val(edge_normal_x) * double(normal.x) + val(edge_normal_y) * double(normal.y));
+                    if (cur_dot < max_snap_seg_turn_cos_) {
+                        continue;
+                    }
+                }
+
                 T dot_product = edge_normal_x * T(normal.x) + edge_normal_y * T(normal.y);
                 if (!direction_aware_) {
                     dot_product = ceres::abs(dot_product);
@@ -666,8 +717,11 @@ struct NormalConstraintPlane {
         if (w_snap == 0.0)
             return T(w_normal)*normal_loss;
 
+        // Bypass snap-selection cache when turn-angle filtering is active so neither
+        // cached hits nor cached misses can reuse stale edge-angle eligibility.
+        const bool bypass_snap_cache = (max_snap_seg_turn_cos_ > -0.99);
         auto& snap_cache = snap_loss_caches_[grid_idx];
-        if (!snap_cache.valid(p1_cv, p2_cv, cache_radius_snap_, &normal_grid_volume, current_slice, path_caches_[grid_idx].grid_generation)) {
+        if (bypass_snap_cache || !snap_cache.valid(p1_cv, p2_cv, cache_radius_snap_, &normal_grid_volume, current_slice, path_caches_[grid_idx].grid_generation)) {
             SnapLossPayload payload;
             float closest_dist_norm = std::numeric_limits<float>::max();
  
@@ -678,28 +732,52 @@ struct NormalConstraintPlane {
                  for (int i = 0; i < path.size() - 1; ++i) {
                      float d2_sq = point_line_dist_sq(p2_cv, path[i], path[i+1]);
                      if (d2_sq >= snap_trig_th_ * snap_trig_th_) continue;
- 
+
+                     cv::Point2f seg2_vec = cv::Point2f(path[i+1]) - cv::Point2f(path[i]);
+                     float seg2_len = cv::norm(seg2_vec);
+                     cv::Point2f t2 = (seg2_len > 1e-6f) ? (seg2_vec / seg2_len) : cv::Point2f(1.0f, 0.0f);
+                     cv::Point2f n2(-t2.y, t2.x);
+                     if (max_snap_seg_turn_cos_ > -0.99) {
+                         double seg2_align = std::abs(val(edge_normal_x) * double(n2.x) + val(edge_normal_y) * double(n2.y));
+                         if (seg2_align < max_snap_seg_turn_cos_) continue;
+                     }
+                     auto seg_merger_ok = [&](const cv::Point& s1a, const cv::Point& s1b) -> bool {
+                         if (max_snap_seg_turn_cos_ <= -0.99) return true;
+                         cv::Point2f v1 = cv::Point2f(s1b) - cv::Point2f(s1a);
+                         float l1 = cv::norm(v1);
+                         if (l1 < 1e-6f) return false;
+                         cv::Point2f t1 = v1 / l1;
+                         if (std::abs(t1.dot(t2)) < max_snap_seg_turn_cos_) return false;
+                         cv::Point2f mid1 = 0.5f * (cv::Point2f(s1a) + cv::Point2f(s1b));
+                         if (std::abs((mid1 - p2_cv).dot(n2)) > snap_search_range_) return false;
+                         return true;
+                     };
+
                      if (i < path.size() - 2) { // Check next segment
-                         float d1_sq = point_line_dist_sq(p1_cv, path[i+1], path[i+2]);
-                         if (d1_sq < snap_search_range_ * snap_search_range_) {
-                             float dist_norm = 0.5f * (sqrt(d1_sq)/snap_search_range_ + sqrt(d2_sq)/snap_trig_th_);
-                             if (dist_norm < closest_dist_norm) {
-                                 closest_dist_norm = dist_norm;
-                                 payload.best_path_idx = path_idx;
-                                 payload.best_seg_idx = i;
-                                 payload.best_is_next = true;
+                         if (seg_merger_ok(path[i+1], path[i+2])) {
+                             float d1_sq = point_line_dist_sq(p1_cv, path[i+1], path[i+2]);
+                             if (d1_sq < snap_search_range_ * snap_search_range_) {
+                                 float dist_norm = 0.5f * (sqrt(d1_sq)/snap_search_range_ + sqrt(d2_sq)/snap_trig_th_);
+                                 if (dist_norm < closest_dist_norm) {
+                                     closest_dist_norm = dist_norm;
+                                     payload.best_path_idx = path_idx;
+                                     payload.best_seg_idx = i;
+                                     payload.best_is_next = true;
+                                 }
                              }
                          }
                      }
                      if (i > 0) { // Check prev segment
-                         float d1_sq = point_line_dist_sq(p1_cv, path[i-1], path[i]);
-                          if (d1_sq < snap_search_range_ * snap_search_range_) {
-                             float dist_norm = 0.5f * (sqrt(d1_sq)/snap_search_range_ + sqrt(d2_sq)/snap_trig_th_);
-                             if (dist_norm < closest_dist_norm) {
-                                 closest_dist_norm = dist_norm;
-                                 payload.best_path_idx = path_idx;
-                                 payload.best_seg_idx = i;
-                                 payload.best_is_next = false;
+                         if (seg_merger_ok(path[i-1], path[i])) {
+                             float d1_sq = point_line_dist_sq(p1_cv, path[i-1], path[i]);
+                             if (d1_sq < snap_search_range_ * snap_search_range_) {
+                                 float dist_norm = 0.5f * (sqrt(d1_sq)/snap_search_range_ + sqrt(d2_sq)/snap_trig_th_);
+                                 if (dist_norm < closest_dist_norm) {
+                                     closest_dist_norm = dist_norm;
+                                     payload.best_path_idx = path_idx;
+                                     payload.best_seg_idx = i;
+                                     payload.best_is_next = false;
+                                 }
                              }
                          }
                      }
@@ -741,7 +819,7 @@ struct NormalConstraintPlane {
 
             snapping_loss = (d1_norm * (T(1.0) - d2_norm) + d2_norm);
         } else {
-            snapping_loss = T(1.0); // Penalty if no snap target found
+            snapping_loss = coast_on_no_snap_ ? T(0.0) : T(1.0); // Coast on smooth geometry when merger lock rejects fork
         }
 
         return T(w_normal)*normal_loss + T(w_snap)*snapping_loss;
@@ -762,9 +840,14 @@ struct NormalConstraintPlane {
                                        bool direction_aware = false,
                                        int z_min = -1,
                                        int z_max = -1,
-                                       bool invert_dir = false) {
+                                       bool invert_dir = false,
+                                       double snap_search_range = 16.0,
+                                       double max_snap_seg_turn_cos = -1.0,
+                                       bool coast_on_no_snap = false,
+                                       double snap_trig_th = 4.0) {
         return new ceres::AutoDiffCostFunction<NormalConstraintPlane, 1, 3, 3, 3, 3>(
-            new NormalConstraintPlane(normal_grid_volume, plane_idx, w_normal, w_snap, direction_aware, z_min, z_max, invert_dir)
+            new NormalConstraintPlane(normal_grid_volume, plane_idx, w_normal, w_snap, direction_aware, z_min, z_max, invert_dir,
+                                      snap_search_range, max_snap_seg_turn_cos, coast_on_no_snap, snap_trig_th)
         );
     }
 

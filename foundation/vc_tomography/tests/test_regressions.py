@@ -126,7 +126,7 @@ def test_geometry_calibration_is_made_once_and_kept(tmp_path):
 
     def step(scans, row_time, device):
         made.append((list(scans), row_time, device))
-        return json.dumps(dict(scans=list(scans), row_time=dict(seconds_per_row=row_time)))
+        return json.dumps(dict(scans=list(scans), row_time=dict(seconds_per_row=row_time, measured={} if row_time is None else None)))
 
     cache = str(tmp_path / "cache")
     pair = ["/data/HA/HA.h5", "/data/TA/TA.h5"]
@@ -134,10 +134,12 @@ def test_geometry_calibration_is_made_once_and_kept(tmp_path):
     assert path == str(tmp_path / "cache" / "geometry.json") and json.loads(raw)["scans"] == pair
     assert made == [(pair, None, "cpu")]
     assert _core.geometry_calibration_file("", cache, pair, "", "cpu", None, step) == (path, raw) and len(made) == 1   # kept: not made again
-    other = ["/data/HA/HA.h5", "/data/TB/TB.h5"]                                   # other scans: made again, replaced
+    other = ["/data/HA/HA.h5", "/data/other/TA.h5"]                                   # other scans: made again, replaced
     path2, raw2 = _core.geometry_calibration_file("", cache, other, "-19.87", "cpu", None, step)
-    assert path2 == path and json.loads(raw2)["scans"][1] == "/data/TB/TB.h5" and len(made) == 2
+    assert path2 == path and json.loads(raw2)["scans"][1] == "/data/other/TA.h5" and len(made) == 2
     assert made[1][1] == pytest.approx(-19.87e-6)                                 # (row_time_us: only for making it)
+    assert _core.geometry_calibration_file("", cache, other, "-19.870", "cpu", None, step) == (path2, raw2)
+    assert len(made) == 2
     # made on frames read otherwise (binned, reduced): made again; a file without its frames' entry was made on the stored frames
     path3, raw3 = _core.geometry_calibration_file("", cache, other, "", "cpu", None, step, bin=2)
     assert len(made) == 3
@@ -151,6 +153,12 @@ def test_geometry_calibration_is_made_once_and_kept(tmp_path):
     given = tmp_path / "given.json"
     given.write_text('{"scans": ["x.h5", "y.h5"]}')
     assert _core.geometry_calibration_file(str(given), cache, pair, "", "cpu", None, step) == (str(given), given.read_text()) and len(made) == 5
+    _core.geometry_calibration_file("", cache, other, "0", "cpu", None, step, reduce=1)
+    assert len(made) == 6 and made[-1][1] == 0
+    # Dropping the override measures the timing once, even if the old value was zero.
+    _core.geometry_calibration_file("", cache, other, "", "cpu", None, step)
+    _core.geometry_calibration_file("", cache, other, "", "cpu", None, step)
+    assert len(made) == 7 and made[-1][1] is None
 
 
 # ---------------------------------------------------------------- output scale (attenuation)

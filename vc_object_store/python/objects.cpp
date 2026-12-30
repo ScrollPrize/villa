@@ -9,6 +9,7 @@
 #include "FiberWindingBindings.hpp"
 #include "FiberUvEventBindings.hpp"
 #include "FiberUvExportBindings.hpp"
+#include "FiberGraphRegionBindings.hpp"
 #include "FiberAxialBindings.hpp"
 #include "TypedGeometryBindings.hpp"
 #include "vc_object_store/objects/GeometryCoordinates.hpp"
@@ -750,16 +751,16 @@ void bindSessionOperations(nb::class_<vo::ObjectStoreSession> session)
         }, nb::arg("attachment"), nb::arg("query"),
            "Every record the query (wire form, as HostedStore.select_objects; complete without a limit) selects in one read.")
         .def("read_geometry_arrays", [](Session& self, const vo::AttachmentIdentity& attachment,
-                                        const std::vector<std::string>& revisions, const std::string& name) {
+                                        const std::vector<std::string>& revisions, const std::string& name, bool includeTails) {
             std::shared_ptr<vo::PackedGeometryArray> packed;
             {
                 nb::gil_scoped_release release;
                 self.readStore(attachment, [&](const vo::StoreReader& reader, const auto&) {
-                    packed = std::make_shared<vo::PackedGeometryArray>(reader.readGeometryArrays(revisions, name));
+                    packed = std::make_shared<vo::PackedGeometryArray>(reader.readGeometryArrays(revisions, name, includeTails));
                 });
             }
             return PyPackedGeometryArray{std::move(packed)};
-        }, nb::arg("attachment"), nb::arg("revision_uuids"), nb::arg("array_name"),
+        }, nb::arg("attachment"), nb::arg("revision_uuids"), nb::arg("array_name"), nb::arg("include_tails") = false,
            "Read homogeneous arrays into one verified packed buffer with row offsets (as ObjectStore.read_geometry_arrays).")
         .def("location", &Session::location, nb::arg("attachment"), "The store file of a local attachment, or a hosted one's endpoint.")
         .def("geometry_revision", [](Session& self, const vo::AttachmentIdentity& attachment, const std::string& revision) {
@@ -1205,7 +1206,7 @@ NB_MODULE(_native, m)
 
     m.def("configure_sqlite_runtime",&vo::configureSqliteRuntime,
         nb::arg("memory_statistics")=nb::none(),nb::arg("pagecache_bulk_bytes")=0,
-        "Explicit process-startup allocator configuration before any SQLite initialization. Never closes or reconfigures active connections.");
+        "Explicit process-startup allocator configuration before any SQLite initialization. Memory statistics are off unless asked for here or by VC_SQLITE_MEMORY_STATISTICS=1. Never closes or reconfigures active connections.");
 
     m.def("enable_history", [](const std::filesystem::path& path) {
         nb::gil_scoped_release release; vo::changeHistoryMode(path, vo::HistoryMode::On);
@@ -1219,6 +1220,7 @@ NB_MODULE(_native, m)
     bindFiberWinding(m);
     bindFiberUvEvents(m);
     bindFiberUvExport(m);
+    bindFiberGraphRegion(m);
     bindFiberAxial(m);
     bindGeometryRegion(m);
     bindHostedStore(m);
@@ -1372,15 +1374,31 @@ NB_MODULE(_native, m)
              nb::arg("revision_uuid"))
         .def("geometry_history", readMethod<&vo::ObjectStore::geometryHistory>(),
              nb::arg("object_uuid"))
+        .def("geometry_allocated_point_ids", [](PyObjectStore& self, const std::string& revision, const std::string& array) {
+            return self.withRead<true>([&](vo::ObjectStore& db, vo::ReadTxn& txn) { return db.geometryAllocatedPointIds(txn, revision, array); });
+        }, nb::arg("revision_uuid"), nb::arg("array"),
+           "The point IDs this geometry revision records as allocated, ascending (ObjectStore::geometryAllocatedPointIds). "
+           "Put them in meta.source as '<array>_allocated_ids' when writing the geometry into another store.")
+        .def("next_geometry_point_id", readMethod<&vo::ObjectStore::nextGeometryPointId>(),
+             nb::arg("object_uuid"), nb::arg("array_name"),
+             "The next stable point ID free for a new point of this array (ObjectStore::nextGeometryPointId): above "
+             "every ID the object's geometry ever held, deleted ones included. A proposal, not a reservation: "
+             "submit it under the expected object version.")
+        .def("validate_export_destination", [](PyObjectStore& self, const std::filesystem::path& destination) {
+            self.withRead([&](vo::ObjectStore& db, const vo::Txn& txn) { db.validateExportDestination(txn, destination); return 0; });
+        }, nb::arg("destination"),
+           "Raise unless `destination` is safe to write a report or export to: not a backing database of this "
+           "store, one of its journal or lock files, or anything in its artifacts.")
         .def("read_geometry_array", readMethod<&vo::ObjectStore::readGeometryArray, true>(), nb::arg("revision_uuid"), nb::arg("array_name"),
              nb::arg("byte_offset") = 0, nb::arg("byte_count") = std::nullopt)
         .def("read_geometry_arrays", [](PyObjectStore& self, const std::vector<std::string>& revisions,
-                                       const std::string& name) {
+                                       const std::string& name, bool includeTails) {
             return PyPackedGeometryArray{self.withRead<true>([&](auto& db, auto& txn) {
-                return std::make_shared<vo::PackedGeometryArray>(db.readGeometryArrays(txn, revisions, name));
+                return std::make_shared<vo::PackedGeometryArray>(db.readGeometryArrays(txn, revisions, name, includeTails));
             })};
-        }, nb::arg("revision_uuids"), nb::arg("array_name"),
-           "Read homogeneous arrays into one verified packed buffer with row offsets.")
+        }, nb::arg("revision_uuids"), nb::arg("array_name"), nb::arg("include_tails") = false,
+           "Read homogeneous arrays into one verified packed buffer with row offsets; "
+           "fiber line_points are the annotated lines (no tails) unless include_tails=True.")
         .def("read_geometry_rectangle", readMethod<&vo::ObjectStore::readGeometryRectangle, true>(), nb::arg("revision_uuid"), nb::arg("array_name"), nb::arg("row"), nb::arg("column"),
              nb::arg("rows"), nb::arg("columns"), "Read a dense row-major surface rectangle, preserving native dtype and component bytes.")
         .def("read_geometry_rectangles", readMethod<&vo::ObjectStore::readGeometryRectangles, true>(), nb::arg("revision_uuid"), nb::arg("array_name"), nb::arg("rectangles"),
@@ -1726,6 +1744,13 @@ NB_MODULE(_native, m)
             }));
         }, nb::arg("store_uuid"), nb::arg("generation"), nb::arg("object_uuid"), nb::arg("version"),
            "Exact numbered reference; None when not published in that generation.")
+        .def("relationship_at_version", [](PyObjectStore& self, const std::string& store, const std::string& generation,
+                                           const std::string& relationship, int64_t version) {
+            return toPy(self.withRead<true>([&](vo::ObjectStore& db, vo::ReadTxn& txn) {
+                return db.relationshipAtVersion(txn, {store, generation, relationship, version});
+            }));
+        }, nb::arg("store_uuid"), nb::arg("generation"), nb::arg("relationship_uuid"), nb::arg("version"),
+           "A relationship as one of its numbered versions recorded it; None for a version that removed it or is not recorded.")
         .def("changes_since", [](PyObjectStore& self, const nb::dict& cursor, int64_t maxChanges) {
             const vo::FeedCursor c{nb::cast<std::string>(cursor["store"]), nb::cast<std::string>(cursor["generation"]),
                                    nb::cast<int64_t>(cursor["sequence"]),

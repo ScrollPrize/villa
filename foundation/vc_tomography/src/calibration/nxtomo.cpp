@@ -1,6 +1,7 @@
 // A NeXus scan file with an NXtomo subentry (GDA, Diamond I12) as a Record and as a Scan: calibration/nxtomo.hpp
 // states the layout read and what is derived.
 #include "calibration/nxtomo.hpp"
+#include "vc_tomography/calibration/intensity.hpp"
 
 #include <sys/stat.h>
 
@@ -12,11 +13,13 @@
 #include <fstream>
 #include <limits>
 #include <map>
+#include <numbers>
 #include <sstream>
 
 #include "io/h5.hpp"
 #include "calibration/iso_time.hpp"
 #include "calibration/unwrap.hpp"
+#include "vc_tomography/helical.hpp"
 #include "io/json.hpp"
 #include "io/text_file.hpp"
 #include "calibration/stats.hpp"
@@ -52,9 +55,21 @@ std::string tomo_entry_of(hid_t f) {
 
 // metres per unit of a length; 0: not a length this reader knows
 double metres_per(const std::string& unit) {
-    static const std::map<std::string, double> table = {{"m", 1.0}, {"mm", 1e-3}, {"um", 1e-6}, {"micron", 1e-6}, {"nm", 1e-9}};
+    static const std::map<std::string, double> table = {{"m", 1.0}, {"mm", 1e-3}, {"um", 1e-6}, {"µm", 1e-6}, {"μm", 1e-6}, {"micron", 1e-6}, {"cm", 1e-2}, {"nm", 1e-9}};
     const auto it = table.find(unit);
     return it == table.end() ? 0.0 : it->second;
+}
+
+// Seconds per stated time unit. Older GDA files leave the unit unstated.
+std::optional<double> time_unit(hid_t f, const std::string& path) {
+    const std::string unit = h5::attribute_text(f, path, "units");
+    if (unit.empty() || unit == "undefined") return std::nullopt;
+    static const std::map<std::string, double> seconds = {
+        {"s", 1}, {"second", 1}, {"seconds", 1}, {"ms", 1e-3}, {"millisecond", 1e-3}, {"milliseconds", 1e-3},
+        {"us", 1e-6}, {"µs", 1e-6}, {"μs", 1e-6}, {"microsecond", 1e-6}, {"microseconds", 1e-6}, {"ns", 1e-9}};
+    const auto it = seconds.find(unit);
+    if (it == seconds.end()) throw Error(path + ": unsupported time units '" + unit + "'");
+    return it->second;
 }
 
 // a length the NXtomo detector group states, in metres; NaN where it holds none it gives a unit for
@@ -108,14 +123,16 @@ struct Master {
     std::vector<int> image_key;      // per frame the record describes
     std::vector<double> angle_deg;   // per frame, as stored
     std::vector<double> current_A;   // per frame (the scan's one value repeated)
+    bool has_monitor = false;
     std::vector<Run> runs;           // of equal image_key, in order
     double count_time_s = kNaN, period_s = kNaN;  // of the projections (medians); NaN: not recorded
-    double step_deg = kNaN;                       // median angular step of the projections
+    double step_deg = kNaN;                       // angular travel per recorded step
     std::string frame_file, frame_dataset, dtype;
     bool frames_present = false;
     std::int64_t frames_in_file = 0;
     int rows = 0, cols = 0;
     std::map<std::string, double> positions;      // every motor before the scan
+    std::map<std::string, double> mm_per_motor_unit;
     std::string command;
     std::map<std::string, std::string> arguments; // of the command
     std::string rotation = "rotation_angle", translation, height_stage, on_rotation[2];
@@ -124,7 +141,10 @@ struct Master {
     // the translation stage's position during the frames of a role: the command's, else the snapshot's
     double across_beam(Role role) const {
         const double stated = argument(arguments, role == Role::Flat ? "outOfBeamPosition" : "inBeamPosition");
-        if (std::isfinite(stated) && role != Role::Dark) return stated;
+        if (std::isfinite(stated) && role != Role::Dark) {
+            const auto scale = mm_per_motor_unit.find(translation);
+            return scale == mm_per_motor_unit.end() ? stated : stated * scale->second;
+        }
         const auto it = positions.find(translation);
         return it == positions.end() ? kNaN : it->second;
     }
@@ -204,8 +224,10 @@ void read_supplement(Master& m) {
         number("source_sample_distance_m", m.source_m);
         number("fan_sense", m.fan_sense);
         if (std::isfinite(m.fan_sense) && m.fan_sense != 1.0 && m.fan_sense != -1.0) throw Error(path + ": 'fan_sense' is 1 or -1");
-        if (const Json* v = doc.find("height_stage"); v && v->is(Json::String)) m.height_stage = v->string;
-        else if (v && v->is(Json::Array)) {
+        if (const Json* v = doc.find("height_stage"); v && v->is(Json::String)) {
+            if (!m.positions.count(v->string)) throw Error(path + ": 'height_stage' names " + v->string + ", which " + m.path + " does not record");
+            m.height_stage = v->string;
+        } else if (v && v->is(Json::Array)) {
             // stacked stages: the height is the sum of their positions, held as one motor named "a+b"
             std::string name;
             double sum = 0.0;
@@ -259,7 +281,13 @@ Master read_master(const std::string& path) {
     for (const std::string& p : {tomo + "/sample/rotation_angle", tomo + "/data/rotation_angle"})
         if (angle_path.empty() && is_number(f, p)) angle_path = p;
     if (angle_path.empty()) throw Error(m.path + ": no rotation_angle in " + tomo);
-    const std::vector<double> angle = h5::read_doubles(f, angle_path);
+    std::vector<double> angle = h5::read_doubles(f, angle_path);
+    const std::string angle_unit = h5::attribute_text(f, angle_path, "units");
+    if (angle_unit == "rad" || angle_unit == "radian" || angle_unit == "radians") {
+        for (double& value : angle) value *= 180.0 / std::numbers::pi;
+    } else if (!angle_unit.empty() && angle_unit != "deg" && angle_unit != "degree" && angle_unit != "degrees" && angle_unit != "°") {
+        throw Error(m.path + ": unsupported rotation_angle units '" + angle_unit + "'");
+    }
     // the frames the record describes (it may be shorter than the frame file by a frame)
     std::size_t n = std::min(key.size(), angle.size());
     if (m.frames_present) n = std::min<std::size_t>(n, static_cast<std::size_t>(m.frames_in_file));
@@ -278,17 +306,21 @@ Master read_master(const std::string& path) {
     {
         double per_A = 1e-3;  // GDA states mA
         const std::string p = tomo + "/control/data";
-        std::vector<double> c;
-        if (is_number(f, p)) {
-            c = h5::read_doubles(f, p);
+        m.current_A.assign(n, kNominalCurrentA);  // unit normalization when the optional monitor is absent
+        if (h5::is_dataset(f, p)) {
+            if (!is_number(f, p)) throw Error(m.path + ": nonnumeric beam monitor at " + p);
+            const auto c = h5::read_doubles(f, p);
+            if (c.size() != 1 && c.size() < n) throw Error(m.path + ": beam monitor needs one value or a value per frame");
             const std::string unit = h5::attribute_text(f, p, "units");
             if (unit == "A") per_A = 1.0;
             else if (unit == "uA") per_A = 1e-6;
+            m.has_monitor = true;
+            for (std::size_t i = 0; i < n; ++i) {
+                m.current_A[i] = c[c.size() == 1 ? 0 : i] * per_A;
+                if ((m.image_key[i] == 0 || m.image_key[i] == 1) && !(std::isfinite(m.current_A[i]) && m.current_A[i] > 0))
+                    throw Error(m.path + ": invalid beam monitor for projection or flat frame " + std::to_string(i));
+            }
         }
-        m.current_A.assign(n, kNaN);
-        for (std::size_t i = 0; i < n; ++i)
-            if (c.size() >= n) m.current_A[i] = c[i] * per_A;
-            else if (!c.empty()) m.current_A[i] = c[0] * per_A;
     }
 
     // exposure and frame period of the projections
@@ -296,12 +328,19 @@ Master read_master(const std::string& path) {
     for (std::size_t i = 0; i < n; ++i)
         if (m.image_key[i] == 0) proj.push_back(i);
     {
-        std::vector<double> step;
-        for (std::size_t k = 1; k < proj.size(); ++k)
-            if (proj[k] == proj[k - 1] + 1) step.push_back(m.angle_deg[proj[k]] - m.angle_deg[proj[k - 1]]);
-        m.step_deg = median(step);
+        // A flat or dark interrupts a sweep. Estimate the exposure step within the longest run.
+        const Run* longest = nullptr;
+        for (const Run& run : m.runs)
+            if (run.key == 0 && (!longest || run.count > longest->count)) longest = &run;
+        if (longest && longest->count >= 2) {
+            const auto first = m.angle_deg.begin() + longest->first;
+            const std::vector<double> run(first, first + longest->count);
+            const auto angles = unwrap_360(run);
+            if (angles.front() != angles.back()) m.step_deg = signed_recorded_angle_step(angles);
+        }
     }
     std::vector<double> capture;
+    std::optional<double> capture_unit;
     for (const std::string& g : h5::children(f, e + "/instrument")) {
         const std::string group = e + "/instrument/" + g;
         if (!is_group(f, group)) continue;
@@ -312,22 +351,34 @@ Master read_master(const std::string& path) {
             std::vector<double> of_projections;
             for (const std::size_t i : proj)
                 if (i < t.size()) of_projections.push_back(t[i]);
-            m.count_time_s = of_projections.empty() ? t[0] : median(of_projections);
+            m.count_time_s = (of_projections.empty() ? t[0] : median(of_projections)) * time_unit(f, group + "/count_time").value_or(1.0);
         }
-        if (capture.empty() && is_number(f, group + "/CaptureTime", &count) && count >= n) capture = h5::read_doubles(f, group + "/CaptureTime");
+        if (capture.empty() && is_number(f, group + "/CaptureTime", &count) && count >= n) {
+            capture = h5::read_doubles(f, group + "/CaptureTime");
+            capture_unit = time_unit(f, group + "/CaptureTime");
+        }
     }
-    if (!capture.empty() && proj.size() > 1 && !m.start_time.empty() && !m.end_time.empty()) {
+    if (!capture.empty() && proj.size() > 1) {
         std::vector<double> dt;
         for (std::size_t k = 1; k < proj.size(); ++k)
             if (proj[k] == proj[k - 1] + 1) dt.push_back(capture[proj[k]] - capture[proj[k - 1]]);
         const double period = median(dt);
-        double lasted = kNaN;  // the entry, seconds
-        try {
-            lasted = static_cast<double>(iso_ms(m.end_time) - iso_ms(m.start_time)) * 1e-3;
-        } catch (const Error&) {
+        for (const Run& run : m.runs) {
+            if (run.key != 0 || run.count < 2 || run.count == static_cast<std::int64_t>(proj.size())) continue;
+            std::vector<double> intervals;
+            for (auto i = run.first + 1; i < run.first + run.count; ++i) intervals.push_back(capture[i] - capture[i - 1]);
+            if (period > 0 && !same_frame_period(median(std::move(intervals)), period))
+                throw Error(m.path + ": projection runs with different frame periods cannot share an exposure calibration");
         }
-        // the capture's unit is not stated: seconds if the projections then fit into the entry, else milliseconds
-        if (period > 0 && std::isfinite(lasted)) {
+        if (period > 0 && capture_unit) {
+            m.period_s = period * *capture_unit;
+        } else if (period > 0 && !m.start_time.empty() && !m.end_time.empty()) {
+            double lasted = kNaN;
+            try {
+                lasted = static_cast<double>(iso_ms(m.end_time) - iso_ms(m.start_time)) * 1e-3;
+            } catch (const Error&) {
+            }
+            // Older files omit the unit. Use seconds if the projections fit in the entry, else try milliseconds.
             const double span = period * static_cast<double>(proj.size());
             if (span <= lasted) m.period_s = period;
             else if (span * 1e-3 <= lasted) m.period_s = period * 1e-3;
@@ -336,16 +387,26 @@ Master read_master(const std::string& path) {
 
     // every motor before the scan, the command and the stages it names
     const std::string before = e + "/before_scan";
+    const auto read_motor = [&](const std::string& name, const std::string& path) {
+        double value = h5::read_double(f, path);
+        const double per = metres_per(h5::attribute_text(f, path, "units"));
+        if (per > 0) {
+            const double scale = per / 1e-3;
+            m.mm_per_motor_unit[name] = scale;
+            value *= scale;
+        }
+        m.positions[name] = value;
+    };
     for (const std::string& g : h5::children(f, before)) {
         const std::string group = before + "/" + g;
         hsize_t count = 0;
         if (is_number(f, group, &count)) {
-            if (count == 1) m.positions[g] = h5::read_double(f, group);
+            if (count == 1) read_motor(g, group);
             continue;
         }
         if (!is_group(f, group)) continue;
         for (const std::string& name : h5::children(f, group))
-            if (is_number(f, group + "/" + name, &count) && count == 1) m.positions[name] = h5::read_double(f, group + "/" + name);
+            if (is_number(f, group + "/" + name, &count) && count == 1) read_motor(name, group + "/" + name);
     }
     m.command = text_if(f, before + "/flyscan_cfg/tomography_cmd");
     m.arguments = command_arguments(m.command);
@@ -353,6 +414,10 @@ Master read_master(const std::string& path) {
     if (const std::string theta = text_if(f, before + "/flyscan_cfg/tomography_flyscan_theta"); !theta.empty()) m.rotation = theta;
 
     m.pixel_um = stated_length_m(f, det + "/x_pixel_size") * 1e6;
+    const double pitch_y = stated_length_m(f, det + "/y_pixel_size") * 1e6;
+    if (pitch_y > 0 && m.pixel_um > 0 && std::fabs(pitch_y - m.pixel_um) > 1e-6 * std::max(pitch_y, m.pixel_um))
+        throw Error(m.path + ": reconstruction requires square detector pixels (x_pixel_size and y_pixel_size differ)");
+    if (!(m.pixel_um > 0)) m.pixel_um = pitch_y;
     m.propagation_m = stated_length_m(f, det + "/distance");
     read_supplement(m);
     if (!(std::isfinite(m.pixel_um) && m.pixel_um > 0))
@@ -452,10 +517,11 @@ Record read_record(const std::string& path, bool frame_files) {
         s.n_frames = run.count, s.rows = m.rows, s.cols = m.cols;
         s.pieces.push_back({m.frame_file, m.frame_dataset, 0, run.count, run.first, m.frames_present});
         s.positioners_start = s.positioners_end = m.positions_of(role);
-        if (std::isfinite(m.current_A[static_cast<std::size_t>(run.first)])) s.machine.items["current"] = numbers({m.current_A[static_cast<std::size_t>(run.first)] * 1e3});
+        if (m.has_monitor && std::isfinite(m.current_A[static_cast<std::size_t>(run.first)])) s.machine.items["current"] = numbers({m.current_A[static_cast<std::size_t>(run.first)] * 1e3});
         if (role == Role::Projection) {
             const std::size_t a = static_cast<std::size_t>(run.first), c = static_cast<std::size_t>(run.count);
             s.rot_trig.assign(m.angle_deg.begin() + static_cast<std::ptrdiff_t>(a), m.angle_deg.begin() + static_cast<std::ptrdiff_t>(a + c));
+            s.rot_trig = unwrap_360(s.rot_trig);
             s.rot_delta.assign(c, arc);
             s.rot_period.assign(c, m.step_deg);
             s.rot_center.resize(c);

@@ -27,7 +27,7 @@ auto open_volume(const std::string& cache_dir, Open&& open) {
     try {
         return open(volume_open_options(cache_dir));
     } catch (const std::exception& online) {
-        if (cache_dir.empty()) throw;
+        if (cache_dir.empty()) throw IoError(online.what());
         try {
             return open(volume_open_options(cache_dir, true));
         } catch (const std::exception&) {

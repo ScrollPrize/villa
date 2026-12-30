@@ -115,6 +115,99 @@ def test_angle_subsets(tmp_path, device):
         recon(scan, device, angle_subsets=2, angle_subset=0, legacy_reference=True, **kw)
 
 
+@pytest.mark.parametrize("per_turn", [130.456, 129.495])
+def test_angle_subsets_keep_every_nth_exposure_across_slips(per_turn):
+    """a turn that is not a whole number of steps (the 2025 ESRF scans: 13000.456, 15001.495 projections per turn)
+    slips the recorded angles by a bin against the grid every few turns, and the encoder's jitter about the half-bin
+    point there makes nearest-angle bins irregular: by exposure slot a subset keeps every 4th projection throughout,
+    and a companion recorded at the same angles keeps the same ones"""
+    rng = np.random.default_rng(11)
+    step = 360.0 / per_turn
+    angles = (np.arange(int(12 * per_turn)) + rng.uniform(-0.15, 0.15, int(12 * per_turn))) * step
+    full, phase = int(round(per_turn)), 0.0                             # (grid_angle_count, angle_grid_phase)
+    by_angle = [np.asarray(_core.angle_subset(angles, full, phase, 4, i)) for i in range(4)]
+    assert any(len(set(np.diff(k))) > 1 for k in by_angle)            # (the irregular gaps this guards against)
+    slot = (angles[-1] - angles[0]) / (len(angles) - 1)                 # (recorded_angle_step)
+    by_slot = [np.asarray(_core.angle_subset(angles, full, phase, 4, i, slot)) for i in range(4)]
+    assert all(np.all(np.diff(k) == 4) for k in by_slot)
+    assert sorted(np.concatenate(by_slot).tolist()) == list(range(len(angles)))
+    companion = angles + rng.uniform(-0.03, 0.03, len(angles)) * step
+    assert all(np.array_equal(_core.angle_subset(companion, full, phase, 4, i, slot), by_slot[i]) for i in range(4))
+    # a companion (or a mosaic tile) whose frames start 150 later keeps the same exposures in the main scan's slots
+    # (origin: its first angle); counted from its own first angle it would keep the neighbours (the grid is not
+    # 360 / step)
+    later = companion[150:]
+    for origin, agree in ((angles[0], True), (None, False)):
+        kept = [np.asarray(_core.angle_subset(later, full, phase, 4, i, slot, origin)) + 150 for i in range(4)]
+        same = [np.array_equal(k, by_slot[i][by_slot[i] >= 150]) for i, k in enumerate(kept)]
+        assert all(same) if agree else not any(same)
+
+
+def test_fractional_companion_turn_preserves_exposure_gaps():
+    """a companion turned by 3.45 steps sits near the half-slot point of the main scan's phase: counted by exposure
+    periods, the jitter there keeps one exposure per slot, and a dropped exposure (period 3) stays a gap"""
+    periods = np.array([0, 1, 2, 4, 5, 6])
+    angles = periods + 3.45 + np.array([0, .05, 0, .05, 0, .05])
+    assert _core.angle_subset(angles, 360, 0., 4, 0, 1.) == [1, 4]
+    assert _core.angle_subset(angles, 360, 0., 4, 0, 1., 3.45) == [1, 4]
+
+
+@pytest.mark.parametrize("per_turn", [130.456, 129.495])
+def test_a_turned_companion_starting_later_keeps_every_nth_exposure(per_turn):
+    """a companion turned against the main scan by 3.45 steps (PHerc0358's TA) and with its first 150 frames left
+    out, in the main scan's slots: every subset keeps every 4th of its exposures, the four together all of them
+    once, and leaving out one more of its first frames keeps the same ones (seed 154 at 130.456: that frame moves
+    the exposures' mean offset across the half-slot point, where rounding about it renumbered every exposure)"""
+    rng = np.random.default_rng(154)
+    step, n = 360.0 / per_turn, int(12 * per_turn)
+    main = (np.arange(n) + rng.uniform(-0.15, 0.15, n)) * step
+    turned = (np.arange(n) + 3.45 + rng.uniform(-0.15, 0.15, n)) * step
+    full, phase, slot = int(round(per_turn)), 0.0, (main[-1] - main[0]) / (n - 1)
+    kept = [np.asarray(_core.angle_subset(turned[150:], full, phase, 4, i, slot, main[0])) for i in range(4)]
+    assert all(np.all(np.diff(k) == 4) for k in kept)
+    assert sorted(np.concatenate(kept).tolist()) == list(range(n - 150))
+    later = [np.asarray(_core.angle_subset(turned[151:], full, phase, 4, i, slot, main[0])) + 1 for i in range(4)]
+    assert all(np.array_equal(k[k >= 1], m) for k, m in zip(kept, later))
+
+
+@pytest.mark.parametrize("sense", [-1, 1])
+def test_subsets_sample_the_same_calibrated_height(tmp_path, device, sense):
+    # Travel is +1/4 row per projection. A detector row v sees sample height v - sense * travel.
+    frames = np.arange(321)
+    travel = frames / 4.
+    height = np.arange(32) - sense * travel[:, None]
+    signal = (30000 + 200 * height).astype(np.uint16)
+    raw = np.broadcast_to(signal[:, :, None], (len(frames), 32, 24))
+    scan = raw_scan(tmp_path / "ramp.h5", raw, frames * 360. / 32, travel * .01,
+                    row_offset=(-(sense + 1) * travel).tolist())
+    # The doable heights are bounded by the recorded travel (not the calibrated row offsets), so slice numbering does
+    # not move with the calibration; with sense 1 the calibrated motion runs against the travel and only 0..23 are doable.
+    target = 40 if sense < 0 else 12
+    for subset in range(4):
+        r = recon(scan, device, n_grid=0, backprojector="fbp", angle_subsets=4, angle_subset=subset, z_interp="linear")
+        lo, hi = r.info["doable"]
+        assert lo <= target < hi
+        sino = r.reconstruct(target, target + 1, debug=True)["sino"]
+        sampled_height = (50000 * np.exp(-np.median(sino[:, 0, 10])) - 30000) / 200
+        assert sampled_height == pytest.approx(target, abs=1e-3)
+
+
+@pytest.mark.parametrize("direction", [-1, 1])
+def test_flat_drift_follows_the_rotation_direction(tmp_path, device, direction):
+    frames = np.arange(65)
+    angles = direction * frames * 360. / 64
+    levels = [20000, 40000, 30000]
+    flat_frames = [8, 24, 56]
+    transmission = 0.5
+    raw = np.rint(transmission * np.interp(frames, flat_frames, levels)).astype(np.uint16)
+    scan = raw_scan(tmp_path / "flats.h5", np.broadcast_to(raw[:, None, None], (65, 16, 24)), angles,
+                    flats=np.broadcast_to(np.float32(levels)[:, None, None], (3, 16, 24)).copy(),
+                    flat_angles_deg=angles[flat_frames])
+    r = recon(scan, device, backprojector="fbp", angle_interp="nearest")
+    sino = r.reconstruct(8, 9, debug=True)["sino"]
+    np.testing.assert_allclose(sino[:, 0, 10], -np.log(transmission), atol=5e-5)
+
+
 def rolled_scan(tmp_path, offset, slope, nu=0.2, nr=40, nd=48, c0=20.25):
     """a stationary scan whose frames show 1 + 5 % cos(2 pi nu row), displaced along the rows by `offset` and sheared
     by `slope` rows per column about column c0; with its registration (row_offset, row_slope) when `register`"""

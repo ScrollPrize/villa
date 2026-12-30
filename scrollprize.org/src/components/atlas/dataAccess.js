@@ -6,7 +6,7 @@
 //      https://data.aws.ash2txt.org/samples/, the full-dataset gateway);
 //   2. build a Neuroglancer deep-link for an OME-Zarr volume via the zarr proxy
 //      (the old atlas's `Ef` + `Jf`/`Ku` — it never rendered zarr in-page, it
-//      handed a zarr2:// source to Neuroglancer);
+//      handed a zarr source to Neuroglancer);
 //   3. build a Thumbor thumbnail URL for a bucket image (the old atlas's `yv`).
 //
 // NOTE: Neuroglancer reads these OME-Zarr stores directly from the bucket (both
@@ -18,7 +18,10 @@
 import cfg from "@site/src/data/atlasDataAccess.json";
 
 const DA = cfg.dataAccess || {};
-const NEUROGLANCER = "https://neuroglancer-demo.appspot.com/#!";
+// The Neuroglancer build the links open: our own copy, served from the open-data
+// bucket, which adds the vc-delta3d codec so the `*.vcd3d.zarr` volumes decode
+// (the public neuroglancer-demo build can't read them).
+const NEUROGLANCER = `${DA.neuroglancer || "https://neuroglancer-demo.appspot.com/"}#!`;
 
 // The raw s3://->https rewrite rules, exported for buildIndex() (which runs the
 // same s3ToHttp mapping at build time in scripts/genAtlasData.js and at runtime
@@ -60,15 +63,20 @@ export function browseUrl(url) {
 }
 
 // Build the Neuroglancer zarr source for a volume. Both data buckets serve the
-// OME-Zarr with open CORS, so we hand Neuroglancer the bucket URL directly
-// (`zarr2://https://…`) and let it read the multiscale group and decode Blosc
-// (LZ4 or Zstd) itself — bypassing the LZ4-only zarr proxy. The trailing slash
-// is trimmed so Neuroglancer builds `…zarr/.zgroup`, not `…zarr//.zgroup`.
+// OME-Zarr with open CORS, so we hand Neuroglancer the bucket URL directly and
+// let it read the multiscale group and decode the chunks itself — bypassing
+// the LZ4-only zarr proxy. The published stores are a mix of zarr v2
+// (`.zattrs`/`.zgroup`; the plain Blosc volumes) and zarr v3 (`zarr.json`; the
+// vc-delta3d `*.vcd3d.zarr` copies and the sharded zstd ink-detection zarrs),
+// and the metadata doesn't record which, so we use the version-less `zarr://`
+// scheme: Neuroglancer probes for both layouts and uses the one that exists.
+// The trailing slash is trimmed so it builds `…zarr/zarr.json`, not
+// `…zarr//zarr.json`.
 // (The `dataAccess.zarrProxy` config is retained for reference but unused.)
 function zarrSource(volumeUrl) {
   const https = toHttp(volumeUrl);
   if (!https) return null;
-  return `zarr2://${https.replace(/\/+$/, "")}`;
+  return `zarr://${https.replace(/\/+$/, "")}`;
 }
 
 // Build a Neuroglancer deep-link that opens a single grayscale image layer for

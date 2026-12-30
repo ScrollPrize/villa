@@ -45,7 +45,7 @@ endif()
 find_package(nlohmann_json CONFIG REQUIRED)
 include(cmake/NativeTargets.cmake)
 add_subdirectory(third_party/volcomp)
-find_package(CURL REQUIRED)
+find_package(CURL 7.65 REQUIRED)
 find_package(ZLIB REQUIRED)
 find_package(SQLite3 3.24 REQUIRED)
 # SFTP v3 client over the system OpenSSH program. Shared on Windows so that one

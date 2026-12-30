@@ -14,6 +14,7 @@
 #include <vc_reader/affine.hpp>
 
 #include "vc/core/util/Compositing.hpp"
+#include "vc/core/util/SurfaceLocator.hpp"
 #include "volume_viewers/ViewerHud.hpp"
 
 
@@ -87,6 +88,12 @@ public:
     void setOverlayVolume(std::shared_ptr<Volume> volume, const std::string& volumeId);
     std::shared_ptr<Volume> overlayVolume() const { return _overlayVolume; }
     std::shared_ptr<Volume> currentVolume() const;
+    // The volume the annotation views show: a choice of their own, independent
+    // of the main volume (which they show until one is made). Only the image
+    // differs - every view is in the project's reference frame. Passing null
+    // returns to the main volume.
+    std::shared_ptr<Volume> annotationDisplayVolume() const;
+    void setAnnotationDisplayVolume(const std::shared_ptr<Volume>& volume);
     std::string currentVolumeId() const;
 
     void setOverlayOpacity(float opacity);
@@ -155,17 +162,10 @@ public:
     void setSurfacePicker(SurfacePicker picker) { _surfacePicker = std::move(picker); }
 
     // --- Volume-switch policy shared by all workspaces ---
-    // Snapshot of per-viewer cameras and view centers, retargetable through an
-    // affine coordinate transform after a volume switch.
-    struct ViewerNavigationSnapshot;
-    std::shared_ptr<ViewerNavigationSnapshot> captureNavigation() const;
-    void restoreNavigation(const std::shared_ptr<ViewerNavigationSnapshot>& snapshot,
-                           const vcr::catalog::Affine& transform);
-    // Set the volume on the state, re-derive the focus POI (volume-centered
-    // when new/absent, clamped otherwise, transformed when a coordinate
-    // transform is supplied) and retarget the captured viewer navigation.
-    void switchVolume(std::shared_ptr<Volume> volume,
-                      const std::optional<vcr::catalog::Affine>& navigationTransform = std::nullopt);
+    // Set the volume on the state and re-derive the focus POI: centred in the
+    // volume when there was none, clamped to the volume otherwise. The world
+    // is the project's reference frame, so nothing moves with the volume.
+    void switchVolume(std::shared_ptr<Volume> volume);
 
     // --- Fleet setters: apply a viewer preference to every viewer ---
     void setShowSurfaceNormals(bool show);
@@ -205,17 +205,15 @@ public:
     void setIntersectionThickness(float thickness);
     float intersectionThickness() const { return _intersectionThickness; }
 
-    // Where `point` (voxels of the open volume) lies on `surface` (by its id:
-    // a session draft or a surface of an attached store) within `tolerance`:
-    // its pointer and distance. Nothing without a volume or hit.
-    struct SurfaceLocation {
-        cv::Vec3f ptr;
-        float distance = 0;
-    };
+    // Where `point` (in the frame of the surface's points) lies on `surface`
+    // within `tolerance`: its pointer and distance. Nothing for bad input or no hit.
+    using SurfaceLocation = SurfaceLocator::Hit;
     std::optional<SurfaceLocation> locate(const QuadSurface& surface, const cv::Vec3f& point, float tolerance) const;
     // The same for each of `points`, in one read.
     std::vector<std::optional<SurfaceLocation>> locate(const QuadSurface& surface, const std::vector<cv::Vec3f>& points,
                                                        float tolerance) const;
+    // For tests.
+    const SurfaceLocatorCache& surfaceLocators() const { return _surfaceLocators; }
 
 signals:
     void hudOptionsChanged(const vc3d::hud::Options& options);
@@ -224,6 +222,7 @@ signals:
     void baseViewerCreated(VolumeViewerBase* viewer);
     void baseViewerClosing(VolumeViewerBase* viewer);
     void currentVolumeChanged();
+    void annotationDisplayVolumeChanged(std::shared_ptr<Volume> volume);
     // Emitted whenever the user explicitly places the focus (Ctrl+click,
     // focus-on-cursor key, point activation, ...).
     void focusCenteredByUser(const cv::Vec3f& position);
@@ -295,4 +294,12 @@ private:
 
     VolumeOverlayController* _volumeOverlay{nullptr};
     InkDetectionOverlayController* _inkDetectionOverlay{nullptr};
+    // The annotation views' own volume, by id (empty: the main volume), and
+    // what they were last told to show.
+    std::string _annotationDisplayVolumeId;
+    std::weak_ptr<Volume> _annotationDisplayVolumeShown;
+    void publishAnnotationDisplayVolume();
+
+    // locate() runs per cursor move and repaint: the index is kept, not rebuilt.
+    mutable SurfaceLocatorCache _surfaceLocators;
 };

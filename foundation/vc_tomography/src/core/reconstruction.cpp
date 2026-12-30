@@ -43,7 +43,32 @@ void check_reduce(int reduce) {
 using io::exists;
 using io::read_text;
 
-std::string base_name(const std::string& p) { return io::basename(p); }
+bool same_acquisition(const Json& doc, std::size_t k, const std::string& saved, const std::string& master,
+                      const calibration::Scan* scan = nullptr) {
+    const bool same_path = io::source::absolute(saved) == io::source::absolute(master);
+    const Json* identities = doc.find("scan_identities");
+    if (!same_path && io::basename(saved) != io::basename(master)) return false;
+    std::string start, sample;
+    if (identities) {
+        if (!identities->is(Json::Array) || k >= identities->array.size()) return false;
+        const auto& id = identities->array[k];
+        const auto* time = id.find("start_time");
+        const auto* name = id.find("sample_name");
+        if (!time || !name || !time->is(Json::String) || !name->is(Json::String)) return false;
+        start = time->string;
+        sample = name->string;
+    } else {
+        if (same_path) return true;
+        if (!io::source::is_file(saved)) return false;
+        const auto original = calibration::read_record(saved, false);
+        start = original.start_time;
+        sample = original.sample_name;
+    }
+    if (!same_path && start.empty()) return false;
+    if (scan) return start == scan->start_time && sample == scan->sample_name;
+    const auto record = calibration::read_record(master, false);
+    return start == record.start_time && sample == record.sample_name;
+}
 
 std::string absolute(const std::string& p) { return std::filesystem::absolute(p).lexically_normal().string(); }
 
@@ -68,16 +93,7 @@ const Json& member(const Json& j, std::string_view key) {
     return *v;
 }
 
-// a parameter as text (as Python's str() of it)
-std::string text_of(const Json& v) {
-    switch (v.type) {
-        case Json::String: return v.string;
-        case Json::Bool: return v.boolean ? "1" : "0";
-        case Json::Number: return v.whole ? v.text() : python_repr(v.number);
-        case Json::Null: return std::string();
-        default: return v.text();
-    }
-}
+using io::text_of;
 
 double number_of(const Json& v, const std::string& key) {
     double x = 0;
@@ -145,6 +161,62 @@ void terms_of_reduced_frames(geometry::Terms& T, const FrameGrid& grid, int rows
 template <class T>
 std::vector<T> part_of(const std::vector<T>& v, const std::array<std::size_t, 2>& run) {
     return std::vector<T>(v.begin() + static_cast<std::ptrdiff_t>(run[0]), v.begin() + static_cast<std::ptrdiff_t>(run[1]));
+}
+
+int full_slice_size(double axis, double detector_width) {
+    // Centre the axis in the slice and include the more distant detector column.
+    const double reach = std::max(axis, detector_width - 1.0 - axis);
+    return static_cast<int>(std::nearbyint(2.0 * reach)) + 1;
+}
+
+double resolve_exposure_arc(const Json& params, const calibration::Scan& scan) {
+    const Json& v = member(params, "exposure_arc");
+    if (v.is(Json::String) && lower(strip(v.string)) == "auto") return scan.exposure_arc.value_or(0.0);
+    return number_of(v, "exposure_arc");
+}
+
+template <class AutoField>
+std::string resolve_sharpness_weighting(const Json& params, AutoField field) {
+    const Json& v = member(params, "sharpness_weighting");
+    const auto join = [](const std::vector<double>& x) {
+        std::string out;
+        char b[32];
+        for (double e : x) {
+            std::snprintf(b, sizeof b, "%.6g", e);
+            out += (out.empty() ? "" : ":") + std::string(b);
+        }
+        return out;
+    };
+    if (v.is(Json::Null)) return std::string();
+    if (v.is(Json::Array)) {
+        std::vector<double> x;
+        for (const Json& e : v.array) x.push_back(number_of(e, "sharpness_weighting"));
+        if (x.size() != 6) throw Error("sharpness_weighting must be 'auto', 'off' or a11:a12:a21:a22:c1:c2");
+        return join(x);
+    }
+    const std::string t = lower(strip(text_of(v)));
+    if (t.empty() || t == "off" || t == "none") return std::string();
+    if (t == "auto") return join(field());
+    if (std::count(t.begin(), t.end(), ':') != 5) throw Error("sharpness_weighting must be 'auto', 'off' or a11:a12:a21:a22:c1:c2");
+    return text_of(v);
+}
+
+// The scans reconstructed together: the acquisition's one family of an extended field of view (the scan with the
+// axis in its field first), or its only scan, a lone helix or one tile of a mosaic.
+std::vector<int> reconstructed_scans(const std::vector<calibration::Scan>& found) {
+    if (found.size() == 1) return {0};
+    return calibration::pair_companions(found);
+}
+
+// A weighting resolved on that the pipeline did not apply (a backprojector that takes the rows as measured: sirt,
+// mlem): said, not left silent.
+void say_sharpness_not_applied(const Log& log, const std::string& resolved, const SliceReconstructor& rec) {
+    if (resolved.empty()) return;
+    const Json info = Json::parse(rec.info_json());
+    const Json* applied = info.find("sharpness_weighting");
+    if (applied && applied->is(Json::Bool) && !applied->boolean)
+        say(log, "sharpness weighting not applied: this backprojector takes the rows as measured, and the weighting is part of the "
+                 "filtered backprojection's balance");
 }
 
 }  // namespace
@@ -216,7 +288,7 @@ std::pair<std::string, std::string> geometry_calibration_file(const std::string&
             const Json* scans = doc.find("scans");
             if (scans && scans->is(Json::Array) && scans->array.size() == masters.size()) {
                 same = true;
-                for (std::size_t k = 0; k < masters.size(); ++k) same = same && base_name(text_of(scans->array[k])) == base_name(masters[k]);
+                for (std::size_t k = 0; k < masters.size(); ++k) same = same && same_acquisition(doc, k, text_of(scans->array[k]), masters[k]);
             }
             // measured on the frames this run reads: as stored, reduced or binned alike (a file without the entry:
             // as stored; one without a bin: none)
@@ -226,13 +298,24 @@ std::pair<std::string, std::string> geometry_calibration_file(const std::string&
                 return v && v->is(Json::Number) ? v->number : otherwise;
             };
             same = same && number("reduce", 0) == reduce && number("bin", 1) == bin;
+            if (same && row_time_us.empty()) {
+                // A previous manual override (including zero) must not mask automatic timing.
+                const Json* timing = doc.find("row_time");
+                const Json* measured = timing ? timing->find("measured") : nullptr;
+                if (measured && measured->is(Json::Null)) same = false;
+            } else if (same) {
+                const Json* timing = doc.find("row_time");
+                const Json* seconds = timing && timing->is(Json::Object) ? timing->find("seconds_per_row") : nullptr;
+                const double requested = number_of(Json::of(row_time_us), "row_time_us") * 1e-6;
+                same = seconds && seconds->is(Json::Number) && std::abs(seconds->number - requested) < 1e-15;
+            }
         } catch (const Error&) {
         }
         if (same) {
             say(log, "geometry calibration loaded from " + path);
             return {absolute(path), raw};
         }
-        say(log, "geometry calibration " + path + ": other scans, frames read otherwise (reduce, bin) or unreadable, made again");
+        say(log, "geometry calibration " + path + ": different scans, frame sampling or row time, or unreadable, made again");
     }
     say(log, "geometry calibration of the scans (vc_tomography_calibration geometry: layout, rows' timing, comparisons, solve) ...");
     calibration::geometry_calibration::Options opt;
@@ -304,7 +387,7 @@ struct Reconstruction::Impl {
         const std::vector<std::string> made = geometry->scans();
         const std::size_t S = scans.size();
         for (std::size_t k = 0; k < S; ++k)
-            if (made.size() != S || base_name(made[k]) != base_name(scans[k].master))
+            if (made.size() != S || !same_acquisition(geometry_doc, k, made[k], scans[k].master, &scans[k]))
                 throw Error("geometry " + geometry_path + " was made from " + (made.size() > k ? made[k] : "other scans") + ", not from " + scans[k].master +
                             " (first scan: the one with the rotation axis in its field)");
         std::vector<std::vector<double>> angles(S), H(S);
@@ -353,7 +436,7 @@ struct Reconstruction::Impl {
             // (the merged frame's axis as a stored position, its scans' offsets as stored lengths)
             terms[k] = geometry::reconstruction_terms(given, whole ? H[k] : part_of(H[k], used[k]), member(lay, "row_sign").number, rows_stored, g.stored(intensity.rot_center),
                                                       (pl.shift_x - pl.x_readjustment) * f, pl.z_readjustment * f, origin);
-            if (f > 1) terms_of_reduced_frames(terms[k], g, rows_stored, frames_per_row * recorded_angle_step(part_of(angles[k], used[k])) * (M_PI / 180.0), geometry->rows_from_middle());
+            if (f > 1) terms_of_reduced_frames(terms[k], g, rows_stored, frames_per_row * signed_recorded_angle_step(part_of(angles[k], used[k])) * (M_PI / 180.0), geometry->rows_from_middle());
         }
         map = f > 1 ? geometry->map().reduced(f, g.origin) : geometry->map();
         // the time from the first row to the last of the frames read, in frame periods
@@ -363,7 +446,7 @@ struct Reconstruction::Impl {
         geometry_key = geometry_request();
     }
 
-    ScanData scan_data(std::size_t k) const {
+    ScanData scan_data(std::size_t k, std::size_t anchor) const {
         const calibration::Scan& scan = scans[k];
         const calibration::DarksFlats& reduced = intensity.reduced[k];
         const calibration::ScanPlacement& pl = intensity.placement[k];
@@ -384,6 +467,11 @@ struct Reconstruction::Impl {
         if (intensity.lit[1] > intensity.lit[0] && intensity.lit[1] - intensity.lit[0] < t.det_rows) t.row_first = intensity.lit[0], t.row_end = intensity.lit[1];
         d.control_A = whole ? scan.control_A : part_of(scan.control_A, run);
         d.flat_info.angles_deg.assign(scan.flats_unwrapped_angles_deg.begin(), scan.flats_unwrapped_angles_deg.end());
+        // (the frames' angles carry the scan's turn against the first, the flats' are the record's: turned the same,
+        // each frame keeps the flats it was recorded between)
+        if (geometry && !legacy())
+            if (const double turn = geometry->angle_offset_deg(k); turn != 0.0)
+                for (float& a : d.flat_info.angles_deg) a = static_cast<float>(a + turn);
         d.dark = reduced.dark;
         const std::size_t px = reduced.dark.size();
         d.flats.resize(reduced.flats.size());
@@ -406,6 +494,8 @@ struct Reconstruction::Impl {
             return d;
         }
         set_terms(t, terms[k], map);
+        if (run[1] < scan.unwrapped_angles_deg.size())
+            d.slot_phase_offset = exposure_drift(scan.unwrapped_angles_deg, run[1], recorded_angle_step(terms[anchor].angles_deg));
         t.z_translation_scale = terms[k].z_translation_scale;
         return d;
     }
@@ -424,35 +514,9 @@ struct Reconstruction::Impl {
     }
 
     double beam_divergence() const { return legacy() || !truth(member(params, "beam_divergence")) ? 0.0 : fan; }
-    double exposure_arc() const {
-        const Json& v = member(params, "exposure_arc");
-        if (v.is(Json::String) && lower(strip(v.string)) == "auto") return main().exposure_arc.value_or(0.0);
-        return number_of(v, "exposure_arc");
-    }
-
+    double exposure_arc() const { return resolve_exposure_arc(params, main()); }
     std::string sharpness_weighting() const {
-        const Json& v = member(params, "sharpness_weighting");
-        const auto join = [](const std::vector<double>& x) {
-            std::string out;
-            char b[32];
-            for (double e : x) {
-                std::snprintf(b, sizeof b, "%.6g", e);
-                out += (out.empty() ? "" : ":") + std::string(b);
-            }
-            return out;
-        };
-        if (v.is(Json::Null)) return std::string();
-        if (v.is(Json::Array)) {
-            std::vector<double> x;
-            for (const Json& e : v.array) x.push_back(number_of(e, "sharpness_weighting"));
-            if (x.size() != 6) throw Error("sharpness_weighting must be 'auto', 'off' or a11:a12:a21:a22:c1:c2");
-            return join(x);
-        }
-        const std::string t = lower(strip(text_of(v)));
-        if (t.empty() || t == "off" || t == "none") return std::string();
-        if (t == "auto") return join(intensity.detector_blur.field);
-        if (std::count(t.begin(), t.end(), ':') != 5) throw Error("sharpness_weighting must be 'auto', 'off' or a11:a12:a21:a22:c1:c2");
-        return text_of(v);
+        return resolve_sharpness_weighting(params, [&] { return intensity.detector_blur.field; });
     }
 
     void build() {
@@ -470,22 +534,19 @@ struct Reconstruction::Impl {
         double width = intensity.merged_width;  // the columns the slices are made of
         const std::string only = lower(strip(text_of(member(params, "only_scan"))));
         if (only.empty()) {
-            for (std::size_t k = 0; k < scans.size(); ++k) data.push_back(scan_data(k));
+            for (std::size_t k = 0; k < scans.size(); ++k) data.push_back(scan_data(k, 0));
         } else {
             // The scan alone in its own columns, the axis where the merged frame has it against them. Every
             // projection's terms are counted from the axis, so they stay as they are.
-            ScanData d = scan_data(scan_named(only));
+            const std::size_t k = scan_named(only);
+            ScanData d = scan_data(k, k);
             axis -= static_cast<double>(d.traj.shift_x) - d.traj.x_readjustment;
             d.traj.shift_x = 0, d.traj.x_readjustment = 0;
             cfg.rot_center = static_cast<float>(axis);
             width = d.traj.det_cols;
             data.push_back(std::move(d));
         }
-        // The slice reaches as far from the axis as the columns do: 2 x axis rounded to even, + 1 where the columns
-        // lie on the axis' left (the reference's layout); where they lie on its right (the axis in the first
-        // scan's left half), twice their reach on that side.
-        const double reach = std::max(axis, width - 1.0 - axis);
-        if (!cfg.grid_size) cfg.grid_size = static_cast<int>(std::nearbyint(2.0 * reach)) + 1;
+        if (!cfg.grid_size) cfg.grid_size = full_slice_size(axis, width);
         cfg.exposure_arc = exposure_arc();
         cfg.sharpness_weighting = legacy_mode ? std::string() : sharpness_weighting();
         cfg.rolling_shutter = legacy_mode ? 0.0 : rolling_shutter;
@@ -493,8 +554,7 @@ struct Reconstruction::Impl {
         cfg.fan_per_column = beam_divergence();
         rec = std::make_shared<SliceReconstructor>(std::move(data), cfg);
         std::tie(lo, hi) = rec->doable();
-        if (rec->angle_interp() == "views" && exposure_arc() != 0)
-            say(options.log, "note: exposure_arc is disabled with angle_interp=views (not deconvolved; angle_interp=nearest applies it)");
+        say_sharpness_not_applied(options.log, cfg.sharpness_weighting, *rec);
     }
 
     Json info_json() const { return Json::parse(rec->info_json()); }  // (doable: [lo, hi), as build() found them)
@@ -507,9 +567,21 @@ Reconstruction::Reconstruction(const std::string& projections, const std::string
     check_reduce(I.options.reduce);
     FrameGrid::of(I.options.reduce, I.options.bin);  // (checks the two)
     if (I.options.reduce && I.options.projection_store.empty()) throw Error("frames read reduced are a projection store's: give the store (vc_tomography_projections_zarr, or the downloader's --zarr)");
-    std::vector<calibration::Scan> found = calibration::discover_scans(projections);
+    I.params = Json::parse(update_parameters(default_parameters(), params.empty() ? "{}" : params));
+    std::vector<calibration::Scan> found;
+    bool one_per_folder = !I.options.scans.empty();
+    if (I.options.scans.empty()) found = calibration::discover_scans(projections, 3, false, !I.legacy());
+    else
+        for (const std::string& name : I.options.scans) {  // only the folders named: a session's RAW_DATA holds many acquisitions
+            std::vector<calibration::Scan> in = calibration::discover_scans(io::join(projections, name), 3, false, !I.legacy());
+            if (in.empty()) throw Error("no scan in " + io::join(projections, name) + " (scans: folders below the projections folder)");
+            one_per_folder = one_per_folder && in.size() == 1;
+            for (calibration::Scan& s : in) found.push_back(std::move(s));
+        }
+    // folders of one scan each: the family in the order the folders were given (the main scan first), whatever the
+    // scans are named; otherwise the family is found among all their scans by name and geometry
     std::string said;
-    for (const int k : calibration::pair_companions(found)) {  // the family: the scan with the axis in its field first
+    for (const int k : one_per_folder ? calibration::given_companions(found) : reconstructed_scans(found)) {  // the family: the scan with the axis in its field first
         I.scans.push_back(std::move(found[static_cast<std::size_t>(k)]));
         said += (said.empty() ? "" : " + ") + I.scans.back().name + " (" + std::to_string(I.scans.back().unwrapped_angles_deg.size()) + (said.empty() ? " projections)" : ")");
     }
@@ -525,7 +597,6 @@ Reconstruction::Reconstruction(const std::string& projections, const std::string
     if (!I.options.projection_store.empty())
         say(I.options.log, "frames from " + I.options.projection_store + " (" + I.grid().text() + "), those the geometry calibration was made on");
     if (I.options.bin > 1) say(I.options.log, "frames read in bins of " + std::to_string(I.options.bin) + " x " + std::to_string(I.options.bin) + " stored pixels (their mean)");
-    I.params = Json::parse(update_parameters(default_parameters(), params.empty() ? "{}" : params));  // (the mode is checked before the calibration)
     I.calibrate();
     I.build();
 }
@@ -533,8 +604,11 @@ Reconstruction::Reconstruction(const std::string& projections, const std::string
 Reconstruction::~Reconstruction() = default;
 
 void Reconstruction::set_parameters(const std::string& changes) {
+    const bool was_legacy = impl_->legacy();
     impl_->params = Json::parse(update_parameters(impl_->params.text(), changes));
-    if (impl_->geometry_request() != impl_->geometry_key) impl_->calibrate();  // another geometry calibration: the frame and the terms again
+    if (impl_->legacy() != was_legacy)
+        for (auto& scan : impl_->scans) scan = calibration::open_scan(scan.master, !impl_->legacy());
+    if (impl_->legacy() != was_legacy || impl_->geometry_request() != impl_->geometry_key) impl_->calibrate();  // another geometry calibration: the frame and the terms again
     impl_->build();
 }
 
@@ -690,6 +764,9 @@ TileReconstruction tile_reconstructor(const std::string& master, const std::stri
     // a joint geometry calibration (vc_tomography_calibration geometry), of which `label` names a scan
     const geometry::Calibration joined = geometry::Calibration::parse(description);
     const std::size_t joint_scan = joined.scan_named(label);
+    const auto masters = joined.scans();
+    if (joint_scan >= masters.size() || !same_acquisition(cal, joint_scan, masters[joint_scan], scan.master, &scan))
+        throw Error("tile " + label + ": geometry was made from another acquisition");
     if (joined.rows() != rows_full || joined.cols() != cols_full) throw Error("the geometry calibration is of frames of another size than " + scan.name + "'s");
     // the helix among the scan's projections (they are kept one stretch after the other)
     std::int64_t before = 0;
@@ -738,9 +815,8 @@ TileReconstruction tile_reconstructor(const std::string& master, const std::stri
     }
     const double axis_column = joined.axis_column(joint_scan);
     const int f = grid.factor;
-    // The slice's grid has its centre on a pixel or between two, and the reconstruction puts the axis there: the axis'
-    // column is rounded to half a pixel of the reconstruction (the rest goes into every frame's column offset), so
-    // that rot_center is where the axis lies in the slice. (Here a stored position: of the frames read below.)
+    // Round the detector-axis column to the nearest half pixel on the reconstruction grid.
+    // Keep the residual in the per-frame column offsets. rot_center is in stored detector pixels here.
     double rot_center = grid.stored(std::nearbyint(2 * grid.read(axis_column)) / 2.0);
     // The darks and flats: the detector's files reduced at full resolution; or, where a projection store is given
     // and the detector's dark files are not on disk (a tile kept in the store alone), the store's float images at
@@ -764,22 +840,24 @@ TileReconstruction tile_reconstructor(const std::string& master, const std::stri
         for (std::size_t r = 0; r < static_cast<std::size_t>(rr); ++r)
             for (std::size_t c = 0; c < static_cast<std::size_t>(rc); ++c) w[r * rc + c] = wm[r * rc + c] * mask[c];
     };
+    if (!store_flats) {
+        if (!o.reduced) say(o.log, "[" + label + "] darks and flats ...");
+        out.reduced = o.reduced ? *o.reduced : calibration::reduced_darks_flats(scan, o.cache_dir, o.log);
+        calibration::replace_occluded_flats(out.reduced, label, scan.name, o.log);
+    }
     if (store_flats) {
         if (o.weight) throw Error("tile " + label + ": a weight function takes the stored frames' weight map, and the darks and flats are a projection store's");
         say(o.log, "[" + label + "] darks and flats from " + o.projections);
-        const calibration::DarksFlats held = calibration::store_darks_flats(scan, o.projections, o.reduce);
-        grid_dark = held.dark, grid_flats = held.flats;
+        calibration::DarksFlats held = calibration::store_darks_flats(scan, o.projections, o.reduce);
+        calibration::replace_occluded_flats(held, label, scan.name, o.log);
+        grid_dark = std::move(held.dark), grid_flats = std::move(held.flats);
         weight_on_grid(held.rows, held.cols);
     } else if (o.bin > 1) {
-        if (!o.reduced) say(o.log, "[" + label + "] darks and flats ...");
-        out.reduced = o.reduced ? *o.reduced : calibration::reduced_darks_flats(scan, o.cache_dir, o.log);
         int rr = 0, rc = 0;
         grid_dark = calibration::binned_images(out.reduced.dark.data(), 1, rows_full, cols_full, o.bin, &rr, &rc);
         grid_flats = calibration::binned_images(out.reduced.flats.data(), out.reduced.series(), rows_full, cols_full, o.bin);
         weight_on_grid(rr, rc);
     } else {
-        if (!o.reduced) say(o.log, "[" + label + "] darks and flats ...");
-        out.reduced = o.reduced ? *o.reduced : calibration::reduced_darks_flats(scan, o.cache_dir, o.log);
         std::vector<const float*> stacks;
         for (std::size_t s = 0; s < out.reduced.series(); ++s) stacks.push_back(out.reduced.flats.data() + s * px_full);
         const std::vector<float> wm = calibration::weight_map(stacks, rows_full, cols_full);
@@ -811,7 +889,7 @@ TileReconstruction tile_reconstructor(const std::string& master, const std::stri
         // (row_origin: reconstruction_terms adds it to the poses' rows, and the slice h is read at the row h + row + origin)
         out.terms = geometry::reconstruction_terms(own, height_rows, row_sign, rows_full, rot_center, 0.0, 0.0, out.row_origin);
         if (angle.size() < 2) throw Error("tile " + label + ": one frame on disk");
-        step_deg = recorded_angle_step(angle);
+        step_deg = signed_recorded_angle_step(angle);
         rad_per_row = member(member(cal, "row_time"), "frames_per_row").number * step_deg * (M_PI / 180.0);
         rows_from_middle = own.rows_from_middle = all.rows_from_middle;
     }
@@ -827,11 +905,11 @@ TileReconstruction tile_reconstructor(const std::string& master, const std::stri
         const int wx = (cols_full + f - 1) / f;
         if (!on_grid) {  // (a store's and binned ones are of the grid already)
             RawReader probe(source.files, source.dataset, rows_full, cols_full);
-            const int chunk_rows = probe.storage(file_index[0]).chunk_rows;
+            const auto storage = probe.storage(file_index[0]);
             const std::vector<double> d64(dark.begin(), dark.end()), f64(flats.begin(), flats.end());
             int ry = 0, rx = 0;
-            dark = calibration::at_resolution(d64.data(), 1, rows_full, cols_full, o.reduce, chunk_rows, &ry, &rx);
-            flats = calibration::at_resolution(f64.data(), red.series(), rows_full, cols_full, o.reduce, chunk_rows, &ry, &rx);
+            dark = calibration::at_resolution(d64.data(), 1, rows_full, cols_full, o.reduce, storage.chunk_rows, &ry, &rx, storage.reversible, storage.bit_depth);
+            flats = calibration::at_resolution(f64.data(), red.series(), rows_full, cols_full, o.reduce, storage.chunk_rows, &ry, &rx, storage.reversible, storage.bit_depth);
             std::vector<float> wr(static_cast<std::size_t>((rows_full + f - 1) / f) * ((cols_full + f - 1) / f));
             const int wy = (rows_full + f - 1) / f;
             for (int y = 0; y < wy; ++y)
@@ -848,14 +926,12 @@ TileReconstruction tile_reconstructor(const std::string& master, const std::stri
 
     ScanData d;
     ScanTrajectory& tr = d.traj;
-    set_terms(tr, T, map);
     tr.z_translation_m = z;
     tr.pixel_size_m = pixel_size_m;
     tr.det_rows = rows;
     tr.det_cols = cols;
     tr.z_translation_scale = 1.0;
     d.control_A = control;
-    d.flat_info.angles_deg.assign(scan.flats_unwrapped_angles_deg.begin(), scan.flats_unwrapped_angles_deg.end());
     d.dark = dark;
     const std::size_t px = dark.size();
     d.flats.resize(flats.size());
@@ -866,12 +942,11 @@ TileReconstruction tile_reconstructor(const std::string& master, const std::stri
     d.file_index = file_index;
     d.frame_index = frame_index;
 
-    // the parameters: the defaults with fbp, the ramp filter alone, no sld, no sharpness weighting, then o.params
+    // the parameters: the defaults with fbp, the ramp filter alone, no sld, sharpness weighting auto, then o.params
     Json p = Json::parse(default_parameters());
     p.put("backprojector", Json::of(std::string("fbp")));
     p.put("filters", Json::list());
     p.put("sld", Json::of(std::string("")));
-    p.put("sharpness_weighting", Json::of(std::string("off")));
     p.put("angle_subset", Json::of(std::string("")));
     p.put("noise_split", Json::of(std::string("")));
     p.put("only_scan", Json::of(std::string("")));
@@ -887,17 +962,48 @@ TileReconstruction tile_reconstructor(const std::string& master, const std::stri
     cfg.rot_center = static_cast<float>(rot_center);
     cfg.legacy_reference = false;
     apply_parameters(p, cfg, o.external_backprojector, nullptr);
-    if (!cfg.grid_size) cfg.grid_size = static_cast<int>(std::nearbyint(2.0 * rot_center)) + 1;
-    cfg.exposure_arc = 0.0;
-    cfg.sharpness_weighting.clear();
+    if (!cfg.grid_size) cfg.grid_size = full_slice_size(rot_center, cols);
+    cfg.exposure_arc = resolve_exposure_arc(p, scan);
+    // auto where the blur cannot be measured (a store's flats, frames reduced or binned): off by default, as a pair's
+    // resolves there; refused when asked for
+    bool asked = false;
+    if (!o.params.empty()) {
+        const Json given = Json::parse(o.params);
+        asked = given.is(Json::Object) && given.find("sharpness_weighting");
+    }
+    cfg.sharpness_weighting = resolve_sharpness_weighting(p, [&] {
+        if (store_flats || f != 1) {
+            if (asked) throw Error("tile sharpness_weighting=auto requires full resolution and raw flats");
+            say(o.log, "[" + label + "] sharpness weighting off: " +
+                           std::string(store_flats ? "the flats are a projection store's" : "the frames are read reduced or binned") +
+                           ", whose noise does not hold the detector's blur");
+            return std::vector<double>();
+        }
+        const auto blur = calibration::measure_detector_blur(scan, red.dark.data(), 200, o.log);
+        return blur.field;
+    });
     cfg.rolling_shutter = rad_per_row / (step_deg * (M_PI / 180.0)) * (rows - 1);
     cfg.rolling_shutter_from_middle = rows_from_middle;
     cfg.fan_per_column = truth(member(p, "beam_divergence")) ? joined.fan() * f : 0.0;
     cfg.angle_subset_phase = o.angle_subset_phase;
     cfg.angle_grid_phase = o.angle_grid_phase;
+    cfg.angle_slot_origin = o.angle_slot_origin;
+    cfg.angle_slot_step = o.angle_slot_step;
+    double encoder_offset = 0;
+    out.helix_start_deg = scan.unwrapped_angles_deg.at(before);
+    if (cfg.angle_subsets > 1 && o.anchor_helix_start_deg) {
+        // Compare untrimmed starts because missing frames can span whole turns.
+        encoder_offset = 360.0 * std::floor((out.helix_start_deg - *o.anchor_helix_start_deg) / 360.0 + 0.5);
+        out.helix_start_deg -= encoder_offset;
+        for (double& a : T.angles_deg) a -= encoder_offset;
+    }
+    set_terms(tr, T, map);
+    for (double a : scan.flats_unwrapped_angles_deg) d.flat_info.angles_deg.push_back(static_cast<float>(a - encoder_offset));
+    d.slot_phase_offset = exposure_drift(scan.unwrapped_angles_deg, before + out.end_frame, o.angle_slot_step.value_or(std::fabs(step_deg)));
     std::vector<ScanData> scans;
     scans.push_back(std::move(d));
     out.reconstructor = std::make_shared<SliceReconstructor>(std::move(scans), cfg);
+    if (!o.external_backprojector) say_sharpness_not_applied(o.log, cfg.sharpness_weighting, *out.reconstructor);
     return out;
 }
 

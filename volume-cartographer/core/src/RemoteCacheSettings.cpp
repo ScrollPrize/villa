@@ -185,6 +185,13 @@ fs::path settingsFilePath()
     return ensureDirectory(vcr::zarr::vc3dConfigDirectory()) / "VC3D.ini";
 }
 
+void rejectCacheRootSetting(const std::string& setting)
+{
+    throw std::invalid_argument(setting + " is not a setting: remote data is cached under the global VC3D cache root (" +
+                                vcr::zarr::selectedVc3dCacheRoot().string() + ", set in VC3D's cache.json), shared by "
+                                "every tool so it is never duplicated");
+}
+
 fs::path remoteCachePath()
 {
     if (const auto given = vcr::cache::processCacheRoot(); !given.empty())

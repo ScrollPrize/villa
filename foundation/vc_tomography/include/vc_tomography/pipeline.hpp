@@ -31,6 +31,7 @@ struct ScanData {
     std::vector<float> weight;          // (rows, cols): weight map x horizontal apodisation
     std::shared_ptr<RawReader> reader;  // raw frames
     std::vector<int32_t> file_index, frame_index;  // per projection
+    double slot_phase_offset = 0;  // drift in exposure periods from the last available frame to the end of the record
 };
 
 struct ReconConfig {
@@ -78,12 +79,11 @@ struct ReconConfig {
     // its own, with its share of the weight (sino.hpp rebalance_turns). They differ in angle by the turn's excess
     // over a whole number of steps and, with a rolling shutter, by the rows between them. The sinogram then has as
     // many rows as bins the chunk's projections span (at most 16 turns), and gridding, filters and backprojection
-    // cost in proportion. It needs the exact backprojector (fbp, bands): the others use nearest. The exposure arc
-    // (exposure_arc below) is not deconvolved with it.
+    // cost in proportion. It needs the exact backprojector (fbp, bands): the others use nearest.
     std::string angle_interp = "nearest";
     // continuous rotation: fraction of the angular step between projections swept during one exposure (0: none, or
     // step scans). > 0: that box blur along the angle is deconvolved in every sinogram (sino.hpp angular_fir).
-    // Not with angle_interp "views", where it is ignored (SliceReconstructor::exposure_arc_bins() is then 0).
+    // With views the filter uses measured angular spacings and only complete nonperiodic neighbourhoods.
     double exposure_arc = 0;
     // Rolling shutter: the detector's rows are read one after another while the sample turns, so the angle of a
     // recording depends on its row. rolling_shutter = the time from the read-out of the first row to that of the
@@ -122,6 +122,11 @@ struct ReconConfig {
     // MosaicReconstruction passes the anchor tile's phases so every tile selects identical subsetted angles and bins.
     std::optional<double> angle_subset_phase;
     std::optional<double> angle_grid_phase;
+    // Optional fixed exposure slots for both (nearest_angle_bins: their origin [deg] and step [deg per recorded
+    // frame]; none: the first scan's first angle and recorded step, before subsetting). MosaicReconstruction passes
+    // the anchor tile's, with its phases.
+    std::optional<double> angle_slot_origin;
+    std::optional<double> angle_slot_step;
     // Noise splitting (0: none): two reconstructions with independent noise from every projection. The frames' noise
     // is independent from pixel to pixel and frame to frame with a variance that follows the level, gain x (counts
     // above the dark) + floor [counts^2]. A run adds to every raw sample noise_split_scale x that standard deviation
@@ -209,7 +214,7 @@ struct OutputMask {
 // e.g. an OmeZarrWriter) that take each slice as the block of it that was computed, so that no whole slice is built:
 // slice y of the chunk is the sink's slice sink_z + y, the block in the coordinates of the ROI. The uint8 version is
 // to_uint8 (kernels.hpp) of each slice with the window [u8_lo, u8_hi], 0 outside the reconstruction disk with
-// u8_zero_outside and where u8_mask is 0; on CUDA it is converted on the device, so a uint8-only chunk downloads
+// u8_zero_outside and where u8_mask is 0, elsewhere at least u8_kept_min; on CUDA it is converted on the device, so a uint8-only chunk downloads
 // one byte per pixel.
 // Only the pixels that are needed are backprojected: those of `region` (slice coordinates; the rest of the output is
 // 0), and with uint8 slices alone, those within the bounds of what u8_mask keeps, and for the exact backprojector
@@ -224,6 +229,7 @@ struct SliceOutput {
     std::int64_t sink_z = 0;
     double u8_lo = 0.0, u8_hi = 1.0;
     bool u8_zero_outside = false;
+    std::uint8_t u8_kept_min = 0;
     OutputMask u8_mask;
     std::optional<SliceRoi> region;
 };
@@ -278,6 +284,8 @@ class SliceReconstructor {
     std::string angle_interp() const;          // the angular gridding in use: "views", "nearest" or "linear"
     double angle_subset_phase() const;         // phase used by angle_subset (0 when angle_subsets == 1)
     double angle_grid_phase() const;           // phase used by nearest_angle_bins (0 when not nearest)
+    double angle_slot_origin() const;          // exposure slots' origin [deg] (ReconConfig::angle_slot_origin)
+    double angle_slot_step() const;            // exposure slots' step [deg per recorded frame]
     std::string z_interp() const;              // the vertical kernel in use
     std::vector<int> projection_counts() const;   // projections in use, per scan (a subset: fewer than recorded)
     const ReconConfig& config() const;

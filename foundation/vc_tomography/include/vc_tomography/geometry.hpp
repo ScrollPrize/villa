@@ -131,6 +131,8 @@ class Calibration {
     //                 col_per_row + along, row_per_col - along, axis + along x (the middle row's height - about_height).
     //                 The part about the direction across the beam (rows by the depth along the ray) and the spin
     //                 are not in the poses.
+    //     angle_deg   th + the scan's turn about the axis against the first (angle_offset_deg, where the calibration
+    //                 has one: it measures a turn from the scans' pairs). The terms above stay at the recorded th.
     //     the rows' timing: angle_deg_per_row the angle's step x the frames per row, and row_scale minus the
     //                 travel per frame x the frames per row about the middle row (the sample travels while the
     //                 rows are read). A timing that counts the rows from the middle to both ends is held for
@@ -145,6 +147,9 @@ class Calibration {
     // ---- one scan of a joint calibration of any number of scans (a mosaic's tile), reconstructed alone
     // the scan the calibration's layout names so
     std::size_t scan_named(const std::string& name) const;
+    // scan s's turn about the axis against the first [deg] (parameters.scans[s].angle_offset_deg; 0: none), which
+    // scan_poses adds to its angles
+    double angle_offset_deg(std::size_t s) const;
     // the frames of its helix (without one: of its first stretch) the calibration was made on, among the scan's
     // projection frames: [first, end)
     std::array<std::size_t, 2> frames_on_disk(std::size_t scan) const;
@@ -159,9 +164,9 @@ class Calibration {
     // calibration does not hold stay at zero.
     Poses own_poses(std::size_t scan, const std::vector<double>& angles_deg, const std::vector<double>& heights_rows) const;
 
-    // The frame the scans are merged in (scan_poses): the medians over the frames of the first scan's helix the
-    // calibration was made on of the axis' column in each scan and of every other scan's rows against the first's at
-    // equal frames. The frame is a nominal one: every projection's own axis and row are in its terms, which are
+    // The frame the scans are merged in (scan_poses): each axis is the median over that scan's calibrated helix
+    // frames. Relative rows use equal frame indices within the part of both helices on disk.
+    // The frame is a nominal one: every projection's own axis and row are in its terms, which are
     // counted from it, so the rounding moves nothing; it fixes the slices' grid. first_frame[s]: the first frame of scan s the reconstruction is given, from which
     // its record's heights count there (none: every scan's first). Scans without a helix (circular scans, which may
     // differ by a frame) are each placed by the medians over their own frames: a scan at another height has its

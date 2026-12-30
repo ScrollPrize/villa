@@ -150,6 +150,12 @@ public:
         std::lock_guard lock(mutex_);
         requests_.clear();
     }
+    // Connections accepted and not yet closed by either end.
+    [[nodiscard]] std::size_t openConnections() const
+    {
+        std::lock_guard lock(mutex_);
+        return connectionFds_.size();
+    }
 
     // Percent-decoding as the server applies it to paths and query values.
     static std::string percentDecode(std::string_view text)
@@ -252,9 +258,11 @@ private:
             const Response response = respond(request);
             if (!sendResponse(fd, response, request.method == "HEAD")) break;
         }
-        ::close(fd);
+        // Forget the descriptor before closing it: once closed, accept may hand
+        // the same number to a new connection, which this erase must not remove.
         std::lock_guard lock(mutex_);
         connectionFds_.erase(std::remove(connectionFds_.begin(), connectionFds_.end(), fd), connectionFds_.end());
+        ::close(fd);
     }
 
     static bool parseHead(std::string_view head, Request& request, std::string& version)

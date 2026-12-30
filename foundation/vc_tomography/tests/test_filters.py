@@ -33,6 +33,12 @@ def test_errors():
         vc_tomography.filter_margin([{"type": "python", "fn": "missing"}], **PH)
 
 
+def test_empty_median(device):
+    frames = np.empty((0, 8, 8), np.float32)
+    result = vc_tomography.apply_filters(frames, [{"type": "median", "radius": 1}], 0, device=device)
+    np.testing.assert_array_equal(result, frames)
+
+
 def median_ref(a, r):
     n, H, W = a.shape
     yy = np.clip(np.arange(H)[:, None] + np.arange(-r, r + 1)[None], 0, H - 1)

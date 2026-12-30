@@ -376,15 +376,8 @@ void VolumeOverlayController::refreshVolumeOptions()
     int indexToSelect = 0;
 
     if (_volumePkg) {
-        auto* primary = primaryViewerManager();
-        const std::string baseVolumeId = primary
-            ? primary->currentVolumeId()
-            : std::string{};
         const auto volumeSuffixes = vc3d::volumeDisplaySuffixes(*_volumePkg);
         for (const auto& id : vc3d::orderedDisplayVolumeIds(*_volumePkg)) {
-            if (!baseVolumeId.empty() &&
-                !_volumePkg->overlayCompatible(baseVolumeId, id))
-                continue;
             std::shared_ptr<Volume> volume;
             try {
                 volume = _volumePkg->volume(id);
@@ -396,8 +389,8 @@ void VolumeOverlayController::refreshVolumeOptions()
             const QString label = vc3d::volumeDisplayLabel(*_volumePkg, id,
                 overlayVolumeLabel(volume, idStr), volumeSuffixes.value(idStr));
             const int row = _ui.volumeSelect->count();
-            _ui.volumeSelect->addItem(label, QVariant(idStr));
-            _ui.volumeSelect->setItemData(row, vc3d::volumeDisplayPath(*_volumePkg, id), Qt::ToolTipRole);
+            vc3d::addVolumeComboItem(_ui.volumeSelect, label, idStr, vc3d::volumeDisplayPath(*_volumePkg, id),
+                                     _placementIssue && volume ? _placementIssue(*volume) : QString());
             if (!_overlayVolumeId.empty() && _overlayVolumeId == id) {
                 indexToSelect = row;
             }
@@ -645,22 +638,6 @@ void VolumeOverlayController::populateColormapOptions()
 void VolumeOverlayController::applyOverlayVolume()
 {
     std::shared_ptr<Volume> overlayVolume;
-    if (_volumePkg && !_overlayVolumeId.empty()) {
-        auto* primary = primaryViewerManager();
-        const std::string baseVolumeId = primary
-            ? primary->currentVolumeId()
-            : std::string{};
-        if (!baseVolumeId.empty() &&
-            !_volumePkg->overlayCompatible(baseVolumeId, _overlayVolumeId)) {
-            emit requestStatusMessage(
-                tr("Overlay rejected: the catalog places it in another frame."), 5000);
-            _overlayVolumeId.clear();
-            if (_ui.volumeSelect) {
-                const QSignalBlocker blocker(_ui.volumeSelect);
-                _ui.volumeSelect->setCurrentIndex(0);
-            }
-        }
-    }
     if (_volumePkg && !_overlayVolumeId.empty()) {
         try {
             overlayVolume = _volumePkg->volume(_overlayVolumeId);

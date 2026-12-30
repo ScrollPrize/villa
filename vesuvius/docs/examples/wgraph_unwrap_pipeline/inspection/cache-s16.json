@@ -1,0 +1,8 @@
+{
+ "winding_store": "${RUN}/winding.vcobj",
+ "umbilicus": "${UMBILICUS}",
+ "cache": "${RUN}/inspection/cache-s16.vcfc",
+ "workers": ${THREADS},
+ "spacing": 16,
+ "device": ${GPU}
+}

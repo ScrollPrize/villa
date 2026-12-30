@@ -53,8 +53,9 @@ class CMakeConfigureTests(unittest.TestCase):
         self.configure(False, "-DCMAKE_CUDA_COMPILER=NOTFOUND")
 
     def test_required_without_compiler(self):
+        # A missing path, not NOTFOUND: newer CMake searches PATH again for a NOTFOUND compiler.
         self.configure(True, "-DVC_READER_ENABLE_CUDA=ON",
-                       "-DCMAKE_CUDA_COMPILER=NOTFOUND", success=False)
+                       "-DCMAKE_CUDA_COMPILER=/nonexistent/nvcc", success=False)
 
     def cuda_compiler(self):
         compiler = os.environ.get("CUDACXX") or shutil.which("nvcc")

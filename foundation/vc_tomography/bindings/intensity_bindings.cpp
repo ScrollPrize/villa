@@ -158,17 +158,17 @@ void bind_intensity(nb::module_& m) {
         "(vc_tomography::calibration::lit_rows)");
     m.def(
         "reduce_darks_flats",
-        [](nb::handle scan, std::optional<std::function<void(std::size_t)>> progress) {
+        [](nb::handle scan, std::optional<std::function<void(std::size_t)>> progress, std::size_t last_flats) {
             const calibration::Scan s = scan_of(scan);
             std::function<void(std::size_t)> p = vc_tomography::py::py_callback(progress);
             calibration::DarksFlats d;
             {
                 nb::gil_scoped_release nogil;
-                d = calibration::reduce_darks_flats(s, p);
+                d = calibration::reduce_darks_flats(s, p, last_flats);
             }
             return darks_flats_tuple(d);
         },
-        "scan"_a, "progress"_a = nb::none(),
+        "scan"_a, "progress"_a = nb::none(), "last_flats"_a = 0,
         "(dark (rows, cols), flats (series, rows, cols)) of a scan exactly as nx2etf stores them (vc_tomography::calibration::reduce_darks_flats)");
     m.def(
         "reduced_darks_flats",
@@ -318,19 +318,19 @@ void bind_intensity(nb::module_& m) {
         "n_cols"_a, "est_cor_main_offset"_a, "companion_dx"_a, "transition_width_horizontal"_a = 1000.0, "transition_width_borders"_a = 50.0);
     m.def(
         "at_resolution",
-        [](Arr<double> images, int reduce, int chunk_rows) {
+        [](Arr<double> images, int reduce, int chunk_rows, bool reversible, int bit_depth) {
             require(images.ndim() == 3, "at_resolution: images (n, rows, cols)");
             int rows = 0, cols = 0;
             std::vector<float> r;
             {
                 nb::gil_scoped_release nogil;
-                r = calibration::at_resolution(images.data(), images.shape(0), static_cast<int>(images.shape(1)), static_cast<int>(images.shape(2)), reduce, chunk_rows, &rows, &cols);
+                r = calibration::at_resolution(images.data(), images.shape(0), static_cast<int>(images.shape(1)), static_cast<int>(images.shape(2)), reduce, chunk_rows, &rows, &cols, reversible, bit_depth);
             }
             auto out = new_array_t<float>({images.shape(0), static_cast<std::size_t>(rows), static_cast<std::size_t>(cols)});
             std::copy(r.begin(), r.end(), static_cast<float*>(out.data()));
             return out;
         },
-        "images"_a, "reduce"_a, "chunk_rows"_a,
+        "images"_a, "reduce"_a, "chunk_rows"_a, "reversible"_a = false, "bit_depth"_a = 16,
         "Detector images on the grid of RawReader(reduce=) for frames stored as JPEG 2000. (vc_tomography::calibration::at_resolution)");
     m.def(
         "binned_images",

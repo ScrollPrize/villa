@@ -37,6 +37,7 @@
 #include <cmath>
 #include <initializer_list>
 #include <limits>
+#include <utility>
 
 using vc3d::spiral::PclRole;
 
@@ -1992,7 +1993,7 @@ SpiralBrushController::PreparedPatch SpiralBrushController::makePatch(Gesture& g
 {
     PreparedPatch result;
     if (!gesture.source || gesture.shape.isEmpty()) return result;
-    const auto* points = gesture.source->rawPointsPtr();
+    const auto* points = std::as_const(*gesture.source).rawPointsPtr();
     if (!points || points->empty()) return result;
     const qreal det = gesture.columnStep.x() * gesture.rowStep.y()
                     - gesture.columnStep.y() * gesture.rowStep.x();

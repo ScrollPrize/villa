@@ -81,9 +81,13 @@ namespace vc::core::util {
                                                   bool* fetch_failed = nullptr) const;
         CacheStats cacheStats() const;
         void resetCacheStats() const;
-        // With range reads, reads of slices that failed for good: a region that
-        // could not be fetched, a slice that changed since it was first read,
-        // or one read whole (it has no exact version) whose download failed.
+        // Reads of slices that failed for good, in either read mode: with
+        // range reads, a region that could not be fetched, a slice that
+        // changed since it was first read, or one read whole (it has no
+        // exact version) whose download failed; and in the default
+        // whole-file mode, a foreground download that exhausted its
+        // retries. An absent slice (an initial HTTP 404) is not a failure
+        // and leaves this count unchanged.
         // The query answered with no paths then, and a caller must not take
         // that for an empty region: GrowPatch checks this before it saves a
         // patch, and the tools that publish results from normal grids check it
