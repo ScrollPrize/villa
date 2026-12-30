@@ -91,6 +91,11 @@ struct Auth {
     std::int64_t expires = 0;  // s3: when temporary keys run out (seconds since 1970); 0: not known to
 };
 
+// The object is no longer the revision a conditional or ranged request asked for.
+struct VCR_EXCEPTION_TYPE HttpChanged : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
 // 401/403: the request was not allowed (missing, wrong or expired credentials).
 struct VCR_EXCEPTION_TYPE HttpDenied : std::runtime_error {
     using std::runtime_error::runtime_error;
