@@ -27,6 +27,7 @@ def test_public_api_exports() -> None:
         "vesuvius.models.run.blending",
         "vesuvius.models.run.finalize_outputs",
         "vesuvius.structure_tensor.run_create_st",
+        "vesuvius.coupled_recto_align.cli",
     ],
 )
 def test_cli_entrypoints_show_help(module: str) -> None:
