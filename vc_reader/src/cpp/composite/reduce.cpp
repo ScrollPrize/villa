@@ -7,7 +7,9 @@
 #include <bit>
 #include <cmath>
 #include <cstdint>
+#include <functional>
 #include <stdexcept>
+#include <vector>
 
 namespace vcr::composite {
 
@@ -278,6 +280,16 @@ void reduce(const float* values, std::size_t layers, std::size_t n, const Option
         return;
     }
 
+    // An in-place tile only overwrites its own pixels. A shifted output can
+    // overwrite another tile's unread input, even when tiles run serially.
+    const std::less<const float*> before;
+    float* destination = out;
+    std::vector<float> scratch;
+    if (out != values && before(out, values + layers * n) && before(values, out + n)) {
+        scratch.resize(n);
+        out = scratch.data();
+    }
+
     switch (options.method) {
     case Method::Max: dispatchTiles<kTile>(values, layers, n, options, out, reduceMaxTile); break;
     case Method::Min: dispatchTiles<kTile>(values, layers, n, options, out, reduceMinTile); break;
@@ -287,6 +299,8 @@ void reduce(const float* values, std::size_t layers, std::size_t n, const Option
     case Method::BeerLambert: dispatchTiles<kTile>(values, layers, n, options, out, reduceBeerLambertTile); break;
     default: dispatchTiles<kTile>(values, layers, n, options, out, reduceMeanTile); break;
     }
+    if (!scratch.empty())
+        std::copy(scratch.begin(), scratch.end(), destination);
 }
 
 }  // namespace vcr::composite

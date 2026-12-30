@@ -164,6 +164,29 @@ void verifyAgainstReference(const std::vector<float>& values, std::size_t layers
     }
 }
 
+void overlappingOutput()
+{
+    // Include a serial multi-tile reduction and one large enough to use the pool.
+    for (const std::size_t n : {1025, 8193}) {
+        constexpr std::size_t layers = 17;
+        const auto values = makeMixedStack(layers, n, 1234);
+        std::vector<float> expected(n), buffer(values.size() + 1024);
+        float* input = buffer.data() + 1024;
+        for (const M method : {M::Mean, M::Max, M::Min, M::MinAbs, M::Median, M::Alpha, M::BeerLambert}) {
+            composite::Options options;
+            options.method = method;
+            referenceReduce(values.data(), layers, n, options, expected.data());
+            for (float* out : {input, input - 1024, input + 513, input + n}) {
+                std::copy(values.begin(), values.end(), input);
+                composite::reduce(input, layers, n, options, out);
+                require(std::equal(expected.begin(), expected.end(), out, bitwiseEqual),
+                        "overlapping composite method " + std::to_string(int(method)) +
+                            " offset " + std::to_string(out - input));
+            }
+        }
+    }
+}
+
 void bitExactAllMethods()
 {
     const M allMethods[] = {M::Mean, M::Max, M::Min, M::MinAbs, M::Median, M::Alpha, M::BeerLambert};
@@ -300,6 +323,7 @@ int main()
 {
     try {
         knownStacks();
+        overlappingOutput();
         bitExactAllMethods();
 #ifdef VC_READER_CUDA
         cudaMatches();
