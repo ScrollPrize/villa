@@ -1,3 +1,7 @@
+> **LINKED TOOL (2026-12-29 resubmission):** the repaired executor described by this PR is published as a separate tool, per the review recommendation: **https://github.com/knightssav/render-executor** (v2 commit `38e7841455f394b32701501b21f8d2dcc48be45d`). Setup there is a single `python3 setup.py` on a fresh checkout: it stages the pinned runtime, derives every host binding locally, and issues the one canonical executor/validator pair. The fresh-checkout proof transcript is in this directory (`FRESH-CHECKOUT-TRANSCRIPT.md`) and in the tool repo under `evidence/`. The original README text follows unchanged.
+
+---
+
 # Render executor — target-blind gated vc_render_tifxyz pipeline
 
 **Which pair is current.** The live pair is the *amended* one, under
