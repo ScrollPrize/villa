@@ -172,11 +172,15 @@ every stage reproduced or improved its recorded numbers:
 
 **Remaining flags, stated plainly:** of the 38 repair-introduced
 flags in the original Hermite output, the shipped FoldFix removes
-the 2 reviewer-verified GT-span flags, both 933 seeds and their
-edge effects, and 12 of the cluster's 27 — leaving 9 cluster quads
-(rows 1614–1616 × cols 5909–5912, det −18…−92, angles ≤ 101°) and
+20 — the 2 reviewer-verified GT-span flags, both 933 seed flags,
+and 16 of the cluster's 25 — leaving 9 cluster quads
+(rows 1614–1616 × cols 5909–5912, det −18…−92, max angle 101.2°) and
 the 9 excluded degenerate quads. The cluster is reported as a
-candidate that FoldFix reduces but does not clear.
+candidate that FoldFix reduces but does not clear. (The stage-2
+refill also created two edge-effect flags at the 933 site that were
+never part of the 38; dilation removed those as well — across the
+stage-2 → final rescans, repair-touching flags fell 33 → 18, and
+the final flag set is a strict subset of the stage-2 set.)
 
 ## Addendum — vendoring (Knights' stage-2 review, PR #172)
 
@@ -196,18 +200,26 @@ away, `refill_final.py` + `geometry_eval.py` reproduced every final
 number exactly (521 / 18 flags, GT det 33.36604309082031, leave-out
 plate 0.3103846463273031, witness 0 / 0).
 
+**Correction (2026-12-30, honesty pass).** The cold test above ran
+in the build directory, where the June intermediates exist. As
+originally shipped, the five loader sites in fact pointed at
+`src/vendor/…`, a path that does not exist in the package layout, so
+the refill could not load the vendored `fit.py` from the shipped
+tree at all; the loader paths were corrected on 2026-12-29 to
+resolve `vendor/` at the package root (sibling-checkout fallback
+kept). Even with the loaders fixed, the June sequence does not run
+from the shipped tree alone: the regenerated intermediates are not
+shipped, and the June scripts read the mesh from a hardcoded
+build-directory path. What runs from the package alone is
+`verify.py` and the synthetic `controls.py`. See README
+"Reproduce".
+
 ## Files
 
-- `STAGE3-RULES.md` — the pre-commitment. `harmonic.py` — harmonic
-  solver + shared refill engine. `evaluate.py` — generic witness /
-  rescan. `leaveout2.py` + `leaveout2_report.json` — the
-  head-to-head. `run_variant.py` + `variant_*.json` — June variant
-  runs (harmA, plateB, plateA_d1). `escalate.py` +
-  `escalation_report.json` + `mask_escalated.npz` + `out_escalated/`
-  — the R3 attempt. `finalize_mask.py` + `mask_final.npz` +
-  `mask_final_report.json`, `refill_final.py` +
-  `refill_final_report.json` + `gt_final.json` — the shipped
-  configuration and its canonical outputs (`june_fixed/`,
-  `witness_report.json`, `rescan_report.json`,
-  `june_flags_fixed.npz`). `vendor/` — the vendored #3135 geometry
-  stage (see Addendum).
+The names below are the build directory's working files. The shipped
+package carries the scripts (`src/`), the evidence JSONs (`evidence/`),
+and these records; the mesh arrays and `.npz` intermediates named here
+are build-directory artifacts and are not shipped — see README
+"Reproduce" for exactly what runs from the package alone.
+
+- `STAGE3-RULES.md` — the pre-comm

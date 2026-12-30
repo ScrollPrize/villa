@@ -218,6 +218,12 @@ but misplaced (adj 31.74°, and the positional errors above).
 
 ## Files
 
+The names below are the build directory's working files. The shipped
+package carries the scripts (`src/`), the evidence JSONs (`evidence/`),
+and these records; the mesh arrays and `.npz` intermediates named here
+are build-directory artifacts and are not shipped — see README
+"Reproduce" for exactly what runs from the package alone.
+
 - `build_mask.py`, `mask.npz`, `mask_report.json` — the mask.
 - `orientation_probe.py`, `orientation_probe.json` — external-frame
   orientation per component (mask growth + §4 diagnosis).

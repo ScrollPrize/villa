@@ -110,8 +110,8 @@ Provenance split of the 541 Hermite-output flags (`analyze_flags.py`):
 - **38 flags are repair-introduced** (every one touches a repair-filled
   vertex; the repair also removed 2 input flags):
   - the 2 GT-span flags above — the reviewer-verified folded repair;
-  - a 27-quad cluster at rows 1613–1616 x cols 5909–5915 (det down to
-    -117.62, adj up to 140.77°) — a second candidate folded repair from the
+  - a 25-quad cluster at rows 1613–1616 x cols 5909–5915 (5 + 6 + 7 + 7
+    by row; det down to -117.62, adj up to 140.77°) — a second candidate folded repair from the
     same original code, **not** reviewer-verified; reported as a candidate;
   - 2 quads at (1604, 8066–8067), det ~ -30 (adj ~105°, under the angle arm);
   - 9 quads on the last row (2374, cols 5329–5337) with det exactly 0.00 and
@@ -136,6 +136,12 @@ Provenance split of the 541 Hermite-output flags (`analyze_flags.py`):
   tested regime.
 
 ## Files
+
+The names below are the build directory's working files. The shipped
+package carries the scripts (`src/`), the evidence JSONs (`evidence/`),
+and these records; the mesh arrays and `.npz` intermediates named here
+are build-directory artifacts and are not shipped — see README
+"Reproduce" for exactly what runs from the package alone.
 
 - `localizer.py` — detector. `controls.py` + `control_results.json` —
   planted controls. `THRESHOLD.md` — pre-commitment.
