@@ -1,0 +1,366 @@
+{
+  "seed": [
+    21839.419921875,
+    15656.1259765625,
+    41847.25
+  ],
+  "reviewed_center": [
+    21839.419921875,
+    15656.1259765625,
+    41847.25
+  ],
+  "pre_accepted_area_cm2": 5.281730272245121,
+  "pre_accepted_area_vox2": 91696706.11536668,
+  "disagreements": [
+    {
+      "region_id": "981ed94acadee2b5",
+      "element_ids_hash": "981ed94acadee2b57aac9ee9100208e32a1307cf95aa078a186c9dc2de79a1a6",
+      "element_count": 720,
+      "xyz": [
+        21840.788878038195,
+        15795.895765516492,
+        41732.9816514757
+      ],
+      "area_cm2": 0.014348954210010534,
+      "area_vox2": 249113.7883682384,
+      "area_estimated": false,
+      "vertex_count": 720,
+      "agreement_score_min": 0.5,
+      "agreement_score_mean": 0.5,
+      "bbox_rows": [
+        10,
+        99
+      ],
+      "bbox_cols": [
+        1270,
+        1277
+      ],
+      "reason": "flagged by the topology prior (winding violation)"
+    },
+    {
+      "region_id": "c39d55f39f932f2e",
+      "element_ids_hash": "c39d55f39f932f2e7565b9481b0fe4adb73096901d62c57b317eebde7bcca54f",
+      "element_count": 136,
+      "xyz": [
+        22834.036994485294,
+        17173.295711741728,
+        42255.220329733456
+      ],
+      "area_cm2": 0.00255552850205559,
+      "area_vox2": 44366.81427179843,
+      "area_estimated": false,
+      "vertex_count": 136,
+      "agreement_score_min": 0.5,
+      "agreement_score_mean": 0.5,
+      "bbox_rows": [
+        10,
+        26
+      ],
+      "bbox_cols": [
+        1186,
+        1193
+      ],
+      "reason": "flagged by the topology prior (winding violation)"
+    },
+    {
+      "region_id": "3ce5461ac7714c81",
+      "element_ids_hash": "3ce5461ac7714c81368ca0ec383a0937c6e8a6e6e0710d2b69a4983b48c8d393",
+      "element_count": 96,
+      "xyz": [
+        22848.257731119793,
+        17163.411071777344,
+        41600.83133951823
+      ],
+      "area_cm2": 0.001641239470478276,
+      "area_vox2": 28493.74080691451,
+      "area_estimated": false,
+      "vertex_count": 96,
+      "agreement_score_min": 0.5,
+      "agreement_score_mean": 0.5,
+      "bbox_rows": [
+        52,
+        63
+      ],
+      "bbox_cols": [
+        1186,
+        1193
+      ],
+      "reason": "coverage dissent: surface present in only some hypotheses (join/fill not accepted by all)"
+    },
+    {
+      "region_id": "85e1629c6f1e10eb",
+      "element_ids_hash": "85e1629c6f1e10ebcbaf1aaf5cbba3b7ab4085d5b613f8b84a5a873b8ad3e6e9",
+      "element_count": 48,
+      "xyz": [
+        22741.71445719401,
+        17107.082275390625,
+        41660.38126627604
+      ],
+      "area_cm2": 0.0004634355899363174,
+      "area_vox2": 8045.756769727732,
+      "area_estimated": false,
+      "vertex_count": 48,
+      "agreement_score_min": 0.0,
+      "agreement_score_mean": 0.3333333333333333,
+      "bbox_rows": [
+        41,
+        47
+      ],
+      "bbox_cols": [
+        2262,
+        2269
+      ],
+      "reason": "coverage dissent: surface present in only some hypotheses (join/fill not accepted by all)"
+    },
+    {
+      "region_id": "5d1944f9d957a570",
+      "element_ids_hash": "5d1944f9d957a570b310aae54ea6ebd9bfa96bb13db92beb785fe4875260f715",
+      "element_count": 23,
+      "xyz": [
+        22605.149159307064,
+        16934.354237432064,
+        41639.268597146736
+      ],
+      "area_cm2": 0.00010217784071469971,
+      "area_vox2": 1773.9208457413142,
+      "area_estimated": false,
+      "vertex_count": 23,
+      "agreement_score_min": 0.0,
+      "agreement_score_mean": 0.32608695652173914,
+      "bbox_rows": [
+        46,
+        49
+      ],
+      "bbox_cols": [
+        2272,
+        2279
+      ],
+      "reason": "coverage dissent: surface present in only some hypotheses (join/fill not accepted by all)"
+    }
+  ],
+  "intervention_count": 5,
+  "still_human_sites": [
+    {
+      "kind": "rejected_join",
+      "component": 64,
+      "vertices": 32,
+      "bbox_rows": [
+        48,
+        51
+      ],
+      "bbox_cols": [
+        1186,
+        1193
+      ],
+      "max_intra_angle_deg": 176.17095947265625,
+      "score": 0.02127244737413192,
+      "topology_verdict": "accept",
+      "topology_boundary_steps": 2,
+      "accepted": false,
+      "seen_in_hypotheses": 4
+    },
+    {
+      "kind": "rejected_join",
+      "component": 68,
+      "vertices": 36,
+      "bbox_rows": [
+        49,
+        53
+      ],
+      "bbox_cols": [
+        2281,
+        2288
+      ],
+      "max_intra_angle_deg": 173.29595947265625,
+      "score": 0.037244669596354196,
+      "topology_verdict": "accept",
+      "topology_boundary_steps": 0,
+      "accepted": false,
+      "seen_in_hypotheses": 4
+    },
+    {
+      "kind": "repair_abstained",
+      "component": 1,
+      "knots": 16,
+      "bbox_rows": [
+        0,
+        1
+      ],
+      "bbox_cols": [
+        1682,
+        1689
+      ],
+      "reason": "RuntimeError: no window satisfies the inset rule",
+      "seen_in_hypotheses": 4
+    },
+    {
+      "kind": "repair_abstained",
+      "component": 2,
+      "knots": 16,
+      "bbox_rows": [
+        0,
+        1
+      ],
+      "bbox_cols": [
+        2342,
+        2349
+      ],
+      "reason": "RuntimeError: no window satisfies the inset rule",
+      "seen_in_hypotheses": 4
+    },
+    {
+      "kind": "repair_abstained",
+      "component": 4,
+      "knots": 720,
+      "bbox_rows": [
+        10,
+        99
+      ],
+      "bbox_cols": [
+        2342,
+        2349
+      ],
+      "reason": "RuntimeError: no window satisfies the inset rule",
+      "seen_in_hypotheses": 4
+    },
+    {
+      "kind": "repair_abstained",
+      "component": 6,
+      "knots": 40,
+      "bbox_rows": [
+        27,
+        31
+      ],
+      "bbox_cols": [
+        1186,
+        1193
+      ],
+      "reason": "RuntimeError: no window satisfies the inset rule",
+      "seen_in_hypotheses": 4
+    },
+    {
+      "kind": "rejected_join",
+      "component": 43,
+      "vertices": 136,
+      "bbox_rows": [
+        10,
+        26
+      ],
+      "bbox_cols": [
+        1186,
+        1193
+      ],
+      "max_intra_angle_deg": 12.83079719543457,
+      "score": 0.9287177933586969,
+      "topology_verdict": "reject",
+      "topology_boundary_steps": 2,
+      "accepted": false,
+      "seen_in_hypotheses": 2
+    },
+    {
+      "kind": "rejected_join",
+      "component": 44,
+      "vertices": 720,
+      "bbox_rows": [
+        10,
+        99
+      ],
+      "bbox_cols": [
+        1270,
+        1277
+      ],
+      "max_intra_angle_deg": 2.3617937564849854,
+      "score": 0.9868789235750834,
+      "topology_verdict": "reject",
+      "topology_boundary_steps": 2,
+      "accepted": false,
+      "seen_in_hypotheses": 2
+    },
+    {
+      "kind": "repair_abstained",
+      "component": 12,
+      "knots": 96,
+      "bbox_rows": [
+        52,
+        63
+      ],
+      "bbox_cols": [
+        1186,
+        1193
+      ],
+      "reason": "RuntimeError: no window satisfies the inset rule",
+      "seen_in_hypotheses": 2
+    },
+    {
+      "kind": "rejected_join",
+      "component": 62,
+      "vertices": 32,
+      "bbox_rows": [
+        42,
+        45
+      ],
+      "bbox_cols": [
+        2262,
+        2269
+      ],
+      "max_intra_angle_deg": 63.44771194458008,
+      "score": 0.6475127114189996,
+      "topology_verdict": "accept",
+      "topology_boundary_steps": 2,
+      "accepted": false,
+      "seen_in_hypotheses": 2
+    },
+    {
+      "kind": "rejected_join",
+      "component": 66,
+      "vertices": 15,
+      "bbox_rows": [
+        48,
+        49
+      ],
+      "bbox_cols": [
+        2272,
+        2279
+      ],
+      "max_intra_angle_deg": 70.02505493164062,
+      "score": 0.6109719170464409,
+      "topology_verdict": "accept",
+      "topology_boundary_steps": 0,
+      "accepted": false,
+      "seen_in_hypotheses": 2
+    }
+  ],
+  "sheet_index_summary": {
+    "field": "polar-unwrap winding field (turns around the fitted scroll axis, BFS-unwrapped from the seed)",
+    "winding_range_turns": [
+      -0.08938217273234783,
+      1.996784026121107
+    ],
+    "n_vertices_fitted": 213560,
+    "grid_step_voxels": 20.110971450805664,
+    "winding_histogram": {
+      "0": 66152,
+      "1": 98939,
+      "2": 48469
+    }
+  },
+  "agreement": {
+    "area_cm2": 5.281730272245121,
+    "area_vox2": 91696706.11536668,
+    "voxels_agreed": 233117,
+    "vertices_valid_any": 234140,
+    "tau": 0.9,
+    "tol_voxels": 1.0,
+    "n_hypotheses": 4,
+    "voxel_size_um": 2.4
+  },
+  "harness": {
+    "interventions": 5,
+    "still_human": 11,
+    "verified_area_cm2": null,
+    "interventions_per_cm2": null,
+    "tau": 0.9
+  },
+  "bias_applied": false,
+  "bias_version": null
+}

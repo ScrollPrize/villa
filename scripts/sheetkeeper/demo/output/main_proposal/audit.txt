@@ -1,0 +1,25 @@
+SheetKeeper audit
+Pre-accepted area: 5.28 cm²
+Disagreement sites requiring review: 5
+Still-human sites (refused/abstained, reported, not counted as interventions): 11
+Bias applied: false (pipeline logs operator decisions only; bias is v0.2)
+
+Ranked by area unlocked if resolved:
+  1. 0.0143 cm² — flagged by the topology prior (winding violation)
+  2. 0.0026 cm² — flagged by the topology prior (winding violation)
+  3. 0.0016 cm² — coverage dissent: surface present in only some hypotheses (join/fill not accepted by all)
+  4. 0.0005 cm² — coverage dissent: surface present in only some hypotheses (join/fill not accepted by all)
+  5. 0.0001 cm² — coverage dissent: surface present in only some hypotheses (join/fill not accepted by all)
+
+Still-human sites:
+  - rejected_join rows [48, 51] cols [1186, 1193] (in 4/4 hypotheses)
+  - rejected_join rows [49, 53] cols [2281, 2288] (in 4/4 hypotheses)
+  - repair_abstained rows [0, 1] cols [1682, 1689] (in 4/4 hypotheses)
+  - repair_abstained rows [0, 1] cols [2342, 2349] (in 4/4 hypotheses)
+  - repair_abstained rows [10, 99] cols [2342, 2349] (in 4/4 hypotheses)
+  - repair_abstained rows [27, 31] cols [1186, 1193] (in 4/4 hypotheses)
+  - rejected_join rows [10, 26] cols [1186, 1193] (in 2/4 hypotheses)
+  - rejected_join rows [10, 99] cols [1270, 1277] (in 2/4 hypotheses)
+  - repair_abstained rows [52, 63] cols [1186, 1193] (in 2/4 hypotheses)
+  - rejected_join rows [42, 45] cols [2262, 2269] (in 2/4 hypotheses)
+  - rejected_join rows [48, 49] cols [2272, 2279] (in 2/4 hypotheses)

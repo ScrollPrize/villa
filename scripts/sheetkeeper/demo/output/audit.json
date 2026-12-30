@@ -1,0 +1,227 @@
+{
+  "aggregates_by_arm": {
+    "baseline_a_manual": {
+      "area_weighted_interventions_per_cm2": null,
+      "arm": "baseline_a_manual",
+      "cube_ids": [
+        "june-window-leaveout",
+        "june-window-main"
+      ],
+      "label": "Baseline A (manual / tools-independent)",
+      "mean_interventions_per_cube": 65.0,
+      "mean_per_cube_interventions_per_cm2": null,
+      "mean_verified_correct_area_cm2_per_cube": 0.0,
+      "median_per_cube_interventions_per_cm2": null,
+      "n_cubes": 2,
+      "n_cubes_rate_defined": 0,
+      "n_cubes_rate_undefined": 2,
+      "total_frozen_count": 0,
+      "total_interventions": 130,
+      "total_reconnected_count": 0,
+      "total_still_human_count": 130,
+      "total_verified_correct_area_cm2": 0.0,
+      "undefined_rate_cube_ids": [
+        "june-window-leaveout",
+        "june-window-main"
+      ]
+    },
+    "baseline_b_tools_sequential": {
+      "area_weighted_interventions_per_cm2": 238864.02107459254,
+      "arm": "baseline_b_tools_sequential",
+      "cube_ids": [
+        "june-window-leaveout",
+        "june-window-main"
+      ],
+      "label": "Baseline B (tools sequential, inspect-all)",
+      "mean_interventions_per_cube": 88.0,
+      "mean_per_cube_interventions_per_cm2": 123503.55635106775,
+      "mean_verified_correct_area_cm2_per_cube": 0.00036841044375,
+      "median_per_cube_interventions_per_cm2": 123503.55635106775,
+      "n_cubes": 2,
+      "n_cubes_rate_defined": 1,
+      "n_cubes_rate_undefined": 1,
+      "total_frozen_count": 0,
+      "total_interventions": 176,
+      "total_reconnected_count": 0,
+      "total_still_human_count": 72,
+      "total_verified_correct_area_cm2": 0.0007368208875,
+      "undefined_rate_cube_ids": [
+        "june-window-main"
+      ]
+    },
+    "sheetkeeper": {
+      "area_weighted_interventions_per_cm2": 43429.82201356228,
+      "arm": "sheetkeeper",
+      "cube_ids": [
+        "june-window-leaveout",
+        "june-window-main"
+      ],
+      "label": "SheetKeeper",
+      "mean_interventions_per_cube": 16.0,
+      "mean_per_cube_interventions_per_cm2": 21714.91100678114,
+      "mean_verified_correct_area_cm2_per_cube": 0.00036841044375,
+      "median_per_cube_interventions_per_cm2": 21714.91100678114,
+      "n_cubes": 2,
+      "n_cubes_rate_defined": 1,
+      "n_cubes_rate_undefined": 1,
+      "total_frozen_count": 0,
+      "total_interventions": 32,
+      "total_reconnected_count": 0,
+      "total_still_human_count": 22,
+      "total_verified_correct_area_cm2": 0.0007368208875,
+      "undefined_rate_cube_ids": [
+        "june-window-main"
+      ]
+    }
+  },
+  "comparisons_area_weighted": {
+    "baseline_b_tools_sequential_vs_baseline_a_manual": {
+      "absolute_difference_baseline_minus_treatment": null,
+      "baseline_rate": null,
+      "ratio_treatment_over_baseline": null,
+      "reduction_fraction": null,
+      "reduction_percent": null,
+      "status": "undefined_rate",
+      "treatment_rate": 238864.02107459254
+    },
+    "sheetkeeper_vs_baseline_a_manual": {
+      "absolute_difference_baseline_minus_treatment": null,
+      "baseline_rate": null,
+      "ratio_treatment_over_baseline": null,
+      "reduction_fraction": null,
+      "reduction_percent": null,
+      "status": "undefined_rate",
+      "treatment_rate": 43429.82201356228
+    },
+    "sheetkeeper_vs_baseline_b_tools_sequential": {
+      "absolute_difference_baseline_minus_treatment": 195434.19906103026,
+      "baseline_rate": 238864.02107459254,
+      "ratio_treatment_over_baseline": 0.18181818181818182,
+      "reduction_fraction": 0.8181818181818181,
+      "reduction_percent": 81.81818181818181,
+      "status": "defined",
+      "treatment_rate": 43429.82201356228
+    }
+  },
+  "cube_set_check": {
+    "canonical_arms_present": [
+      "baseline_a_manual",
+      "baseline_b_tools_sequential",
+      "sheetkeeper"
+    ],
+    "cube_sets_by_arm": {
+      "baseline_a_manual": [
+        "june-window-leaveout",
+        "june-window-main"
+      ],
+      "baseline_b_tools_sequential": [
+        "june-window-leaveout",
+        "june-window-main"
+      ],
+      "sheetkeeper": [
+        "june-window-leaveout",
+        "june-window-main"
+      ]
+    },
+    "cube_sets_identical_across_canonical_arms": true
+  },
+  "data_provenance": "PARTIAL/DEMO run (PROTOCOL \u00a71): one window (rows 1560-1660 x cols 5800-8150) of the public June PHercParis4 tifxyz mesh; leave-out labels = the window's own carved-out traced vertices; Baseline A is a labelled manual-proxy; no human operator ran \u2014 presentations counted mechanically, presented regions left unresolved",
+  "per_cube": [
+    {
+      "arm": "baseline_a_manual",
+      "cube_id": "june-window-leaveout",
+      "frozen_count": 0,
+      "interventions": 68,
+      "interventions_per_cm2": null,
+      "partition_declared": false,
+      "rate_status": "undefined_zero_verified_area_with_interventions",
+      "reconnected_count": 0,
+      "still_human_count": 68,
+      "total_regions": null,
+      "verified_correct_area_cm2": 0.0
+    },
+    {
+      "arm": "baseline_a_manual",
+      "cube_id": "june-window-main",
+      "frozen_count": 0,
+      "interventions": 62,
+      "interventions_per_cm2": null,
+      "partition_declared": false,
+      "rate_status": "undefined_zero_verified_area_with_interventions",
+      "reconnected_count": 0,
+      "still_human_count": 62,
+      "total_regions": null,
+      "verified_correct_area_cm2": 0.0
+    },
+    {
+      "arm": "baseline_b_tools_sequential",
+      "cube_id": "june-window-leaveout",
+      "frozen_count": 0,
+      "interventions": 91,
+      "interventions_per_cm2": 123503.55635106775,
+      "partition_declared": false,
+      "rate_status": "defined",
+      "reconnected_count": 0,
+      "still_human_count": 5,
+      "total_regions": null,
+      "verified_correct_area_cm2": 0.0007368208875
+    },
+    {
+      "arm": "baseline_b_tools_sequential",
+      "cube_id": "june-window-main",
+      "frozen_count": 0,
+      "interventions": 85,
+      "interventions_per_cm2": null,
+      "partition_declared": false,
+      "rate_status": "undefined_zero_verified_area_with_interventions",
+      "reconnected_count": 0,
+      "still_human_count": 67,
+      "total_regions": null,
+      "verified_correct_area_cm2": 0.0
+    },
+    {
+      "arm": "sheetkeeper",
+      "cube_id": "june-window-leaveout",
+      "frozen_count": 0,
+      "interventions": 16,
+      "interventions_per_cm2": 21714.91100678114,
+      "partition_declared": false,
+      "rate_status": "defined",
+      "reconnected_count": 0,
+      "still_human_count": 11,
+      "total_regions": null,
+      "verified_correct_area_cm2": 0.0007368208875
+    },
+    {
+      "arm": "sheetkeeper",
+      "cube_id": "june-window-main",
+      "frozen_count": 0,
+      "interventions": 16,
+      "interventions_per_cm2": null,
+      "partition_declared": false,
+      "rate_status": "undefined_zero_verified_area_with_interventions",
+      "reconnected_count": 0,
+      "still_human_count": 11,
+      "total_regions": null,
+      "verified_correct_area_cm2": 0.0
+    }
+  ],
+  "protocol": {
+    "agreement_threshold": 0.9,
+    "headline_aggregate": "area_weighted",
+    "headline_aggregate_definition": "sum(interventions over cubes) / sum(verified_correct_area_cm2 over cubes), per arm; undefined (null) when total verified area is zero",
+    "measured_quantity": "human interventions per cm2 of verified-correct surface",
+    "min_region_elements": 1,
+    "protocol_version": "intervention-protocol/0.1",
+    "zero_area_rule": "per-cube rate is null when verified area is zero, whether or not interventions occurred; such cubes still contribute their interventions and zero area to the area-weighted aggregate and are listed by id"
+  },
+  "run_id": "june-window-demo-2026-12-29",
+  "schema_version": "sheetkeeper-audit/0.1",
+  "scope": {
+    "bias_applied": false,
+    "bias_note": "v0.1 logs decision examples only; bias application is v0.2.",
+    "decision_logging": true,
+    "version": "v0.1"
+  },
+  "warnings": []
+}

@@ -1,0 +1,138 @@
+{
+  "run_id": "june-window-demo-2026-12-29",
+  "seed_grid_vertex_local": [
+    50,
+    185
+  ],
+  "window_valid_vertices": 213656,
+  "window_vertices": 235000,
+  "main": {
+    "pre_accepted_area_cm2": 5.281727672369038,
+    "partition_disagreement_regions": 5,
+    "refused_joins": 6,
+    "repair_abstained": 5,
+    "sheetkeeper_interventions": 16,
+    "sheet_index": {
+      "field": "polar-unwrap winding field (turns around the fitted scroll axis, BFS-unwrapped from the seed)",
+      "winding_range_turns": [
+        -0.08938763179320056,
+        1.9967832753441142
+      ],
+      "n_vertices_fitted": 213656,
+      "grid_step_voxels": 20.11103057861328,
+      "winding_histogram": {
+        "0": 66184,
+        "1": 98971,
+        "2": 48501
+      }
+    }
+  },
+  "gt_span_check": {
+    "gt_span_pre_accepted_any": false,
+    "gt_join_records": [
+      {
+        "prior": true,
+        "threshold": 0.6,
+        "score": 0.02127244737413192,
+        "topology_verdict": "accept",
+        "accepted": false
+      },
+      {
+        "prior": true,
+        "threshold": 0.75,
+        "score": 0.02127244737413192,
+        "topology_verdict": "accept",
+        "accepted": false
+      },
+      {
+        "prior": false,
+        "threshold": 0.6,
+        "score": 0.02127244737413192,
+        "topology_verdict": null,
+        "accepted": false
+      },
+      {
+        "prior": false,
+        "threshold": 0.75,
+        "score": 0.02127244737413192,
+        "topology_verdict": null,
+        "accepted": false
+      }
+    ],
+    "gt_join_accepted_in_any_hypothesis": false
+  },
+  "baseline_b_main": {
+    "grow_sites_inspected": 4,
+    "joins_inspected": 68,
+    "repair_regions_inspected": 13,
+    "interventions": 85,
+    "stripe_repair_stats": {
+      "repaired_vertices": 20139,
+      "gaps_seen": 2582,
+      "gaps_repaired": 2520,
+      "gaps_rejected_chord_ratio": 0,
+      "gaps_rejected_tangent_angle": 62,
+      "gaps_rejected_arc_or_step": 0
+    },
+    "joins_accepted": 64
+  },
+  "baseline_a_main": {
+    "invalid_components": 58,
+    "fold_flag_components": 4,
+    "fold_flag_quads": 72,
+    "interventions": 62
+  },
+  "leaveout_sites_local": [
+    [
+      4,
+      34
+    ],
+    [
+      19,
+      472
+    ],
+    [
+      34,
+      949
+    ],
+    [
+      49,
+      1393
+    ],
+    [
+      64,
+      1867
+    ],
+    [
+      79,
+      2317
+    ]
+  ],
+  "leaveout_vertices": 96,
+  "leaveout_sheetkeeper": {
+    "interventions": 16,
+    "partition_regions": 5,
+    "still_human_sites": 11,
+    "elements_correct": 79,
+    "elements_incorrect": 17,
+    "elements_unverified": 0,
+    "verified_area_cm2": 0.0007368208875,
+    "pre_accepted_area_cm2": 5.281730272245121
+  },
+  "leaveout_baseline_b": {
+    "grow_sites_inspected": 4,
+    "joins_inspected": 74,
+    "repair_regions_inspected": 13,
+    "interventions": 91,
+    "elements_correct": 79,
+    "elements_incorrect": 17,
+    "elements_unverified": 0,
+    "verified_area_cm2": 0.0007368208875
+  },
+  "leaveout_baseline_a": {
+    "invalid_components": 64,
+    "fold_flag_components": 4,
+    "fold_flag_quads": 72,
+    "interventions": 68
+  }
+}
