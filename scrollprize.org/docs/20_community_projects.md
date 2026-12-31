@@ -105,6 +105,8 @@ For state-of-the-art updates join our [Discord server](https://discord.com/invit
 
 - [windcheck](https://github.com/joe-carr-data/windcheck) by Josep Carreras. Finds where a traced surface passes through itself, from mesh geometry alone, and emits transverse-clean `tifxyz` outputs plus a VC3D overlay.
 
+- [cohomowind](https://github.com/ybkim95/cohomowind) by Yubin Kim. Pure-Python CPU tool that extracts curl-free relative-winding (`Δw = ±1, ±2, ...`) and same-winding constraints directly from OME-Zarr surface predictions + `umbilicus.json` (no pre-existing spiral fit or GPU), infers `spiral_outward_sense` (`CW`/`ACW`) via cellular cohomology monodromy, and exports VC3D/`spiral-fitting` point-collection JSONs.
+
 - [Scroll compression and masking](https://github.com/OliverDaubney/vesuvius_basic_compression) by Olivier Daubney. Script to compress and mask scroll data, greatly reducing storage requirements!
 
 - [Mesh merging](https://github.com/schillij95/ThaumatoAnakalyptor/blob/main/ThaumatoAnakalyptor/mesh_merger.py) by Julian Schilliger. Merges multiple overlapping meshes into one continuous mesh. Flattening not included.
