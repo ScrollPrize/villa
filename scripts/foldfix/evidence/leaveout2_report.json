@@ -1,0 +1,59 @@
+{
+  "window_rows": [
+    1602,
+    1619
+  ],
+  "window_cols": [
+    6970,
+    6985
+  ],
+  "hole_rows": [
+    1610,
+    1611
+  ],
+  "hole_cols": [
+    6974,
+    6981
+  ],
+  "results": {
+    "linear": {
+      "err3d_mean": 4.374130251565045,
+      "err3d_max": 6.370498863340473,
+      "normal_err_mean": 3.8815221021094137,
+      "normal_err_max": 6.304374201421317,
+      "hole_quad_det_min": 214.3218994140625,
+      "hole_quad_intra_max": 2.540494203567505,
+      "hole_quad_adj_max": 31.73592758178711
+    },
+    "plate": {
+      "err3d_mean": 0.3103846463273031,
+      "err3d_max": 0.6827182632445411,
+      "normal_err_mean": 0.08279285975798759,
+      "normal_err_max": 0.337094795002944,
+      "hole_quad_det_min": 229.78211975097656,
+      "hole_quad_intra_max": 8.126938819885254,
+      "hole_quad_adj_max": 10.781511306762695
+    },
+    "harmonic": {
+      "err3d_mean": 1.3141540455961673,
+      "err3d_max": 3.266579963957714,
+      "normal_err_mean": 0.6313770184870191,
+      "normal_err_max": 2.168280818563283,
+      "hole_quad_det_min": 215.1567840576172,
+      "hole_quad_intra_max": 6.442508697509766,
+      "hole_quad_adj_max": 4.614745616912842
+    },
+    "harmonic_d1": {
+      "err3d_mean": 4.020874627229492,
+      "err3d_max": 9.039105594766472,
+      "normal_err_mean": 2.2655640499748584,
+      "normal_err_max": 5.970884196863367,
+      "hole_quad_det_min": 202.9497528076172,
+      "hole_quad_intra_max": 3.5594544410705566,
+      "hole_quad_adj_max": 17.530771255493164
+    }
+  },
+  "notes": {
+    "plate_d1": "infeasible under fit.geometry's own rules in this window: requires a 4-knot collar and a hole within 64 by 64 knots"
+  }
+}

@@ -1,0 +1,19 @@
+{
+  "hermite_flags": 541,
+  "input_flags": 505,
+  "shared": 503,
+  "hermite_only": 38,
+  "input_only": 2,
+  "hermite_by_signal": {
+    "det": 466,
+    "intra": 14,
+    "adj": 92
+  },
+  "input_by_signal": {
+    "det": 435,
+    "intra": 13,
+    "adj": 86
+  },
+  "filled_vertices": 718376,
+  "hermite_flags_touching_filled": 38
+}

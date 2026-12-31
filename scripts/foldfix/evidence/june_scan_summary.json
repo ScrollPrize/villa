@@ -1,0 +1,25 @@
+{
+  "hermite_output": {
+    "complete_quads": 20258925,
+    "flags_total": 541,
+    "flags_in_gt_span": 2,
+    "flag_at_gt_quad": true
+  },
+  "hermite_gt_quad_signals": {
+    "det_min": -16.082252502441406,
+    "intra_angle": 176.17095947265625,
+    "adj_angle": 6.415452003479004
+  },
+  "june_input": {
+    "complete_quads": 19441191,
+    "flags_total": 505,
+    "flags_in_gt_span": 0,
+    "flag_at_gt_quad": false
+  },
+  "linear_gt_quad_signals": {
+    "det_min": 0.6122012138366699,
+    "intra_angle": 45.279884338378906,
+    "adj_angle": 18.637130737304688
+  },
+  "linear_repaired_vertices": 719632
+}
