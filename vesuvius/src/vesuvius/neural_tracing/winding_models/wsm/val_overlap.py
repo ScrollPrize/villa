@@ -275,35 +275,40 @@ def run_overlap_validation(
             sums[i] += float(v)
             counts[i] += 1.0
 
+    is_coarse = bool(getattr(ema_model, "coarse_pyramid_2x", False))
     for item in pairs:
         ct_a = item["ct_a"].to(device, non_blocking=True)
         ct_b = item["ct_b"].to(device, non_blocking=True)
-        ctx_a = item["ctx_a"].to(device, non_blocking=True)
-        ctx_b = item["ctx_b"].to(device, non_blocking=True)
-        pair_ctx = item["pair_ctx"].to(device, non_blocking=True)
         axis = item["axis"]
         side_sign = item["side_sign"]
-        ori = torch.tensor([item["ori_a"], item["ori_b"]], device=device, dtype=torch.long)
-
         ct_pair = torch.stack((ct_a, ct_b), dim=0)
-        ctx_pair = torch.stack((ctx_a, ctx_b), dim=0)
 
         with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=cuda):
-            # 1) Shared-coarse arm: 1 coarse pass + 1 batched B=2 fine pass
-            phi_g, _, Q_g = ema_model.predict_coarse_fields(pair_ctx[None])
-            out_sh = ema_model(
-                ct_pair,
-                phi_global=phi_g,
-                Q_global=Q_g,
-                fine_origin_cells=ori,
-            )
-            # 2) Independent-coarse arm: 1 batched B=2 full pass
-            out_in = ema_model(ct_pair, context_ct=ctx_pair)
+            if is_coarse:
+                ctx_a = item["ctx_a"].to(device, non_blocking=True)
+                ctx_b = item["ctx_b"].to(device, non_blocking=True)
+                pair_ctx = item["pair_ctx"].to(device, non_blocking=True)
+                ori = torch.tensor([item["ori_a"], item["ori_b"]], device=device, dtype=torch.long)
+                ctx_pair = torch.stack((ctx_a, ctx_b), dim=0)
+                # 1) Shared-coarse arm: 1 coarse pass + 1 batched B=2 fine pass
+                phi_g, _, Q_g = ema_model.predict_coarse_fields(pair_ctx[None])
+                out_sh = ema_model(
+                    ct_pair,
+                    phi_global=phi_g,
+                    Q_global=Q_g,
+                    fine_origin_cells=ori,
+                )
+                # 2) Independent-coarse arm: 1 batched B=2 full pass
+                out_in = ema_model(ct_pair, context_ct=ctx_pair)
+            else:
+                out_sh = None
+                out_in = ema_model(ct_pair)
 
-        sh_pa, sh_pb = out_sh["phi_192"][0, 0], out_sh["phi_192"][1, 0]
-        sh_ba, sh_bb = out_sh["band"][0, 0].sigmoid(), out_sh["band"][1, 0].sigmoid()
-        _add("ov_shared", score_overlap_pair_tensors(sh_pa, sh_ba, ct_a, sh_pb, sh_bb, axis, side_sign, fit_gauge=True))
-        _add("ov_z0", score_overlap_pair_tensors(sh_pa, sh_ba, ct_a, sh_pb, sh_bb, axis, side_sign, fit_gauge=False))
+        if out_sh is not None:
+            sh_pa, sh_pb = out_sh["phi_192"][0, 0], out_sh["phi_192"][1, 0]
+            sh_ba, sh_bb = out_sh["band"][0, 0].sigmoid(), out_sh["band"][1, 0].sigmoid()
+            _add("ov_shared", score_overlap_pair_tensors(sh_pa, sh_ba, ct_a, sh_pb, sh_bb, axis, side_sign, fit_gauge=True))
+            _add("ov_z0", score_overlap_pair_tensors(sh_pa, sh_ba, ct_a, sh_pb, sh_bb, axis, side_sign, fit_gauge=False))
 
         in_pa, in_pb = out_in["phi_192"][0, 0], out_in["phi_192"][1, 0]
         in_ba, in_bb = out_in["band"][0, 0].sigmoid(), out_in["band"][1, 0].sigmoid()
@@ -319,7 +324,7 @@ def run_overlap_validation(
         dist.all_reduce(counts, op=dist.ReduceOp.SUM)
 
     elapsed = time.monotonic() - t0
-    n_pairs = int(round(float(counts[idx_map["ov_shared_slip"]].item())))
+    n_pairs = int(round(float(counts[idx_map["ov_shared_slip" if is_coarse else "ov_indep_slip"]].item())))
     if n_pairs <= 0:
         return {}, elapsed
 

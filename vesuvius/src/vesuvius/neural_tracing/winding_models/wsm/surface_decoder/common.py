@@ -349,8 +349,12 @@ def export_quad_mesh_obj(
     return len(verts), len(faces)
 
 
-def _cube_origin_coarse(p_world_zyx: np.ndarray, vol_shape_zyx: tuple[int, int, int], snap_vx: int = 64) -> tuple[int, int, int]:
-    """Snap a 384^3 cube origin to `snap_vx` lattice (multiple of 2 for exact 2-vx ctx read)."""
+def _cube_origin_coarse(p_world_zyx: np.ndarray, vol_shape_zyx: tuple[int, int, int], snap_vx: int = 128) -> tuple[int, int, int]:
+    """Snap a 384^3 cube origin to `snap_vx` lattice (multiple of 2 for exact 2-vx ctx read).
+
+    At `snap_vx=128`, any tile center lies within `+-64 vx` of the cube center, leaving `>=128 vx`
+    margin to all faces of the `384^3` cube while cutting winding-model passes ~4x vs `snap_vx=64`.
+    """
     out = []
     for ax in range(3):
         lo = int(round((float(p_world_zyx[ax]) - 192.0) / float(snap_vx))) * snap_vx
@@ -386,6 +390,8 @@ def _get_coarse_cube(
     origin_zyx: tuple[int, int, int],
     cube_cache: CoarseCubeCache,
     device: torch.device,
+    *,
+    keep_on_device: bool = False,
 ) -> dict | None:
     hit = cube_cache.get(origin_zyx)
     if hit != "MISS":
@@ -397,16 +403,93 @@ def _get_coarse_cube(
         return None
     ct_t = torch.from_numpy(raw[None]).to(device, non_blocking=True)
     out = predict_coarse_with_features(winding_model, ct_t)
-    entry = {
-        "ct_192": out["ct_192"][0].half().cpu(),
-        "phi_24": out["phi_24"][0].half().cpu(),
-        "grad_24": out["grad_24"][0].half().cpu(),
-        "cfeat_24": out["cfeat_24"][0].half().cpu(),
-    }
-    if "q_48" in out:
-        entry["q_48"] = out["q_48"][0].half().cpu()
+    if keep_on_device and device.type == "cuda":
+        entry = {
+            "ct_192": out["ct_192"][0].to(dtype=torch.bfloat16),
+            "phi_24": out["phi_24"][0].to(dtype=torch.bfloat16),
+            "grad_24": out["grad_24"][0].to(dtype=torch.bfloat16),
+            "grad_24_cpu": out["grad_24"][0].float().cpu(),
+            "cfeat_24": out["cfeat_24"][0].to(dtype=torch.bfloat16),
+        }
+        if "q_48" in out:
+            entry["q_48"] = out["q_48"][0].to(dtype=torch.bfloat16)
+    else:
+        entry = {
+            "ct_192": out["ct_192"][0].half().cpu(),
+            "phi_24": out["phi_24"][0].half().cpu(),
+            "grad_24": out["grad_24"][0].half().cpu(),
+            "cfeat_24": out["cfeat_24"][0].half().cpu(),
+        }
+        if "q_48" in out:
+            entry["q_48"] = out["q_48"][0].half().cpu()
     cube_cache.put(origin_zyx, entry)
     return entry
+
+
+def _prefetch_coarse_cubes_batch(
+    winding_model,
+    ctx_vol,
+    origins: list[tuple[int, int, int]],
+    cube_cache: CoarseCubeCache,
+    device: torch.device,
+    *,
+    pool=None,
+    batch_size: int = 8,
+    keep_on_device: bool = True,
+) -> None:
+    """Prefetch all cache-miss coarse 384^3 cubes in parallel (threaded Zarr reads + batched GPU winding pass)."""
+    missing: list[tuple[int, int, int]] = []
+    seen: set[tuple[int, int, int]] = set()
+    for o in origins:
+        if o in seen:
+            continue
+        seen.add(o)
+        if cube_cache.get(o) == "MISS":
+            missing.append(o)
+    if not missing:
+        return
+
+    def _read_one(o: tuple[int, int, int]) -> tuple[tuple[int, int, int], np.ndarray]:
+        c0 = (int(o[0]) // 2, int(o[1]) // 2, int(o[2]) // 2)
+        return o, _coerce_raw_ct(ctx_vol.read_region(c0, (192, 192, 192)))
+
+    if pool is not None and len(missing) > 1:
+        reads = list(pool.map(_read_one, missing))
+    else:
+        reads = [_read_one(o) for o in missing]
+
+    nonempty: list[tuple[tuple[int, int, int], np.ndarray]] = []
+    for o, raw in reads:
+        if not raw.any():
+            cube_cache.put(o, None)
+        else:
+            nonempty.append((o, raw))
+
+    for i0 in range(0, len(nonempty), max(1, int(batch_size))):
+        sub = nonempty[i0 : i0 + int(batch_size)]
+        ct_t = torch.from_numpy(np.stack([r for _, r in sub], axis=0)).to(device, non_blocking=True)
+        out = predict_coarse_with_features(winding_model, ct_t)
+        for bi, (o, _) in enumerate(sub):
+            if keep_on_device and device.type == "cuda":
+                entry = {
+                    "ct_192": out["ct_192"][bi].to(dtype=torch.bfloat16).clone(),
+                    "phi_24": out["phi_24"][bi].to(dtype=torch.bfloat16).clone(),
+                    "grad_24": out["grad_24"][bi].to(dtype=torch.bfloat16).clone(),
+                    "grad_24_cpu": out["grad_24"][bi].float().cpu(),
+                    "cfeat_24": out["cfeat_24"][bi].to(dtype=torch.bfloat16).clone(),
+                }
+                if "q_48" in out:
+                    entry["q_48"] = out["q_48"][bi].to(dtype=torch.bfloat16).clone()
+            else:
+                entry = {
+                    "ct_192": out["ct_192"][bi].half().cpu(),
+                    "phi_24": out["phi_24"][bi].half().cpu(),
+                    "grad_24": out["grad_24"][bi].half().cpu(),
+                    "cfeat_24": out["cfeat_24"][bi].half().cpu(),
+                }
+                if "q_48" in out:
+                    entry["q_48"] = out["q_48"][bi].half().cpu()
+            cube_cache.put(o, entry)
 
 
 def _snap_seed_ct_ridge(
@@ -470,7 +553,7 @@ def _clean_single_component_spur_free(
     step_vx: float,
 ) -> tuple[np.ndarray, np.ndarray, int]:
     """Keep strictly one 4-connected quad component with ZERO spurs, ZERO isolated points, and tight bbox."""
-    max_edge = 3.0 * step_vx
+    max_edge = 2.5 * step_vx
     du_ok = np.linalg.norm(xyz[1:, :] - xyz[:-1, :], axis=-1) < max_edge
     dv_ok = np.linalg.norm(xyz[:, 1:] - xyz[:, :-1], axis=-1) < max_edge
     quad = (
@@ -559,7 +642,7 @@ def flatten_and_render_mesh(
     t_xyz = torch.from_numpy(xyz_fill.transpose(2, 0, 1)[None].astype(np.float32))
     xyz_10 = F.interpolate(t_xyz, size=(H10, W10), mode="bicubic", align_corners=True)[0].numpy().transpose(1, 2, 0)
     t_val = torch.from_numpy(val_8.astype(np.float32)[None, None])
-    val_10 = F.interpolate(t_val, size=(H10, W10), mode="bilinear", align_corners=True)[0, 0].numpy() > 0.75
+    val_10 = F.interpolate(t_val, size=(H10, W10), mode="bilinear", align_corners=True)[0, 0].numpy() > 0.50
 
     xyz_10, val_10, n_holes = _clean_single_component_spur_free(xyz_10, val_10, step_vx=grid_spacing_vx)
     scale = (1.0 / grid_spacing_vx, 1.0 / grid_spacing_vx)

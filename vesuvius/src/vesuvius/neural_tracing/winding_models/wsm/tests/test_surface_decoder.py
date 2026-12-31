@@ -224,3 +224,43 @@ def test_vc_reader_ct_and_coarse_mesh_device_augmentations():
     assert torch.equal(cf_o[0], cfeat[0].flip([1, 3]))
     assert torch.equal(q_o[0], apply_flip_3d_q(q_48[0], (True, False, True)))
 
+
+def test_eval_grow_scoring_and_eval_winding_formatting():
+    from vesuvius.neural_tracing.winding_models.wsm import eval_winding
+    from vesuvius.neural_tracing.winding_models.wsm.surface_decoder import eval_grow
+
+    yy, xx = np.meshgrid(np.linspace(0, 200, 51), np.linspace(0, 200, 51), indexing="ij")
+    gt = np.stack([np.full_like(yy, 50.0), yy, xx], axis=-1).astype(np.float32)
+    gv = np.ones((51, 51), dtype=bool)
+    nb = np.stack([np.full_like(yy, 62.0), yy, xx], axis=-1).astype(np.float32).reshape(-1, 3)
+
+    seed, fiber = eval_grow._pick_seed_and_fiber(gt, gv)
+    assert seed.shape == (3,) and fiber is not None and len(fiber) == 64
+
+    py, px = np.meshgrid(np.linspace(8, 192, 24), np.linspace(8, 192, 24), indexing="ij")
+    pz = np.full_like(py, 50.5)
+    pz[:, -2:] = 62.0
+    pred = np.stack([pz, py, px], axis=-1).astype(np.float32)
+    pv = np.ones((24, 24), dtype=bool)
+    grow_res = {
+        "pts_zyx": pred,
+        "valid": pv,
+        "n_tiles": 4,
+        "n_rejected": 1,
+        "n_winding_tiles": 2,
+        "ov_norm_med_vx": 0.3,
+        "ov_inlier_25vx": 1.0,
+        "grow_s": 1.2,
+    }
+    m = eval_grow.score_grown_against_gt(grow_res, gt, gv, [nb], seed, 8.64)
+    assert abs(m["norm_err_p50"] - 0.5) < 1e-3
+    assert abs(m["wrap_jump_rate"] - (2.0 / 24.0)) < 0.02
+    assert m["normal_flip_rate"] == 0.0
+    assert 0.70 < m["gt_recall_2vx"] < 0.85
+
+    md = eval_winding.format_comparison_markdown(
+        [{"label": "test_m", "step": 1000, "metrics": {"n_val_cubes": 10, "sel_score": 0.05, "cert_anchor_recall": 0.95}}]
+    )
+    assert "`test_m`" in md and "0.0500" in md
+
+
