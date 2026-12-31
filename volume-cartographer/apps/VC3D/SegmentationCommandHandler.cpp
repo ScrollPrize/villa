@@ -1345,6 +1345,8 @@ bool SegmentationCommandHandler::startGrowPatchFromSeedImpl(
     if (sheetGrowth && params.growthMethod != QStringLiteral("projection") &&
         params.growthMethod != QStringLiteral("streamline"))
         return fail(tr("Unknown GrowPatch growth mode."));
+    if (sheetGrowth && params.rngSeed)
+        return fail(tr("A random seed requires default GrowPatch growth."));
     if (sheetGrowth && (params.iterations < 1 || params.iterations > 1024 ||
         !std::isfinite(params.meshSpacing) || params.meshSpacing < 0.1 || params.meshSpacing > 1000 ||
         !std::isfinite(params.integrationStep) || params.integrationStep < 0 || params.integrationStep > 1000 ||
@@ -1429,7 +1431,7 @@ bool SegmentationCommandHandler::startGrowPatchFromSeedImpl(
          << QString::number(seedPoint.x(), 'g', 10)
          << QString::number(seedPoint.y(), 'g', 10)
          << QString::number(seedPoint.z(), 'g', 10);
-
+    if (params.rngSeed) args << QStringLiteral("--rng-seed") << QString::number(*params.rngSeed);
 
     QPointer<SegmentationCommandHandler> guard(this);
     auto connection = std::make_shared<QMetaObject::Connection>();

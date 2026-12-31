@@ -572,6 +572,7 @@ QJsonObject AgentBridgeServer::handleSegmentationGrowPatchFromSeed(const QJsonVa
     }
 
     gp.iterations = p.value("iterations").toInt(200);
+    if (p.contains("rngSeed")) gp.rngSeed = static_cast<quint32>(p.value("rngSeed").toInteger());
     gp.minAreaCm = p.value("minAreaCm").toDouble(0.002);
     gp.outputTag = p.value("outputTag").toString(gp.outputTag);
 

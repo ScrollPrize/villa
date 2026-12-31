@@ -52,6 +52,14 @@ bool selectGrowPatchSeedParams(QWidget* parent,
     iterationsSpin->setValue(std::clamp(params.iterations, 1, 100000));
     form->addRow(QObject::tr("Iterations:"), iterationsSpin);
 
+    auto* rngSeedEdit = new QLineEdit(&dlg);
+    rngSeedEdit->setObjectName(QStringLiteral("rngSeed"));
+    rngSeedEdit->setPlaceholderText(QObject::tr("Automatic"));
+    rngSeedEdit->setToolTip(QObject::tr("Use the same integer (0–4294967295) to repeat a GrowPatch run "
+                                        "with the same starting point and settings."));
+    if (params.rngSeed) rngSeedEdit->setText(QString::number(*params.rngSeed));
+    form->addRow(QObject::tr("Random seed:"), rngSeedEdit);
+
     auto* minAreaSpin = new QDoubleSpinBox(&dlg);
     minAreaSpin->setRange(0.0, 1000000.0);
     minAreaSpin->setDecimals(6);
@@ -104,6 +112,7 @@ bool selectGrowPatchSeedParams(QWidget* parent,
     const auto updateMode = [&]() {
         const auto method = methodCombo->currentData().toString();
         const bool sheet = method != QStringLiteral("default");
+        rngSeedEdit->setEnabled(!sheet);
         spacingSpin->setEnabled(sheet);
         stepSpin->setEnabled(sheet);
         workersSpin->setEnabled(sheet);
@@ -140,6 +149,18 @@ bool selectGrowPatchSeedParams(QWidget* parent,
             QMessageBox::warning(&dlg, QObject::tr("Create Segment"), QObject::tr("Select a volume."));
             return;
         }
+        std::optional<quint32> rngSeed;
+        const auto text = rngSeedEdit->text().trimmed();
+        if (rngSeedEdit->isEnabled() && !text.isEmpty()) {
+            bool ok;
+            rngSeed = text.toUInt(&ok);
+            if (!ok) {
+                QMessageBox::warning(&dlg, QObject::tr("Create Segment"),
+                                     QObject::tr("Enter a random seed from 0 to 4294967295 or leave it blank."));
+                return;
+            }
+        }
+        params.rngSeed = rngSeed;
         params.volumeId = volumeCombo->currentData().toString();
         params.iterations = iterationsSpin->value();
         params.minAreaCm = minAreaSpin->value();
