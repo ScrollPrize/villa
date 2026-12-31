@@ -9,7 +9,7 @@ from __future__ import annotations
 import numpy as np
 import torch
 
-from vesuvius.neural_tracing.winding_models.atlas_surface import neighbors
+from vesuvius.neural_tracing.winding_models.wsm import neighbors
 
 LABEL_METRICS = ("cert_anchor_recall", "extract_recall", "extract_err", "wrap_count_exact_acc")
 

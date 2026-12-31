@@ -5,8 +5,8 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from vesuvius.neural_tracing.winding_models.atlas_surface import losses as L
-from vesuvius.neural_tracing.winding_models.atlas_surface.model import (
+from vesuvius.neural_tracing.winding_models.wsm import losses as L
+from vesuvius.neural_tracing.winding_models.wsm.model import (
     SheetSnapHead,
     sample_grouped_3d,
 )

@@ -31,7 +31,7 @@ Architecture (bounded-RAM, multi-GPU, crash-resumable):
       strictly to input ``ct > 0``.
 
 Example (PHerc Paris 4 2.4 um scan at /4 scale = 9.6 um):
-    python -m vesuvius.neural_tracing.winding_models.atlas_surface.infer_volume \\
+    python -m vesuvius.neural_tracing.winding_models.wsm.infer_volume \\
         --volume s3://vesuvius-challenge-open-data/PHercParis4/volumes/20260411134726-2.400um-0.2m-78keV-masked.zarr \\
         --volume-scale 2 \\
         --ckpt /path/to/best.pt \\
@@ -69,12 +69,12 @@ from vc_reader.reader import (
 from vesuvius.neural_tracing.winding_models._robust_graph_solver import (
     solve_robust_graph_offsets,
 )
-from vesuvius.neural_tracing.winding_models.atlas_surface.model import (
+from vesuvius.neural_tracing.winding_models.wsm.model import (
     CT_NORM_MODES,
     AtlasV9Model,
     align_phase_circular_3d,
 )
-from vesuvius.neural_tracing.winding_models.atlas_surface.tiled_stitch import (
+from vesuvius.neural_tracing.winding_models.wsm.tiled_stitch import (
     _raised_cosine_taper_3d,
     _segment_crosses_radial_branch_cut,
     _solve_z2_from_edges,

@@ -16,7 +16,7 @@ import numpy as np
 import torch
 import torch.distributed as dist
 
-from vesuvius.neural_tracing.winding_models.atlas_surface.model import AtlasV9Model
+from vesuvius.neural_tracing.winding_models.wsm.model import AtlasV9Model
 
 OVERLAP_METRIC_KEYS = (
     "ov_shared_inlier",

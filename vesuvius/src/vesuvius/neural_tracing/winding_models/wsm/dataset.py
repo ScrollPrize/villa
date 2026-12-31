@@ -21,7 +21,7 @@ from vc_reader.reader import MemoryCache, open_group, open_zarr
 from vesuvius.neural_tracing.winding_models.kernels.quad_sdf import (
     compute_exact_quad_sdf_native,
 )
-from vesuvius.neural_tracing.winding_models.atlas_surface.certify_wrap_ids import (
+from vesuvius.neural_tracing.winding_models.wsm.certify_wrap_ids import (
     DEFAULT_JITTER_VX,
     JUMP,
     MARGIN,

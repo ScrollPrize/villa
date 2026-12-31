@@ -27,8 +27,8 @@ import torch.nn.functional as F
 
 from vc_reader.reader import MemoryCache, open_group
 
-from vesuvius.neural_tracing.winding_models.atlas_surface.dataset import _coerce_raw_ct
-from vesuvius.neural_tracing.winding_models.atlas_surface.model import build_v9_model, normalize_ct, trilinear_upsample_3d
+from vesuvius.neural_tracing.winding_models.wsm.dataset import _coerce_raw_ct
+from vesuvius.neural_tracing.winding_models.wsm.model import build_v9_model, normalize_ct, trilinear_upsample_3d
 
 
 @torch.inference_mode()

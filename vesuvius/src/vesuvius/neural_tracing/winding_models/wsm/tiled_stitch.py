@@ -24,7 +24,7 @@ import torch
 from vesuvius.neural_tracing.winding_models._robust_graph_solver import (
     solve_robust_graph_offsets,
 )
-from vesuvius.neural_tracing.winding_models.atlas_surface.model import (
+from vesuvius.neural_tracing.winding_models.wsm.model import (
     align_phase_circular_3d,
     eigendecomp_Q_3x3,
     sample_volume_points,

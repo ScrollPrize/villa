@@ -7,7 +7,7 @@ import torch
 import torch.distributed as dist
 from torch.nn import functional as F
 
-from vesuvius.neural_tracing.winding_models.atlas_surface.model import (
+from vesuvius.neural_tracing.winding_models.wsm.model import (
     align_phase_circular_3d,
     eigendecomp_Q_3x3,
     normal_to_Q,

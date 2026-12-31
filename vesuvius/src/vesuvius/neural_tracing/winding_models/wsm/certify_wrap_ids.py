@@ -2189,7 +2189,7 @@ def run_certification(args: argparse.Namespace) -> None:
 
     oracle_mode = str(args.oracle).lower()
     if oracle_mode == "atlas_v9":
-        from vesuvius.neural_tracing.winding_models.atlas_surface.infer_volume import (
+        from vesuvius.neural_tracing.winding_models.wsm.infer_volume import (
             _apply_perm_3d,
             _extract_view_fields,
             _fuse_tta_views_single,
@@ -2197,8 +2197,8 @@ def run_certification(args: argparse.Namespace) -> None:
             _inv_q5_perm,
             _select_side_perm,
         )
-        from vesuvius.neural_tracing.winding_models.atlas_surface.model import eigendecomp_Q_3x3
-        from vesuvius.neural_tracing.winding_models.atlas_surface.train import build_v9_model, load_v9_config
+        from vesuvius.neural_tracing.winding_models.wsm.model import eigendecomp_Q_3x3
+        from vesuvius.neural_tracing.winding_models.wsm.train import build_v9_model, load_v9_config
 
         if not args.atlas_ckpt or not args.atlas_cfg:
             raise ValueError("--atlas-ckpt and --atlas-cfg are required when --oracle=atlas_v9")

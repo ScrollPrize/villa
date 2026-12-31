@@ -16,7 +16,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from vesuvius.neural_tracing.winding_models.atlas_surface.dataset import _coerce_raw_ct
+from vesuvius.neural_tracing.winding_models.wsm.dataset import _coerce_raw_ct
 from vesuvius.neural_tracing.winding_models.surface_decoder.build_coarse_cache import (
     predict_coarse_with_features,
 )

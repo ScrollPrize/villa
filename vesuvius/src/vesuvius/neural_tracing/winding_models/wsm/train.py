@@ -35,13 +35,13 @@ import torch.distributed as dist
 from torch.nn.parallel import DistributedDataParallel as DDP
 from torch.utils.data import DataLoader, Subset
 
-from vesuvius.neural_tracing.winding_models.atlas_surface import losses_v15, neighbors, val_overlap, val_pairs
-from vesuvius.neural_tracing.winding_models.atlas_surface.ct_augmentation import NativeCTAugment
-from vesuvius.neural_tracing.winding_models.atlas_surface.context_figures import save_context_figure
-from vesuvius.neural_tracing.winding_models.atlas_surface.certify_wrap_ids import (
+from vesuvius.neural_tracing.winding_models.wsm import losses_v15, neighbors, val_overlap, val_pairs
+from vesuvius.neural_tracing.winding_models.wsm.ct_augmentation import NativeCTAugment
+from vesuvius.neural_tracing.winding_models.wsm.context_figures import save_context_figure
+from vesuvius.neural_tracing.winding_models.wsm.certify_wrap_ids import (
     draw_sheet_contours_on_ax,
 )
-from vesuvius.neural_tracing.winding_models.atlas_surface.dataset import (
+from vesuvius.neural_tracing.winding_models.wsm.dataset import (
     AtlasV9Dataset,
     collate_v9_batch,
     materialize_quad_targets,
@@ -49,7 +49,7 @@ from vesuvius.neural_tracing.winding_models.atlas_surface.dataset import (
     rasterize_sheet_slice_masks_from_targets,
     save_dataset_target_audit_figure,
 )
-from vesuvius.neural_tracing.winding_models.atlas_surface.losses import (
+from vesuvius.neural_tracing.winding_models.wsm.losses import (
     band_and_orient_loss,
     band_and_orient_sums,
     evaluate_implicit_cube,
@@ -58,7 +58,7 @@ from vesuvius.neural_tracing.winding_models.atlas_surface.losses import (
     snap_slope_loss,
     supervised_band_positive,
 )
-from vesuvius.neural_tracing.winding_models.atlas_surface.model import (
+from vesuvius.neural_tracing.winding_models.wsm.model import (
     CT_NORM_MODES,
     DEFAULT_CT_NORM,
     AtlasV9Model,
@@ -67,7 +67,7 @@ from vesuvius.neural_tracing.winding_models.atlas_surface.model import (
     align_phase_circular_3d,
     eigendecomp_Q_3x3,
 )
-from vesuvius.neural_tracing.winding_models.atlas_surface.tiled_stitch import (
+from vesuvius.neural_tracing.winding_models.wsm.tiled_stitch import (
     save_v9_flattened_sheets_figure,
 )
 from vesuvius.neural_tracing.winding_models.kernels.upsample import trilinear_upsample_3d
@@ -888,7 +888,7 @@ def _start_val_figures(job: dict, path: Path) -> subprocess.Popen:
         pickle.dump(job, f, protocol=pickle.HIGHEST_PROTOCOL)
     code = (
         "import os, pickle, sys; "
-        "from vesuvius.neural_tracing.winding_models.atlas_surface.train import render_val_figures; "
+        "from vesuvius.neural_tracing.winding_models.wsm.train import render_val_figures; "
         "p = sys.argv[1]; "
         "job = pickle.load(open(p, 'rb')); os.unlink(p); render_val_figures(job)"
     )

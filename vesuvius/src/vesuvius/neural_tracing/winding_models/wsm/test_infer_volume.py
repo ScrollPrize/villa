@@ -5,8 +5,8 @@ import numpy as np
 import torch
 from vc_reader.reader import ZarrWriter, create_group, open_zarr
 
-from vesuvius.neural_tracing.winding_models.atlas_surface import infer_volume as IV
-from vesuvius.neural_tracing.winding_models.atlas_surface.model import (
+from vesuvius.neural_tracing.winding_models.wsm import infer_volume as IV
+from vesuvius.neural_tracing.winding_models.wsm.model import (
     DEFAULT_CT_NORM,
     AtlasV9Model,
     normalize_ct,
