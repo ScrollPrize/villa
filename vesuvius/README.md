@@ -126,6 +126,19 @@ reads the volume with zarr-python and keeps no disk chunk cache (`--volume-cache
 `--volume-chunk-cache-gb` are not used). Without uv's monorepo sources, `vesuvius[models]`
 does not resolve, because `volume-cartographer` is not on PyPI.
 
+### Ink detection on AMD GPUs (ROCm)
+
+With a ROCm build of PyTorch, ink training and inference split large, dense
+3×3×3 convolutions with unit stride, padding and dilation into overlapping
+depth slabs. This avoids a slow path in the full-resolution decoder of the
+tutorial U-Net on a Radeon RX 7900 XTX
+(ROCm 7.2, PyTorch 2.12.1, Ubuntu 24.04 under WSL2). The cutoffs are empirical.
+The checkpoint format is unchanged. Floating-point results can differ slightly.
+
+Set `VESUVIUS_ROCM_NATIVE_CONV3D=1` before starting the process to compare
+against native PyTorch on your GPU. If you installed ROCm wheels over the
+locked dependencies, use `.venv/bin/python` or `uv run --no-sync` to keep them.
+
 ## Data licence
 
 Using the data that `vesuvius` reads means agreeing to these terms:
