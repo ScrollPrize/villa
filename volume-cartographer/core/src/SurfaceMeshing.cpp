@@ -4,6 +4,7 @@
 #include "vc/core/util/QuadSurface.hpp"
 
 #include <algorithm>
+#include <charconv>
 #include <cmath>
 #include <fstream>
 #include <iostream>
@@ -11,6 +12,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace vc::meshing {
@@ -110,6 +112,140 @@ LiftedUVs liftGridUVs(const GridMesh& fine, const cv::Mat_<cv::Vec3f>& coarsePoi
     return lifted;
 }
 
+namespace {
+
+bool isObjSpace(char c)
+{
+    return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\v' || c == '\f';
+}
+
+const char* skipObjSpace(const char* p, const char* end)
+{
+    while (p != end && isObjSpace(*p)) ++p;
+    return p;
+}
+
+#if defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__) && __ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__ < 260000
+// libc++ requires macOS 26 for floating-point from_chars.
+bool parseObjField(const char*&, const char*, float&)
+{
+    return false;
+}
+#else
+bool parseObjField(const char*& p, const char* end, float& value)
+{
+    p = skipObjSpace(p, end);
+    const auto [next, ec] = std::from_chars(p, end, value);
+    if (ec != std::errc() || (next != end && !isObjSpace(*next))) return false;
+    p = next;
+    return true;
+}
+#endif
+
+void readUvObjLineStream(const std::string& line, UvMesh& mesh)
+{
+    std::istringstream iss(line);
+    std::string prefix;
+    iss >> prefix;
+
+    if (prefix == "v") {
+        cv::Vec3f v;
+        iss >> v[0] >> v[1] >> v[2];
+        mesh.vertices.push_back(v);
+    }
+    else if (prefix == "vt") {
+        cv::Vec2f uv;
+        iss >> uv[0] >> uv[1];
+        mesh.uvs.push_back(uv);
+    }
+    else if (prefix == "f") {
+        UvFace face;
+        std::string vertex_str;
+        int idx = 0;
+
+        while (iss >> vertex_str && idx < 3) {
+            // Parse vertex/texture/normal indices
+            std::replace(vertex_str.begin(), vertex_str.end(), '/', ' ');
+            std::istringstream viss(vertex_str);
+
+            viss >> face.v[idx];
+            face.v[idx]--; // Convert to 0-based
+
+            if (viss >> face.vt[idx]) {
+                face.vt[idx]--; // Convert to 0-based
+            } else {
+                face.vt[idx] = -1;
+            }
+
+            idx++;
+        }
+
+        if (idx == 3) {
+            mesh.faces.push_back(face);
+        }
+    }
+}
+
+// Leave the mesh unchanged on failure so the stream reader can retry the line.
+bool readUvObjLineFast(const std::string& line, UvMesh& mesh)
+{
+    const char* end = line.data() + line.size();
+    const char* p = skipObjSpace(line.data(), end);
+    const char* word = p;
+    while (p != end && !isObjSpace(*p)) ++p;
+    const std::string_view prefix(word, std::size_t(p - word));
+
+    if (prefix == "v") {
+        cv::Vec3f v;
+        if (!parseObjField(p, end, v[0]) || !parseObjField(p, end, v[1]) || !parseObjField(p, end, v[2]))
+            return false;
+        mesh.vertices.push_back(v);
+        return true;
+    }
+    if (prefix == "vt") {
+        cv::Vec2f uv;
+        if (!parseObjField(p, end, uv[0]) || !parseObjField(p, end, uv[1]))
+            return false;
+        mesh.uvs.push_back(uv);
+        return true;
+    }
+    if (prefix == "f") {
+        UvFace face;
+        int idx = 0;
+        for (; idx < 3; ++idx) {
+            p = skipObjSpace(p, end);
+            if (p == end) break;
+            const char* corner_end = p;
+            while (corner_end != end && !isObjSpace(*corner_end)) ++corner_end;
+            // The stream reader turns '/' into spaces, so empty fields are skipped and
+            // the second number present is the texture index.
+            int values[2];
+            int count = 0;
+            for (const char* q = p; q != corner_end && count < 2;) {
+                if (*q == '/') {
+                    ++q;
+                    continue;
+                }
+                const auto [next, ec] = std::from_chars(q, corner_end, values[count]);
+                if (ec != std::errc() || (next != corner_end && *next != '/')) return false;
+                ++count;
+                q = next;
+            }
+            if (count == 0) return false;
+            face.v[idx] = values[0] - 1;
+            face.vt[idx] = count > 1 ? values[1] - 1 : -1;
+            p = corner_end;
+        }
+        if (idx == 3) {
+            mesh.faces.push_back(face);
+        }
+        return true;
+    }
+    return true;  // other statements are not read
+}
+
+}  // namespace
+
 bool readUvObj(const std::string& path, UvMesh& mesh)
 {
     std::ifstream file(path);
@@ -122,47 +258,8 @@ bool readUvObj(const std::string& path, UvMesh& mesh)
     while (std::getline(file, line)) {
         if (line.empty() || line[0] == '#')
             continue;
-
-        std::istringstream iss(line);
-        std::string prefix;
-        iss >> prefix;
-
-        if (prefix == "v") {
-            cv::Vec3f v;
-            iss >> v[0] >> v[1] >> v[2];
-            mesh.vertices.push_back(v);
-        }
-        else if (prefix == "vt") {
-            cv::Vec2f uv;
-            iss >> uv[0] >> uv[1];
-            mesh.uvs.push_back(uv);
-        }
-        else if (prefix == "f") {
-            UvFace face;
-            std::string vertex_str;
-            int idx = 0;
-
-            while (iss >> vertex_str && idx < 3) {
-                // Parse vertex/texture/normal indices
-                std::replace(vertex_str.begin(), vertex_str.end(), '/', ' ');
-                std::istringstream viss(vertex_str);
-
-                viss >> face.v[idx];
-                face.v[idx]--; // Convert to 0-based
-
-                if (viss >> face.vt[idx]) {
-                    face.vt[idx]--; // Convert to 0-based
-                } else {
-                    face.vt[idx] = -1;
-                }
-
-                idx++;
-            }
-
-            if (idx == 3) {
-                mesh.faces.push_back(face);
-            }
-        }
+        if (!readUvObjLineFast(line, mesh))
+            readUvObjLineStream(line, mesh);
     }
 
     file.close();
