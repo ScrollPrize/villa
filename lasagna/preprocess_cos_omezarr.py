@@ -671,7 +671,7 @@ def _edt_reader_proc(pred_path, work_list, overlap, pZ, pY, pX,
 def _edt_writer_proc(out_path, out_level, work_list, overlap, pZ, pY, pX,
 					  pred_z0, pred_y0, pred_x0, out_z0, out_y0, out_x0,
 					  scaledown, shm_out_names, shm_out_shapes,
-					  write_q, free_q, stop_evt, n_levels=0):
+					  write_q, free_q, n_levels=0):
 	"""Writer process: grab results from write_q, downsample + write zarr from
 	shared memory, release slot to free_q.
 
@@ -686,12 +686,9 @@ def _edt_writer_proc(out_path, out_level, work_list, overlap, pZ, pY, pX,
 	cs = out_arr.chunks
 
 	_n = 0; _t_wq = 0.0; _t_shm = 0.0; _t_ds = 0.0; _t_wr = 0.0
-	while not stop_evt.is_set():
+	while True:
 		_tw0 = time.monotonic()
-		try:
-			item = write_q.get(timeout=0.1)
-		except Exception:
-			continue
+		item = write_q.get()
 		if item is None:
 			break
 		_tw1 = time.monotonic()
@@ -756,6 +753,16 @@ def _edt_writer_proc(out_path, out_level, work_list, overlap, pZ, pY, pX,
 				  flush=True)
 
 
+def _finish_edt_writers(write_q, writers):
+	# Only the parent produces writes. Its sentinels follow the last batch
+	# in FIFO order, even if a writer hasn't started reading yet.
+	for _ in writers:
+		write_q.put(None)
+	for writer in writers:
+		writer.join()
+	for writer in writers:
+		if writer.exitcode != 0:
+			raise RuntimeError(f"pred_dt writer {writer.pid} exited with code {writer.exitcode}")
 
 
 def _compute_pred_dt_slab(
@@ -955,7 +962,7 @@ def _compute_pred_dt_slab(
 					args=(output_omezarr_path, output_level_key, work, overlap, pZ, pY, pX,
 						  pred_z0, pred_y0, pred_x0, out_z0, out_y0, out_x0,
 						  scaledown, shm_out_names, shm_out_shapes,
-						  write_q, free_q, stop_evt, n_levels))
+						  write_q, free_q, n_levels))
 		p.daemon = True
 		p.start()
 		writers.append(p)
@@ -1062,24 +1069,17 @@ def _compute_pred_dt_slab(
 			  f"{overall}{finalized}  ",
 			  end="", flush=True)
 
-	# Signal writers to stop
-	for _ in writers:
-		write_q.put(None)
+	# All inputs have reached the GPU. Only readers may stop immediately.
 	stop_evt.set()
 	for p in readers:
 		p.join(timeout=5)
-	for p in writers:
-		p.join(timeout=10)
-
-	# Cleanup shared memory
-	for si in shm_in:
-		si.close()
-		si.unlink()
-	for so in shm_out:
-		so.close()
-		so.unlink()
-
-	cp.get_default_memory_pool().free_all_blocks()
+	try:
+		_finish_edt_writers(write_q, writers)
+	finally:
+		for shm in shm_in + shm_out:
+			shm.close()
+			shm.unlink()
+		cp.get_default_memory_pool().free_all_blocks()
 	print(f"\r[pred_dt] {n_chunks} chunks in {time.time() - t0:.1f}s" + " " * 30,
 		  flush=True)
 
