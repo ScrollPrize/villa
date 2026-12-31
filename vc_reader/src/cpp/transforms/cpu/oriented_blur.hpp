@@ -81,6 +81,279 @@ inline std::array<double, 3> axis(const OrientedBlur& t, const Sample& s, const 
     for (std::size_t j = 0; j < dim; ++j) v[std::size_t(vcr::transforms::axis(f.target.components[j], dim))] = vectors->get(j);
     return v;
 }
+template<class T> inline bool all_finite(const T* values, std::size_t n) {
+    using Bits = std::conditional_t<sizeof(T) == 4, std::uint32_t, std::uint64_t>;
+    constexpr Bits exponent = sizeof(T) == 4 ? Bits(0x7f800000u) : Bits(UINT64_C(0x7ff0000000000000));
+    Bits invalid = 0;
+    for (std::size_t i = 0; i < n; ++i)
+        invalid |= Bits((std::bit_cast<Bits>(values[i]) & exponent) == exponent);
+    return invalid == 0;
+}
+template<class Real> struct AxisTap { std::size_t i0, i1; Real g, f; };
+template<class Real> struct ContiguousRun {
+    std::size_t begin, end;
+    std::ptrdiff_t shift;
+    Real gx, fx;
+    std::uint8_t kind;  // 0: scalar fallback, 1: unit-stride const frac, 2: unit-stride fx == 0
+};
+template<class T> VCR_TARGET_CLONES inline void accum_const_1p_nofx(
+    T* __restrict acc, const T* __restrict r0, std::size_t len, T wk, T c0) {
+    for (std::size_t x = 0; x < len; ++x) { T v = 0; v += c0 * r0[x]; acc[x] += wk * v; }
+}
+template<class T> VCR_TARGET_CLONES inline void accum_const_2p_nofx(
+    T* __restrict acc, const T* __restrict r0, const T* __restrict r1,
+    std::size_t len, T wk, T c0, T c1) {
+    for (std::size_t x = 0; x < len; ++x) { T v = 0; v += c0 * r0[x]; v += c1 * r1[x]; acc[x] += wk * v; }
+}
+template<class T> VCR_TARGET_CLONES inline void accum_const_4p_nofx(
+    T* __restrict acc, const T* __restrict r0, const T* __restrict r1,
+    const T* __restrict r2, const T* __restrict r3,
+    std::size_t len, T wk, T c0, T c1, T c2, T c3) {
+    for (std::size_t x = 0; x < len; ++x) {
+        T v = 0; v += c0 * r0[x]; v += c1 * r1[x]; v += c2 * r2[x]; v += c3 * r3[x];
+        acc[x] += wk * v;
+    }
+}
+template<class T> VCR_TARGET_CLONES inline void accum_const_1p(
+    T* __restrict acc, const T* __restrict r0, std::size_t len, T wk, T c0a, T c0b) {
+    for (std::size_t x = 0; x < len; ++x) {
+        T v = 0; v += c0a * r0[x]; v += c0b * r0[x + 1];
+        acc[x] += wk * v;
+    }
+}
+template<class T> VCR_TARGET_CLONES inline void accum_const_2p(
+    T* __restrict acc, const T* __restrict r0, const T* __restrict r1,
+    std::size_t len, T wk, T c0a, T c0b, T c1a, T c1b) {
+    for (std::size_t x = 0; x < len; ++x) {
+        T v = 0;
+        v += c0a * r0[x]; v += c0b * r0[x + 1];
+        v += c1a * r1[x]; v += c1b * r1[x + 1];
+        acc[x] += wk * v;
+    }
+}
+template<class T> VCR_TARGET_CLONES inline void accum_const_4p(
+    T* __restrict acc, const T* __restrict r0, const T* __restrict r1,
+    const T* __restrict r2, const T* __restrict r3,
+    std::size_t len, T wk,
+    T c0a, T c0b, T c1a, T c1b, T c2a, T c2b, T c3a, T c3b) {
+    for (std::size_t x = 0; x < len; ++x) {
+        T v = 0;
+        v += c0a * r0[x]; v += c0b * r0[x + 1];
+        v += c1a * r1[x]; v += c1b * r1[x + 1];
+        v += c2a * r2[x]; v += c2b * r2[x + 1];
+        v += c3a * r3[x]; v += c3b * r3[x + 1];
+        acc[x] += wk * v;
+    }
+}
+// Precompute per-axis clamped coordinates once per pass and accumulate tap-outer
+// over maximal unit-stride constant-fraction x-runs. Preserves exact coordinate
+// arithmetic, corner order, zero-weight skipping and tap accumulation order.
+template<class T, class Real, int D>
+inline void pass_volume(const T* __restrict src, T* __restrict dst,
+                        const std::size_t* shape, const double* u,
+                        const T* w, int radius) {
+    const std::size_t nz = D == 3 ? shape[0] : 1;
+    const std::size_t ny = shape[D - 2];
+    const std::size_t nx = shape[D - 1];
+    const std::size_t n_taps = std::size_t(2 * radius + 1);
+    const bool finite_src = all_finite(src, nz * ny * nx);
+
+    const Real u0 = Real(u[0]);
+    const Real uy = D == 3 ? Real(u[1]) : Real(u[0]);
+    const Real ux = D == 3 ? Real(u[2]) : Real(u[1]);
+    const Real max_z = D == 3 ? Real(nz - 1) : Real(0);
+    const Real max_y = Real(ny - 1);
+    const Real max_x = Real(nx - 1);
+    const std::int64_t uz_lim = std::int64_t(nz) - 1;
+    const std::int64_t uy_lim = std::int64_t(ny) - 1;
+    const std::int64_t ux_lim = std::int64_t(nx) - 1;
+
+    std::vector<AxisTap<Real>> ztab(D == 3 ? nz * n_taps : 1);
+    std::vector<AxisTap<Real>> ytab(ny * n_taps);
+    if constexpr (D == 3) {
+        for (std::size_t z = 0; z < nz; ++z)
+            for (int k = -radius; k <= radius; ++k) {
+                const Real q = Real(z) + Real(k) * u0;
+                const Real c = q < Real(0) ? Real(0) : (q > max_z ? max_z : q);
+                std::int64_t lo; Real f; sampling::splitCoordinate(c, 0, lo, f);
+                ztab[z * n_taps + std::size_t(k + radius)] = {
+                    std::size_t(lo) * ny * nx,
+                    std::size_t(lo + 1 < uz_lim ? lo + 1 : uz_lim) * ny * nx,
+                    Real(1) - f, f
+                };
+            }
+    }
+    for (std::size_t y = 0; y < ny; ++y)
+        for (int k = -radius; k <= radius; ++k) {
+            const Real q = Real(y) + Real(k) * uy;
+            const Real c = q < Real(0) ? Real(0) : (q > max_y ? max_y : q);
+            std::int64_t lo; Real f; sampling::splitCoordinate(c, 0, lo, f);
+            ytab[y * n_taps + std::size_t(k + radius)] = {
+                std::size_t(lo) * nx,
+                std::size_t(lo + 1 < uy_lim ? lo + 1 : uy_lim) * nx,
+                Real(1) - f, f
+            };
+        }
+
+    std::vector<std::size_t> lx0_buf(n_taps * nx), lx1_buf(n_taps * nx);
+    std::vector<Real> gx_buf(n_taps * nx), fx_buf(n_taps * nx);
+    std::vector<std::vector<ContiguousRun<Real>>> tap_runs(n_taps);
+    for (int k = -radius; k <= radius; ++k) {
+        const std::size_t t = std::size_t(k + radius);
+        auto* lx0 = lx0_buf.data() + t * nx;
+        auto* lx1 = lx1_buf.data() + t * nx;
+        auto* gx = gx_buf.data() + t * nx;
+        auto* fx = fx_buf.data() + t * nx;
+        const Real rk = Real(k);
+        for (std::size_t x = 0; x < nx; ++x) {
+            const Real qx = Real(x) + rk * ux;
+            const Real cx = qx < Real(0) ? Real(0) : (qx > max_x ? max_x : qx);
+            std::int64_t lo; Real f; sampling::splitCoordinate(cx, 0, lo, f);
+            lx0[x] = std::size_t(lo);
+            lx1[x] = std::size_t(lo + 1 < ux_lim ? lo + 1 : ux_lim);
+            gx[x] = Real(1) - f; fx[x] = f;
+        }
+        auto& runs = tap_runs[t];
+        std::size_t x = 0;
+        while (x < nx) {
+            if (finite_src && lx1[x] == lx0[x] + 1) {
+                const std::ptrdiff_t sh = std::ptrdiff_t(lx0[x]) - std::ptrdiff_t(x);
+                const Real g0 = gx[x], f0 = fx[x];
+                std::size_t e = x + 1;
+                while (e < nx && lx1[e] == lx0[e] + 1 &&
+                       std::ptrdiff_t(lx0[e]) - std::ptrdiff_t(e) == sh &&
+                       gx[e] == g0 && fx[e] == f0) ++e;
+                if (e - x >= 4) {
+                    runs.push_back({x, e, sh, g0, f0, std::uint8_t(f0 == Real(0) ? 2 : 1)});
+                    x = e;
+                    continue;
+                }
+            }
+            if (finite_src && fx[x] == Real(0)) {
+                const std::ptrdiff_t sh = std::ptrdiff_t(lx0[x]) - std::ptrdiff_t(x);
+                const Real g0 = gx[x];
+                std::size_t e = x + 1;
+                while (e < nx && fx[e] == Real(0) && gx[e] == g0 &&
+                       std::ptrdiff_t(lx0[e]) - std::ptrdiff_t(e) == sh) ++e;
+                if (e - x >= 4) {
+                    runs.push_back({x, e, sh, g0, Real(0), 2});
+                    x = e;
+                    continue;
+                }
+            }
+            if (!runs.empty() && runs.back().kind == 0) runs.back().end = x + 1;
+            else runs.push_back({x, x + 1, 0, Real(0), Real(0), 0});
+            ++x;
+        }
+    }
+
+    for (std::size_t z = 0; z < nz; ++z) {
+        for (std::size_t y = 0; y < ny; ++y) {
+            T* __restrict acc = dst + (z * ny + y) * nx;
+            std::fill_n(acc, nx, T(0));
+            const AxisTap<Real>* yt = ytab.data() + y * n_taps;
+            for (std::size_t t = 0; t < n_taps; ++t) {
+                const T wk = w[t];
+                const T* rp[4]; T wp[4];
+                int np = 0;
+                if constexpr (D == 3) {
+                    const AxisTap<Real>& za = ztab[z * n_taps + t];
+                    const AxisTap<Real>& ya = yt[t];
+                    T wz0 = T(1); wz0 *= za.g;
+                    T wz1 = T(1); wz1 *= za.f;
+                    if (wz0 != T(0)) {
+                        T w00 = wz0; w00 *= ya.g;
+                        T w01 = wz0; w01 *= ya.f;
+                        if (w00 != T(0)) { rp[np] = src + za.i0 + ya.i0; wp[np++] = w00; }
+                        if (w01 != T(0)) { rp[np] = src + za.i0 + ya.i1; wp[np++] = w01; }
+                    }
+                    if (wz1 != T(0)) {
+                        T w10 = wz1; w10 *= ya.g;
+                        T w11 = wz1; w11 *= ya.f;
+                        if (w10 != T(0)) { rp[np] = src + za.i1 + ya.i0; wp[np++] = w10; }
+                        if (w11 != T(0)) { rp[np] = src + za.i1 + ya.i1; wp[np++] = w11; }
+                    }
+                } else {
+                    const AxisTap<Real>& ya = yt[t];
+                    T wy0 = T(1); wy0 *= ya.g;
+                    T wy1 = T(1); wy1 *= ya.f;
+                    if (wy0 != T(0)) { rp[np] = src + ya.i0; wp[np++] = wy0; }
+                    if (wy1 != T(0)) { rp[np] = src + ya.i1; wp[np++] = wy1; }
+                }
+
+                const std::size_t* lx0 = lx0_buf.data() + t * nx;
+                const std::size_t* lx1 = lx1_buf.data() + t * nx;
+                const Real* gxp = gx_buf.data() + t * nx;
+                const Real* fxp = fx_buf.data() + t * nx;
+
+                for (const auto& run : tap_runs[t]) {
+                    const std::size_t b = run.begin, e = run.end, len = e - b;
+                    if (run.kind == 2) {
+                        const Real gx = run.gx;
+                        const std::size_t sb = std::size_t(std::ptrdiff_t(b) + run.shift);
+                        if (np == 1) {
+                            T c0 = wp[0]; c0 *= gx;
+                            accum_const_1p_nofx(acc + b, rp[0] + sb, len, wk, c0);
+                        } else if (np == 2) {
+                            T c0 = wp[0]; c0 *= gx; T c1 = wp[1]; c1 *= gx;
+                            accum_const_2p_nofx(acc + b, rp[0] + sb, rp[1] + sb, len, wk, c0, c1);
+                        } else if (np == 4) {
+                            T c0 = wp[0]; c0 *= gx; T c1 = wp[1]; c1 *= gx;
+                            T c2 = wp[2]; c2 *= gx; T c3 = wp[3]; c3 *= gx;
+                            accum_const_4p_nofx(acc + b, rp[0] + sb, rp[1] + sb, rp[2] + sb, rp[3] + sb,
+                                                len, wk, c0, c1, c2, c3);
+                        } else {
+                            T c[4]; for (int p = 0; p < np; ++p) { c[p] = wp[p]; c[p] *= gx; }
+                            for (std::size_t i = 0; i < len; ++i) {
+                                T v = 0;
+                                for (int p = 0; p < np; ++p) v += c[p] * rp[p][sb + i];
+                                acc[b + i] += wk * v;
+                            }
+                        }
+                    } else if (run.kind == 1) {
+                        const Real gx = run.gx, fx = run.fx;
+                        const std::size_t sb = std::size_t(std::ptrdiff_t(b) + run.shift);
+                        if (np == 4) {
+                            T c0a = wp[0], c0b = wp[0]; c0a *= gx; c0b *= fx;
+                            T c1a = wp[1], c1b = wp[1]; c1a *= gx; c1b *= fx;
+                            T c2a = wp[2], c2b = wp[2]; c2a *= gx; c2b *= fx;
+                            T c3a = wp[3], c3b = wp[3]; c3a *= gx; c3b *= fx;
+                            accum_const_4p(acc + b, rp[0] + sb, rp[1] + sb, rp[2] + sb, rp[3] + sb,
+                                           len, wk, c0a, c0b, c1a, c1b, c2a, c2b, c3a, c3b);
+                        } else if (np == 2) {
+                            T c0a = wp[0], c0b = wp[0]; c0a *= gx; c0b *= fx;
+                            T c1a = wp[1], c1b = wp[1]; c1a *= gx; c1b *= fx;
+                            accum_const_2p(acc + b, rp[0] + sb, rp[1] + sb, len, wk, c0a, c0b, c1a, c1b);
+                        } else if (np == 1) {
+                            T c0a = wp[0], c0b = wp[0]; c0a *= gx; c0b *= fx;
+                            accum_const_1p(acc + b, rp[0] + sb, len, wk, c0a, c0b);
+                        } else {
+                            T ca[4], cb[4];
+                            for (int p = 0; p < np; ++p) { ca[p] = wp[p]; ca[p] *= gx; cb[p] = wp[p]; cb[p] *= fx; }
+                            for (std::size_t i = 0; i < len; ++i) {
+                                const std::size_t ix = sb + i;
+                                T v = 0;
+                                for (int p = 0; p < np; ++p) { v += ca[p] * rp[p][ix]; v += cb[p] * rp[p][ix + 1]; }
+                                acc[b + i] += wk * v;
+                            }
+                        }
+                    } else {
+                        for (std::size_t x = b; x < e; ++x) {
+                            const std::size_t i0 = lx0[x], i1 = lx1[x];
+                            const Real gx = gxp[x], fx = fxp[x];
+                            T v = 0;
+                            for (int p = 0; p < np; ++p) {
+                                T wa = wp[p]; wa *= gx; if (wa != T(0)) v += wa * rp[p][i0];
+                                T wb = wp[p]; wb *= fx; if (wb != T(0)) v += wb * rp[p][i1];
+                            }
+                            acc[x] += wk * v;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
 } // namespace oriented_detail
 inline void apply(const OrientedBlur& t, Sample& s, const Parameters& p) {
     for (const auto& c : p.channels) {
@@ -106,9 +379,8 @@ inline void apply(const OrientedBlur& t, Sample& s, const Parameters& p) {
                 convolve_axis(values,next,g,aligned,w,Boundary::Nearest,direction[aligned]<0);
             }else{
                 const bool wide = sizeof(T)==8 || oriented_detail::wide_coordinates<D>(shape.data(),radius);
-                for (std::size_t i = 0; i < g.size; ++i)
-                    next[i] = wide ? oriented_detail::pass<T,double,D>(values.data(), shape.data(), D==3?g.coord(i,0):0, g.coord(i,D-2), g.coord(i,D-1), direction, w.data(), radius)
-                                   : oriented_detail::pass<T,float,D>(values.data(), shape.data(), D==3?g.coord(i,0):0, g.coord(i,D-2), g.coord(i,D-1), direction, w.data(), radius);
+                if (wide) oriented_detail::pass_volume<T,double,D>(values.data(), next.data(), shape.data(), direction, w.data(), radius);
+                else oriented_detail::pass_volume<T,float,D>(values.data(), next.data(), shape.data(), direction, w.data(), radius);
             }
             values.swap(next);
         }
