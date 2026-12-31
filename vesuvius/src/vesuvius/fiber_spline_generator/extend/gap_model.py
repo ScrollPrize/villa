@@ -54,12 +54,24 @@ FEATURE_NAMES = tuple(_base_names)
 FEATURE_DIM = len(FEATURE_NAMES)
 
 
-def geometry_features(a, b, context, voxel_microns=VOXEL_MICRONS, family=0):
+def _context_curve(item):
+    """Cleaned points and resampled points of one context curve, or None when it is unusable."""
+    try:
+        p, s = clean_curve(item["points"])
+    except (KeyError, ValueError, TypeError):
+        return None
+    at = np.linspace(0, s[-1], min(64, max(2, int(s[-1] / 3) + 1)))
+    return p, np.stack([np.interp(at, s, p[:, k]) for k in range(3)], axis=1)
+
+
+def geometry_features(a, b, context, voxel_microns=VOXEL_MICRONS, family=0, prepared=None):
     """Return a 48-D, translation/rotation/pair-order invariant float32 vector.
 
     Uses fixed physical scales. Context dictionaries contain points and family;
     callers must remove both candidate sources and overlapping aliases. At most
     64 context curves are consumed, sorted by distance to bridge midpoint.
+    ``prepared`` is an optional dict shared by calls whose contexts hold the
+    same dictionaries, so that each context curve is resampled only once.
     """
     if not np.isfinite(voxel_microns) or voxel_microns <= 0:
         raise ValueError("voxel_microns must be positive")
@@ -86,19 +98,29 @@ def geometry_features(a, b, context, voxel_microns=VOXEL_MICRONS, family=0):
     midpoint = (pa[0] + pb[0]) / 2
     bridge = np.linspace(pa[0], pb[0], 9)
     collected = [[], []]
+    prepared = {} if prepared is None else prepared
     nearby = []
     for item in context or []:
-        try:
-            p, s = clean_curve(item["points"])
-            nearby.append((float(np.min(np.linalg.norm(p - midpoint, axis=1))), p, s, int(item.get("family", family))))
-        except (KeyError, ValueError, TypeError):
-            continue
-    for _, p, s, cf in sorted(nearby, key=lambda x: x[0])[:64]:
-        ps = sample_curve(p, np.linspace(0, s[-1], min(64, max(2, int(s[-1] / 3) + 1))))
-        dm = np.linalg.norm(ps[:, None, :] - bridge[None, :, :], axis=-1) * voxel_microns / VOXEL_MICRONS
-        near = int(np.argmin(np.linalg.norm(ps - midpoint, axis=1)))
-        tang = _unit(ps[min(near + 1, len(ps) - 1)] - ps[max(near - 1, 0)])
-        collected[0 if cf == int(family) else 1].append((dm.min(), abs(float(tang @ direction)), dm[:, 0].min(), dm[:, -1].min(), dm[:, 4].min()))
+        key = id(item)
+        if key not in prepared:
+            prepared[key] = _context_curve(item)
+        if prepared[key] is not None:
+            nearby.append((*prepared[key], int(item.get("family", family))))
+    if nearby:
+        starts = np.cumsum([0] + [len(p) for p, _, _ in nearby[:-1]])
+        distances = np.linalg.norm(np.concatenate([p for p, _, _ in nearby]) - midpoint, axis=1)
+        order = np.argsort(np.minimum.reduceat(distances, starts), kind="stable")[:64]
+        nearby = [nearby[k] for k in order]
+        samples = np.concatenate([ps for _, ps, _ in nearby])
+        starts = np.cumsum([0] + [len(ps) for _, ps, _ in nearby[:-1]])
+        dm = np.linalg.norm(samples[:, None, :] - bridge[None, :, :], axis=-1) * voxel_microns / VOXEL_MICRONS
+        closest = np.minimum.reduceat(dm, starts, axis=0)
+        to_midpoint = np.linalg.norm(samples - midpoint, axis=1)
+        for (_, ps, cf), start, row in zip(nearby, starts, closest):
+            near = int(np.argmin(to_midpoint[start:start + len(ps)]))
+            tang = ps[min(near + 1, len(ps) - 1)] - ps[max(near - 1, 0)]
+            tang = tang / max(float(np.sqrt((tang * tang).sum())), 1e-9)
+            collected[0 if cf == int(family) else 1].append((row.min(), abs(float(tang @ direction)), row[0], row[-1], row[4]))
     for rows in collected:
         if not rows:
             vals += [0, 0, 0, 0, 1, 1, 1, 0, 0, 1, 1, 1]
