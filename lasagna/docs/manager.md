@@ -286,6 +286,11 @@ las_manager fiberlet run <fiber-run> atlas:20260419180421@L2
 las_manager fiberlet run <fiber-run> <local-normal-inference-run>
 ```
 
+For either local input, the manager checks that `inference.json` matches the
+run UUID in `metadata.json` when the run has one. If the inventory records a
+manifest SHA-256, it must match the exact bytes of the sidecar or compact
+store's `.zattrs`. These checks apply at launch and resume.
+
 The Fiber and normal source levels need not be equal: each retains its own
 Atlas level and persisted prediction spacing. Compatibility instead requires
 the same sample and source volume, uncropped whole-volume coverage, numeric

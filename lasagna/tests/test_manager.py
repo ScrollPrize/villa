@@ -1295,6 +1295,54 @@ def test_fiberlet_binary_prefers_configured_venv_install(tmp_path, monkeypatch):
     assert _resolve_binary(configured(tmp_path)) == binary.resolve()
 
 
+@pytest.mark.parametrize("compact", [False, True])
+def test_fiberlet_inputs_check_local_prediction_identity(tmp_path, compact):
+    config = configured(tmp_path)
+    _completed_prediction_run(
+        config, name="fiber-source", kind="fiber3d-prediction",
+        channels=["presence", "nx", "ny"], compact=compact,
+    )
+    normal_dir = _completed_prediction_run(
+        config, name="normal-source", kind="lasagna",
+        channels=["grad_mag", "nx", "ny"], compact=compact,
+    )
+    provenance_path = normal_dir / "artifacts" / "inference.json"
+    provenance = json.loads(provenance_path.read_text())
+    entry = provenance["artifacts"][0]
+    manifest = provenance_path.parent / entry["path"]
+    digest = hashlib.sha256(manifest.read_bytes()).hexdigest()
+    entry["sha256"] = digest.upper()
+    atomic_json(provenance_path, provenance)
+
+    fiber, normal = resolve_fiberlet_inputs(config, "fiber-source", "normal-source")
+    assert fiber["manifest_sha256"] == hashlib.sha256(fiber["manifest_path"].read_bytes()).hexdigest()
+    assert normal["manifest_sha256"] == digest
+
+    manifest.write_bytes(manifest.read_bytes() + b"\n")
+    with pytest.raises(ValueError, match="normal-source.*manifest SHA-256"):
+        resolve_fiberlet_inputs(config, "fiber-source", "normal-source")
+
+
+@pytest.mark.parametrize("run_uuid", [None, "another-run"])
+def test_fiberlet_inputs_reject_missing_or_stale_run_uuid(tmp_path, run_uuid):
+    config = configured(tmp_path)
+    run_dir = _completed_prediction_run(
+        config, name="fiber-source", kind="fiber3d-prediction", channels=["presence", "nx", "ny"],
+    )
+    _completed_prediction_run(
+        config, name="normal-source", kind="lasagna", channels=["grad_mag", "nx", "ny"],
+    )
+    path = run_dir / "artifacts" / "inference.json"
+    provenance = json.loads(path.read_text())
+    if run_uuid is None:
+        del provenance["run_uuid"]
+    else:
+        provenance["run_uuid"] = run_uuid
+    atomic_json(path, provenance)
+    with pytest.raises(ValueError, match="fiber-source.*run UUID"):
+        resolve_fiberlet_inputs(config, "fiber-source", "normal-source")
+
+
 def test_fiberlet_inputs_reject_different_source_volumes(tmp_path):
     config = configured(tmp_path)
     _completed_prediction_run(
