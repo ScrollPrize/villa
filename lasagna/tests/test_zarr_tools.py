@@ -126,14 +126,15 @@ def test_mix_channels_takes_named_channel_from_other(tmp_path, monkeypatch):
     assert mixed.attrs["preprocess_params"]["channels"] == ["cos", "grad_mag"]
 
 
-def test_convert_fit_builds_channel_pyramids(tmp_path):
+@pytest.mark.parametrize("base_shape", [None, (32, 32, 32)])
+def test_convert_fit_builds_channel_pyramids(tmp_path, base_shape):
     channels = ["cos", "grad_mag", "nx", "ny"]
     data = np.stack([_volume(seed=seed) for seed in range(4)])
     array = ZarrWriter.create(tmp_path / "fit.zarr", shape=data.shape, chunks=(1, 8, 8, 8), dtype=np.uint8)
     array[:] = data
     array.attrs["preprocess_params"] = {"scaledown": 2, "channels": channels}
     convert.run(input_path=str(tmp_path / "fit.zarr"), output_prefix=str(tmp_path / "out"), levels=3, chunk=8, workers=2,
-                base_shape=(32, 32, 32))
+                base_shape=base_shape)
     cos = tmp_path / "out_cos.ome.zarr"
     np.testing.assert_array_equal(open_zarr(cos / "1")[...], data[0])
     np.testing.assert_array_equal(open_zarr(cos / "2")[...], _mean_pool2x_u8(data[0]))
@@ -147,6 +148,33 @@ def test_convert_fit_builds_channel_pyramids(tmp_path):
     assert attrs["vc3d_convert"]["first_filled_level"] == 1
     assert attrs["lasagna_pyramid_downsample"] == "mean_pool2x"
     assert open_group(tmp_path / "out_nx.ome.zarr").attrs["lasagna_pyramid_downsample"] == "normal_second_moment_mean_pool2x"
+
+
+def test_convert_fit_places_scaled_crop_on_full_grid(tmp_path):
+    data = np.arange(6 * 7 * 8, dtype=np.uint8).reshape(6, 7, 8)
+    src = tmp_path / "fit.zarr"
+    array = ZarrWriter.create(src, shape=(1, *data.shape), chunks=(1, 4, 4, 4), dtype=np.uint8)
+    array[0] = data
+    array.attrs["preprocess_params"] = {
+        "channels": ["cos"], "scaledown": 4, "crop_xyzwhd": [12, 8, 4, 16, 12, 8],
+    }
+    convert.main(["--input", str(src), "--output-prefix", str(tmp_path / "out"), "--levels", "3", "--workers", "1"])
+
+    cos = tmp_path / "out_cos.ome.zarr"
+    expected = np.zeros_like(data)
+    expected[1:3, 2:5, 3:7] = data[1:3, 2:5, 3:7]
+    np.testing.assert_array_equal(open_zarr(cos / "2")[...], expected)
+    assert open_zarr(cos / "0").shape == (24, 28, 32)
+    assert open_group(cos).attrs["vc3d_convert"]["base_full_shape"] == [24, 28, 32]
+
+
+def test_convert_fit_rejects_ambiguous_scale_before_writing(tmp_path):
+    src = tmp_path / "fit.zarr"
+    array = ZarrWriter.create(src, shape=(1, 4, 4, 4), chunks=(1, 4, 4, 4), dtype=np.uint8)
+    array.attrs["preprocess_params"] = {"channels": ["cos"], "scaledown": 3}
+    with pytest.raises(ValueError, match="scaledown=3"):
+        convert.run(input_path=str(src), output_prefix=str(tmp_path / "out"), levels=3, chunk=4, workers=1)
+    assert not (tmp_path / "out_cos.ome.zarr").exists()
 
 
 def test_holescan_lists_only_stored_chunks_of_the_channel(tmp_path):

@@ -130,7 +130,10 @@ def run(
 		if bs is not None and len(bs) == 3:
 			base_full_shape = tuple(int(v) for v in bs)
 		else:
-			base_full_shape = (z_full, y_full, x_full)
+			# The stored grid is at first_filled_level, not at full resolution.
+			if scaledown != 1 << first_filled_level:
+				raise ValueError(f"cannot infer pyramid shape for non-power-of-two scaledown={scaledown}")
+			base_full_shape = (z_full * scaledown, y_full * scaledown, x_full * scaledown)
 	crop_z = zs1 - zs0
 
 	TAG = "[convert_fit_zarr_to_vc3d_omezarr]"
