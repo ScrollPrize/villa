@@ -26,7 +26,6 @@
 #include "vc/core/util/ImageMat.hpp"
 
 #include <ceres/tiny_solver.h>
-#include <ceres/tiny_solver_autodiff_function.h>
 #include <omp.h>
 
 #include "vc/core/util/GridStore.hpp"
@@ -744,77 +743,95 @@ static inline bool segment_intersects_local_roi_2d(const cv::Point& a, const cv:
 //   n(x) = n0 + J * (x - x0)
 // where J is 3x3 (row-major). We only *output* n0 (normalized), but fitting J
 // improves the local fit when normals vary spatially (curvature).
-struct AffineNormalFitFunctor {
+//
+// Every residual but the unit-length one is linear in the parameters: the derivatives are products
+// of the samples, written out as columns.
+struct AffineNormalFitFunction {
     using Scalar = double;
     enum { NUM_RESIDUALS = Eigen::Dynamic, NUM_PARAMETERS = 12 };
 
-    AffineNormalFitFunctor(const std::array<std::vector<cv::Point3f>, 3>& dirs_unit,
-                           const std::array<std::vector<double>, 3>& weights,
-                           const std::array<std::vector<cv::Point3f>, 3>& deltas_xyz,
-                           const std::array<double, 3>& plane_scales,
-                           double unit_norm_w,
-                           double jacobian_w)
-        : dirs_unit_(dirs_unit),
-          weights_(weights),
-          deltas_xyz_(deltas_xyz),
-          plane_scales_(plane_scales),
+    // Storage a thread keeps from one fit to the next.
+    struct Scratch {
+        std::vector<double> dir[3], delta[3], weight;
+    };
+
+    AffineNormalFitFunction(const std::array<std::vector<cv::Point3f>, 3>& dirs_unit,
+                            const std::array<std::vector<double>, 3>& weights,
+                            const std::array<std::vector<cv::Point3f>, 3>& deltas_xyz,
+                            const std::array<double, 3>& plane_scales,
+                            double unit_norm_w,
+                            double jacobian_w,
+                            Scratch& scratch)
+        : count_(dirs_unit[0].size() + dirs_unit[1].size() + dirs_unit[2].size()),
           unit_norm_w_(unit_norm_w),
-          jacobian_w_(jacobian_w) {
-        num_residuals_ = static_cast<int>(dirs_unit_[0].size() + dirs_unit_[1].size() + dirs_unit_[2].size()) + 1 + 9;
-    }
-
-    int NumResiduals() const {
-        return num_residuals_;
-    }
-
-    template <typename T>
-    bool operator()(const T* const parameters, T* residuals) const {
-        const T* n0 = parameters;
-        const T* J = parameters + 3;
-        int idx = 0;
+          jacobian_w_(jacobian_w),
+          scratch_(scratch) {
+        for (int a = 0; a < 3; ++a) {
+            scratch.dir[a].resize(count_);
+            scratch.delta[a].resize(count_);
+        }
+        scratch.weight.resize(count_);
+        size_t idx = 0;
         for (int p = 0; p < 3; ++p) {
-            const auto& dirs = dirs_unit_[p];
-            const auto& deltas = deltas_xyz_[p];
-            const auto& wts = weights_[p];
-            const double s = plane_scales_[p];
-            for (size_t k = 0; k < dirs.size(); ++k) {
-                const auto& d = dirs[k];
-                const auto& delta = deltas[k];
-                const double w_eff = wts[k] * s;
-                const double w_sqrt = std::sqrt(std::max(0.0, w_eff));
-                const T w = T(w_sqrt);
-
-                const T dx = T(delta.x);
-                const T dy = T(delta.y);
-                const T dz = T(delta.z);
-
-                const T nx = n0[0] + J[0] * dx + J[1] * dy + J[2] * dz;
-                const T ny = n0[1] + J[3] * dx + J[4] * dy + J[5] * dz;
-                const T nz = n0[2] + J[6] * dx + J[7] * dy + J[8] * dz;
-
-                residuals[idx++] = w * (nx * T(d.x) + ny * T(d.y) + nz * T(d.z));
+            for (size_t k = 0; k < dirs_unit[p].size(); ++k, ++idx) {
+                const auto& d = dirs_unit[p][k];
+                const auto& delta = deltas_xyz[p][k];
+                scratch.dir[0][idx] = d.x; scratch.dir[1][idx] = d.y; scratch.dir[2][idx] = d.z;
+                scratch.delta[0][idx] = delta.x; scratch.delta[1][idx] = delta.y; scratch.delta[2][idx] = delta.z;
+                scratch.weight[idx] = std::sqrt(std::max(0.0, weights[p][k] * plane_scales[p]));
             }
         }
+    }
 
-        using std::sqrt;
-        using ceres::sqrt;
-        const T len = sqrt(n0[0] * n0[0] + n0[1] * n0[1] + n0[2] * n0[2] + T(1e-12));
-        residuals[idx++] = T(unit_norm_w_) * (len - T(1.0));
+    int NumResiduals() const { return static_cast<int>(count_) + 10; }
 
-        for (int i = 0; i < 9; ++i) {
-            residuals[idx++] = T(jacobian_w_) * J[i];
+    bool operator()(const double* n0, double* residuals, double* jacobian) const {
+        const double* const J = n0 + 3;
+        const double* const dx = scratch_.delta[0].data();
+        const double* const dy = scratch_.delta[1].data();
+        const double* const dz = scratch_.delta[2].data();
+        const double* const ux = scratch_.dir[0].data();
+        const double* const uy = scratch_.dir[1].data();
+        const double* const uz = scratch_.dir[2].data();
+        const double* const w = scratch_.weight.data();
+        for (size_t k = 0; k < count_; ++k) {
+            const double nx = n0[0] + J[0] * dx[k] + J[1] * dy[k] + J[2] * dz[k];
+            const double ny = n0[1] + J[3] * dx[k] + J[4] * dy[k] + J[5] * dz[k];
+            const double nz = n0[2] + J[6] * dx[k] + J[7] * dy[k] + J[8] * dz[k];
+            residuals[k] = w[k] * (nx * ux[k] + ny * uy[k] + nz * uz[k]);
+        }
+        const double len = std::sqrt(n0[0] * n0[0] + n0[1] * n0[1] + n0[2] * n0[2] + 1e-12);
+        residuals[count_] = unit_norm_w_ * (len - 1.0);
+        for (int i = 0; i < 9; ++i) residuals[count_ + 1 + i] = jacobian_w_ * J[i];
+        if (jacobian != nullptr) {
+            // d residual / d n0[a] = w * d[a] and d residual / d J[a][b] = w * d[a] * delta[b]. The products
+            // of two floats are exact in double, so there is one rounding, as in automatic differentiation.
+            const size_t rows = count_ + 10;
+            const double* const units[3] = {ux, uy, uz};
+            const double* const deltas[3] = {dx, dy, dz};
+            for (int a = 0; a < 3; ++a) {
+                const double* const d = units[a];
+                double* column = jacobian + a * rows;
+                for (size_t k = 0; k < count_; ++k) column[k] = w[k] * d[k];
+                std::fill(column + count_, column + rows, 0.0);
+                column[count_] = unit_norm_w_ * (n0[a] / len);
+                for (int b = 0; b < 3; ++b) {
+                    const double* const delta = deltas[b];
+                    column = jacobian + (3 + 3 * a + b) * rows;
+                    for (size_t k = 0; k < count_; ++k) column[k] = w[k] * (delta[k] * d[k]);
+                    std::fill(column + count_, column + rows, 0.0);
+                    column[count_ + 1 + 3 * a + b] = jacobian_w_;
+                }
+            }
         }
         return true;
     }
 
   private:
-    const std::array<std::vector<cv::Point3f>, 3>& dirs_unit_;
-    const std::array<std::vector<double>, 3>& weights_;
-    const std::array<std::vector<cv::Point3f>, 3>& deltas_xyz_;
-    const std::array<double, 3> plane_scales_;
+    const size_t count_;
     const double unit_norm_w_;
     const double jacobian_w_;
-    int num_residuals_ = 0;
+    Scratch& scratch_;
 };
 
 static bool fit_normal_tiny(
@@ -877,18 +894,18 @@ static bool fit_normal_tiny(
     const std::array<double, 3> plane_scales = {s0, s1, s2};
     constexpr double kUnitNormWeight = 10.0;
     constexpr double kJacobianWeight = 0.05;
-    AffineNormalFitFunctor functor(dirs_unit_by_plane,
-                                   weights_by_plane,
-                                   deltas_xyz_by_plane,
-                                   plane_scales,
-                                   kUnitNormWeight,
-                                   kJacobianWeight);
-    using AutoDiffFn = ceres::TinySolverAutoDiffFunction<AffineNormalFitFunctor, Eigen::Dynamic, 12>;
-    AutoDiffFn f(functor);
-    ceres::TinySolver<AutoDiffFn> solver;
+    thread_local AffineNormalFitFunction::Scratch scratch;
+    AffineNormalFitFunction f(dirs_unit_by_plane,
+                              weights_by_plane,
+                              deltas_xyz_by_plane,
+                              plane_scales,
+                              kUnitNormWeight,
+                              kJacobianWeight,
+                              scratch);
+    ceres::TinySolver<AffineNormalFitFunction> solver;
     solver.options.max_num_iterations = 1000;
 
-    TinySolverParameterVectorT<ceres::TinySolver<AutoDiffFn>> params;
+    TinySolverParameterVectorT<ceres::TinySolver<AffineNormalFitFunction>> params;
     params.setZero();
     params[0] = n0[0];
     params[1] = n0[1];
@@ -926,6 +943,59 @@ static bool fit_normal_tiny(
     }
     return true;
 }
+
+// The segments near one block of samples, clipped, measured and in the order the grids return them.
+// Neighbouring samples look at almost the same segments; each is prepared once for the whole block.
+struct FitBlock {
+    static constexpr int kSizeX = 128;  // extent of a block of samples along the rows
+    static constexpr int kSizeY = 64;   // and across them, in one z plane: a thread rarely gets the next one
+    static constexpr int kMaxStep = 32; // beyond, every sample searches the grids for itself
+    // Largest radius a block serves. Most samples need the first; the second is built where one does
+    // not find enough support, and still wider searches read the grids.
+    static constexpr std::array<int, 2> kReach = {45, 90};
+
+    // In-slice coordinates (u, v): (x, y), (x, z) or (y, z). There are many, so all is kept from the
+    // block's origin less kMargin, in a few bits: a midpoint of two grid points is a whole or a half.
+    static constexpr int kMargin = kReach.back() + 2;
+    struct Segment {
+        std::uint64_t u2 : 11, v2 : 11; // twice the midpoint
+        std::uint64_t slice : 10;
+        std::uint64_t length : 4;       // segments of the whole path, at most 10
+        std::uint64_t du : 8, dv : 8;   // step from one end to the other plus kStepBias
+        std::uint64_t clipped : 1;      // the crop cut it: u2, v2 and du hold the place of its Special instead
+        std::uint64_t asks_path : 1;    // a query must be asked whether it reads this path: see its Special
+    };
+    static_assert(sizeof(Segment) == 8);
+    static_assert(2 * (std::max(kSizeX, kSizeY) + 2 * kMargin) < (1 << 11) - 1);
+    static constexpr int kStepBias = 127;
+    // What a few segments need besides.
+    struct Special {
+        int segment;                    // place in the plane's `segments`; ascending
+        float u, v, du, dv;             // midpoint and unit direction, if clipped
+        int path;                       // index into `paths`, or -1
+    };
+    // A path one of whose segments lies in a bucket that holds none of that segment's own ends.
+    // A query near such a segment returns it only if it also reads a bucket with a point of the path.
+    struct Path {
+        int begin, end;                 // its points' buckets, repeats left out, in `buckets`
+        int grid;                       // index into `grids`
+    };
+
+    cv::Vec3i origin;                   // its first sample
+    std::array<std::vector<Segment>, 3> segments;
+    std::array<std::vector<Special>, 3> specials;
+    std::vector<Path> paths;
+    std::vector<cv::Point> buckets;
+    std::vector<std::shared_ptr<const vc::core::util::GridStore>> grids;
+    bool built = false;
+
+    const Special& special_of(int plane_idx, int id) const {
+        const auto& all = specials[static_cast<size_t>(plane_idx)];
+        const Segment& segment = segments[static_cast<size_t>(plane_idx)][static_cast<size_t>(id)];
+        if (segment.clipped) return all[static_cast<size_t>(segment.u2 | segment.v2 << 11 | segment.du << 22)];
+        return *std::lower_bound(all.begin(), all.end(), id, [](const Special& s, int value) { return s.segment < value; });
+    }
+};
 
 static cv::Point3f point_for_slice_query(const cv::Point3f& base, int plane_idx, int slice_idx) {
     cv::Point3f p = base;
@@ -1933,6 +2003,305 @@ static void run_fit_normals(
         }
     };
 
+    // The radii tried in turn, and for a squared distance (rounded up) the first of them that reaches it.
+    std::vector<int> radii;
+    std::array<size_t, FitBlock::kReach.size()> radii_within{};
+    for (int rad = kMinRadius; rad <= FitBlock::kReach.back(); rad *= 1.1) {
+        radii.push_back(rad);
+        for (size_t level = 0; level < FitBlock::kReach.size(); ++level) radii_within[level] += rad <= FitBlock::kReach[level];
+    }
+    std::vector<uint8_t> first_radius(static_cast<size_t>(radii.back()) * radii.back() + 1);
+    for (size_t d2 = 0, k = 0; d2 < first_radius.size(); ++d2) {
+        while (static_cast<size_t>(radii[k]) * radii[k] < d2) ++k;
+        first_radius[d2] = static_cast<uint8_t>(k);
+    }
+
+    auto plane_axes = [](int plane_idx) {
+        // u, v, slice
+        return plane_idx == 0 ? std::array<int, 3>{0, 1, 2} : plane_idx == 1 ? std::array<int, 3>{0, 2, 1} : std::array<int, 3>{1, 2, 0};
+    };
+
+    // In-slice region a query at `sample` with radius `rad` reads, as gather_samples_for_radius asks for it.
+    auto query_rect = [&](const float* sample, const std::array<int, 3>& ax, int slice, float rad) {
+        const float ds = std::abs(static_cast<float>(slice) - sample[ax[2]]);
+        const float r_eff = std::sqrt(std::max(0.0f, rad * rad - ds * ds));
+        const int u0 = std::max(read_box.min[ax[0]], static_cast<int>(std::floor(sample[ax[0]] - r_eff)));
+        const int v0 = std::max(read_box.min[ax[1]], static_cast<int>(std::floor(sample[ax[1]] - r_eff)));
+        const int u1 = std::min(read_box.max[ax[0]], static_cast<int>(std::ceil(sample[ax[0]] + r_eff)) + 1);
+        const int v1 = std::min(read_box.max[ax[1]], static_cast<int>(std::ceil(sample[ax[1]] + r_eff)) + 1);
+        return cv::Rect(u0, v0, std::max(0, u1 - u0), std::max(0, v1 - v0));
+    };
+
+    auto build_block = [&](FitBlock& block, int reach, const cv::Vec3i& index, int tid, vc::core::util::GridStore::QueryScratch& scratch) {
+        std::vector<FitBlock::Segment> found;  // given back after the build: it grows larger than what is kept
+        // The part of the block that holds samples.
+        const cv::Vec3i lo(std::max(sx0, index[0] * FitBlock::kSizeX), std::max(sy0, index[1] * FitBlock::kSizeY), index[2]);
+        const cv::Vec3i hi(std::min(crop.max[0], (index[0] + 1) * FitBlock::kSizeX) - 1, std::min(crop.max[1], (index[1] + 1) * FitBlock::kSizeY) - 1, index[2]);
+        block.origin = lo;
+        const float reach2 = static_cast<float>(reach * reach);
+        for (const auto& plane : grid_access_plan.planes) {
+            const auto ax = plane_axes(plane.cfg.plane_idx);
+            found.clear();
+            const int s_end = std::min(read_box.max[ax[2]], hi[ax[2]] + reach + 1);
+            auto slice_it = std::lower_bound(plane.entries.begin(), plane.entries.end(), std::max(read_box.min[ax[2]], lo[ax[2]] - reach),
+                [](const FitPlaneSliceEntry& entry, int slice_value) { return entry.slice < slice_value; });
+            for (; slice_it != plane.entries.end() && slice_it->slice < s_end; ++slice_it) {
+                const int slice = slice_it->slice;
+                const int u0 = std::max(read_box.min[ax[0]], lo[ax[0]] - reach), u1 = std::min(read_box.max[ax[0]], hi[ax[0]] + reach + 1);
+                const int v0 = std::max(read_box.min[ax[1]], lo[ax[1]] - reach), v1 = std::min(read_box.max[ax[1]], hi[ax[1]] + reach + 1);
+                if (u1 <= u0 || v1 <= v0) continue;
+                const cv::Rect query(u0, v0, u1 - u0, v1 - v0);
+                std::shared_ptr<const vc::core::util::GridStore> grid = grid_access_plan.preload
+                    ? slice_it->grid : thread_grid_cache[static_cast<size_t>(tid)].get(ngv, plane.cfg.plane_idx, slice);
+                if (!grid) continue;
+                grid->visit(query, scratch, [&](const std::vector<cv::Point>& points) {
+                    if (points.size() < 2) return;
+                    const int seg_count = static_cast<int>(points.size()) - 1;
+                    int path_index = -1;
+                    for (size_t i = 0; i + 1 < points.size(); ++i) {
+                        if (!segment_intersects_local_roi_2d(points[i], points[i + 1], query)) continue;
+                        float ca[3], cb[3];
+                        ca[ax[0]] = static_cast<float>(points[i].x); ca[ax[1]] = static_cast<float>(points[i].y); ca[ax[2]] = static_cast<float>(slice);
+                        cb[ax[0]] = static_cast<float>(points[i + 1].x); cb[ax[1]] = static_cast<float>(points[i + 1].y); cb[ax[2]] = static_cast<float>(slice);
+                        cv::Point3f a(ca[0], ca[1], ca[2]), b(cb[0], cb[1], cb[2]);
+                        // Clipping leaves a segment inside the box as it is.
+                        const auto inside = [&](const cv::Point& point) {
+                            return point.x >= read_box.min[ax[0]] && point.x < read_box.max[ax[0]] && point.y >= read_box.min[ax[1]] && point.y < read_box.max[ax[1]];
+                        };
+                        const cv::Point step = points[i + 1] - points[i];
+                        const bool whole = inside(points[i]) && inside(points[i + 1]) &&
+                                           std::max(std::abs(step.x), std::abs(step.y)) <= std::numeric_limits<std::int8_t>::max();
+                        if (!whole && !clip_segment_to_crop(a, b, read_box)) continue;
+                        const cv::Point3f d = b - a;
+                        const float seglen2 = d.dot(d);
+                        if (seglen2 <= 1e-6f) continue;
+                        const cv::Point3f m = 0.5f * (a + b);
+                        const float mid[3] = {m.x, m.y, m.z};
+                        const float dir[3] = {d.x, d.y, d.z};
+                        float away2 = 0.0f;
+                        for (int k = 0; k < 3; ++k) {
+                            const float away = std::max({0.0f, static_cast<float>(lo[k]) - mid[k], mid[k] - static_cast<float>(hi[k])});
+                            away2 += away * away;
+                        }
+                        if (away2 > reach2 + 1.0f) continue;
+                        const auto from_corner = [&](float value, int axis) { return value - static_cast<float>(lo[ax[axis]] - FitBlock::kMargin); };
+                        FitBlock::Segment segment{};
+                        segment.slice = static_cast<std::uint64_t>(slice - lo[ax[2]] + FitBlock::kMargin);
+                        segment.length = static_cast<std::uint64_t>(std::min(seg_count, 10));
+                        FitBlock::Special special{static_cast<int>(found.size()), 0.0f, 0.0f, 0.0f, 0.0f, -1};
+                        if (whole) {
+                            segment.u2 = static_cast<std::uint64_t>(2.0f * from_corner(mid[ax[0]], 0));
+                            segment.v2 = static_cast<std::uint64_t>(2.0f * from_corner(mid[ax[1]], 1));
+                            segment.du = static_cast<std::uint64_t>(step.x + FitBlock::kStepBias);
+                            segment.dv = static_cast<std::uint64_t>(step.y + FitBlock::kStepBias);
+                        } else {
+                            const float inv = 1.0f / std::sqrt(seglen2);
+                            const std::uint64_t place = block.specials[plane.cfg.plane_idx].size();
+                            segment.clipped = 1;
+                            segment.u2 = place & 0x7ff;
+                            segment.v2 = place >> 11 & 0x7ff;
+                            segment.du = place >> 22;
+                            special.u = mid[ax[0]];
+                            special.v = mid[ax[1]];
+                            special.du = dir[ax[0]] * inv;
+                            special.dv = dir[ax[1]] * inv;
+                        }
+                        const cv::Point at = grid->bucketOf(cv::Point(static_cast<int>(std::floor(mid[ax[0]])), static_cast<int>(std::floor(mid[ax[1]]))));
+                        if (at != grid->bucketOf(points[i]) && at != grid->bucketOf(points[i + 1])) {
+                            if (path_index < 0) {
+                                path_index = static_cast<int>(block.paths.size());
+                                if (block.grids.empty() || block.grids.back() != grid) block.grids.push_back(grid);
+                                const int begin = static_cast<int>(block.buckets.size());
+                                for (const auto& point : points) {
+                                    const cv::Point bucket = grid->bucketOf(point);
+                                    if (static_cast<int>(block.buckets.size()) == begin || block.buckets.back() != bucket) block.buckets.push_back(bucket);
+                                }
+                                block.paths.push_back({begin, static_cast<int>(block.buckets.size()), static_cast<int>(block.grids.size()) - 1});
+                            }
+                            segment.asks_path = 1;
+                            special.path = path_index;
+                        }
+                        if (segment.clipped || segment.asks_path) block.specials[plane.cfg.plane_idx].push_back(special);
+                        found.push_back(segment);
+                    }
+                });
+            }
+            block.segments[plane.cfg.plane_idx] = found;  // a copy of the exact size
+            block.specials[plane.cfg.plane_idx].shrink_to_fit();
+        }
+        block.paths.shrink_to_fit();
+        block.buckets.shrink_to_fit();
+    };
+
+    auto query_reads_path = [&](const FitBlock& block, const FitBlock::Path& path, const cv::Rect& query) {
+        const cv::Rect buckets = block.grids[static_cast<size_t>(path.grid)]->bucketsOf(query);
+        return std::any_of(block.buckets.begin() + path.begin, block.buckets.begin() + path.end, [&](const cv::Point& bucket) { return buckets.contains(bucket); });
+    };
+
+    auto slice_of = [&](int plane_idx, const FitBlock& block, const FitBlock::Segment& segment) {
+        return block.origin[2 - plane_idx] - FitBlock::kMargin + static_cast<int>(segment.slice);
+    };
+    auto midpoint = [&](int plane_idx, const FitBlock& block, int id) {
+        const auto& segment = block.segments[static_cast<size_t>(plane_idx)][static_cast<size_t>(id)];
+        const auto ax = plane_axes(plane_idx);
+        float mid[3];
+        mid[ax[2]] = static_cast<float>(slice_of(plane_idx, block, segment));
+        if (segment.clipped) {
+            const auto& special = block.special_of(plane_idx, id);
+            mid[ax[0]] = special.u;
+            mid[ax[1]] = special.v;
+        } else {
+            mid[ax[0]] = 0.5f * static_cast<float>(2 * (block.origin[ax[0]] - FitBlock::kMargin) + static_cast<int>(segment.u2));
+            mid[ax[1]] = 0.5f * static_cast<float>(2 * (block.origin[ax[1]] - FitBlock::kMargin) + static_cast<int>(segment.v2));
+        }
+        return cv::Point3f(mid[0], mid[1], mid[2]);
+    };
+
+    // The candidates of one row of samples in one block: those within reach of the row's line.
+    struct FitRow {
+        std::vector<FitBlock> blocks;   // along x, for one band of rows
+        int band_y = std::numeric_limits<int>::min(), band_z = 0;
+        int block = -1, y = 0, z = 0;
+        struct Plane { std::vector<float> x, yz2; std::vector<int> id; } planes[3];
+        std::vector<int> hits[3];
+        std::vector<uint8_t> hit_radius[3];
+    };
+    const int first_block_x = align_down(sx0, FitBlock::kSizeX) / FitBlock::kSizeX;
+
+    // Fills the buffers for the first radius with enough support and returns its place in `radii`,
+    // radii.size() if none this level serves has it, or -1 if the first radius holds too few segments to go on.
+    auto gather_from_block = [&](
+        std::array<FitRow, FitBlock::kReach.size()>& rows, size_t level, int x, int y, int z, int tid,
+        std::array<std::vector<cv::Point3f>, 3>& dirs_unit,
+        std::array<std::vector<double>, 3>& weights,
+        std::array<std::vector<cv::Point3f>, 3>& deltas_xyz,
+        vc::core::util::GridStore::QueryScratch& scratch,
+        int& used_segments_total, int& used_segments_short_paths,
+        double& t_ng_read_s, double& t_preproc_s) -> int {
+        const auto t0_block = std::chrono::steady_clock::now();
+        FitRow& row = rows[level];
+        const size_t num_radii = radii_within[level];
+        const int reach = radii[num_radii - 1];
+        const cv::Vec3i index(align_down(x, FitBlock::kSizeX) / FitBlock::kSizeX,
+                              align_down(y, FitBlock::kSizeY) / FitBlock::kSizeY,
+                              z);
+        if (row.band_y != index[1] || row.band_z != index[2]) {
+            row.blocks.clear();
+            row.block = -1;
+            row.band_y = index[1];
+            row.band_z = index[2];
+        }
+        const int block_x = index[0] - first_block_x;
+        if (static_cast<size_t>(block_x) >= row.blocks.size()) row.blocks.resize(static_cast<size_t>(block_x) + 1);
+        if (!row.blocks[static_cast<size_t>(block_x)].built) {
+            build_block(row.blocks[static_cast<size_t>(block_x)], reach, index, tid, scratch);
+            row.blocks[static_cast<size_t>(block_x)].built = true;
+        }
+        const auto t1_block = std::chrono::steady_clock::now();
+        t_ng_read_s += std::chrono::duration<double>(t1_block - t0_block).count();
+        const FitBlock& block = row.blocks[static_cast<size_t>(block_x)];
+        const float reach2 = static_cast<float>(reach * reach);
+        if (row.block != block_x || row.y != y || row.z != z) {
+            row.block = block_x;
+            row.y = y;
+            row.z = z;
+            for (int p = 0; p < 3; ++p) {
+                auto& c = row.planes[p];
+                const auto& segments = block.segments[p];
+                c.x.clear(); c.yz2.clear(); c.id.clear();
+                for (size_t i = 0; i < segments.size(); ++i) {
+                    const cv::Point3f mid = midpoint(p, block, static_cast<int>(i));
+                    const float dy = static_cast<float>(y) - mid.y, dz = static_cast<float>(z) - mid.z;
+                    const float yz2 = dy * dy + dz * dz;
+                    if (yz2 > reach2 + 1.0f) continue;
+                    c.x.push_back(mid.x); c.yz2.push_back(yz2); c.id.push_back(static_cast<int>(i));
+                }
+            }
+        }
+
+        const cv::Point3f sample(static_cast<float>(x), static_cast<float>(y), static_cast<float>(z));
+        const float sample_arr[3] = {sample.x, sample.y, sample.z};
+        std::array<std::array<int, 16>, 3> count{};
+        for (int p = 0; p < 3; ++p) {
+            const auto& c = row.planes[p];
+            const auto ax = plane_axes(p);
+            auto& hits = row.hits[p];
+            hits.resize(c.id.size());
+            size_t n = 0;
+            for (size_t i = 0; i < c.id.size(); ++i) {
+                const float dx = sample.x - c.x[i];
+                hits[n] = c.id[i];
+                n += dx * dx + c.yz2[i] <= reach2 + 1.0f;
+            }
+            auto& hit_radius = row.hit_radius[p];
+            hit_radius.resize(n);
+            size_t kept = 0;
+            for (size_t i = 0; i < n; ++i) {
+                const auto& segment = block.segments[p][static_cast<size_t>(hits[i])];
+                const cv::Point3f d = sample - midpoint(p, block, hits[i]);
+                const float dist2 = d.dot(d);
+                const bool reject = dist2 > reach2;
+                stats[static_cast<size_t>(tid)].add_dist_test(reject);
+                if (reject) continue;
+                size_t k = first_radius[static_cast<size_t>(std::ceil(dist2))];
+                if (segment.asks_path) {
+                    const auto& path = block.paths[static_cast<size_t>(block.special_of(p, hits[i]).path)];
+                    while (k < num_radii && !query_reads_path(block, path, query_rect(sample_arr, ax, slice_of(p, block, segment), static_cast<float>(radii[k])))) ++k;
+                    if (k == num_radii) continue;
+                }
+                hits[kept] = hits[i];
+                hit_radius[kept++] = static_cast<uint8_t>(k);
+                ++count[p][k];
+            }
+            hits.resize(kept);
+            hit_radius.resize(kept);
+        }
+
+        int chosen = static_cast<int>(radii.size());
+        std::array<int, 3> held{};
+        for (size_t k = 0; k < num_radii; ++k) {
+            int ok = 0;
+            for (int p = 0; p < 3; ++p) {
+                held[p] += count[p][k];
+                ok += held[p] >= kMinSamplesPerPlane;
+            }
+            if (k == 0 && held[0] + held[1] + held[2] < 50) { chosen = -1; break; }
+            if (ok >= 2) { chosen = static_cast<int>(k); break; }
+        }
+        const int upto = std::max(0, chosen);
+        clear_fit_buffers(dirs_unit, weights, deltas_xyz);
+        used_segments_total = 0;
+        used_segments_short_paths = 0;
+        if (chosen < static_cast<int>(radii.size())) {
+            for (int p = 0; p < 3; ++p) {
+                for (size_t i = 0; i < row.hits[p].size(); ++i) {
+                    if (row.hit_radius[p][i] > upto) continue;
+                    const auto& segment = block.segments[p][static_cast<size_t>(row.hits[p][i])];
+                    const cv::Point3f mid = midpoint(p, block, row.hits[p][i]);
+                    float du, dv;
+                    if (segment.clipped) {
+                        const auto& special = block.special_of(p, row.hits[p][i]);
+                        du = special.du;
+                        dv = special.dv;
+                    } else {
+                        const int step_u = static_cast<int>(segment.du) - FitBlock::kStepBias, step_v = static_cast<int>(segment.dv) - FitBlock::kStepBias;
+                        const float inv = 1.0f / std::sqrt(static_cast<float>(step_u * step_u + step_v * step_v));
+                        du = static_cast<float>(step_u) * inv;
+                        dv = static_cast<float>(step_v) * inv;
+                    }
+                    dirs_unit[p].push_back(p == 0 ? cv::Point3f(du, dv, 0.0f) : p == 1 ? cv::Point3f(du, 0.0f, dv) : cv::Point3f(0.0f, du, dv));
+                    deltas_xyz[p].emplace_back(mid.x - sample.x, mid.y - sample.y, mid.z - sample.z);
+                    // Weights are proportional to path length: 1 segment -> 0.1, 10 or more -> 1.0.
+                    weights[p].push_back(std::max(0.1, std::min(1.0, static_cast<double>(segment.length) / 10.0)));
+                    ++used_segments_total;
+                    used_segments_short_paths += segment.length <= 1;
+                }
+            }
+        }
+        t_preproc_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - t1_block).count();
+        return chosen;
+    };
+
     // Per-thread warm start for the solver.
     struct WarmStart {
         double n[3] = {0.0, 0.0, 0.0};
@@ -1945,6 +2314,7 @@ static void run_fit_normals(
         std::array<std::vector<double>, 3> weights;
         std::array<std::vector<cv::Point3f>, 3> deltas_xyz;
         vc::core::util::GridStore::QueryScratch gridQueryScratch;
+        std::array<FitRow, FitBlock::kReach.size()> rows;
     };
     std::vector<FitBuffers> fit_buffers(static_cast<size_t>(std::max(1, omp_get_max_threads())));
     for (auto& fb : fit_buffers) {
@@ -2089,9 +2459,17 @@ static void run_fit_normals(
     }
 
     // Only compute normals inside crop, but write them into the full lattice when out_zarr is enabled.
+    // A thread takes a band of rows at a time: they share their blocks of segments.
+    // Blocks pay off only while several samples share each.
+    const bool use_blocks = step <= FitBlock::kMaxStep;
+    const int first_band = align_down(sy0, FitBlock::kSizeY) / FitBlock::kSizeY;
+    const int last_band = align_down(crop.max[1] - 1, FitBlock::kSizeY) / FitBlock::kSizeY;
     #pragma omp parallel for collapse(2) schedule(dynamic,1)
     for (int z = sz0; z < crop.max[2]; z += step) {
-        for (int y = sy0; y < crop.max[1]; y += step) {
+        for (int band = first_band; band <= last_band; ++band) {
+            const int band_y0 = std::max(sy0, band * FitBlock::kSizeY);
+            const int band_y1 = std::min(crop.max[1], (band + 1) * FitBlock::kSizeY);
+            for (int y = sy0 + (band_y0 - sy0 + step - 1) / step * step; y < band_y1; y += step)
             for (int x = sx0; x < crop.max[0]; x += step) {
                 const int tid = omp_get_thread_num();
                 ThreadOut* tout = nullptr;
@@ -2115,31 +2493,41 @@ static void run_fit_normals(
                 int used_segments_total = 0;
                 int used_segments_short_paths = 0;
                 bool skip_fit_due_to_low_segments = false;
-                for (int rad = kMinRadius; rad <= kMaxRadius; rad *= 1.1) {
-                    clear_fit_buffers(dirs_unit, weights, deltas_xyz);
-                    used_segments_total = 0;
-                    used_segments_short_paths = 0;
-                    gather_samples_for_radius(sample,
-                                              static_cast<float>(rad),
-                                              tid,
-                                              dirs_unit,
-                                              weights,
-                                              deltas_xyz,
-                                              fb.gridQueryScratch,
-                                              used_segments_total,
-                                              used_segments_short_paths,
-                                              t_ng_read_s,
-                                              t_preproc_s);
-                    used_rad = rad;
-
-                    // If at the initial radius there are too few segments overall, skip this normal completely.
-                    // Treat as a failed fit (same behavior as fit_normal_tiny returning false).
-                    if (rad == kMinRadius && used_segments_total < 50) {
-                        skip_fit_due_to_low_segments = true;
-                        break;
+                // Near radii come from the block of segments shared with the neighbouring samples; only
+                // samples that find too little support there read the grids for a wider search.
+                int near_radius = static_cast<int>(radii.size());
+                for (size_t level = 0; use_blocks && level < FitBlock::kReach.size() && near_radius == static_cast<int>(radii.size()); ++level) {
+                    near_radius = gather_from_block(fb.rows, level, x, y, z, tid, dirs_unit, weights, deltas_xyz, fb.gridQueryScratch,
+                                                    used_segments_total, used_segments_short_paths, t_ng_read_s, t_preproc_s);
+                }
+                // Too few segments at the initial radius: skip this normal completely.
+                // Treat as a failed fit (same behavior as fit_normal_tiny returning false).
+                skip_fit_due_to_low_segments = near_radius < 0;
+                if (near_radius < static_cast<int>(radii.size())) {
+                    used_rad = radii[static_cast<size_t>(std::max(0, near_radius))];
+                } else {
+                    for (int rad = use_blocks ? static_cast<int>(radii.back() * 1.1) : kMinRadius; rad <= kMaxRadius; rad *= 1.1) {
+                        clear_fit_buffers(dirs_unit, weights, deltas_xyz);
+                        used_segments_total = 0;
+                        used_segments_short_paths = 0;
+                        gather_samples_for_radius(sample,
+                                                  static_cast<float>(rad),
+                                                  tid,
+                                                  dirs_unit,
+                                                  weights,
+                                                  deltas_xyz,
+                                                  fb.gridQueryScratch,
+                                                  used_segments_total,
+                                                  used_segments_short_paths,
+                                                  t_ng_read_s,
+                                                  t_preproc_s);
+                        used_rad = rad;
+                        if (rad == kMinRadius && used_segments_total < 50) {
+                            skip_fit_due_to_low_segments = true;
+                            break;
+                        }
+                        if (has_enough_plane_support(dirs_unit)) break;
                     }
-
-                    if (has_enough_plane_support(dirs_unit)) break;
                 }
 
                 cv::Point3f n;
