@@ -16,7 +16,9 @@ from vc_reader.reader import ZarrWriter, create_group, open_group
 
 from vesuvius.ink_detection.config import InkConfig, NormalizationConfig
 from vesuvius.ink_detection.inference.infer import (
+    Block,
     ChunkAccumulator,
+    FlatBlockDataset,
     FlatPatchReader,
     choose_pyramid_array,
     compute_chunk_contribution_counts,
@@ -189,6 +191,38 @@ def test_flat_axes_layers_reverse_and_short_depth_padding(tmp_path):
         output_depth=6,
         direction="reverse",
     ).tolist() == [5, 4, 3, 2, 1, 0]
+
+
+@pytest.mark.parametrize(("height", "width", "depth"), [(2, 3, 5), (2, 3, 6), (4, 4, 3)])
+def test_flat_robust_normalization_ignores_reader_padding(monkeypatch, height, width, depth):
+    source = np.arange(height * width * 3, dtype=np.float32).reshape(height, width, 3) + 100
+    reader = FlatPatchReader(
+        input_path="test.zarr",
+        resolution="0",
+        depth_axis_first=False,
+        height=height,
+        width=width,
+        layer_indices=np.arange(3),
+        output_depth=depth,
+        preprocessing="tifxyz_robust",
+    )
+    monkeypatch.setattr(reader, "_ensure_array", lambda: source)
+    dataset = FlatBlockDataset(
+        reader=reader,
+        blocks=[Block(0, 0, height, width)],
+        patch_size=4,
+        preprocessing="tifxyz_robust",
+    )
+
+    image, metadata = dataset[0]
+
+    expected = np.zeros((depth, 4, 4), dtype=np.float32)
+    start = (depth - 3) // 2
+    expected[start : start + 3, :height, :width] = normalize_flat_patch(
+        np.moveaxis(source, -1, 0), "tifxyz_robust"
+    )
+    np.testing.assert_allclose(image[0].numpy(), expected, rtol=0, atol=1e-6)
+    assert metadata.tolist() == [0, 0, height, width, 1]
 
 
 def test_discarded_layer_window_warns_and_falls_back(caplog):
