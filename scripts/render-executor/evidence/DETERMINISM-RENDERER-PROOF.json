@@ -1,0 +1,599 @@
+{
+  "bwrap_sha256": "e318903862396f96de3df57264e0158682b952fd3fb53ac23d876413e7b30f71",
+  "comparison": {
+    "byte_identical": true,
+    "differing_files": [],
+    "max_abs_pixel_diff": 0,
+    "nonzero_voxels_run1": 6361200,
+    "nonzero_voxels_run2": 6361200,
+    "output_array_shape": [
+      31,
+      400,
+      560
+    ],
+    "output_dtype": "uint8",
+    "tree_hash_run1": "35bf92fd37875671e566ba7ad282274d6034dbd83dd4f5f44c2de9dba11dfc13",
+    "tree_hash_run2": "35bf92fd37875671e566ba7ad282274d6034dbd83dd4f5f44c2de9dba11dfc13"
+  },
+  "completed_utc": "2026-12-13T05:46:58Z",
+  "evidence_mesh_note": "Evidence mesh (PHERC1203_EXACT_MESH_AND_RENDER zip) spans the full production volume: 210x174 nodes, x to 5351.2, y to 3482.7, z to 8270.0 voxels. A synthetic volume around it cannot be tiny, so a synthetic mesh was generated instead (see fixture.mesh_coord_ranges).",
+  "evidence_mesh_used": false,
+  "fixture": {
+    "mesh_coord_ranges": {
+      "x": [
+        10.501567840576172,
+        99.89311218261719
+      ],
+      "y": [
+        8.508805274963379,
+        68.5
+      ],
+      "z": [
+        19.02324676513672,
+        28.998720169067383
+      ]
+    },
+    "mesh_nodes": [
+      20,
+      28
+    ],
+    "mesh_path": "/home/hatch/workspace/pherc1203-render-2026-12-09/build/executor-v2/determinism_fixture/fixture_mesh.tifxyz",
+    "mesh_tree_sha256": "dd1052425e63a58c737ed0ca8d6ba392101d8c041cbdf8f97b187f3f10ab1e49",
+    "seed": 1203,
+    "volume_chunks_zyx": [
+      16,
+      32,
+      32
+    ],
+    "volume_path": "/home/hatch/workspace/pherc1203-render-2026-12-09/build/executor-v2/determinism_fixture/fixture_volume.zarr",
+    "volume_shape_zyx": [
+      48,
+      80,
+      112
+    ],
+    "volume_tree_sha256": "3b824124ea3c676edddcdbb82369df1480db4376dd591b18da58b6020846638b"
+  },
+  "network_guard": {
+    "contract_pinned_guard_sha256": "14b6d4950aa3b477c76f5d84be5d3b50c6b8f1516d207d829896008f47c6d824",
+    "guard_so": "/home/hatch/workspace/pherc1203-render-2026-12-09/build/amended-gate/deny_inet_network.so",
+    "guard_so_sha256": "510d57d8d3a227a3418a716afc3a3b030c2a44afc0a040dc3ac9ef4f37d657de",
+    "matches_pinned": false
+  },
+  "renderer_binary": "/home/hatch/workspace/pherc1203-render-2026-12-09/build/assets/vc3d-appdir/usr/bin/vc_render_tifxyz",
+  "renderer_binary_sha256": "90c716ac26d83a994a5dd8714375fe687a9958a1b654015158c6a86d48033922",
+  "runs": [
+    {
+      "elapsed_s": 0.39,
+      "exit_code": 0,
+      "label": "run1",
+      "network_guard_log_lines": [
+        "NET_GUARD_LOADED pid=2 family=0",
+        "NET_GUARD_LOADED pid=4 family=0",
+        "NET_GUARD_LOADED pid=3 family=0",
+        "NET_GUARD_LOADED pid=5 family=0",
+        "NET_GUARD_LOADED pid=2 family=0"
+      ],
+      "output_exists": true,
+      "output_roster": [
+        {
+          "path": ".zattrs",
+          "sha256": "8662897c61648cb2e3dff065f7e913574a40d4e31b86e9e3f38f89d3a6e857c3",
+          "size": 3520
+        },
+        {
+          "path": ".zgroup",
+          "sha256": "2b31f1f542fb152b20ff3afe0da0ed76e15b34cd4320854e2d1e6d8671b29d85",
+          "size": 19
+        },
+        {
+          "path": "0/.zarray",
+          "sha256": "af5237e0bb62338936caaa345b01a59f40918aea120db22ea457e0f14cbe91a8",
+          "size": 234
+        },
+        {
+          "path": "0/0/0/0",
+          "sha256": "3d951f8ced2971dec65560c5a26a6171c0e5601eaee56622e50eb7321428f1ba",
+          "size": 507904
+        },
+        {
+          "path": "0/0/0/1",
+          "sha256": "fbee92d19e82862a3a3303d526ad72eaa9c711210d4d441d660f0f023e935c2d",
+          "size": 507904
+        },
+        {
+          "path": "0/0/0/2",
+          "sha256": "a92909bb5873ee5cd5fafc9f097138488f0c53f1aaab4222839971e4b985473e",
+          "size": 507904
+        },
+        {
+          "path": "0/0/0/3",
+          "sha256": "8031737228fb1d45c25118f7a1c7cab4a1889531ae45d04e0993895046f13784",
+          "size": 507904
+        },
+        {
+          "path": "0/0/0/4",
+          "sha256": "024ea8833883bc38137a474cd56518bb6717acf323d53125dc3919ad521e7b69",
+          "size": 507904
+        },
+        {
+          "path": "0/0/1/0",
+          "sha256": "ecabf0ab98b52842285d8849969b402edfe58fda192e632e018c36a887341160",
+          "size": 507904
+        },
+        {
+          "path": "0/0/1/1",
+          "sha256": "79434c2d036f19fb7fdcb14a12e378abd93558cfc699adf7b705ad6d5d5857e2",
+          "size": 507904
+        },
+        {
+          "path": "0/0/1/2",
+          "sha256": "eca95f3318696febe2ac422b2e91f9991a5ffe23b9d48a600f493ffdf27b9c5e",
+          "size": 507904
+        },
+        {
+          "path": "0/0/1/3",
+          "sha256": "55b9cf18dfc01fd021b329c7ed38d8b9d4e265c17fffda6309b04c04108e0bb6",
+          "size": 507904
+        },
+        {
+          "path": "0/0/1/4",
+          "sha256": "3903e321b1c7a56297f312d1a65776c2e71442f738b81043abc871d8c3905501",
+          "size": 507904
+        },
+        {
+          "path": "0/0/2/0",
+          "sha256": "bad4a8c766e4f53890b203ea2cdf6bd173954d3739b297f0c28d75f4958bf532",
+          "size": 507904
+        },
+        {
+          "path": "0/0/2/1",
+          "sha256": "b52eb8fe74f6b09b9718f9123a415c447cc6798308310dfff02d972c57eaf8b7",
+          "size": 507904
+        },
+        {
+          "path": "0/0/2/2",
+          "sha256": "eac556fb5de6ed00f73e858e91f46ee964ee570cf9badfe0dc5cf13fe5ea4aac",
+          "size": 507904
+        },
+        {
+          "path": "0/0/2/3",
+          "sha256": "1e17c9a895a41f632b28a1361cc8e21405a19274364ba436affbbde4ddbf9578",
+          "size": 507904
+        },
+        {
+          "path": "0/0/2/4",
+          "sha256": "7e8df2b642d136d4f495cee678a80e5961806aebe339c5d2d5ca7392ec69a315",
+          "size": 507904
+        }
+      ],
+      "output_store": "/home/hatch/workspace/pherc1203-render-2026-12-09/build/executor-v2/determinism_fixture/run1/output/surface.zarr",
+      "output_tree_sha256": "35bf92fd37875671e566ba7ad282274d6034dbd83dd4f5f44c2de9dba11dfc13",
+      "renderer_command": [
+        "/home/hatch/workspace/pherc1203-render-2026-12-09/build/assets/vc3d-appdir/AppRun",
+        "vc_render_tifxyz",
+        "--volume",
+        "/home/hatch/workspace/pherc1203-render-2026-12-09/build/executor-v2/determinism_fixture/fixture_volume.zarr",
+        "--segmentation",
+        "/home/hatch/workspace/pherc1203-render-2026-12-09/build/executor-v2/determinism_fixture/fixture_mesh.tifxyz",
+        "--scale",
+        "1",
+        "--group-idx",
+        "0",
+        "--num-slices",
+        "31",
+        "--slice-step",
+        "1",
+        "--surface-interpolation",
+        "bicubic",
+        "--voxel-size",
+        "9.362",
+        "--voxel-unit",
+        "micrometer",
+        "--zarr-output",
+        "/home/hatch/workspace/pherc1203-render-2026-12-09/build/executor-v2/determinism_fixture/run1/output/surface.zarr",
+        "--zarr-compressor",
+        "none",
+        "--pyramid",
+        "0"
+      ],
+      "renderer_log_sha256": "028e2c1ef1f08f7d902be85e90641e33ab76706ce7c811002b8f11f6e9e90cee",
+      "renderer_log_tail": [
+        "",
+        "  tile 20/20 (100%)  68.6 tiles/s  0m00s  eta 0m00s",
+        "Chunk cache: 3.9 GB, half the memory available to this process (7.8 GB). Pass --cache-gb to change it.",
+        "zarr dataset size for group 0 [48 80 112 ]",
+        "Source dtype: uint8",
+        "chunk shape [16 32 32 ]",
+        "Voxel size (command line): 9.362 micrometer",
+        "Surface interpolation: bicubic",
+        "Rendering: /home/hatch/workspace/pherc1203-render-2026-12-09/build/executor-v2/determinism_fixture/fixture_mesh.tifxyz -> /home/hatch/workspace/pherc1203-render-2026-12-09/build/executor-v2/determinism_fixture/run1/output/surface.zarr (zarr)",
+        "ds_level=0 ds_scale=1 sA=1 Pg=1 render_scale=1",
+        "rendering 560x400 at scale 1 crop [560\u00d7400 from (0,0)]"
+      ],
+      "sandbox_command": [
+        "/usr/bin/bwrap",
+        "--die-with-parent",
+        "--new-session",
+        "--unshare-pid",
+        "--clearenv",
+        "--ro-bind",
+        "/",
+        "/",
+        "--proc",
+        "/proc",
+        "--dev",
+        "/dev",
+        "--bind",
+        "/home/hatch/workspace/pherc1203-render-2026-12-09/build/executor-v2/determinism_fixture/run1/output",
+        "/home/hatch/workspace/pherc1203-render-2026-12-09/build/executor-v2/determinism_fixture/run1/output",
+        "--bind",
+        "/home/hatch/workspace/pherc1203-render-2026-12-09/build/executor-v2/determinism_fixture/run1/network_guard.log",
+        "/home/hatch/workspace/pherc1203-render-2026-12-09/build/executor-v2/determinism_fixture/run1/network_guard.log",
+        "--bind",
+        "/home/hatch/workspace/pherc1203-render-2026-12-09/build/executor-v2/determinism_fixture/run1/sandbox_tmp",
+        "/tmp",
+        "--setenv",
+        "PATH",
+        "/usr/bin:/bin",
+        "--setenv",
+        "LANG",
+        "C.UTF-8",
+        "--setenv",
+        "LC_ALL",
+        "C.UTF-8",
+        "--setenv",
+        "TMPDIR",
+        "/tmp",
+        "--setenv",
+        "XDG_CACHE_HOME",
+        "/tmp/xdg",
+        "--setenv",
+        "LD_PRELOAD",
+        "/home/hatch/workspace/pherc1203-render-2026-12-09/build/amended-gate/deny_inet_network.so",
+        "--setenv",
+        "SAVAGE_NET_GUARD_LOG",
+        "/home/hatch/workspace/pherc1203-render-2026-12-09/build/executor-v2/determinism_fixture/run1/network_guard.log",
+        "--",
+        "/home/hatch/workspace/pherc1203-render-2026-12-09/build/assets/vc3d-appdir/AppRun",
+        "vc_render_tifxyz",
+        "--volume",
+        "/home/hatch/workspace/pherc1203-render-2026-12-09/build/executor-v2/determinism_fixture/fixture_volume.zarr",
+        "--segmentation",
+        "/home/hatch/workspace/pherc1203-render-2026-12-09/build/executor-v2/determinism_fixture/fixture_mesh.tifxyz",
+        "--scale",
+        "1",
+        "--group-idx",
+        "0",
+        "--num-slices",
+        "31",
+        "--slice-step",
+        "1",
+        "--surface-interpolation",
+        "bicubic",
+        "--voxel-size",
+        "9.362",
+        "--voxel-unit",
+        "micrometer",
+        "--zarr-output",
+        "/home/hatch/workspace/pherc1203-render-2026-12-09/build/executor-v2/determinism_fixture/run1/output/surface.zarr",
+        "--zarr-compressor",
+        "none",
+        "--pyramid",
+        "0"
+      ],
+      "sandbox_tmp_empty_after": true,
+      "timed_out": false
+    },
+    {
+      "elapsed_s": 0.38,
+      "exit_code": 0,
+      "label": "run2",
+      "network_guard_log_lines": [
+        "NET_GUARD_LOADED pid=2 family=0",
+        "NET_GUARD_LOADED pid=4 family=0",
+        "NET_GUARD_LOADED pid=3 family=0",
+        "NET_GUARD_LOADED pid=5 family=0",
+        "NET_GUARD_LOADED pid=2 family=0"
+      ],
+      "output_exists": true,
+      "output_roster": [
+        {
+          "path": ".zattrs",
+          "sha256": "8662897c61648cb2e3dff065f7e913574a40d4e31b86e9e3f38f89d3a6e857c3",
+          "size": 3520
+        },
+        {
+          "path": ".zgroup",
+          "sha256": "2b31f1f542fb152b20ff3afe0da0ed76e15b34cd4320854e2d1e6d8671b29d85",
+          "size": 19
+        },
+        {
+          "path": "0/.zarray",
+          "sha256": "af5237e0bb62338936caaa345b01a59f40918aea120db22ea457e0f14cbe91a8",
+          "size": 234
+        },
+        {
+          "path": "0/0/0/0",
+          "sha256": "3d951f8ced2971dec65560c5a26a6171c0e5601eaee56622e50eb7321428f1ba",
+          "size": 507904
+        },
+        {
+          "path": "0/0/0/1",
+          "sha256": "fbee92d19e82862a3a3303d526ad72eaa9c711210d4d441d660f0f023e935c2d",
+          "size": 507904
+        },
+        {
+          "path": "0/0/0/2",
+          "sha256": "a92909bb5873ee5cd5fafc9f097138488f0c53f1aaab4222839971e4b985473e",
+          "size": 507904
+        },
+        {
+          "path": "0/0/0/3",
+          "sha256": "8031737228fb1d45c25118f7a1c7cab4a1889531ae45d04e0993895046f13784",
+          "size": 507904
+        },
+        {
+          "path": "0/0/0/4",
+          "sha256": "024ea8833883bc38137a474cd56518bb6717acf323d53125dc3919ad521e7b69",
+          "size": 507904
+        },
+        {
+          "path": "0/0/1/0",
+          "sha256": "ecabf0ab98b52842285d8849969b402edfe58fda192e632e018c36a887341160",
+          "size": 507904
+        },
+        {
+          "path": "0/0/1/1",
+          "sha256": "79434c2d036f19fb7fdcb14a12e378abd93558cfc699adf7b705ad6d5d5857e2",
+          "size": 507904
+        },
+        {
+          "path": "0/0/1/2",
+          "sha256": "eca95f3318696febe2ac422b2e91f9991a5ffe23b9d48a600f493ffdf27b9c5e",
+          "size": 507904
+        },
+        {
+          "path": "0/0/1/3",
+          "sha256": "55b9cf18dfc01fd021b329c7ed38d8b9d4e265c17fffda6309b04c04108e0bb6",
+          "size": 507904
+        },
+        {
+          "path": "0/0/1/4",
+          "sha256": "3903e321b1c7a56297f312d1a65776c2e71442f738b81043abc871d8c3905501",
+          "size": 507904
+        },
+        {
+          "path": "0/0/2/0",
+          "sha256": "bad4a8c766e4f53890b203ea2cdf6bd173954d3739b297f0c28d75f4958bf532",
+          "size": 507904
+        },
+        {
+          "path": "0/0/2/1",
+          "sha256": "b52eb8fe74f6b09b9718f9123a415c447cc6798308310dfff02d972c57eaf8b7",
+          "size": 507904
+        },
+        {
+          "path": "0/0/2/2",
+          "sha256": "eac556fb5de6ed00f73e858e91f46ee964ee570cf9badfe0dc5cf13fe5ea4aac",
+          "size": 507904
+        },
+        {
+          "path": "0/0/2/3",
+          "sha256": "1e17c9a895a41f632b28a1361cc8e21405a19274364ba436affbbde4ddbf9578",
+          "size": 507904
+        },
+        {
+          "path": "0/0/2/4",
+          "sha256": "7e8df2b642d136d4f495cee678a80e5961806aebe339c5d2d5ca7392ec69a315",
+          "size": 507904
+        }
+      ],
+      "output_store": "/home/hatch/workspace/pherc1203-render-2026-12-09/build/executor-v2/determinism_fixture/run2/output/surface.zarr",
+      "output_tree_sha256": "35bf92fd37875671e566ba7ad282274d6034dbd83dd4f5f44c2de9dba11dfc13",
+      "renderer_command": [
+        "/home/hatch/workspace/pherc1203-render-2026-12-09/build/assets/vc3d-appdir/AppRun",
+        "vc_render_tifxyz",
+        "--volume",
+        "/home/hatch/workspace/pherc1203-render-2026-12-09/build/executor-v2/determinism_fixture/fixture_volume.zarr",
+        "--segmentation",
+        "/home/hatch/workspace/pherc1203-render-2026-12-09/build/executor-v2/determinism_fixture/fixture_mesh.tifxyz",
+        "--scale",
+        "1",
+        "--group-idx",
+        "0",
+        "--num-slices",
+        "31",
+        "--slice-step",
+        "1",
+        "--surface-interpolation",
+        "bicubic",
+        "--voxel-size",
+        "9.362",
+        "--voxel-unit",
+        "micrometer",
+        "--zarr-output",
+        "/home/hatch/workspace/pherc1203-render-2026-12-09/build/executor-v2/determinism_fixture/run2/output/surface.zarr",
+        "--zarr-compressor",
+        "none",
+        "--pyramid",
+        "0"
+      ],
+      "renderer_log_sha256": "30b50f1f1f0a6a16b81168d9e3bcc4d6268c8f1b092a61de76139beb0208a526",
+      "renderer_log_tail": [
+        "",
+        "  tile 20/20 (100%)  68.2 tiles/s  0m00s  eta 0m00s",
+        "Chunk cache: 3.9 GB, half the memory available to this process (7.8 GB). Pass --cache-gb to change it.",
+        "zarr dataset size for group 0 [48 80 112 ]",
+        "Source dtype: uint8",
+        "chunk shape [16 32 32 ]",
+        "Voxel size (command line): 9.362 micrometer",
+        "Surface interpolation: bicubic",
+        "Rendering: /home/hatch/workspace/pherc1203-render-2026-12-09/build/executor-v2/determinism_fixture/fixture_mesh.tifxyz -> /home/hatch/workspace/pherc1203-render-2026-12-09/build/executor-v2/determinism_fixture/run2/output/surface.zarr (zarr)",
+        "ds_level=0 ds_scale=1 sA=1 Pg=1 render_scale=1",
+        "rendering 560x400 at scale 1 crop [560\u00d7400 from (0,0)]"
+      ],
+      "sandbox_command": [
+        "/usr/bin/bwrap",
+        "--die-with-parent",
+        "--new-session",
+        "--unshare-pid",
+        "--clearenv",
+        "--ro-bind",
+        "/",
+        "/",
+        "--proc",
+        "/proc",
+        "--dev",
+        "/dev",
+        "--bind",
+        "/home/hatch/workspace/pherc1203-render-2026-12-09/build/executor-v2/determinism_fixture/run2/output",
+        "/home/hatch/workspace/pherc1203-render-2026-12-09/build/executor-v2/determinism_fixture/run2/output",
+        "--bind",
+        "/home/hatch/workspace/pherc1203-render-2026-12-09/build/executor-v2/determinism_fixture/run2/network_guard.log",
+        "/home/hatch/workspace/pherc1203-render-2026-12-09/build/executor-v2/determinism_fixture/run2/network_guard.log",
+        "--bind",
+        "/home/hatch/workspace/pherc1203-render-2026-12-09/build/executor-v2/determinism_fixture/run2/sandbox_tmp",
+        "/tmp",
+        "--setenv",
+        "PATH",
+        "/usr/bin:/bin",
+        "--setenv",
+        "LANG",
+        "C.UTF-8",
+        "--setenv",
+        "LC_ALL",
+        "C.UTF-8",
+        "--setenv",
+        "TMPDIR",
+        "/tmp",
+        "--setenv",
+        "XDG_CACHE_HOME",
+        "/tmp/xdg",
+        "--setenv",
+        "LD_PRELOAD",
+        "/home/hatch/workspace/pherc1203-render-2026-12-09/build/amended-gate/deny_inet_network.so",
+        "--setenv",
+        "SAVAGE_NET_GUARD_LOG",
+        "/home/hatch/workspace/pherc1203-render-2026-12-09/build/executor-v2/determinism_fixture/run2/network_guard.log",
+        "--",
+        "/home/hatch/workspace/pherc1203-render-2026-12-09/build/assets/vc3d-appdir/AppRun",
+        "vc_render_tifxyz",
+        "--volume",
+        "/home/hatch/workspace/pherc1203-render-2026-12-09/build/executor-v2/determinism_fixture/fixture_volume.zarr",
+        "--segmentation",
+        "/home/hatch/workspace/pherc1203-render-2026-12-09/build/executor-v2/determinism_fixture/fixture_mesh.tifxyz",
+        "--scale",
+        "1",
+        "--group-idx",
+        "0",
+        "--num-slices",
+        "31",
+        "--slice-step",
+        "1",
+        "--surface-interpolation",
+        "bicubic",
+        "--voxel-size",
+        "9.362",
+        "--voxel-unit",
+        "micrometer",
+        "--zarr-output",
+        "/home/hatch/workspace/pherc1203-render-2026-12-09/build/executor-v2/determinism_fixture/run2/output/surface.zarr",
+        "--zarr-compressor",
+        "none",
+        "--pyramid",
+        "0"
+      ],
+      "sandbox_tmp_empty_after": true,
+      "timed_out": false
+    }
+  ],
+  "runtime_validator": {
+    "appdir_entry_count": 0,
+    "command": [
+      "/home/hatch/workspace/pherc1203-render-2026-12-09/build/work/lane-venv/bin/python",
+      "/home/hatch/workspace/pherc1203-render-2026-12-09/assets/PHERC1203_RUNTIME_DEPENDENCY_BUNDLE_2026-11-27/pherc1203_pipeline_gate_v2/runtime_dependency_bundle/validate_runtime_dependencies.py",
+      "--manifest",
+      "/home/hatch/workspace/pherc1203-render-2026-12-09/assets/PHERC1203_RUNTIME_DEPENDENCY_BUNDLE_2026-11-27/pherc1203_pipeline_gate_v2/runtime_dependency_bundle/RUNTIME_DEPENDENCY_MANIFEST.json",
+      "--trusted-manifest-sha256",
+      "d6bc79d3ea27c7040bc8542430473baa9f59ae14f84a529379298ac68a95709e",
+      "--workspace-root",
+      "/home/hatch/workspace/pherc1203-render-2026-12-09",
+      "--report",
+      "/home/hatch/workspace/pherc1203-render-2026-12-09/build/executor-v2/determinism_fixture/runtime_validator_report.json"
+    ],
+    "decision": "BLOCKED",
+    "exit_code": 1,
+    "fatal_code_counts": {
+      "APPDIR_CONTENT_IDENTITY_DRIFT": 1,
+      "APPDIR_EXACT_ROSTER_OR_HASH_DRIFT": 1,
+      "APPDIR_MISSING_OR_LINKED": 1,
+      "APPDIR_ROOT_MODE_DRIFT": 1,
+      "APPDIR_ROOT_NOT_FROZEN": 1,
+      "APPDIR_TREE_COUNTS_OR_BYTES_DRIFT": 1,
+      "APPDIR_TREE_SUMMARY_DRIFT": 1,
+      "EXTERNAL_IDENTITY_DRIFT:/bin/bash": 1,
+      "EXTERNAL_IDENTITY_DRIFT:/lib/x86_64-linux-gnu/libGLX.so.0": 1,
+      "EXTERNAL_IDENTITY_DRIFT:/lib/x86_64-linux-gnu/libGLdispatch.so.0": 1,
+      "EXTERNAL_IDENTITY_DRIFT:/lib/x86_64-linux-gnu/libX11.so.6": 1,
+      "EXTERNAL_IDENTITY_DRIFT:/lib/x86_64-linux-gnu/libc.so.6": 1,
+      "EXTERNAL_IDENTITY_DRIFT:/lib/x86_64-linux-gnu/libcap.so.2": 1,
+      "EXTERNAL_IDENTITY_DRIFT:/lib/x86_64-linux-gnu/libcom_err.so.2": 1,
+      "EXTERNAL_IDENTITY_DRIFT:/lib/x86_64-linux-gnu/libgmp.so.10": 1,
+      "EXTERNAL_IDENTITY_DRIFT:/lib/x86_64-linux-gnu/libpcre2-8.so.0": 1,
+      "EXTERNAL_IDENTITY_DRIFT:/lib/x86_64-linux-gnu/libselinux.so.1": 1,
+      "EXTERNAL_IDENTITY_DRIFT:/lib/x86_64-linux-gnu/libtinfo.so.6": 1,
+      "EXTERNAL_IDENTITY_DRIFT:/lib/x86_64-linux-gnu/libxcb.so.1": 1,
+      "EXTERNAL_IDENTITY_DRIFT:/lib/x86_64-linux-gnu/libz.so.1": 1,
+      "EXTERNAL_IDENTITY_DRIFT:/lib64/ld-linux-x86-64.so.2": 1,
+      "EXTERNAL_IDENTITY_DRIFT:/usr/bin/basename": 1,
+      "EXTERNAL_IDENTITY_DRIFT:/usr/bin/bwrap": 1,
+      "EXTERNAL_IDENTITY_DRIFT:/usr/bin/dirname": 1,
+      "EXTERNAL_IDENTITY_DRIFT:/usr/bin/readlink": 1,
+      "LOADER_BUNDLED_MEMBER_NOT_IN_TREE": 62,
+      "RUNTIME_IMMEDIATE_PARENT_NOT_FROZEN": 1,
+      "RUNTIME_PARENT_OR_PATH_SUBSTITUTION": 1,
+      "RUNTIME_PATH_CHAIN_UNSAFE:FileNotFoundError": 1
+    },
+    "fatal_count": 90,
+    "legacy_path_mismatch": "Validator resolves the AppDir as <workspace-root>/recovery_run/target_rebuild/squashfs-root from the manifest's appdir_root='recovery_run/target_rebuild/squashfs-root' and hard-codes the runtime_path_chain workspace_root/recovery_run/target_rebuild/squashfs-root (frozen /workspace/scratch/66c951800dcb layout). The staged AppDir lives at build/assets/vc3d-appdir, so the validator sees an absent AppDir (appdir_entry_count=0, APPDIR_MISSING_OR_LINKED) plus host external-identity drift vs the frozen machine's paths. It cannot produce PASS_RUNTIME_IDENTITY_ONLY against the fresh layout without editing the bundle/validator (not done, per task).",
+    "passed": false,
+    "report_exists": true,
+    "report_keys": [
+      "appdir_entry_count",
+      "appdir_tree_sha256",
+      "decision",
+      "external_runtime_count",
+      "fatal_codes",
+      "fatal_count",
+      "manifest_sha256",
+      "passed",
+      "schema",
+      "target_data_boundary"
+    ],
+    "required_decision": "PASS_RUNTIME_IDENTITY_ONLY",
+    "resolved_appdir_expected_by_validator": "/home/hatch/workspace/pherc1203-render-2026-12-09/recovery_run/target_rebuild/squashfs-root",
+    "stderr_tail": [],
+    "stdout_tail": [
+      "    \"LOADER_BUNDLED_MEMBER_NOT_IN_TREE\",",
+      "    \"LOADER_BUNDLED_MEMBER_NOT_IN_TREE\"",
+      "  ],",
+      "  \"fatal_count\": 90,",
+      "  \"manifest_sha256\": \"d6bc79d3ea27c7040bc8542430473baa9f59ae14f84a529379298ac68a95709e\",",
+      "  \"passed\": false,",
+      "  \"schema\": \"savage-pherc1203-renderer-runtime-dependency-validation/v1\",",
+      "  \"target_data_boundary\": {",
+      "    \"model_forward_passes\": 0,",
+      "    \"renderer_runs\": 0,",
+      "    \"target_chunk_bodies_read\": 0,",
+      "    \"target_pixels_decoded\": 0,",
+      "    \"target_pixels_viewed\": 0",
+      "  }",
+      "}"
+    ]
+  },
+  "schema": "savage-pherc1203-renderer-determinism-proof/v1",
+  "started_utc": "2026-12-13T05:46:56Z",
+  "synthetic_fixture_only": true,
+  "target_data_touched": false,
+  "verdict_byte_identical": true
+}

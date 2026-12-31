@@ -1,0 +1,18 @@
+{
+  "appdir_entry_count": 922,
+  "appdir_tree_sha256": "71eafe0cc386b6f724ab22e6990abdf0aa4b9696e6d184494e53bcdef951dcdc",
+  "decision": "PASS_RUNTIME_IDENTITY_ONLY",
+  "external_runtime_count": 18,
+  "fatal_codes": [],
+  "fatal_count": 0,
+  "manifest_sha256": "426f43de1a58154c2c426d3a1a1fb7aa7eb6c1d8e88eee06640a5aad4f42cf66",
+  "passed": true,
+  "schema": "savage-pherc1203-renderer-runtime-dependency-validation/v1",
+  "target_data_boundary": {
+    "model_forward_passes": 0,
+    "renderer_runs": 0,
+    "target_chunk_bodies_read": 0,
+    "target_pixels_decoded": 0,
+    "target_pixels_viewed": 0
+  }
+}

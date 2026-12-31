@@ -1,0 +1,2 @@
+{"finalized": "/root/scrolls/pherc1203-render-2026-12-09/runs/pherc1203_v5_authorized_run", "top_level_entries": ["network_audit.json", "network_guard.log", "output", "prefetch_receipt.json", "process_audit.json", "render_receipt.json", "renderer.log", "resource_audit.json", "runtime_postflight.json", "runtime_preflight.json", "sandbox_tmp", "source_volume.zarr"], "files": 786, "manifest": "/root/scrolls/evidence-v3-state/run1/run_root_manifest.json"}
+CHAIN_EXIT=0

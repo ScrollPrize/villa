@@ -1,0 +1,92 @@
+{
+  "bound_artifacts": {
+    "fetcher": {
+      "path": "recovery_run/pherc1203_independent/fetch_v5_chunks.py",
+      "sha256": "4fc4821d70d5a36d98787102042cc155279cf12044fc96ffa26fa687237b3073"
+    },
+    "final_allowlist": {
+      "path": "recovery_run/pherc1203_independent/RENDERER_EXACT_CHUNK_ALLOWLIST_V5.json",
+      "sha256": "84e0e05abb0febfe80cfaa20e674aaa29ca6821e822a0c5bb43337dc19982fac"
+    }
+  },
+  "containment": {
+    "action": "source directory atomically renamed, recursively made read-only, and original path replaced by a blocking regular-file sentinel",
+    "deletion_authorized_by_this_receipt": false,
+    "inference_authorized_from_quarantine": false,
+    "quarantine_paths": [
+      "recovery_run/pherc1203_independent/renderer_v5_real_volume.QUARANTINED_UNAUTHORIZED_2026-11-27.zarr",
+      "recovery_run/pherc1203_independent/renderer_v5_real_volume.QUARANTINED_UNAUTHORIZED_SECOND_2026-11-27.zarr"
+    ],
+    "render_authorized_from_quarantine": false,
+    "reuse_authorized": false,
+    "sentinel_path": "recovery_run/pherc1203_independent/renderer_v5_real_volume.zarr",
+    "sentinel_sha256": "00e6ddaecd34347911162647aa33930981355af985d5d0220703a31cdafe2a43",
+    "stable_after_stop_observation_seconds": 5
+  },
+  "created_utc": "2026-11-27T08:41:36.016294+00:00",
+  "opaque_quarantine_identity": {
+    "aggregate_physical_chunk_body_bytes": 916455424,
+    "aggregate_physical_chunk_count": 437,
+    "aggregate_physical_file_bytes": 916479046,
+    "aggregate_physical_file_count": 445,
+    "all_chunks_in_final_485_key_allowlist": true,
+    "quarantines": [
+      {
+        "all_chunk_sizes_and_etag_md5_verified": true,
+        "all_chunks_in_final_485_key_allowlist": true,
+        "chunk_body_bytes": 520093696,
+        "chunk_file_count": 248,
+        "chunk_key_roster_sha256_lf_terminated": "6ea1f6a63dbeb60d0b847e27ea172e5ffa9614d159d4ac01e0b9a678eac15971",
+        "file_count": 252,
+        "metadata_bytes": 11811,
+        "metadata_file_count": 4,
+        "opaque_tree_sha256": "d7f4a8dc2763e5ebbd5e093771440dff19877bc989d51d4ab72048a876d09d22",
+        "partial_file_count": 0,
+        "path": "recovery_run/pherc1203_independent/renderer_v5_real_volume.QUARANTINED_UNAUTHORIZED_2026-11-27.zarr",
+        "strict_subset_of_final_allowlist": true,
+        "symlink_count": 0,
+        "total_file_bytes": 520105507,
+        "unexpected_chunk_count": 0
+      },
+      {
+        "all_chunk_sizes_and_etag_md5_verified": true,
+        "all_chunks_in_final_485_key_allowlist": true,
+        "chunk_body_bytes": 396361728,
+        "chunk_file_count": 189,
+        "chunk_key_roster_sha256_lf_terminated": "d81e4cb1065492b5db9b49f474c0e78e8e1d07e6ce931dfcbf3fc94847dcd557",
+        "file_count": 193,
+        "metadata_bytes": 11811,
+        "metadata_file_count": 4,
+        "opaque_tree_sha256": "9c767b7412d9c232d437d80d2857d7c439ed8c3f20bbb49205b39d2e9a46d1a1",
+        "partial_file_count": 0,
+        "path": "recovery_run/pherc1203_independent/renderer_v5_real_volume.QUARANTINED_UNAUTHORIZED_SECOND_2026-11-27.zarr",
+        "strict_subset_of_final_allowlist": true,
+        "symlink_count": 0,
+        "total_file_bytes": 396373539,
+        "unexpected_chunk_count": 0
+      }
+    ],
+    "reuse_authorized": false,
+    "unique_chunk_key_count_across_both_quarantines": 248
+  },
+  "required_recovery": {
+    "fresh_output_destination": true,
+    "fresh_source_destination": true,
+    "new_v2_clearance_required": true,
+    "post_fetch_opaque_receipt_required": true,
+    "resume_or_reuse_forbidden": true
+  },
+  "schema": "savage-pherc1203-unauthorized-prefetch-violation/v1",
+  "status": "REJECTED_FAIL_CLOSED_PERMANENT_QUARANTINE",
+  "violation": {
+    "allowlist_authorized_execution": false,
+    "allowlist_receipt_sha256": "84e0e05abb0febfe80cfaa20e674aaa29ca6821e822a0c5bb43337dc19982fac",
+    "ct_intensities_decoded_by_gate": false,
+    "initiator": "not_attributed_by_this_receipt",
+    "ink_inference_run": false,
+    "letter_claim": false,
+    "target_pixels_visually_inspected": false,
+    "type": "real_target_body_prefetch_started_before_v2_clearance",
+    "v2_clearance_existed_and_passed_at_start": false
+  }
+}

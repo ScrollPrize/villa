@@ -1,0 +1,67 @@
+{
+    "area_cm2": 3.899942383729554,
+    "area_vx2": 4449599.445395504,
+    "bbox": [
+        [
+            1463.0806884765625,
+            3582.531494140625,
+            6249.33056640625
+        ],
+        [
+            4025.77685546875,
+            4336.65380859375,
+            8239.6015625
+        ]
+    ],
+    "date_last_modified": "20261213075837486",
+    "elapsed_time_s": 0.0,
+    "format": "tifxyz",
+    "max_gen": 126,
+    "provenance": {
+        "area_note": "top-level area_cm2/area_vx2 carry the canonical record values; the independent float64 two-triangle sum measured here is larger by 0.1603 mm^2 (+0.0411%) -- a triangulation/accumulation-method difference, recorded, not smoothed over. The frozen area of record for all gate purposes remains 389.9942383729554 mm^2 (Freeze Record section 1).",
+        "area_vx2_measured_here": 4451428.741203847,
+        "crop_window": {
+            "cells": [
+                93,
+                118
+            ],
+            "col_end_exclusive": 197,
+            "col_start": 78,
+            "points": [
+                94,
+                119
+            ],
+            "row_end_exclusive": 164,
+            "row_start": 70
+        },
+        "geometry_file_sha256": {
+            "generations.tif": "c7f96c3b2816ed71aa5713ed03bb7cac008599966d787764069bcd6d4c33396a",
+            "x.tif": "a3d17e1a6a954fbfe958d146670a55ee10d736654c8b7d726b124f89be05e0ce",
+            "y.tif": "4e08998f57418fef867a98b5d471d668ad3881eed7e84413aee843c0392feba3",
+            "z.tif": "d003272e111a8907bbfcbceb1c6225cea206f945a2b093b41bd0180feb946f22"
+        },
+        "intrinsic_area_mm2_measured_here": 390.1545707431583,
+        "intrinsic_area_mm2_record": 389.9942383729554,
+        "original_meta_json": {
+            "bytes": 960,
+            "sha256": "15abf2bdd281bd8a4bf1b4d528ec058400ab7e8d9c8e9fd14de5fc37b87c591c",
+            "status": "LOST"
+        },
+        "scale_inherited_from": "parent segment meta.json (same grid; the crop is a direct sub-grid)",
+        "seed_note": "seed carries no meaning for a crop window; [0,0,0] as in the parent segment meta.json",
+        "source_segment": "auto_grown_20251005231446965",
+        "source_segment_meta_json_sha256": "e7ade90d9944b9a3531846bb5705d18c3074bf04ab66035bd5138890d173318f",
+        "status": "REGENERATED under Gate Amendment v3 (DRAFT) - the original meta.json bytes are LOST; this file is a regeneration from verified geometry, not a recovery"
+    },
+    "scale": [
+        0.05000000074505806,
+        0.05000000074505806
+    ],
+    "seed": [
+        0.0,
+        0.0,
+        0.0
+    ],
+    "type": "seg",
+    "uuid": "canonical_crop_v5-regenerated"
+}

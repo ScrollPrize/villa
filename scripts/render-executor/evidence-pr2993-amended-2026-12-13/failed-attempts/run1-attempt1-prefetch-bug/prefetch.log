@@ -1,0 +1,12 @@
+Traceback (most recent call last):
+  File "/root/scrolls/pherc1203-render-2026-12-09/build/amended-gate-v3/executor_v2_amended.py", line 767, in <module>
+    sys.exit(main())
+             ^^^^^^
+  File "/root/scrolls/pherc1203-render-2026-12-09/build/amended-gate-v3/executor_v2_amended.py", line 760, in main
+    return args.fn(args)
+           ^^^^^^^^^^^^^
+  File "/root/scrolls/pherc1203-render-2026-12-09/build/amended-gate-v3/executor_v2_amended.py", line 419, in cmd_prefetch
+    "source_store_path": rel(store), "source_chunk_count": len(fetched),
+                         ^^^^^^^^^^
+TypeError: 'str' object is not callable
+PHASE_EXIT=1

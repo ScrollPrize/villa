@@ -1,0 +1,3402 @@
+{
+ "note": "Recovered 485-key roster, metadata-only HEAD verification 2026-12-12. NOT the pinned allowlist file; does not reproduce file SHA-256 84e0e05a.",
+ "source_key_roster_sha256": "5aeea7f5aaf7d1b9998e5e6de07d539292cc0347254786757879aec7f0cd09b4",
+ "count": 485,
+ "objects": [
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/48/27/14",
+   "status": 200,
+   "etag": "1dfcca7160dbdfd5955044473ab08061",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:45:57 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/48/28/14",
+   "status": 200,
+   "etag": "16387e315b77cb527a80f1b24d36ce95",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:45:58 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/48/28/15",
+   "status": 200,
+   "etag": "77bf890ff051608af4430a973adfe40e",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:45:58 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/48/29/15",
+   "status": 200,
+   "etag": "846b94ac5ffa2b9952e264df696bb02a",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:45:59 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/49/27/14",
+   "status": 200,
+   "etag": "2ed9a36bc9171cc03bb3a5be29fe3067",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:46:24 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/49/28/14",
+   "status": 200,
+   "etag": "b8b5670bf6230754a2c197adc448db41",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:46:25 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/49/28/15",
+   "status": 200,
+   "etag": "b0df3a291b0aa46d0f8f95e98caa8d7b",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:46:25 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/49/29/14",
+   "status": 200,
+   "etag": "ea9260b396eab4334c412479f707eaf2",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:46:26 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/49/29/15",
+   "status": 200,
+   "etag": "f24bf19c2aade2f8998d782faf8cdff0",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:46:26 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/49/29/16",
+   "status": 200,
+   "etag": "fa37513338f4b87b81dd6f7920e9dfcc",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:46:26 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/49/29/17",
+   "status": 200,
+   "etag": "0a4fcb586a513448ec2c9438492cb132",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:46:27 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/49/30/16",
+   "status": 200,
+   "etag": "5197117257c8f2934d9d22e18224417e",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:46:28 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/49/30/17",
+   "status": 200,
+   "etag": "d2bb9e55467be0f26683f6f83b295be0",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:46:28 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/49/30/18",
+   "status": 200,
+   "etag": "eca97215b78eb8a8120a60a06c0a19d8",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:46:28 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/49/30/19",
+   "status": 200,
+   "etag": "4469ee19591657f571137f51bbe04a8a",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:46:28 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/49/30/20",
+   "status": 200,
+   "etag": "3fdc5af811a810c85f3154b7e93afa98",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:46:28 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/49/30/21",
+   "status": 200,
+   "etag": "2cd973be5773310dbddab7bcbeb68c40",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:46:28 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/49/30/22",
+   "status": 200,
+   "etag": "89e3d8b00394b6b2ef6226f9f54e0fe6",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:46:28 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/50/28/13",
+   "status": 200,
+   "etag": "9cbd72c0c21b38632a4ddf7d661e7122",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:46:58 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/50/28/14",
+   "status": 200,
+   "etag": "3798ba0f2fa15b94d4da8df389b0d4c2",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:46:58 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/50/28/15",
+   "status": 200,
+   "etag": "86f736426d3c8323aca3f1b7efe8e1e0",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:46:58 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/50/29/14",
+   "status": 200,
+   "etag": "75edab2566bae3d0edfc21aa476b6060",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:46:59 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/50/29/15",
+   "status": 200,
+   "etag": "2eb50ca052d937a9d8a4233db51c31fc",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:46:59 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/50/29/16",
+   "status": 200,
+   "etag": "292d91c01fd675790669fa067a9215e4",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:46:59 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/50/29/17",
+   "status": 200,
+   "etag": "7af6c87d6530866eaf9ad55411045e2a",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:46:59 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/50/30/15",
+   "status": 200,
+   "etag": "fac9ba17e9460579f021648c30a3c267",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:47:00 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/50/30/16",
+   "status": 200,
+   "etag": "2ab9c657d769f65495a550239ffb3f28",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:47:00 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/50/30/17",
+   "status": 200,
+   "etag": "9af951fec1c6a2550d6658031ee16e84",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:47:00 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/50/30/18",
+   "status": 200,
+   "etag": "d0211ddc80d1af5c98e56771d7b2a37d",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:47:00 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/50/30/19",
+   "status": 200,
+   "etag": "2f9d5544eca9b68d8538d38c1da01753",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:47:01 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/50/30/20",
+   "status": 200,
+   "etag": "4034540aa07cc79f5cc987144a338a69",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:47:01 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/50/30/21",
+   "status": 200,
+   "etag": "8511d737a2bb1604ea09244459c00e36",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:47:01 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/50/30/22",
+   "status": 200,
+   "etag": "72370832af67ba472c38c9a899483cb2",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:47:01 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/50/30/23",
+   "status": 200,
+   "etag": "f4d4a39c1a247ccffb063292cb7bdac0",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:47:01 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/50/31/20",
+   "status": 200,
+   "etag": "a019d6df714cd1338f38ff37ba9907a4",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:47:02 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/50/31/21",
+   "status": 200,
+   "etag": "d9600d5b0fb73091c95db6df7054c6f0",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:47:02 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/50/31/22",
+   "status": 200,
+   "etag": "df85a1ab4e35a8180c8900091ef73d9c",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:47:02 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/50/31/23",
+   "status": 200,
+   "etag": "96ce0248169e3f5718316d870f5386fd",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:47:02 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/50/31/24",
+   "status": 200,
+   "etag": "b1e015ed1c8e500527a3787b28f0ce75",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:47:02 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/50/31/25",
+   "status": 200,
+   "etag": "fe0e465512ddf73994d3f7b420e47b39",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:47:02 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/50/32/24",
+   "status": 200,
+   "etag": "a574a73977d1b6948cce8f311da393c4",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:47:03 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/50/32/25",
+   "status": 200,
+   "etag": "81dfca09d30a990d0bb0a6d4b8e1a00d",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:47:03 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/50/32/26",
+   "status": 200,
+   "etag": "7019bae3b9df8aff886fdc67589330e9",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:47:03 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/50/32/27",
+   "status": 200,
+   "etag": "607f2733536bb80b88898bc3aca0eac3",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:47:03 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/50/32/28",
+   "status": 200,
+   "etag": "a1b5b1b7302a3765e43e4d572bbbd11f",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:47:03 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/50/32/29",
+   "status": 200,
+   "etag": "d286f95aff2266e8b1994b75bf15122a",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:47:03 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/50/32/30",
+   "status": 200,
+   "etag": "6acbbec23f9f54dacd19bcde40b2f0a1",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:47:03 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/51/28/13",
+   "status": 200,
+   "etag": "21df902ab23e53af1b578ff076230da0",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:47:26 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/51/28/14",
+   "status": 200,
+   "etag": "7a430c6f5a7d36fdf7d8471864abb706",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:47:26 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/51/29/13",
+   "status": 200,
+   "etag": "f050fce76159b574a66ad559e726dbd5",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:47:27 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/51/29/14",
+   "status": 200,
+   "etag": "237a81f795a0552f4d69d881951b1e1c",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:47:27 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/51/29/15",
+   "status": 200,
+   "etag": "ff58ef93de85c6af6032a36b9019b57e",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:47:27 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/51/29/16",
+   "status": 200,
+   "etag": "32ea21e590a29d8632e80786f0a587e5",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:47:27 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/51/30/14",
+   "status": 200,
+   "etag": "91ad7926a1a88b6d121b6f96572526c4",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:47:28 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/51/30/15",
+   "status": 200,
+   "etag": "ae87f72b1cc16e66d55acb1f1a9e2f68",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:47:29 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/51/30/16",
+   "status": 200,
+   "etag": "c9f68fb618094a85a9a980277741a1fd",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:47:29 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/51/30/17",
+   "status": 200,
+   "etag": "f9c4c1ea733e2298de1b30e7dddc4e00",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:47:29 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/51/30/18",
+   "status": 200,
+   "etag": "2a73576fff6b5de25282970d8fb83229",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:47:29 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/51/30/19",
+   "status": 200,
+   "etag": "e8579b88141a5a901099c1e3932611d1",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:47:29 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/51/30/20",
+   "status": 200,
+   "etag": "9d41bc5ac7e956021a7b097984378c5f",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:47:29 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/51/30/21",
+   "status": 200,
+   "etag": "fd86259e294daef8b0fc1a16dcd85604",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:47:29 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/51/31/18",
+   "status": 200,
+   "etag": "95ae08035625480d54e6e8a818dd6287",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:47:30 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/51/31/19",
+   "status": 200,
+   "etag": "1ce2853b0c68fbc2453d5e78deae7840",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:47:30 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/51/31/20",
+   "status": 200,
+   "etag": "634cc1fecbe34cac33b2bea0396d883d",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:47:30 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/51/31/21",
+   "status": 200,
+   "etag": "dc2370b07aaede237004f74e92dd40d9",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:47:30 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/51/31/22",
+   "status": 200,
+   "etag": "da0a0d01b8240668c404dc804182fcae",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:47:30 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/51/31/23",
+   "status": 200,
+   "etag": "93c7590361c5d8091fcbc82bf7c5ba64",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:47:30 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/51/31/24",
+   "status": 200,
+   "etag": "1acf755a8bd77643fae37006ac05be48",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:47:30 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/51/31/25",
+   "status": 200,
+   "etag": "37488e28b5fcef53cbcc2d92404ea3d5",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:47:30 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/51/32/23",
+   "status": 200,
+   "etag": "779208b065d232719c09cab6ffe9676f",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:47:31 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/51/32/24",
+   "status": 200,
+   "etag": "b0d6c195c0ec8b441a6b9baac47b356a",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:47:31 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/51/32/25",
+   "status": 200,
+   "etag": "1737049a62aaf609cd0120e8fca4f8a0",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:47:31 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/51/32/26",
+   "status": 200,
+   "etag": "721a365ce53075970f29c970b5f2402a",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:47:31 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/51/32/27",
+   "status": 200,
+   "etag": "f7c43466abca37eb68ef1ce36c093ee7",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:47:31 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/51/32/28",
+   "status": 200,
+   "etag": "104a7065136cdae9a3e25f96a70fca28",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:47:31 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/51/32/29",
+   "status": 200,
+   "etag": "cb0ff6696398082444822a29bf87071b",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:47:32 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/51/32/30",
+   "status": 200,
+   "etag": "295573b8a843de85ebc904f0fdd3cf5b",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:47:32 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/51/32/31",
+   "status": 200,
+   "etag": "a5a2dd87b4438ba7ed911b1bb19b3f34",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:47:31 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/51/33/27",
+   "status": 200,
+   "etag": "75b5798d4918abdefa8a260e5788c197",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:47:33 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/51/33/28",
+   "status": 200,
+   "etag": "df24711ce0996d6d0cb8d9edaafabe67",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:47:33 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/51/33/29",
+   "status": 200,
+   "etag": "6d61719088aad34885309c102d52b257",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:47:33 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/51/33/30",
+   "status": 200,
+   "etag": "1e32a3027c63c53bb4bffc9397d5073e",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:47:33 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/51/33/31",
+   "status": 200,
+   "etag": "0fc184d82921f915dd6c8c52d3b86127",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:47:33 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/52/28/13",
+   "status": 200,
+   "etag": "a05e9892eb27f986a6bf1473a783ffc0",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:47:50 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/52/29/13",
+   "status": 200,
+   "etag": "b95bfdae3f2f7fc8e710689b375cafb6",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:47:52 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/52/29/14",
+   "status": 200,
+   "etag": "f3b3e19259a2504df4a485b0e0841938",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:47:52 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/52/30/14",
+   "status": 200,
+   "etag": "54121c56a38b5e6a6cc96fa492afd095",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:47:53 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/52/30/15",
+   "status": 200,
+   "etag": "4020a1d681072a308c1e326b4224ad40",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:47:53 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/52/30/16",
+   "status": 200,
+   "etag": "ca1b709fa0ea42910d70f660a434f08d",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:47:53 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/52/30/17",
+   "status": 200,
+   "etag": "9a0ad6598b86b124a9657990e467110e",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:47:53 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/52/30/18",
+   "status": 200,
+   "etag": "72187002797b43af0291870d4a2783f1",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:47:53 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/52/30/19",
+   "status": 200,
+   "etag": "585c8145e393457c017f94a72a46cb75",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:47:53 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/52/31/15",
+   "status": 200,
+   "etag": "53b4b329965151f2ee5c552aee5bdd6f",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:47:55 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/52/31/16",
+   "status": 200,
+   "etag": "53ff8da6b26921eb77e2167ad33a96f9",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:47:55 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/52/31/17",
+   "status": 200,
+   "etag": "4f98b8f3ed4be57040ab9931acded92e",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:47:55 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/52/31/18",
+   "status": 200,
+   "etag": "3539776c9cad529c0d3c6441b01d2758",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:47:55 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/52/31/19",
+   "status": 200,
+   "etag": "f9e3ec5c419bd10a231f538fcd96b8e2",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:47:55 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/52/31/20",
+   "status": 200,
+   "etag": "a5af7092ce7ccf2e2165c415e3cea03d",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:47:55 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/52/31/21",
+   "status": 200,
+   "etag": "7fdc40096c57e95501c5fe4e0c53b392",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:47:55 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/52/31/22",
+   "status": 200,
+   "etag": "08b15c237cac400268944b183392837f",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:47:55 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/52/31/23",
+   "status": 200,
+   "etag": "fae6d347c5219e4094e66adcb3d1e85f",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:47:55 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/52/31/24",
+   "status": 200,
+   "etag": "7c5bc4b9b6271f86be3d96dc4c7b54f2",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:47:55 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/52/31/25",
+   "status": 200,
+   "etag": "3d1f6f0a87042cd4cfeb4957fddb2bb9",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:47:55 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/52/32/20",
+   "status": 200,
+   "etag": "cfd8359e6d01a1e09c3b141459a79829",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:47:57 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/52/32/21",
+   "status": 200,
+   "etag": "0d69086359852aa64d523fdb18d5f91d",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:47:57 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/52/32/22",
+   "status": 200,
+   "etag": "96ea83807f7bd12ca2af82c8fc30bd55",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:47:57 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/52/32/23",
+   "status": 200,
+   "etag": "171d1acc41c0d88205f840b6c4761570",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:47:57 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/52/32/24",
+   "status": 200,
+   "etag": "de7aacd101aabb42782c30bdb541336c",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:47:57 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/52/32/25",
+   "status": 200,
+   "etag": "dd131d554c79c7e8d78f174e33d98222",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:47:57 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/52/32/26",
+   "status": 200,
+   "etag": "8b9ea01435e5b36e12d4893a13eed1ed",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:47:57 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/52/32/27",
+   "status": 200,
+   "etag": "6bbcc1e899e0bfc8f59c54ba4d4b6d6b",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:47:57 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/52/32/28",
+   "status": 200,
+   "etag": "824080e522cd99e51a5592a2624e86f8",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:47:57 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/52/32/29",
+   "status": 200,
+   "etag": "1f5d5b15db4f2920f059eda67e253eed",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:47:57 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/52/32/30",
+   "status": 200,
+   "etag": "b310c75cbcbb78453c7b79fefa9a91e3",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:47:57 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/52/32/31",
+   "status": 200,
+   "etag": "2092e1b7ee27f0a14271c831ae9f4893",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:47:57 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/52/33/27",
+   "status": 200,
+   "etag": "5344eb06c69c9c52c9a38f3ca5f57833",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:47:58 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/52/33/28",
+   "status": 200,
+   "etag": "ca90f42523d63d27544aaf613e2f3672",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:47:58 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/52/33/29",
+   "status": 200,
+   "etag": "b774b8706d60b3472b05887ce0637557",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:47:58 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/52/33/30",
+   "status": 200,
+   "etag": "91a42800b5fc35bef30c3b6123991d29",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:47:58 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/52/33/31",
+   "status": 200,
+   "etag": "31972ca5f0ff003d5a85391c01a02c95",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:47:58 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/53/29/13",
+   "status": 200,
+   "etag": "bd0a27c0ab7c9777402a318a7e186ffa",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:48:17 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/53/29/14",
+   "status": 200,
+   "etag": "c9b8f91818d5b5813c485d41045aab72",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:48:17 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/53/30/13",
+   "status": 200,
+   "etag": "2bc727105181f1275abd956edfae1618",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:48:18 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/53/30/14",
+   "status": 200,
+   "etag": "32cdbe471877dcf797feddafc3f7fc82",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:48:18 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/53/30/15",
+   "status": 200,
+   "etag": "268b54dd3dddaae7e91a7ef9e2f1453f",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:48:18 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/53/30/16",
+   "status": 200,
+   "etag": "fa4ecaf8aa0dbd189900e41b9867a92d",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:48:18 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/53/31/15",
+   "status": 200,
+   "etag": "e3ea691112f5781c3e6ba1afcdaf454c",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:48:19 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/53/31/16",
+   "status": 200,
+   "etag": "76d7fa83713871614062724b5acde47c",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:48:19 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/53/31/17",
+   "status": 200,
+   "etag": "f31a7e0b97134c732ea2c1b69d08f6d7",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:48:19 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/53/31/18",
+   "status": 200,
+   "etag": "805f566a9f31259c9060d18e16debc1c",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:48:19 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/53/31/19",
+   "status": 200,
+   "etag": "0d0ce2ea2f8259f356356f6fdaa57240",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:48:19 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/53/31/20",
+   "status": 200,
+   "etag": "ef9622da218175cfbd95096d81ee9129",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:48:19 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/53/31/21",
+   "status": 200,
+   "etag": "10293676949c19e3d97d0cad37dc9a3f",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:48:19 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/53/32/19",
+   "status": 200,
+   "etag": "7d0f27b92bbf89e72e9ad144e8954f80",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:48:20 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/53/32/20",
+   "status": 200,
+   "etag": "bfde867259a362da36d80e24029a55f9",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:48:20 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/53/32/21",
+   "status": 200,
+   "etag": "c536157abeac637bdfe3a531cb74675c",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:48:20 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/53/32/22",
+   "status": 200,
+   "etag": "1de638f7c349bd04eea1a5caabeb71cd",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:48:21 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/53/32/23",
+   "status": 200,
+   "etag": "d035a96c1b86f955f668418369c2c1d7",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:48:21 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/53/32/24",
+   "status": 200,
+   "etag": "7ec9617b0fedfb4a6efda02d60b5d02e",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:48:20 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/53/32/25",
+   "status": 200,
+   "etag": "fdfd3fb71fd6c3e1cb3351a4ef75c859",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:48:20 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/53/32/26",
+   "status": 200,
+   "etag": "c8eb1df4452ded9b0f792e03eaf7965d",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:48:21 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/53/32/27",
+   "status": 200,
+   "etag": "4998b322a8deb98f1fde207bcc6330a2",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:48:21 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/53/32/28",
+   "status": 200,
+   "etag": "425d9403b3a9009ff378e45d52d3e827",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:48:21 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/53/32/29",
+   "status": 200,
+   "etag": "73147f8d6d6bb7a8443951713858cce0",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:48:21 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/53/32/30",
+   "status": 200,
+   "etag": "8abb4c5c5186b71caa06514ef14cb338",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:48:21 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/53/32/31",
+   "status": 200,
+   "etag": "f64b95d15ddb8852340514d13b7de76a",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:48:21 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/53/33/25",
+   "status": 200,
+   "etag": "32c4fe2972ebd4e73a4e3c8063fdf7b4",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:48:22 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/53/33/26",
+   "status": 200,
+   "etag": "f0eca1144797ca4a9365d6342e7b0c4d",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:48:22 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/53/33/27",
+   "status": 200,
+   "etag": "c862cddb1f203afc128c215ccdf05323",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:48:22 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/53/33/28",
+   "status": 200,
+   "etag": "93fa41a5772025ef742b071f5f7482a6",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:48:22 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/54/29/13",
+   "status": 200,
+   "etag": "65f86cd975bb5e24f3e8069e08b78de1",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:48:42 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/54/29/14",
+   "status": 200,
+   "etag": "3e8b02b37693f31d3255562bd6cd28eb",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:48:42 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/54/30/13",
+   "status": 200,
+   "etag": "90a9a203314c52c183c180497e96f80e",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:48:43 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/54/30/14",
+   "status": 200,
+   "etag": "3d82c867dd93bfdbb5ac83dfa620ffad",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:48:43 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/54/30/15",
+   "status": 200,
+   "etag": "a0c079f300137ac353b2908f27ba461d",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:48:43 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/54/30/16",
+   "status": 200,
+   "etag": "8cd99a8e714f6c631fa32795d5130af5",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:48:43 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/54/30/17",
+   "status": 200,
+   "etag": "fb0c41aab46a3200030b94e7b148826b",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:48:43 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/54/30/18",
+   "status": 200,
+   "etag": "c388943f3215a9b036d4318a2e734f74",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:48:43 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/54/31/14",
+   "status": 200,
+   "etag": "3ce599188f06d56ed9c4cf251920c490",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:48:44 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/54/31/15",
+   "status": 200,
+   "etag": "7d29a3e5ab8c9fbe6ea9738e3cd95f82",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:48:45 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/54/31/16",
+   "status": 200,
+   "etag": "a56813905afa4b112f38bb5b7b545a1c",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:48:44 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/54/31/17",
+   "status": 200,
+   "etag": "a58a7a0510413f59537df35dba365415",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:48:44 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/54/31/18",
+   "status": 200,
+   "etag": "36d2719bf844dbb6482073de1c6f0852",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:48:44 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/54/31/19",
+   "status": 200,
+   "etag": "52d3a07372dd3f844726144e1c118577",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:48:45 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/54/31/20",
+   "status": 200,
+   "etag": "add92a9ba8190e1cddafd2761a40f996",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:48:45 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/54/31/21",
+   "status": 200,
+   "etag": "6b13a32ffc46bf9c175dc07e10ef3e6a",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:48:45 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/54/32/19",
+   "status": 200,
+   "etag": "cc691ee24a1a4a9df6acc579aeab7967",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:48:46 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/54/32/20",
+   "status": 200,
+   "etag": "988be87e8d6947a67d4b9ec2c2c7dce7",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:48:46 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/54/32/21",
+   "status": 200,
+   "etag": "9d6c5e084a1a058168cb0266c1b97658",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:48:46 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/54/32/22",
+   "status": 200,
+   "etag": "0e333844b18f35e2fbd10d0bf31b4c56",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:48:46 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/54/32/23",
+   "status": 200,
+   "etag": "b522b90dc2da6250f649fc9129057df7",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:48:46 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/54/32/24",
+   "status": 200,
+   "etag": "65b98487e53100b36c69757cb6ddafa4",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:48:46 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/54/32/25",
+   "status": 200,
+   "etag": "3e781e851afb228ac532b50ebae2a56c",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:48:46 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/54/32/26",
+   "status": 200,
+   "etag": "5cf02ddc9e6cf6901eee9d5208da3574",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:48:46 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/54/32/27",
+   "status": 200,
+   "etag": "8b8034295b6b9e4a78f64d62eb223c04",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:48:46 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/54/32/28",
+   "status": 200,
+   "etag": "9ff835bab2d4731e23682bc7f47d3c77",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:48:46 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/54/32/29",
+   "status": 200,
+   "etag": "881832372fe4b03f152ccc590e0836a3",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:48:46 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/54/32/30",
+   "status": 200,
+   "etag": "be2915f85635d4164ac4358e26169cd5",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:48:46 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/54/32/31",
+   "status": 200,
+   "etag": "03e7833632b7e6eb766e3e52ae3b354f",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:48:46 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/54/33/24",
+   "status": 200,
+   "etag": "547d7eb2c3a3fb2e55ccddc8285d9496",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:48:47 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/54/33/25",
+   "status": 200,
+   "etag": "d3159bbea3a71629eb11f6a361860989",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:48:47 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/54/33/26",
+   "status": 200,
+   "etag": "c54523efa618bc317831d569a9c9eba0",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:48:47 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/54/33/27",
+   "status": 200,
+   "etag": "aa583cfba1adebe396699aca3cad0c67",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:48:47 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/54/33/28",
+   "status": 200,
+   "etag": "4070c2b9a380e24a4dda481224b99d33",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:48:47 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/54/33/29",
+   "status": 200,
+   "etag": "8f91c7ee770b8e3fb3f4bc6543e84e1a",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:48:47 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/54/33/30",
+   "status": 200,
+   "etag": "30a25f5bf2eb7dbdd249679ffe4d3bb8",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:48:47 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/55/29/13",
+   "status": 200,
+   "etag": "9cf531eb1588751233be4957f73e91a7",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:49:07 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/55/29/14",
+   "status": 200,
+   "etag": "b120f8fc9394e8b44555a58f8596f21b",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:49:07 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/55/30/13",
+   "status": 200,
+   "etag": "74c9857ff182bf025b506056e203faaa",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:49:08 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/55/30/14",
+   "status": 200,
+   "etag": "94b0f1deaa6882427caf39d3acf108c2",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:49:08 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/55/30/15",
+   "status": 200,
+   "etag": "db1c527d5de4138fedc4b1b1095f32d5",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:49:09 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/55/30/16",
+   "status": 200,
+   "etag": "aade1ab551e40ea8565bd0f18699583d",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:49:09 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/55/30/17",
+   "status": 200,
+   "etag": "2466dbf676e0415f012cc05abda866da",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:49:09 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/55/30/18",
+   "status": 200,
+   "etag": "f8790220df5a9abaaae2bb9d111b394a",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:49:09 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/55/31/14",
+   "status": 200,
+   "etag": "7021b6741e41685dec2923b841e2fddb",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:49:10 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/55/31/15",
+   "status": 200,
+   "etag": "8f99080a5a8ba32bec17792afc054b31",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:49:10 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/55/31/16",
+   "status": 200,
+   "etag": "a35df9375d21aa33d908e411c219e106",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:49:10 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/55/31/17",
+   "status": 200,
+   "etag": "b66d7e1e341c9f109502a844585f97ac",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:49:10 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/55/31/18",
+   "status": 200,
+   "etag": "9085d414828cf40c020e16324b47e657",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:49:10 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/55/31/19",
+   "status": 200,
+   "etag": "1f57b0bc091dde334995cce179da45ba",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:49:10 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/55/31/20",
+   "status": 200,
+   "etag": "448abf71c96b9ee4017a2fecc0660aaf",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:49:10 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/55/31/21",
+   "status": 200,
+   "etag": "db32b9c1244de9e324f4d135ddb7ec8e",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:49:10 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/55/31/22",
+   "status": 200,
+   "etag": "5f5b8c8e4150c619e8af4e0fe41d35c3",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:49:10 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/55/32/21",
+   "status": 200,
+   "etag": "8599d68a6846395a5fc2ef42fe442cc0",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:49:11 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/55/32/22",
+   "status": 200,
+   "etag": "9933eb7f0aef137d8308588e710ad9f3",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:49:11 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/55/32/23",
+   "status": 200,
+   "etag": "ddb16294d717a0037992a193648e455e",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:49:11 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/55/32/24",
+   "status": 200,
+   "etag": "089a18e244e20c0ef53a8133c38b40bf",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:49:11 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/55/32/25",
+   "status": 200,
+   "etag": "d263f8d8e5893e5baa7d0720daa2137e",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:49:11 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/55/32/26",
+   "status": 200,
+   "etag": "a5679000296016d40d2ec0e9b414efdd",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:49:11 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/55/32/29",
+   "status": 200,
+   "etag": "9f00903af81c89e0bf8242efcd9756ca",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:49:12 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/55/32/30",
+   "status": 200,
+   "etag": "6a7f789cd6f38e8641df887b73bbf3ee",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:49:12 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/55/33/24",
+   "status": 200,
+   "etag": "686da3f5703a6dcbcc5d9273489adf1a",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:49:13 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/55/33/25",
+   "status": 200,
+   "etag": "fa9d70e1efc44889f7638de904d866b9",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:49:13 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/55/33/26",
+   "status": 200,
+   "etag": "36077d364c00e6fdf2cc79009da0538d",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:49:13 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/55/33/27",
+   "status": 200,
+   "etag": "c79847fa7d28ad358c0b2de4588d7e9f",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:49:13 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/55/33/28",
+   "status": 200,
+   "etag": "3f7f4cc5d031b46fc6371803f02fe8df",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:49:13 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/55/33/29",
+   "status": 200,
+   "etag": "a705d5efb154ce6636f415ecfdc69d9d",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:49:13 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/55/33/30",
+   "status": 200,
+   "etag": "ac1f09af7d8deead4c55dcbf81dda733",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:49:13 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/56/29/13",
+   "status": 200,
+   "etag": "267e093ed835e688f085a0698472efd4",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:49:32 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/56/30/13",
+   "status": 200,
+   "etag": "410c4172f38165198b1a346683977766",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:49:33 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/56/30/14",
+   "status": 200,
+   "etag": "ec33b3ee25bc112745c7e089593b97ff",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:49:33 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/56/30/15",
+   "status": 200,
+   "etag": "b182428fff64efc6060bda814ff1b67d",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:49:33 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/56/31/14",
+   "status": 200,
+   "etag": "3cdc3e8717d9d582ac4eabea8a0f9305",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:49:35 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/56/31/15",
+   "status": 200,
+   "etag": "752875f8975a0ec782af27e243368cda",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:49:35 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/56/31/16",
+   "status": 200,
+   "etag": "60d6bfa17ae375735a1402e54c61959c",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:49:35 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/56/31/17",
+   "status": 200,
+   "etag": "f984382434f96b90d671ce606f5c1c76",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:49:35 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/56/31/18",
+   "status": 200,
+   "etag": "313818928ad33474263f7a688c7c9a3c",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:49:35 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/56/31/19",
+   "status": 200,
+   "etag": "00f5c2dee82de20a4bc0b9cfe6b62556",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:49:35 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/56/31/20",
+   "status": 200,
+   "etag": "5c06ca99fd25676d3139315f7ab211e5",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:49:35 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/56/31/21",
+   "status": 200,
+   "etag": "e61cae7dd0edb27a9aae393526eeddaf",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:49:35 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/56/31/22",
+   "status": 200,
+   "etag": "6b744457ac1156c14955018602a8105b",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:49:36 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/56/31/23",
+   "status": 200,
+   "etag": "195544b9b02a350ae938a17b0dd2f9cb",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:49:36 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/56/32/22",
+   "status": 200,
+   "etag": "1059601fe7ffbb460a4a34c581b6448a",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:49:37 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/56/32/23",
+   "status": 200,
+   "etag": "935c2571b8e4baa6a7103387220b1c8f",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:49:37 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/56/32/24",
+   "status": 200,
+   "etag": "adc9edff055580d76500f734ce62dd28",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:49:37 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/56/32/25",
+   "status": 200,
+   "etag": "4c35540a1fdc65d944a69284d26f0e01",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:49:37 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/56/32/26",
+   "status": 200,
+   "etag": "c52751e1dacef54ef3ae2fc45d3c442d",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:49:37 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/56/32/27",
+   "status": 200,
+   "etag": "aaf3f216e4c4fc03bbdbf0db20ff593a",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:49:37 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/56/32/28",
+   "status": 200,
+   "etag": "48441294f67ab153f3096bbf3fc732df",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:49:37 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/56/32/29",
+   "status": 200,
+   "etag": "b044f91caaea054a3cfad61577dcb482",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:49:37 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/56/32/30",
+   "status": 200,
+   "etag": "3c7f92240d02f0e599cbaca96c6f6f53",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:49:38 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/56/33/24",
+   "status": 200,
+   "etag": "47e7174bc41075334e500f9c2958e72a",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:49:39 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/56/33/25",
+   "status": 200,
+   "etag": "87500a951bb1ae6d1565cc3de310b4e9",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:49:39 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/56/33/26",
+   "status": 200,
+   "etag": "72afbcefa7230e26b34ef00f914e8b32",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:49:39 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/56/33/27",
+   "status": 200,
+   "etag": "e21bf7c41432296650076e0e1961d5ab",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:49:39 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/56/33/28",
+   "status": 200,
+   "etag": "6cf475dd6bed1eaeda0aa5d124c4f1c6",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:49:39 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/56/33/29",
+   "status": 200,
+   "etag": "87fef592cc3e35016a91e64eb72187f2",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:49:39 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/56/33/30",
+   "status": 200,
+   "etag": "610525dbfb43de2d111f74ca81369438",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:49:39 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/57/29/12",
+   "status": 200,
+   "etag": "8b8aff8b17793d9b523bad9c4f320898",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:49:58 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/57/29/13",
+   "status": 200,
+   "etag": "06695d72271ce40b8e9f001b45ed6998",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:49:58 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/57/30/12",
+   "status": 200,
+   "etag": "bd22b42051600e9f2a94c78551eb8e13",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:50:00 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/57/30/13",
+   "status": 200,
+   "etag": "4235ad11067ad0f7edef0111c9cba9db",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:50:01 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/57/30/14",
+   "status": 200,
+   "etag": "52902a43dbaedb462cb7ce9835ec11a7",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:50:01 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/57/31/12",
+   "status": 200,
+   "etag": "c78f64107abc10e09c138fc2d2e76f15",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:50:02 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/57/31/13",
+   "status": 200,
+   "etag": "fb7ee3af82220ca71d963dd367181312",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:50:02 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/57/31/14",
+   "status": 200,
+   "etag": "07f7a838ae2e6213ce0e86a53473ba2d",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:50:02 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/57/31/15",
+   "status": 200,
+   "etag": "7dd8d4b6ff62e6b827675827edcc26b1",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:50:02 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/57/31/16",
+   "status": 200,
+   "etag": "b1eacbce7d66de4dcbea51568eb2a0e2",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:50:02 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/57/31/17",
+   "status": 200,
+   "etag": "694a3fb2260fc0e97031ce33ec848ec0",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:50:02 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/57/31/18",
+   "status": 200,
+   "etag": "ced40703a0c06093d4076ac2186cbd8b",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:50:02 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/57/31/19",
+   "status": 200,
+   "etag": "552661daaf52500740bf31b4c5655619",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:50:02 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/57/31/20",
+   "status": 200,
+   "etag": "463666e0949f6f5cc5bb4844dfd68c71",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:50:02 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/57/31/21",
+   "status": 200,
+   "etag": "345bd9dae43c5b5f4b362e89e677c307",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:50:02 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/57/31/22",
+   "status": 200,
+   "etag": "ec4508c030c470321746f99320657f8c",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:50:02 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/57/31/23",
+   "status": 200,
+   "etag": "b07190005c9f2151bb8a858ba353e0d4",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:50:02 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/57/32/12",
+   "status": 200,
+   "etag": "8940a6481913a913e1e20baba897ce1f",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:50:03 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/57/32/16",
+   "status": 200,
+   "etag": "a9d49b6802e252c211189cd5de19af3c",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:50:03 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/57/32/21",
+   "status": 200,
+   "etag": "ab8782e4eff0b54fab7b22a6b95b5bc0",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:50:03 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/57/32/22",
+   "status": 200,
+   "etag": "af0b2e649e8fc852162692e0aaa4406d",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:50:03 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/57/32/23",
+   "status": 200,
+   "etag": "33540a0bad460f64d35edc4cdbbe7bd4",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:50:03 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/57/32/24",
+   "status": 200,
+   "etag": "f27091b7233aabc617b4f4d2e38f6e8a",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:50:03 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/57/32/25",
+   "status": 200,
+   "etag": "559b08dc50c88094d153c166d993b20f",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:50:03 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/57/32/26",
+   "status": 200,
+   "etag": "9440457856f18c14e686a9771291d3ca",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:50:03 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/57/32/27",
+   "status": 200,
+   "etag": "ade84d8b5021875cfd89212803a15c5b",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:50:03 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/57/32/28",
+   "status": 200,
+   "etag": "fff53cfeda4e8478bb03610e1c4e269e",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:50:03 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/57/32/29",
+   "status": 200,
+   "etag": "5c7479c5cd7f20c1d80459aa3f5d784f",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:50:03 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/57/32/30",
+   "status": 200,
+   "etag": "4841b49e6a1688c106a2694992f55c46",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:50:03 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/57/33/28",
+   "status": 200,
+   "etag": "dd20f33eb19612e497de89a3ab4bf19d",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:50:05 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/57/33/29",
+   "status": 200,
+   "etag": "24b75d8f8f3d6b61aab8028521c7f15b",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:50:05 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/58/30/12",
+   "status": 200,
+   "etag": "b56bd6d9d9594ccc40791e0838facff1",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:50:26 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/58/30/13",
+   "status": 200,
+   "etag": "1ce945e319ed0c3a581e3e8ca7c1c5e1",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:50:26 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/58/30/14",
+   "status": 200,
+   "etag": "d387449c60b6f81141c08eb16adba731",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:50:26 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/58/31/12",
+   "status": 200,
+   "etag": "67373ff129cad51ac0ba3aa3fa0dd8c3",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:50:27 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/58/31/13",
+   "status": 200,
+   "etag": "ec84b1a4f21cf498e11b301f96d8854e",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:50:27 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/58/31/14",
+   "status": 200,
+   "etag": "e615c664c4bccaa763e207732194f6fd",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:50:27 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/58/31/15",
+   "status": 200,
+   "etag": "21888f7cadad13d9be959fe26c618d46",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:50:27 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/58/31/16",
+   "status": 200,
+   "etag": "d8c07eff183dc722d7bcc635057410cb",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:50:27 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/58/31/17",
+   "status": 200,
+   "etag": "5e967a8b62209e5fb505a673c561a392",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:50:27 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/58/31/18",
+   "status": 200,
+   "etag": "1f8b05e4743cfec782f7f1baeb290d15",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:50:27 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/58/31/19",
+   "status": 200,
+   "etag": "816a524ee61d067422542b791731847a",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:50:27 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/58/31/20",
+   "status": 200,
+   "etag": "e6b5db7d9b93edb604a90667136c0802",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:50:28 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/58/31/21",
+   "status": 200,
+   "etag": "6ca81ef57efe7a6680ca9e499fedf0da",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:50:28 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/58/31/22",
+   "status": 200,
+   "etag": "2cfa5d60655abbb0dd1ea64fe772db1c",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:50:28 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/58/31/23",
+   "status": 200,
+   "etag": "eef20716d01ec3c7360c70722534b8e0",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:50:28 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/58/32/11",
+   "status": 200,
+   "etag": "3dc13f9160e6652169b7d1ec1479f62a",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:50:29 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/58/32/12",
+   "status": 200,
+   "etag": "7beb30e5ac3a98e084124913571b5b63",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:50:29 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/58/32/13",
+   "status": 200,
+   "etag": "bf0beafad47cf97ae5cd6aef16c39073",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:50:29 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/58/32/14",
+   "status": 200,
+   "etag": "5cc13c49674cddfc67b196d3fece9ceb",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:50:29 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/58/32/15",
+   "status": 200,
+   "etag": "dc772ffa8ade868f2022828dd5e824f8",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:50:29 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/58/32/16",
+   "status": 200,
+   "etag": "f93ae57c4ca579e36a821bf97f08898f",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:50:29 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/58/32/17",
+   "status": 200,
+   "etag": "01641818564f7054f1950f8c8fbe33e7",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:50:29 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/58/32/18",
+   "status": 200,
+   "etag": "ba8fa09214eb86f0cc570587f35754ad",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:50:29 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/58/32/19",
+   "status": 200,
+   "etag": "3aa5c15610b2d7214162016ddbc54766",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:50:29 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/58/32/20",
+   "status": 200,
+   "etag": "62cd3b90d2e5f98da70ec93821d47047",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:50:29 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/58/32/21",
+   "status": 200,
+   "etag": "7c06c24fcd3419b980f0d418b844278c",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:50:29 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/58/32/22",
+   "status": 200,
+   "etag": "7a877138010fe95f636a0bf5eb6a9350",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:50:29 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/58/32/23",
+   "status": 200,
+   "etag": "cf9dcd6fb0554b270fb74602f89765c2",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:50:29 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/58/32/24",
+   "status": 200,
+   "etag": "4e6a119684bf5b51f8f056048118d153",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:50:29 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/58/32/25",
+   "status": 200,
+   "etag": "cbbb6686153ff07598b5ad3e28fccbb6",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:50:29 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/58/32/26",
+   "status": 200,
+   "etag": "ad90f9097f4f28c7604a5abbe2d95863",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:50:29 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/58/32/27",
+   "status": 200,
+   "etag": "05189f12eb4650058a6ee7a8256ae6b2",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:50:29 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/58/32/28",
+   "status": 200,
+   "etag": "0ece15583d58545e4cb3c2b0dd8436c0",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:50:29 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/58/32/29",
+   "status": 200,
+   "etag": "b30822876e9953e4d1911b1e1b4902ae",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:50:29 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/58/32/30",
+   "status": 200,
+   "etag": "42cd4fd6425cb56640669cc1d62310b5",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:50:29 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/58/33/11",
+   "status": 200,
+   "etag": "ba5109fb05417845a43500033fd82876",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:50:30 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/58/33/12",
+   "status": 200,
+   "etag": "bf9f5c86c529d21a4901984bca5c2d6a",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:50:30 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/59/31/20",
+   "status": 200,
+   "etag": "6b7ad00ac3b40c62ca5c9d339fc64d42",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:50:53 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/59/31/21",
+   "status": 200,
+   "etag": "12e885020c4e4745ef81bfb7daefa02c",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:50:53 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/59/31/22",
+   "status": 200,
+   "etag": "015aefb51228b912475238886a745592",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:50:53 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/59/32/11",
+   "status": 200,
+   "etag": "0b689762addeae3c1c61bfcccff576e7",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:50:55 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/59/32/12",
+   "status": 200,
+   "etag": "aab7e500818bafadfd561b28d04d684e",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:50:54 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/59/32/13",
+   "status": 200,
+   "etag": "bc8ab27a06b19d95626a7450050ad162",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:50:54 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/59/32/14",
+   "status": 200,
+   "etag": "04822b12479d0162cee4cfa01d9a8281",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:50:55 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/59/32/15",
+   "status": 200,
+   "etag": "ef9048f520f119e4f972a8cd6b4cdb05",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:50:55 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/59/32/16",
+   "status": 200,
+   "etag": "7e9b13a2ff02c7f6430554616741000c",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:50:55 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/59/32/17",
+   "status": 200,
+   "etag": "82242181830a604f6d65312d6728dfe7",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:50:55 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/59/32/18",
+   "status": 200,
+   "etag": "488c0e315e121aeed1a59f32d3c95638",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:50:55 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/59/32/19",
+   "status": 200,
+   "etag": "946f1283348acdcdb32d20cfd01edc90",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:50:55 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/59/32/20",
+   "status": 200,
+   "etag": "96c1db006d4417ec1323603cdd818aee",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:50:55 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/59/32/21",
+   "status": 200,
+   "etag": "48be20107a2b77538cedeff16ffbdd44",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:50:55 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/59/32/22",
+   "status": 200,
+   "etag": "8dfefb88a0d4bbbebaddcde649a4c53f",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:50:55 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/59/32/23",
+   "status": 200,
+   "etag": "31cd33e73a14c1bc6604064d4e977477",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:50:55 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/59/32/24",
+   "status": 200,
+   "etag": "cb8f954dcfdf860ab2a5e18dc3e04309",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:50:55 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/59/32/25",
+   "status": 200,
+   "etag": "02898248a76296ed43ecf7cf1309e1b8",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:50:55 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/59/32/26",
+   "status": 200,
+   "etag": "a32276957dd800f5aed5bb67fbacc4d2",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:50:55 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/59/32/27",
+   "status": 200,
+   "etag": "cf37240575bd9f84642ac258ace211d9",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:50:55 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/59/32/28",
+   "status": 200,
+   "etag": "7870b67e96b29d9c7b9f6722f3a5fedb",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:50:55 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/59/32/29",
+   "status": 200,
+   "etag": "5bb31606724424f450fd41bbc06b2480",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:50:55 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/59/32/30",
+   "status": 200,
+   "etag": "ef51886bb75edfd979e78610978103cd",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:50:55 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/59/33/11",
+   "status": 200,
+   "etag": "3142957e00e276c016feb23c220df1d7",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:50:56 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/59/33/12",
+   "status": 200,
+   "etag": "60adadf134d7274b339bbfd65b7df110",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:50:56 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/59/33/13",
+   "status": 200,
+   "etag": "cf9bb325a46ae0cdd28c5edde5894e33",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:50:56 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/59/33/14",
+   "status": 200,
+   "etag": "f1bae7da19ab279277a73f031cd510d5",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:50:56 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/60/32/13",
+   "status": 200,
+   "etag": "60bd416fa6da44282b2e9b1b0c2ee653",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:51:27 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/60/32/14",
+   "status": 200,
+   "etag": "8ed051c2864a90f0833f716f6cd1ae6b",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:51:27 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/60/32/15",
+   "status": 200,
+   "etag": "376e49633d58e67b45c60b5c6a5d44d3",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:51:27 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/60/32/16",
+   "status": 200,
+   "etag": "1dbe104080a121e012b840b08ab76712",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:51:27 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/60/32/17",
+   "status": 200,
+   "etag": "3fa5bf7c0f448d91e53cdac75f05b9a3",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:51:27 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/60/32/18",
+   "status": 200,
+   "etag": "c6307d2350c6da187d025637237b3c65",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:51:27 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/60/32/19",
+   "status": 200,
+   "etag": "51e3c3a4c69be88ac8ef8d0266640afc",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:51:27 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/60/32/20",
+   "status": 200,
+   "etag": "d561f49b1c438fdbcff4de60b2d77b35",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:51:27 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/60/32/21",
+   "status": 200,
+   "etag": "6086671dfb8b3c863d5884cf51b00047",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:51:27 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/60/32/22",
+   "status": 200,
+   "etag": "52723cf29d86267a9a801d23c7705ec5",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:51:28 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/60/32/23",
+   "status": 200,
+   "etag": "fe01b70f6cd7550433d625e56bee8347",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:51:28 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/60/32/24",
+   "status": 200,
+   "etag": "15ccca9e084979514698bcb50c9d33f4",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:51:28 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/60/32/25",
+   "status": 200,
+   "etag": "bd530a9e1e0b9a901b7097bef8abf16d",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:51:28 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/60/32/26",
+   "status": 200,
+   "etag": "fb48606ccc5c5bba3be45d7544a7a69d",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:51:28 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/60/32/27",
+   "status": 200,
+   "etag": "97f51e3b7945285f82b571fa22658136",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:51:28 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/60/32/28",
+   "status": 200,
+   "etag": "02b29757e4594e4bfa126316ef1364b6",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:51:28 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/60/32/29",
+   "status": 200,
+   "etag": "aa189e8cfbe4b1fffb9ee2efdddb2cc5",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:51:28 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/60/32/30",
+   "status": 200,
+   "etag": "1e98a084a68a9ec61292548d1dd5ac8c",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:51:28 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/60/33/11",
+   "status": 200,
+   "etag": "8e30c39f4f14403d374f4e50b2b14444",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:51:28 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/60/33/12",
+   "status": 200,
+   "etag": "434b58ddaccb7409cc560879ddbe433b",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:51:28 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/60/33/13",
+   "status": 200,
+   "etag": "9de98df988ea9fd8fa89d92fac49e280",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:51:29 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/60/33/14",
+   "status": 200,
+   "etag": "5d333f896c1bc35791e954e4fde3c10c",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:51:29 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/60/33/15",
+   "status": 200,
+   "etag": "27fc54bb2537e8d9e196f439d9fa5d78",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:51:29 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/60/33/22",
+   "status": 200,
+   "etag": "37ab5abeb8206ebe706615a7fe05d81d",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:51:29 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/60/33/23",
+   "status": 200,
+   "etag": "3bd54335bac62e2408ab7f4103c89efe",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:51:29 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/60/33/24",
+   "status": 200,
+   "etag": "e88032debd2e35fcd8baa367eef03a9d",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:51:29 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/60/33/25",
+   "status": 200,
+   "etag": "99faa051d00644f8497948845bf6c0bf",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:51:29 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/60/33/26",
+   "status": 200,
+   "etag": "581f232b5f385cd2c4ffbeca81e52309",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:51:29 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/60/33/27",
+   "status": 200,
+   "etag": "ca54870e65d253b6c871138a87e5a98d",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:51:29 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/60/33/28",
+   "status": 200,
+   "etag": "e4271b340c2b00e85b752fe13999e1bb",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:51:29 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/60/33/29",
+   "status": 200,
+   "etag": "1808b7ed98dc6500eda28f693f29dff6",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:51:29 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/60/33/30",
+   "status": 200,
+   "etag": "4f0bf5eccb7e1ea547546e6b2f7e24b8",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:51:29 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/60/34/11",
+   "status": 200,
+   "etag": "c6eaf756717dd7e5b39ec68fb10c29ba",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:51:30 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/61/32/13",
+   "status": 200,
+   "etag": "bf66d1999e40513bcec3ecc891e2f2ad",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:51:52 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/61/32/14",
+   "status": 200,
+   "etag": "cb8c2ce6cfb96a57b185d15fbfb0a843",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:51:52 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/61/32/15",
+   "status": 200,
+   "etag": "6936217de6ab8bdec9d182cfd15c23c9",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:51:52 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/61/32/16",
+   "status": 200,
+   "etag": "3480f201dfdb554157592598b466bc54",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:51:52 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/61/32/17",
+   "status": 200,
+   "etag": "f35e4a7108988ecd8de3cdcf9bac5b61",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:51:52 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/61/32/18",
+   "status": 200,
+   "etag": "dc6ce4cc6298c0170eb022938e7b2e7b",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:51:52 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/61/32/19",
+   "status": 200,
+   "etag": "b06a023f23f7d0fe8f35962061f4dae3",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:51:52 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/61/32/20",
+   "status": 200,
+   "etag": "18e06acf41c593aea65fd05d0c8117c0",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:51:52 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/61/32/21",
+   "status": 200,
+   "etag": "e3bd5f06d1600b6dd9944999a2ac5791",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:51:52 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/61/32/22",
+   "status": 200,
+   "etag": "ba6bdbdec3affdcd2864360dfe58c15e",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:51:52 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/61/32/23",
+   "status": 200,
+   "etag": "c434bc736a7f92cf1e30f0f943461c84",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:51:53 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/61/32/24",
+   "status": 200,
+   "etag": "adb27bc1fb3daba57857a5a266ef9fa1",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:51:52 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/61/32/25",
+   "status": 200,
+   "etag": "8de79af8627ed3561548ec1d42bc53be",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:51:52 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/61/32/26",
+   "status": 200,
+   "etag": "2426cb133d0efde264bdb994711ee38e",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:51:52 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/61/32/27",
+   "status": 200,
+   "etag": "d793280d4f2bb388066e9bc9d29adda8",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:51:53 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/61/32/28",
+   "status": 200,
+   "etag": "5589565e8d9d8e8fedecf53373278ecc",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:51:53 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/61/32/29",
+   "status": 200,
+   "etag": "009142ea78bbbf39d22200d65920555b",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:51:53 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/61/32/30",
+   "status": 200,
+   "etag": "b6f0f5807c662325b13fc45cde675348",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:51:53 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/61/33/11",
+   "status": 200,
+   "etag": "ad1e557b0993f3cb6dab6a9cf7593385",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:51:54 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/61/33/12",
+   "status": 200,
+   "etag": "a7a7fd739c682bef885ac0a6fa571f4c",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:51:54 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/61/33/13",
+   "status": 200,
+   "etag": "fcd464a84687107094b13b9ddee5dc13",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:51:54 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/61/33/14",
+   "status": 200,
+   "etag": "9db375845bf83a447f0335c94769285a",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:51:54 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/61/33/15",
+   "status": 200,
+   "etag": "33a9476b1bc8d683cfe0bbb8efa792d4",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:51:54 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/61/33/16",
+   "status": 200,
+   "etag": "0a633b106b7b6ba0cd31a3daeff60392",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:51:54 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/61/33/17",
+   "status": 200,
+   "etag": "6ec0f38ca5385e9f19a25fb98cd470b7",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:51:54 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/61/33/18",
+   "status": 200,
+   "etag": "280e7d95bdd1af71baf442f6d70e0ae4",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:51:54 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/61/33/19",
+   "status": 200,
+   "etag": "eef9132d855ced8d3730ece33c828747",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:51:54 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/61/33/20",
+   "status": 200,
+   "etag": "a1767dcd8feea711d15c63f10d3e8206",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:51:54 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/61/33/21",
+   "status": 200,
+   "etag": "b7d5288d0c41521b0d4bccf8ab4e97b5",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:51:54 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/61/33/22",
+   "status": 200,
+   "etag": "ab560cc38ea5c14ae53ea1b6ed51745d",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:51:54 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/61/33/23",
+   "status": 200,
+   "etag": "db8969441497a8c0359bb69416ee6849",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:51:54 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/61/33/24",
+   "status": 200,
+   "etag": "a2144bca431df54a291a3b628c5f1af6",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:51:54 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/61/33/25",
+   "status": 200,
+   "etag": "a3b0542a15d9966d72f9f598bd98d5b9",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:51:54 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/61/33/26",
+   "status": 200,
+   "etag": "3b7128d6cd9f707805549b67681fc64e",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:51:54 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/61/33/27",
+   "status": 200,
+   "etag": "cea3713c688a67b15a5de45e90fad6a9",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:51:54 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/61/33/28",
+   "status": 200,
+   "etag": "9b4835f93908d2e6cd01db8455e6e858",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:51:54 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/61/33/29",
+   "status": 200,
+   "etag": "7d9ca743ea4bcc6b00dbbe401ee99dd5",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:51:54 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/61/33/30",
+   "status": 200,
+   "etag": "ec3ac28ffc36e2b0da6046871f9d50f2",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:51:54 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/62/32/15",
+   "status": 200,
+   "etag": "12fb931ceb486be477acc68da7687f90",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:52:19 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/62/32/16",
+   "status": 200,
+   "etag": "726e76e239bdff096a2bd635f64d5d46",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:52:19 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/62/32/17",
+   "status": 200,
+   "etag": "6236131b9f91c4addd411838d6ca664c",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:52:19 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/62/32/18",
+   "status": 200,
+   "etag": "37244592bb85c904076abdbb5bd4e296",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:52:19 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/62/32/19",
+   "status": 200,
+   "etag": "8ab37ab1aa53bf4a0c08beab0c0ebbf6",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:52:19 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/62/32/20",
+   "status": 200,
+   "etag": "9c844dc480e1f4310bfcac2c3608184f",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:52:19 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/62/32/21",
+   "status": 200,
+   "etag": "d248cee90af9cc74bf13851946fa5df5",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:52:19 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/62/32/22",
+   "status": 200,
+   "etag": "54b7ce5e9a2cb519bde3cbe78e74e7fb",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:52:19 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/62/32/23",
+   "status": 200,
+   "etag": "6ca2334ddd7067b9efdd52188ff9115f",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:52:19 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/62/32/24",
+   "status": 200,
+   "etag": "c9b1d7c08f7549a0a720ab08e9c55c81",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:52:19 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/62/32/25",
+   "status": 200,
+   "etag": "10659bffa30bf7e8064951cea78d5358",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:52:19 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/62/32/26",
+   "status": 200,
+   "etag": "61448062a7bd6c8e0bffdb38c80b25e0",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:52:19 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/62/32/27",
+   "status": 200,
+   "etag": "1d9444b7bf3035f4967ee1a860ca0493",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:52:19 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/62/32/28",
+   "status": 200,
+   "etag": "577869fb83f48c0fd2e52051ebc4cb82",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:52:19 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/62/32/29",
+   "status": 200,
+   "etag": "180c3c57cc468873b158ec52d90ac3f8",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:52:19 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/62/32/30",
+   "status": 200,
+   "etag": "e2bbda2d611d06e7a620e6ab2178df46",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:52:19 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/62/33/13",
+   "status": 200,
+   "etag": "f5e26e7484b9f92748bf4687958885ac",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:52:20 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/62/33/14",
+   "status": 200,
+   "etag": "b3a86de70e441727e0c8820f897734cf",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:52:20 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/62/33/15",
+   "status": 200,
+   "etag": "eeaef1fcceb4f4d1e2b2617512c6cf97",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:52:20 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/62/33/16",
+   "status": 200,
+   "etag": "ddd40d24df2800f1c4adf22ed6012f40",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:52:20 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/62/33/17",
+   "status": 200,
+   "etag": "edd8b92b47bdd73b49bb8dd7b188f265",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:52:20 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/62/33/18",
+   "status": 200,
+   "etag": "6a0a8185fd709ef28e73e89e28af7209",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:52:20 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/62/33/19",
+   "status": 200,
+   "etag": "309be0f384c9bd53f16516ccc4c3a14a",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:52:20 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/62/33/20",
+   "status": 200,
+   "etag": "d828f3f91d0d0be12a1f546e2766d1fa",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:52:20 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/62/33/21",
+   "status": 200,
+   "etag": "4225513c46ce96a90aad9d13dd770507",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:52:20 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/62/33/22",
+   "status": 200,
+   "etag": "be6e6d6fb24e603139b8bdc325967cfd",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:52:20 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/62/33/23",
+   "status": 200,
+   "etag": "b696c481ca1b936e448123e325ed9e6c",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:52:20 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/62/33/24",
+   "status": 200,
+   "etag": "79bc72d3e22f85d76b257879be40f41a",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:52:20 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/62/33/25",
+   "status": 200,
+   "etag": "86eb2a28ed8b9e32a711c962484dc23a",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:52:20 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/62/33/26",
+   "status": 200,
+   "etag": "8e48cfa45f2c541038316644e6d5bd20",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:52:20 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/62/33/27",
+   "status": 200,
+   "etag": "4138c87d116d8173648a31a7f42d3706",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:52:20 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/62/33/28",
+   "status": 200,
+   "etag": "5995d45de19ac29bd13c4c6c7ffe9962",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:52:20 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/62/33/29",
+   "status": 200,
+   "etag": "7c74294980778f95e180bb867c7a7182",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:52:20 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/62/33/30",
+   "status": 200,
+   "etag": "95406ae48e334475e8f557f60ad4a516",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:52:20 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/63/32/20",
+   "status": 200,
+   "etag": "c86b62cc42efc9a46caabacd20f06420",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:52:47 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/63/32/21",
+   "status": 200,
+   "etag": "aca76b3c3bc6b969dc338211d2187071",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:52:47 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/63/32/22",
+   "status": 200,
+   "etag": "e4adf59c28a89cd9259322ff61037b0a",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:52:47 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/63/32/23",
+   "status": 200,
+   "etag": "288013976c59d393f92863710b8101c5",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:52:47 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/63/32/24",
+   "status": 200,
+   "etag": "b7c4d5c50e796c60d0e619349b382ec7",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:52:47 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/63/32/25",
+   "status": 200,
+   "etag": "f20d94b6db4d18421c12b57f37769d19",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:52:47 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/63/32/26",
+   "status": 200,
+   "etag": "731bdc2354c671162857eb5708304ffc",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:52:47 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/63/32/27",
+   "status": 200,
+   "etag": "5755dc5ebbdbd8bf5e1661a41ce05c36",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:52:47 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/63/32/28",
+   "status": 200,
+   "etag": "c655b8c906978f9d4cfd8b71b5cbc7b7",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:52:47 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/63/32/29",
+   "status": 200,
+   "etag": "48331511a16286d643b9c1d9c4d467d3",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:52:47 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/63/32/30",
+   "status": 200,
+   "etag": "7026ae7b7d5db15e40695f051de072b2",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:52:47 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/63/33/17",
+   "status": 200,
+   "etag": "5f9cd78f8901bfffcb46d82bd8e41fdf",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:52:48 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/63/33/18",
+   "status": 200,
+   "etag": "d7890db35a18e730125a8b48b572679b",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:52:48 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/63/33/19",
+   "status": 200,
+   "etag": "9b660ce34c141e1d49aa6302e6b4fb18",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:52:48 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/63/33/20",
+   "status": 200,
+   "etag": "30902376cfb43490fc6befb807a9c2f9",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:52:48 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/63/33/21",
+   "status": 200,
+   "etag": "0046b8c33b27473b6d893fdbc0bd0266",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:52:48 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/63/33/22",
+   "status": 200,
+   "etag": "813a10edc3727358ee50756a2686d9a5",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:52:48 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/63/33/23",
+   "status": 200,
+   "etag": "69bcb40c0a567b4804a7a998ce19422b",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:52:48 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/63/33/24",
+   "status": 200,
+   "etag": "c05b74a84266e4c66c7957b3fea3d086",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:52:48 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/63/33/25",
+   "status": 200,
+   "etag": "5b7e5d8b7e088c6b08ed366903a6f159",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:52:48 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/63/33/26",
+   "status": 200,
+   "etag": "89d6f8dcd9b4e80b23326229160762fe",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:52:48 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/63/33/27",
+   "status": 200,
+   "etag": "5cb18e9f1aadfb500b459ae021dc34ac",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:52:48 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/63/33/28",
+   "status": 200,
+   "etag": "817724edcb2609bd087c50611c45096f",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:52:48 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/64/32/22",
+   "status": 200,
+   "etag": "5a161a44e195452a72c6004564660a75",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:53:15 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/64/32/25",
+   "status": 200,
+   "etag": "0198d2404ea697ecbcfc3b30e7b21569",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:53:15 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/64/32/26",
+   "status": 200,
+   "etag": "6cfa2d2cdb490e3563203991fbe05f3b",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:53:15 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/64/32/27",
+   "status": 200,
+   "etag": "14775f8711cdbc87e7cf3f4dc182dac3",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:53:15 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/64/32/28",
+   "status": 200,
+   "etag": "3f8caff745b131bcadbfe16cf6325eba",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:53:15 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/64/32/29",
+   "status": 200,
+   "etag": "e2aba07a381704ed92a2b54bf7f095c1",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:53:15 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/64/33/22",
+   "status": 200,
+   "etag": "e8adfa77257faddf0a9ed1e50c37f961",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:53:16 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/64/33/23",
+   "status": 200,
+   "etag": "9040f98e037f6c8d425462835fadcb18",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:53:16 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/64/33/24",
+   "status": 200,
+   "etag": "ada645d6f367924d1dd885c16c4da4b3",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:53:16 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/64/33/25",
+   "status": 200,
+   "etag": "f74edc74196faba758e276bea7afddc9",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:53:16 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/64/33/26",
+   "status": 200,
+   "etag": "ab47c484720590a9de3f82afbef3cbd1",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:53:16 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/64/33/27",
+   "status": 200,
+   "etag": "b596a48e292eeb548d584918bcb83fda",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:53:16 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/64/33/28",
+   "status": 200,
+   "etag": "59e9d7a065831062c6394d9b0f92ed4b",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:53:16 GMT"
+  },
+  {
+   "key": "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/64/33/29",
+   "status": 200,
+   "etag": "a7d0125a4cace82439776568fef1c78e",
+   "size": 2097152,
+   "last_modified": "Tue, 27 Jan 2026 10:53:16 GMT"
+  }
+ ]
+}
