@@ -159,6 +159,35 @@ def test_a_local_dataset_is_extracted_into_the_cache_by_its_identity(tmp_path):
         tmp_path / "other", local_manifest_identity(manifest), 0.5))
 
 
+
+def test_the_command_line_reads_chunks_in_parallel_into_the_same_samples(
+        tmp_path, monkeypatch):
+    import fiber_direction_samples as module
+
+    # Two-voxel chunks: 64 chunks, so parallel reads complete out of order.
+    manifest = write_fiber_dataset(tmp_path / "fibers", *_fiber_volumes(), chunk=2)
+    workers = []
+    extract = module.extract
+
+    def recording_extract(*args, **kwargs):
+        workers.append(kwargs["workers"])
+        return extract(*args, **kwargs)
+
+    monkeypatch.setattr(module, "extract", recording_extract)
+    monkeypatch.setattr(sys, "argv", [
+        "fiber_direction_samples.py", str(manifest), str(tmp_path / "parallel.npz")])
+    module.main()
+    extract(str(manifest), None, tmp_path / "serial.npz", workers=1,
+            log=lambda line: None)
+
+    assert workers == [module.DEFAULT_CLI_WORKERS] and workers[0] > 1
+    with np.load(tmp_path / "parallel.npz") as parallel, \
+            np.load(tmp_path / "serial.npz") as serial:
+        assert sorted(parallel.files) == sorted(serial.files)
+        for name in serial.files:
+            np.testing.assert_array_equal(parallel[name], serial[name])
+
+
 class _IdentityTransform(torch.nn.Module):
     def __init__(self):
         super().__init__()
