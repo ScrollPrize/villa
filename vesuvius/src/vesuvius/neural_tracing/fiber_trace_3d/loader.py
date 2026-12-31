@@ -38,8 +38,8 @@ from vesuvius.neural_tracing.fiber_trace_2d.fiber_json import (
 from vesuvius.neural_tracing.fiber_trace_2d.sampling import (
     level_points,
     prefetch_samples,
-    volume_cache_dirs,
 )
+from vesuvius.neural_tracing.datasets.common import volume_cache_dirs
 from vc_reader.reader import ZarrReader
 import vc_reader.transforms as A
 from vesuvius.neural_tracing.fiber_trace_2d.strip_geometry import (

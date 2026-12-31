@@ -18,7 +18,8 @@ useful, writing an image to inspect. Keep their output with the run.
 | Case | `scrollcase_qa.py OUTPUT_DIR ID --render kit.png` | three STLs and a CSV row; per-STL topology; split vs cavity direction; scroll-to-case clearance, nothing inside case material | sections and assembly views |
 
 [`multispectral/`](multispectral/) registers a fragment's multispectral (IR) capture to its textured mesh and renders the
-fragment in its case with that texture; it has its own README and requirements.
+fragment in its case with that texture; [`multispectral/ct/`](multispectral/ct/) carries those frames on into the
+fragment's CT volume. `multispectral/` has its own README and requirements.
 
 `ROOT` and `BLOCKS` are the acquisition tree (one `<orientation>_camera_<height>/` directory per block, as in the
 instructions); `SFM_DIR` is the PGS-Recon `--stop-after sfm` output (it contains `mvg/`); `CANDIDATES` holds one directory

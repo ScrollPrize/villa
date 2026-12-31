@@ -188,6 +188,34 @@ class VolumeCliTests(unittest.TestCase):
             np.testing.assert_array_equal(ev.read_embeddings(sink.path, name),
                                           ev.read_embeddings(reference.path, name))
 
+    def test_workers_share_a_group_through_slab_claims(self):
+        embedder = self.embedder()
+        attrs = self.metadata(embedder)
+        self.assertGreater(len(attrs['slabs']), 1)
+        sink = self.new_sink(self.root / 'claims', embedder, attrs)
+        # Another worker holds the first slab: this one embeds the rest and leaves the run open.
+        manifest = sink.path / '.zattrs'
+        saved = json.loads(manifest.read_text())
+        saved['claimed_slabs'] = {'0': 'other'}
+        ev.atomic_json(manifest, saved)
+        ev.run_slabs(embedder, sink, attrs, resume=False, worker='this')
+        self.assertEqual(set(attrs['completed_slabs']), {str(i) for i in range(1, len(attrs['slabs']))})
+        self.assertEqual(attrs['claimed_slabs'], {'0': 'other'})
+        self.assertFalse(attrs.get('complete'))
+        self.assertEqual(attrs['slab_runtime']['1']['worker'], 'this')
+        # The other worker never finished; a resumed run releases its claim and embeds the slab.
+        ev.release_slab_claims(sink.path)
+        ev.run_slabs(embedder, sink, attrs, resume=True)
+        sink.close()
+        self.assertTrue(attrs['complete'])
+        self.assertNotIn('claimed_slabs', attrs)
+        reference = self.new_sink(self.root / 'claims_reference', embedder, self.metadata(embedder))
+        ev.run_slabs(embedder, reference, self.metadata(embedder), resume=False)
+        reference.close()
+        for name in embedder.outputs:
+            np.testing.assert_array_equal(ev.read_embeddings(sink.path, name),
+                                          ev.read_embeddings(reference.path, name))
+
     def test_native_normalization_oom_reclaims_cache_once(self):
         embedder = self.embedder()
         embedder.device = torch.device('cuda')

@@ -131,6 +131,8 @@ class Calibration {
     //                 col_per_row + along, row_per_col - along, axis + along x (the middle row's height - about_height).
     //                 The part about the direction across the beam (rows by the depth along the ray) and the spin
     //                 are not in the poses.
+    //     angle_deg   th + the scan's turn about the axis against the first (angle_offset_deg, where the calibration
+    //                 has one: it measures a turn from the scans' pairs). The terms above stay at the recorded th.
     //     the rows' timing: angle_deg_per_row the angle's step x the frames per row, and row_scale minus the
     //                 travel per frame x the frames per row about the middle row (the sample travels while the
     //                 rows are read). A timing that counts the rows from the middle to both ends is held for
@@ -145,6 +147,9 @@ class Calibration {
     // ---- one scan of a joint calibration of any number of scans (a mosaic's tile), reconstructed alone
     // the scan the calibration's layout names so
     std::size_t scan_named(const std::string& name) const;
+    // scan s's turn about the axis against the first [deg] (parameters.scans[s].angle_offset_deg; 0: none), which
+    // scan_poses adds to its angles
+    double angle_offset_deg(std::size_t s) const;
     // the frames of its helix (without one: of its first stretch) the calibration was made on, among the scan's
     // projection frames: [first, end)
     std::array<std::size_t, 2> frames_on_disk(std::size_t scan) const;

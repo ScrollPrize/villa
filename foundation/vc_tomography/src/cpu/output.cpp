@@ -33,14 +33,14 @@ void to_uint8(const float* src, std::size_t src_pitch, std::uint8_t* out, int ny
                 const int j = output_core::mask_index(x, w.mask_ox, w.mask_fx, w.mask_nx);
                 const int end = j == w.mask_nx - 1 ? b : std::min(b, (j + 1) * w.mask_fx - w.mask_ox);
                 if (k[j]) {
-                    for (; x < end; ++x) o[x] = output_core::window_u8(s[x], lo, range);
+                    for (; x < end; ++x) o[x] = output_core::kept_u8(s[x], lo, range, w.kept_min);
                 } else {
                     std::memset(o + x, 0, static_cast<std::size_t>(end - x));
                     x = end;
                 }
             }
         } else {
-            for (int x = a; x < b; ++x) o[x] = output_core::window_u8(s[x], lo, range);
+            for (int x = a; x < b; ++x) o[x] = output_core::kept_u8(s[x], lo, range, w.kept_min);
         }
     }
 }

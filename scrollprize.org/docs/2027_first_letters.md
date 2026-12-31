@@ -13,7 +13,7 @@ import EligibleVolumes from '@site/src/components/atlas/EligibleVolumes';
 
 :::warning[ARCHIVED]
 
-**This prize is no longer open.** The original prize rules are preserved below for reference.
+**This prize is no longer open: all 10 First Letters prizes have been won.** See the [winners](/winners) page for the scrolls and who read them. The original prize rules are preserved below for reference.
 
 :::
 

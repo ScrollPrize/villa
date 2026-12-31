@@ -783,7 +783,7 @@ public:
         if (bytes > size_) return ::operator new(bytes);
         if (!free_.empty()) {void* p = free_.back(); free_.pop_back(); return p;}
         if (used_ == kBlockNodes) {
-            blocks_.emplace_back(new (std::align_val_t(alignof(std::max_align_t))) std::byte[size_ * kBlockNodes]);
+            blocks_.emplace_back(new std::byte[size_ * kBlockNodes]);
             used_ = 0;
         }
         return blocks_.back().get() + size_ * used_++;

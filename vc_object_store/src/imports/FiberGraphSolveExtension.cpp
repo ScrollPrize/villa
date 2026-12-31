@@ -106,6 +106,61 @@ ExtensionTable fiberGraphSolveTable(FiberGraphTable kind)
         table.indexes = {{{"run_uuid", "edge_uuid"}, false},
                          {{"run_uuid", "included", "sign_violation"}, false}};
         break;
+    case FiberGraphTable::Residuals:
+        table.name = std::string(kFiberGraphSolveExtension) + "_residuals";
+        table.columns = {required("run_uuid", Type::Blob), required("residual_index", Type::Integer),
+            required("kind", Type::Integer), required("fiber_a", Type::Blob), required("fiber_b", Type::Blob),
+            required("target", Type::Integer), required("weight", Type::Real), required("residual", Type::Real),
+            optional("edge_uuid", Type::Blob), optional("arc_a", Type::Real), optional("arc_b", Type::Real),
+            optional("cycle_hops", Type::Integer), optional("cycle_piece_length", Type::Real),
+            optional("redundancy", Type::Integer), optional("crossing_uuid", Type::Blob)};
+        table.primaryKey = {"run_uuid", "residual_index"};
+        table.indexes = {{{"run_uuid", "residual"}, false}, {{"run_uuid", "cycle_hops"}, false}};
+        break;
+    case FiberGraphTable::ResidualPieces:
+        table.name = std::string(kFiberGraphSolveExtension) + "_residual_pieces";
+        table.columns = {required("run_uuid", Type::Blob), required("residual_index", Type::Integer),
+            required("member_index", Type::Integer), required("fiber_uuid", Type::Blob),
+            required("arc_from", Type::Real), required("arc_to", Type::Real),
+            optional("control_from", Type::Integer), optional("control_to", Type::Integer),
+            optional("score", Type::Real)};
+        table.primaryKey = {"run_uuid", "residual_index", "member_index"};
+        table.indexes = {{{"run_uuid", "fiber_uuid"}, false}};
+        break;
+    case FiberGraphTable::RunConstraints:
+        table.name = std::string(kFiberGraphSolveExtension) + "_run_constraints";
+        table.columns = {required("run_uuid", Type::Blob), required("constraint_index", Type::Integer),
+            required("kind", Type::Integer), required("fiber_a", Type::Blob), required("fiber_b", Type::Blob),
+            required("arc_a", Type::Real), required("arc_b", Type::Real),
+            required("step", Type::Integer), required("target", Type::Integer), required("weight", Type::Real),
+            required("residual", Type::Real), required("node_a", Type::Integer), required("node_b", Type::Integer),
+            required("winding_a", Type::Integer), required("winding_b", Type::Integer),
+            optional("edge_uuid", Type::Blob), optional("crossing_uuid", Type::Blob),
+            optional("winding_distance", Type::Real)};
+        table.primaryKey = {"run_uuid", "constraint_index"};
+        table.indexes = {{{"run_uuid", "fiber_a"}, false}, {{"run_uuid", "fiber_b"}, false}};
+        break;
+    case FiberGraphTable::Strips:
+        // One row per stretch of a fiber inside one cell, keyed by space: a
+        // region is a few key-range scans (FiberStripSamples.hpp).
+        table.name = std::string(kFiberGraphSolveExtension) + "_strips";
+        table.columns = {required("run_uuid", Type::Blob), required("cell", Type::Integer),
+                         required("ordinal", Type::Integer), required("first", Type::Integer),
+                         required("count", Type::Integer)};
+        for (auto name : {"arcs", "points", "normals", "predictions"})
+            table.columns.push_back(required(name, Type::Blob));
+        table.columns.push_back(optional("weights", Type::Blob));
+        table.primaryKey = {"run_uuid", "cell", "ordinal", "first"};
+        break;
+    case FiberGraphTable::StripFibers:
+        table.name = std::string(kFiberGraphSolveExtension) + "_strip_fibers";
+        table.columns = {required("run_uuid", Type::Blob), required("ordinal", Type::Integer),
+                         required("fiber_uuid", Type::Blob), required("spacing", Type::Real),
+                         required("count", Type::Integer), required("cell_size", Type::Real),
+                         required("stretches", Type::Blob)};
+        table.primaryKey = {"run_uuid", "ordinal"};
+        table.indexes = {{{"fiber_uuid", "run_uuid"}, false}};
+        break;
     case FiberGraphTable::Metrics:
         table.name = std::string(kFiberGraphSolveExtension) + "_metrics";
         table.columns = {required("run_uuid", Type::Blob), required("iteration", Type::Integer),
@@ -119,8 +174,30 @@ ExtensionTable fiberGraphSolveTable(FiberGraphTable kind)
     return table;
 }
 
-FiberGraphResultColumns readFiberGraphResultColumns(const ObjectCollection& store,const CollectionTxn& txn,
-                                                   const std::string& runUuid)
+std::string selectFiberGraphRun(const ObjectCollection& store,const CollectionTxn& txn,const std::string& stage,
+                                const std::optional<std::string>& selected)
+{
+    const auto runs=fiberGraphSolveTable(FiberGraphTable::Runs);
+    const auto tables=store.extensionTables(txn);
+    if(std::none_of(tables.begin(),tables.end(),[&](const auto& t){return t.name==runs.name;}))
+        throw std::invalid_argument("fiber graph: no "+stage+" run");
+    std::vector<std::string> candidates;
+    store.scanExtensionRows(txn,runs.name,[&](const ExtensionRow& row){
+        if(std::get<std::string>(row[1])==stage)candidates.push_back(extensionUuid(row[0]));return true;
+    });
+    if(selected){
+        const auto wanted=extensionUuid(extensionUuid(*selected));
+        if(std::find(candidates.begin(),candidates.end(),wanted)==candidates.end())
+            throw std::invalid_argument("fiber graph: selected run is not a "+stage+" run");
+        return wanted;
+    }
+    if(candidates.size()!=1)throw std::invalid_argument("fiber graph: expected one "+stage+" run, found "+
+        std::to_string(candidates.size())+"; select one");
+    return candidates.front();
+}
+
+namespace {
+void requireFiberResultTable(const ObjectCollection& store,const CollectionTxn& txn)
 {
     const auto expected=fiberGraphSolveTable(FiberGraphTable::FiberResults);
     bool found=false;
@@ -131,22 +208,66 @@ FiberGraphResultColumns readFiberGraphResultColumns(const ObjectCollection& stor
         found=true;
     }
     if(!found)throw std::invalid_argument("fiber graph: no fiber result table");
-    struct Row {std::array<unsigned char,16> uuid;std::array<int64_t,5> values{};std::array<uint8_t,5> valid{};};
-    std::vector<Row> rows;
-    store.scanExtensionRows(txn,expected.name,[&](const ExtensionRow& source){
-        Row row;const auto& key=std::get<std::vector<uint8_t>>(source[0]);
-        if(key.size()!=16)throw std::invalid_argument("fiber graph: invalid fiber UUID");
-        std::copy(key.begin(),key.end(),row.uuid.begin());
-        for(size_t i=0;i<5;++i)if(!std::holds_alternative<std::monostate>(source[i+2])){
-            row.values[i]=std::get<int64_t>(source[i+2]);row.valid[i]=1;
-        }
-        rows.push_back(row);return true;
-    },{},{{"run_uuid",extensionUuid(runUuid)}});
+}
+// Requests of at least this many fibers read the whole run in one scan instead.
+constexpr size_t kResultScanThreshold=20000;
+struct ResultRow {std::array<unsigned char,16> uuid;std::array<int64_t,5> values{};std::array<uint8_t,5> valid{};};
+ResultRow resultRow(const ExtensionRow& source)
+{
+    ResultRow row;const auto& key=std::get<std::vector<uint8_t>>(source[0]);
+    if(key.size()!=16)throw std::invalid_argument("fiber graph: invalid fiber UUID");
+    std::copy(key.begin(),key.end(),row.uuid.begin());
+    for(size_t i=0;i<5;++i)if(!std::holds_alternative<std::monostate>(source[i+2])){
+        row.values[i]=std::get<int64_t>(source[i+2]);row.valid[i]=1;
+    }
+    return row;
+}
+FiberGraphResultColumns resultColumns(std::vector<ResultRow>& rows)
+{
     std::sort(rows.begin(),rows.end(),[](const auto& a,const auto& b){return a.uuid<b.uuid;});
     FiberGraphResultColumns result;
     result.fiberUuids.reserve(rows.size());result.integers.reserve(rows.size());result.valid.reserve(rows.size());
     for(auto& row:rows){result.fiberUuids.push_back(row.uuid);result.integers.push_back(row.values);result.valid.push_back(row.valid);}
     return result;
+}
+} // namespace
+
+FiberGraphResultColumns readFiberGraphResultColumns(const ObjectCollection& store,const CollectionTxn& txn,
+                                                   const std::string& runUuid)
+{
+    requireFiberResultTable(store,txn);
+    std::vector<ResultRow> rows;
+    store.scanExtensionRows(txn,fiberGraphSolveTable(FiberGraphTable::FiberResults).name,[&](const ExtensionRow& source){
+        rows.push_back(resultRow(source));return true;
+    },{},{{"run_uuid",extensionUuid(runUuid)}});
+    return resultColumns(rows);
+}
+
+FiberGraphResultColumns readFiberGraphResultColumns(const ObjectCollection& store,const CollectionTxn& txn,
+                                                   const std::string& runUuid,
+                                                   std::span<const std::array<unsigned char,16>> fibers)
+{
+    requireFiberResultTable(store,txn);
+    // Many fibers: one sequential scan of the run beats a seek per fiber by far.
+    if(fibers.size()>=kResultScanThreshold){
+        std::vector<std::array<unsigned char,16>> wanted(fibers.begin(),fibers.end());
+        std::sort(wanted.begin(),wanted.end());
+        auto rows=readFiberGraphResultColumns(store,txn,runUuid);
+        FiberGraphResultColumns result;
+        for(size_t i=0;i<rows.fiberUuids.size();++i)
+            if(std::binary_search(wanted.begin(),wanted.end(),rows.fiberUuids[i])){
+                result.fiberUuids.push_back(rows.fiberUuids[i]);result.integers.push_back(rows.integers[i]);
+                result.valid.push_back(rows.valid[i]);
+            }
+        return result;
+    }
+    std::vector<std::vector<ExtensionValue>> prefixes;prefixes.reserve(fibers.size());
+    const auto run=extensionUuid(runUuid);
+    for(const auto& fiber:fibers)prefixes.push_back({std::vector<uint8_t>(fiber.begin(),fiber.end()),run});
+    std::vector<ResultRow> rows;
+    store.lookupExtensionRows(txn,fiberGraphSolveTable(FiberGraphTable::FiberResults).name,prefixes,
+        [&](size_t,const ExtensionRow& source){rows.push_back(resultRow(source));return true;});
+    return resultColumns(rows);
 }
 
 void validateFiberGraphField(const ExtensionColumn& column,const ExtensionValue& value)
@@ -177,10 +298,23 @@ void validateFiberGraphField(const ExtensionColumn& column,const ExtensionValue&
         if(std::get<int64_t>(value)!=0&&std::get<int64_t>(value)!=1)
             throw std::invalid_argument("fiber graph: binary flag must be 0 or 1");
     if(column.name=="iteration"||column.name=="commit_sequence"||column.name=="count"||
-       column.name=="node_index"||column.name=="sample_index"||column.name=="evaluation_index")
+       column.name=="node_index"||column.name=="sample_index"||column.name=="evaluation_index"||
+       column.name=="residual_index"||column.name=="member_index"||column.name=="kind"||
+       column.name=="constraint_index"||column.name=="node_a"||column.name=="node_b"||
+       column.name=="control_from"||column.name=="control_to")
         if(std::get<int64_t>(value)<0)throw std::invalid_argument("fiber graph: negative count/index");
-    if(column.name=="arc"||column.name=="anchor_arc"||column.name=="winding_sigma")
+    if(column.name=="arc"||column.name=="anchor_arc"||column.name=="winding_sigma"||
+       column.name=="arc_a"||column.name=="arc_b"||column.name=="arc_from"||column.name=="arc_to"||
+       column.name=="cycle_piece_length"||column.name=="score"||column.name=="winding_distance")
         if(std::get<double>(value)<0)throw std::invalid_argument("fiber graph: negative arc/uncertainty");
+    // A residual is a count of windings; a cycle has at least two
+    // constraints, and a cycle found at all has at least one alternative.
+    if(column.name=="residual"||column.name=="weight")
+        if(std::get<double>(value)<0)throw std::invalid_argument("fiber graph: negative residual/weight");
+    if(column.name=="cycle_hops"&&std::get<int64_t>(value)<2)
+        throw std::invalid_argument("fiber graph: a cycle needs at least two constraints");
+    if(column.name=="redundancy"&&std::get<int64_t>(value)<1)
+        throw std::invalid_argument("fiber graph: redundancy counts the paths found, at least one");
     if(column.name=="width_vx"&&std::get<double>(value)<=0)
         throw std::invalid_argument("fiber graph: width must be positive");
 }
@@ -219,6 +353,11 @@ InitialExtensionRow fiberGraphSolveRow(FiberGraphTable kind,
         }
         if (std::get<int64_t>(fields.at("normal_valid")) && !present("normal_x"))
             throw std::invalid_argument("fiber graph: valid normal requires coordinates");
+    }
+    if (kind == FiberGraphTable::Residuals) {
+        const auto cycle = present("cycle_hops");
+        if (cycle != present("redundancy") || cycle != present("cycle_piece_length"))
+            throw std::invalid_argument("fiber graph: a residual's cycle needs hops, length and redundancy together");
     }
     if (kind == FiberGraphTable::Positions) {
         if (std::get<int64_t>(fields.at("layer")) == int64_t(FiberGraphLayer::Shared) &&
