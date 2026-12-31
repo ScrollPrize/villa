@@ -2381,6 +2381,30 @@ def _run_integrate_slab(
 		  f"read={t_read_wait:.1f}s compute={t_compute_total:.1f}s write={t_write_wait:.1f}s)")
 
 
+def _integration_axis_params(volume, axis: str) -> dict:
+	params = dict(volume.attrs.get("preprocess_params", {}))
+	# Older stores may not identify the plane of their direction channels.
+	declared = params.get("axis")
+	if declared is not None and declared != axis:
+		raise ValueError(f"{axis}-volume declares preprocessing axis {declared!r}")
+	return params
+
+
+def _integration_crop_bounds(crop, scaledown: int, shape_zyx: tuple[int, int, int]) -> tuple[int, ...]:
+	"""Return the half-open Z, Y, X ranges written by directional preprocessing."""
+	if crop is None:
+		z, y, x = shape_zyx
+		return 0, z, 0, y, 0, x
+	x, y, z, w, h, d = (int(v) for v in crop)
+	bounds = []
+	for origin, extent, size in zip((z, y, x), (d, h, w), shape_zyx):
+		# Slices and downsampled planes start at the crop origin, even off a grid boundary.
+		lo = min(_ds_index(origin, scaledown), size)
+		hi = min(lo + _ds_end(extent, scaledown), size)
+		bounds.extend((lo, hi))
+	return tuple(bounds)
+
+
 def run_integrate_directions(
 	*,
 	z_volume_path: str,
@@ -2409,26 +2433,45 @@ def run_integrate_directions(
 		raise ValueError(f"z-volume must have shape (5, Z, Y, X), got {z_shape}")
 	_, ref_z, ref_y, ref_x = z_shape
 
-	z_params = dict(z_vol.attrs.get("preprocess_params", {}))
+	z_params = _integration_axis_params(z_vol, "z")
 	scaledown = int(z_params.get("scaledown", 1))
 
-	crop_param = z_params.get("crop_xyzwhd", None)
-	if crop_param is not None:
-		cx, cy, cz, cw, ch, cd = (int(v) for v in crop_param)
-		zi_lo = max(0, min(cz // scaledown, ref_z))
-		zi_hi = max(zi_lo, min((cz + cd + scaledown - 1) // scaledown, ref_z))
-		yi_lo = max(0, min(cy // scaledown, ref_y))
-		yi_hi = max(yi_lo, min((cy + ch + scaledown - 1) // scaledown, ref_y))
-		xi_lo = max(0, min(cx // scaledown, ref_x))
-		xi_hi = max(xi_lo, min((cx + cw + scaledown - 1) // scaledown, ref_x))
-	else:
-		zi_lo, zi_hi = 0, ref_z
-		yi_lo, yi_hi = 0, ref_y
-		xi_lo, xi_hi = 0, ref_x
+	crop_param = z_params.get("crop_xyzwhd")
+	zi_lo, zi_hi, yi_lo, yi_hi, xi_lo, xi_hi = _integration_crop_bounds(
+		crop_param, scaledown, z_shape[1:]
+	)
 	crop_z_count = zi_hi - zi_lo
 
 	y_vol = open_zarr(y_volume_path)
 	x_vol = open_zarr(x_volume_path)
+	# Both fusion paths read the same crop in all three arrays.
+	crop_end_zyx = (zi_hi, yi_hi, xi_hi)
+	for axis, volume in (("y", y_vol), ("x", x_vol)):
+		shape = tuple(int(size) for size in volume.shape)
+		if len(shape) != 4 or shape[0] < 4:
+			raise ValueError(f"{axis}-volume must have shape (C, Z, Y, X) with at least 4 channels, got {shape}")
+		if any(size < end for size, end in zip(shape[1:], crop_end_zyx)):
+			raise ValueError(
+				f"{axis}-volume spatial shape {shape[1:]} does not cover crop end {crop_end_zyx} (Z, Y, X)"
+			)
+
+		# A full-size array may contain only a crop. Older stores can lack these attributes.
+		params = _integration_axis_params(volume, axis)
+		axis_scaledown = int(params.get("scaledown", scaledown))
+		if axis_scaledown != scaledown:
+			raise ValueError(f"{axis}-volume scaledown {axis_scaledown} differs from z-volume scaledown {scaledown}")
+		crop = params.get("crop_xyzwhd")
+		if crop is not None:
+			z0, z1, y0, y1, x0, x1 = _integration_crop_bounds(crop, scaledown, shape[1:])
+			if not (z0 <= zi_lo <= zi_hi <= z1 and y0 <= yi_lo <= yi_hi <= y1 and x0 <= xi_lo <= xi_hi <= x1):
+				raise ValueError(f"{axis}-volume crop {crop} does not cover the z-volume integration crop")
+			if crop_param is not None and any(
+				(int(a) - int(b)) % scaledown for a, b in zip(crop[:3], crop_param[:3])
+			):
+				raise ValueError(
+					f"{axis}-volume crop origin {crop[:3]} is on a different sampling grid "
+					f"from z-volume origin {crop_param[:3]} at scaledown {scaledown}"
+				)
 
 	channel_names: list[str] = ["cos", "grad_mag", "nx", "ny"]
 
