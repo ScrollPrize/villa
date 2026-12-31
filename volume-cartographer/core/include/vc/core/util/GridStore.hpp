@@ -32,6 +32,7 @@ public:
     struct QueryScratch {
         std::vector<size_t> ids;
         std::vector<std::shared_ptr<std::vector<cv::Point>>> results;
+        std::vector<cv::Point> path;
     };
 
     GridStore(const cv::Rect& bounds, int cell_size);
@@ -59,8 +60,17 @@ public:
     void forEach(const cv::Rect& query_rect,
                  QueryScratch& scratch,
                  const std::function<void(const std::shared_ptr<std::vector<cv::Point>>&)>& visitor) const;
+    // As forEach, in the same order, but a mapped file's paths are decoded one at a time and nothing
+    // is kept: for a caller that reads a region once. The path is valid during the call only.
+    void visit(const cv::Rect& query_rect,
+               QueryScratch& scratch,
+               const std::function<void(const std::vector<cv::Point>&)>& visitor) const;
     std::vector<std::shared_ptr<std::vector<cv::Point>>> get_all() const;
     cv::Size size() const;
+    // The bucket a point is filed under, and the buckets a query reads (empty when it reads none).
+    // A query returns a path when one of the path's points lies in one of those buckets.
+    cv::Point bucketOf(const cv::Point& point) const;
+    cv::Rect bucketsOf(const cv::Rect& query_rect) const;
     size_t get_memory_usage() const;
     // Bytes this store is charged by the byte-budgeted cache in
     // NormalGridVolume: the size of the .grid file it maps, plus what it has

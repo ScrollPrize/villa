@@ -136,6 +136,16 @@ public:
         return range;
     }
 
+    cv::Point bucketOf(const cv::Point& point) const {
+        return (point - bounds_.tl()) / cell_size_;
+    }
+
+    cv::Rect bucketsOf(const cv::Rect& query_rect) const {
+        const QueryBucketRange range = queryBucketRange(query_rect);
+        if (range.empty) return {};
+        return {range.startX, range.startY, range.endX - range.startX + 1, range.endY - range.startY + 1};
+    }
+
     void collect_query_results(const cv::Rect& query_rect, GridStore::QueryScratch& scratch,
                                bool* read_failed = nullptr) const {
         if (read_failed) *read_failed = false;
@@ -200,6 +210,46 @@ public:
             for (size_t handle : scratch.ids) {
                 scratch.results.push_back(storage_[static_cast<size_t>(handle)]->get());
             }
+        }
+    }
+
+    void visit(
+        const cv::Rect& query_rect,
+        GridStore::QueryScratch& scratch,
+        const std::function<void(const std::vector<cv::Point>&)>& visitor) const
+    {
+        if (!read_only_ || remote_) {
+            collect_query_results(query_rect, scratch);
+            for (const auto& path : scratch.results) visitor(*path);
+            return;
+        }
+        const QueryBucketRange range = queryBucketRange(query_rect);
+        if (range.empty) return;
+        scratch.ids.clear();
+        for (int y = range.startY; y <= range.endY; ++y) {
+            for (int x = range.startX; x <= range.endX; ++x) read_bucket_offsets(y * grid_size_.width + x, scratch.ids);
+        }
+        std::sort(scratch.ids.begin(), scratch.ids.end());
+        scratch.ids.erase(std::unique(scratch.ids.begin(), scratch.ids.end()), scratch.ids.end());
+
+        const char* const paths_start = static_cast<const char*>(mmapped_data_->data) + paths_offset_in_file_;
+        const char* const end = static_cast<const char*>(mmapped_data_->data) + mmapped_data_->size;
+        for (const size_t offset : scratch.ids) {
+            const char* current = paths_start + offset;
+            if (current + 3 * sizeof(uint32_t) > end) throw std::runtime_error("Invalid GridStore file: unexpected end in seglist header.");
+            cv::Point point(static_cast<int>(read_be_u32(current)), static_cast<int>(read_be_u32(current + sizeof(uint32_t))));
+            const uint32_t num_offsets = read_be_u32(current + 2 * sizeof(uint32_t));
+            current += 3 * sizeof(uint32_t);
+            if (current + num_offsets > end) throw std::runtime_error("Invalid GridStore file: seglist offsets out of bounds.");
+            const auto* const steps = reinterpret_cast<const int8_t*>(current);
+            scratch.path.clear();
+            scratch.path.push_back(point);
+            for (uint32_t i = 0; i + 1 < num_offsets; i += 2) {
+                point.x += steps[i];
+                point.y += steps[i + 1];
+                scratch.path.push_back(point);
+            }
+            visitor(scratch.path);
         }
     }
 
@@ -816,6 +866,26 @@ private:
 
         // Perform expensive I/O without holding the lock
         auto bucket_ptr = std::make_shared<std::vector<size_t>>();
+        read_bucket_offsets(index, *bucket_ptr);
+
+        // Re-acquire lock to safely insert the new bucket
+        std::lock_guard<std::mutex> lock(bucket_mutex_);
+        it = grid_offsets_.find(index);
+        if (it != grid_offsets_.end()) {
+            // Another thread created it. Use the existing one.
+            return it->second;
+        } else {
+            // We are the first. Insert our loaded bucket, and count it: the
+            // entry stays until the store is destroyed.
+            grid_offsets_.emplace(index, bucket_ptr);
+            bucket_cache_bytes_.fetch_add(bucket_cache_entry_bytes(*bucket_ptr),
+                                          std::memory_order_relaxed);
+            return bucket_ptr;
+        }
+    }
+
+    // Appends the path offsets of one bucket, read from the mapping.
+    void read_bucket_offsets(int index, std::vector<size_t>& bucket) const {
         if (file_version_ <= 2) {
             if (index >= 0 && index < grid_bucket_descriptors_.size()) {
                 const auto& descriptor = grid_bucket_descriptors_[index];
@@ -825,10 +895,10 @@ private:
                     
                     current_bucket_ptr += sizeof(uint32_t); // Skip num_indices
                     
-                    bucket_ptr->reserve(descriptor.second);
+                    bucket.reserve(bucket.size() + descriptor.second);
                     for (uint32_t j = 0; j < descriptor.second; ++j) {
                         uint32_t path_offset = read_be_u32(current_bucket_ptr); current_bucket_ptr += sizeof(uint32_t);
-                        bucket_ptr->push_back(path_offset);
+                        bucket.push_back(path_offset);
                     }
                 }
             }
@@ -874,27 +944,12 @@ private:
                     throw std::runtime_error("Invalid GridStore file: path offset list out of bounds.");
                 }
 
-                bucket_ptr->reserve(count);
+                bucket.reserve(bucket.size() + count);
                 for (uint32_t i = 0; i < count; ++i) {
-                    bucket_ptr->push_back(
+                    bucket.push_back(
                         read_be_u32_at(data_start, path_offsets_off + (start_idx + i) * sizeof(uint32_t)));
                 }
             }
-        }
-        
-        // Re-acquire lock to safely insert the new bucket
-        std::lock_guard<std::mutex> lock(bucket_mutex_);
-        it = grid_offsets_.find(index);
-        if (it != grid_offsets_.end()) {
-            // Another thread created it. Use the existing one.
-            return it->second;
-        } else {
-            // We are the first. Insert our loaded bucket, and count it: the
-            // entry stays until the store is destroyed.
-            grid_offsets_.emplace(index, bucket_ptr);
-            bucket_cache_bytes_.fetch_add(bucket_cache_entry_bytes(*bucket_ptr),
-                                          std::memory_order_relaxed);
-            return bucket_ptr;
         }
     }
 
@@ -1037,6 +1092,22 @@ void GridStore::forEach(
 
 std::vector<std::shared_ptr<std::vector<cv::Point>>> GridStore::get_all() const {
     return pimpl_->get_all();
+}
+
+void GridStore::visit(
+    const cv::Rect& query_rect,
+    QueryScratch& scratch,
+    const std::function<void(const std::vector<cv::Point>&)>& visitor) const
+{
+    pimpl_->visit(query_rect, scratch, visitor);
+}
+
+cv::Point GridStore::bucketOf(const cv::Point& point) const {
+    return pimpl_->bucketOf(point);
+}
+
+cv::Rect GridStore::bucketsOf(const cv::Rect& query_rect) const {
+    return pimpl_->bucketsOf(query_rect);
 }
 
 cv::Size GridStore::size() const {
