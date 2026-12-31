@@ -7,6 +7,11 @@
 #include <string_view>
 #include <vector>
 
+namespace vcr {
+struct ShardIndex;
+class ShardLayout;
+}
+
 namespace vcr::zarr {
 
 // ---- stores ---------------------------------------------------------------------------
@@ -27,6 +32,8 @@ public:
     bool remote() const;
 
     std::optional<std::string> read(const std::string& name) const;
+    // The index of the shard `name`, without its payloads; nullopt when there is no such shard.
+    std::optional<ShardIndex> shardIndex(const std::string& name, const ShardLayout& layout) const;
     // Locally an atomicWrite with the given durability; remotely a PUT.
     void write(const std::string& name, std::string_view data, Durability durability = Durability::Fast) const;
     // A file as an object, without holding it in memory: on S3 in parts above 64 MiB, so past
@@ -158,7 +165,7 @@ public:
     // Whether every chunk in the inclusive box of chunk-grid indices exists.
     bool chunksExist(const Index& first, const Index& last) const;
     // Every stored chunk, in index order, from a listing of the store: the grid is not scanned,
-    // except inside a shard, whose index is read per chunk.
+    // and a shard costs one read of its index, never of its payloads.
     // strict rejects unexpected files, escaping chunk symlinks and out-of-range keys.
     std::vector<Index> storedChunks(bool strict = false) const;
     // `data` is one decoded chunk, exactly meta().chunkBytes() bytes in C order.

@@ -5,12 +5,24 @@ import torch
 import numpy as np
 import os
 from math import isfinite
+from vc_reader.reader import ZarrWriter
 
 from vesuvius.structure_tensor.create_st import (
+    StructureTensorInferer,
     _eigh_and_sanitize,
     _compute_eigenvectors,
     _finalize_structure_tensor_torch
 )
+
+
+def test_tensor_loader_keeps_patches_with_data_in_the_halo(tmp_path):
+    path = tmp_path / "input.zarr"
+    array = ZarrWriter.create(path, shape=(8, 8, 40), chunks=(8, 8, 8), dtype="u1", version=3)
+    array[:, :, 16:24] = 255
+    inferer = StructureTensorInferer(model_path="dummy", input_dir=str(path), output_dir=str(tmp_path / "out"),
+                                    device="cpu", num_dataloader_workers=0)
+    dataset, _ = inferer._create_dataset_and_loader()
+    np.testing.assert_array_equal(dataset.non_empty_mask, [False, True, True, True, False])
 
 
 @pytest.mark.parametrize("mat", [
