@@ -1,0 +1,4332 @@
+{
+ "groups": {
+  "part-1.xz": {
+   "bytes": 1734264,
+   "sha": "8c37409ffce910af07dc041526c66cacd4f4c653e7817432058e8aa3236dc4ad"
+  },
+  "part-2.xz": {
+   "bytes": 1966724,
+   "sha": "f1416d5e0ddca53365b412f56085f3c44d7765c525ba05e939e6dce258675954"
+  },
+  "part-3.xz": {
+   "bytes": 1810840,
+   "sha": "b376ae1de47ab85b669baeb3c10f8a54553a1b6c3b3a54fdafd571f1d66dc78a"
+  },
+  "part-4.xz": {
+   "bytes": 1010172,
+   "sha": "4e58d9be907bb5eedaa0876bb5967b5f876e41dda1da0d50795dc7f909d2b08b"
+  }
+ },
+ "registration": {
+  "experiment": "b0ea169c680ef2bdd948323d288fb609609fc227855bc97d09399db7339d5efb",
+  "protocol": "cebdbc076f90a4a36d3c16c8aa9bfdbce7ee7349a07540c9a6dcb3663d913327",
+  "records": {
+   "blind_01-x": "9205336775b739e83fadc8503c62e5a61d883b0650f972d6404770275163392b",
+   "blind_02-y": "1da14610cb13aa2bd0bb3ca6036cfe7d71caa85c28b283cec8c904a8735b4d44",
+   "blind_08-y": "3c7fa4f48a0e4036fe62d44768f8151aa20d3bfc37d6d50ad4209a646421bff1",
+   "blind_11-y": "a3d2dae036d42c5678213f3e6b861743b779e95b345807e5f75d9f447de6c139",
+   "blind_12-x": "1a64fe176c29b554468c5c0411840d1b08f9585009be7689994b6a38d9d7d337",
+   "blind_18-y": "c7184aac23e3260f58fbf3e739371040cd7c5ba8aee9224f5145f501b99460a4",
+   "blind_21-y": "ba379bb47610c964bc9517021f92d1af879447438503dcf8a9ad0d998d1b1b4f",
+   "blind_25-y": "389d19969c36073ecbe5fd93efa1184b380535429eab7c7a420b4c87d8254d42",
+   "blind_26-x": "66a56f4893fd6932d9985891397f3866f6e663f9d7a81e0c250f2eb962ddd0aa",
+   "blind_26-y": "66585847538b52865c639676fca79d8233d054886ae11dcbf7e1b156a597b32e",
+   "blind_27-y": "cd9a0e617399528368fcd0b8ee0b65679546287f673a8fc2ee56a8bce6014919",
+   "blind_28-x": "3dbf7cdae3eb0bc1b35de3d87abf4cbb9c4357b222f9b50890558585eafd9c30",
+   "blind_36-x": "9341632125a436652ba974550013aec696bfa84519e7f4ce5d61bc2a4d88c3b5",
+   "blind_36-y": "cc227e921ee567beef412f0d7aa0553adfcc29a0b5a6e78382f4bdeeb62d09b6",
+   "blind_37-y": "b1cc141a062ca55e7f07cd6ab3d1727eb9944d44065215eb759e2a6fe1a136d9",
+   "external_03-x": "55b5191b244d33f7f30ec90095de5de7fcfc322c336555b983c5114460adb3dd",
+   "external_04-y": "607dea936fa1d2a2ad7004848a0ce67449f637db05e765908ae70d98f37769dd",
+   "external_08-x": "7549285b9dfc980d6479363466d0cc428a853c8f8bf5a2daf1c8dd814834be53",
+   "fresh_01-x": "2a41189fc4c62612908c53d55aac81720e8d4108db6cb30be251d65c3e5cc069",
+   "relaxed_01-y": "1a2cc3622fa333c4878156507163f6e5e490e7ac829222d66f0a5e4e16fafaea"
+  }
+ },
+ "study": {
+  "blind_01-x": {
+   "part": "part-1.xz",
+   "path": "080acf35a507ac9849cfcba47dc2ad83e01b75663a516279c8b9d243b719643e",
+   "raw_faces": [
+    "2e04fc9f1741800a714ce7dc0405f3561e8c0ed8641cdafb5677658be61fb8d9",
+    "dca75810e5483f26e720998d0e5ebd0e2a3420914f9f424e370a016837fffe5a"
+   ],
+   "record": {
+    "code": "b0ea169c680ef2bdd948323d288fb609609fc227855bc97d09399db7339d5efb",
+    "protocol": "cebdbc076f90a4a36d3c16c8aa9bfdbce7ee7349a07540c9a6dcb3663d913327",
+    "run": {
+     "assignments": [
+      {
+       "file": "tile-0000.nrrd",
+       "labels": {
+        "10": 9,
+        "11": 10,
+        "15": 11,
+        "18": 12,
+        "2": 1,
+        "27": 13,
+        "3": 2,
+        "4": 3,
+        "5": 4,
+        "6": 5,
+        "7": 6,
+        "8": 7,
+        "9": 8
+       },
+       "name": "blind_36",
+       "origin": [
+        4304,
+        2256,
+        1744
+       ]
+      },
+      {
+       "file": "tile-0001.nrrd",
+       "labels": {
+        "10": 21,
+        "11": 22,
+        "12": 23,
+        "13": 24,
+        "14": 25,
+        "15": 26,
+        "16": 27,
+        "2": 14,
+        "3": 15,
+        "4": 16,
+        "5": 17,
+        "6": 18,
+        "7": 19,
+        "8": 20
+       },
+       "name": "blind_20",
+       "origin": [
+        4816,
+        2256,
+        1744
+       ]
+      }
+     ],
+     "ct": "4892b203b1c071b1beb24c3fca611df5c7be755fe43cec49c969e29cf84ec9ef",
+     "flow": "e1259f52fe21c44e8fcb4d6829f2989b37feb067bf6de7fbeca782b23cb44343",
+     "format": "scrollphase/reconnection/1",
+     "origin": [
+      4560,
+      2256,
+      1744
+     ],
+     "outputs": {
+      "continuations.nrrd": "ec94f2f5d7f64eae17830f97afa0829bf1cc969d0148ef222d0918bba9ccaa4d",
+      "evidence.json": "badc37d52adf1c9c4deb19dda089e5d8df326ec54d013bb2b880e85371669ede",
+      "local-ranks.nrrd": "3510e0638a883c3c646354d19010e1f27ca0e6314c80b006e14cf0602452f477",
+      "tile-0000.nrrd": "e7d638a105937f3b676a9bab1a64e711cfbeddf6bf09cd3f82213fbdd41b97c1",
+      "tile-0001.nrrd": "55312f683f2ef884e240b7373ac865a8c1375075ba934275f629afda4f80ec41"
+     },
+     "rank": "98065f7e1834d2ea0bccaf388ba027c60c887584040cb38d30ff626cc408a350",
+     "shape_xyz": [
+      256,
+      256,
+      256
+     ],
+     "study": {
+      "format": "scrollphase/gap/1",
+      "gap": "gap.nrrd",
+      "initial": "individual",
+      "method": "connected26",
+      "tiles": [
+       {
+        "labels": "low.nrrd",
+        "name": "blind_36"
+       },
+       {
+        "labels": "high.nrrd",
+        "name": "blind_20"
+       }
+      ],
+      "volume_id": "PHercParis4-Scroll1A",
+      "voxel_um": 7.91
+     },
+     "summary": {
+      "connected": true,
+      "exported_tiles": true,
+      "extensions": 0,
+      "initial_conflicts": 0,
+      "merges": 0,
+      "new_conflicts": 0,
+      "voxels": 0
+     },
+     "witnesses": []
+    },
+    "sha": "e8fc9642c97b1da3b58eef5eb03bbe3e5f3ce495e77b2b72940043fb7ced703a",
+    "tool": "55cae7180b994060a6179db7812995e078fe31706a47086c4ed44f795e6e1317",
+    "verified": []
+   }
+  },
+  "blind_02-y": {
+   "part": "part-1.xz",
+   "path": "4ed662543a26074b14566bd788b747f3f908b82490ea89b04021667758af166c",
+   "raw_faces": [
+    "e32d61fea22a9118e39cbbde4bb14c5268cfa5b54d1c8ff75b1fa06937cd9da5",
+    "1db37a0b752dabe3a6d57993fd9ba8a209d663612cb14dbc04df9e7421ddee45"
+   ],
+   "record": {
+    "code": "b0ea169c680ef2bdd948323d288fb609609fc227855bc97d09399db7339d5efb",
+    "protocol": "cebdbc076f90a4a36d3c16c8aa9bfdbce7ee7349a07540c9a6dcb3663d913327",
+    "run": {
+     "assignments": [
+      {
+       "file": "tile-0000.nrrd",
+       "labels": {
+        "10": 8,
+        "11": 9,
+        "12": 10,
+        "13": 11,
+        "14": 12,
+        "15": 13,
+        "16": 14,
+        "17": 15,
+        "18": 16,
+        "2": 1,
+        "22": 17,
+        "27": 18,
+        "3": 2,
+        "5": 3,
+        "6": 4,
+        "7": 5,
+        "8": 6,
+        "9": 7
+       },
+       "name": "blind_26",
+       "origin": [
+        3792,
+        3536,
+        10192
+       ]
+      },
+      {
+       "file": "tile-0001.nrrd",
+       "labels": {
+        "10": 9,
+        "11": 20,
+        "12": 8,
+        "13": 7,
+        "14": 21,
+        "15": 22,
+        "16": 23,
+        "17": 24,
+        "18": 25,
+        "2": 19,
+        "4": 15,
+        "5": 14,
+        "6": 13,
+        "7": 12,
+        "8": 11,
+        "9": 10
+       },
+       "name": "blind_37",
+       "origin": [
+        3792,
+        4048,
+        10192
+       ]
+      }
+     ],
+     "ct": "c93d2f41f9b490ecb8dab0767222c34a03f3591168b4006f37c6b2ff687a44b8",
+     "flow": "e4b9882b12bbd4745001bf003804de468c00c9db447c1d6279b7f9847a08dc67",
+     "format": "scrollphase/reconnection/1",
+     "origin": [
+      3792,
+      3792,
+      10192
+     ],
+     "outputs": {
+      "continuations.nrrd": "49e4b87bfd549fe39287576fcb02f9f4381697705005833f2cdff461537d7208",
+      "evidence.json": "15f817fcf660e7326bcc211f9e93321039ca4a84d9b3653f8e6069ae79949453",
+      "local-ranks.nrrd": "628a15bfad3239cd9d4d186d413438ef042fd1e04072aa5e75fc4740a9a3a204",
+      "tile-0000.nrrd": "2a0f7a1ce14702ac1571b85af3b1c1e6a12d3ede111bd085c55a5646e40017cc",
+      "tile-0001.nrrd": "2b1da078562ae9d5e59f1e30c21841fc649ef82cb2efe411aa640573e01e3264"
+     },
+     "rank": "8bbd0579f21e9988919ddac6c7f3649ebfc36f960211e1d14f0954f1358b3d1d",
+     "shape_xyz": [
+      256,
+      256,
+      256
+     ],
+     "study": {
+      "format": "scrollphase/gap/1",
+      "gap": "gap.nrrd",
+      "initial": "individual",
+      "method": "connected26",
+      "tiles": [
+       {
+        "labels": "low.nrrd",
+        "name": "blind_26"
+       },
+       {
+        "labels": "high.nrrd",
+        "name": "blind_37"
+       }
+      ],
+      "volume_id": "PHercParis4-Scroll1A",
+      "voxel_um": 7.91
+     },
+     "summary": {
+      "connected": true,
+      "exported_tiles": true,
+      "extensions": 9,
+      "initial_conflicts": 0,
+      "merges": 9,
+      "new_conflicts": 0,
+      "voxels": 3175992
+     },
+     "witnesses": [
+      {
+       "contacts": [
+        {
+         "count": 1454,
+         "local": 17,
+         "name": "blind_26",
+         "tile": 0
+        },
+        {
+         "count": 883,
+         "local": 4,
+         "name": "blind_37",
+         "tile": 1
+        }
+       ],
+       "id": 15,
+       "part": 1,
+       "rank": 5,
+       "volume": 354300
+      },
+      {
+       "contacts": [
+        {
+         "count": 1546,
+         "local": 16,
+         "name": "blind_26",
+         "tile": 0
+        },
+        {
+         "count": 2603,
+         "local": 5,
+         "name": "blind_37",
+         "tile": 1
+        }
+       ],
+       "id": 14,
+       "part": 1,
+       "rank": 6,
+       "volume": 484417
+      },
+      {
+       "contacts": [
+        {
+         "count": 938,
+         "local": 15,
+         "name": "blind_26",
+         "tile": 0
+        },
+        {
+         "count": 1306,
+         "local": 6,
+         "name": "blind_37",
+         "tile": 1
+        }
+       ],
+       "id": 13,
+       "part": 1,
+       "rank": 7,
+       "volume": 285421
+      },
+      {
+       "contacts": [
+        {
+         "count": 699,
+         "local": 14,
+         "name": "blind_26",
+         "tile": 0
+        },
+        {
+         "count": 972,
+         "local": 7,
+         "name": "blind_37",
+         "tile": 1
+        }
+       ],
+       "id": 12,
+       "part": 3,
+       "rank": 8,
+       "volume": 275092
+      },
+      {
+       "contacts": [
+        {
+         "count": 1098,
+         "local": 13,
+         "name": "blind_26",
+         "tile": 0
+        },
+        {
+         "count": 757,
+         "local": 8,
+         "name": "blind_37",
+         "tile": 1
+        }
+       ],
+       "id": 11,
+       "part": 1,
+       "rank": 9,
+       "volume": 175375
+      },
+      {
+       "contacts": [
+        {
+         "count": 1390,
+         "local": 12,
+         "name": "blind_26",
+         "tile": 0
+        },
+        {
+         "count": 2225,
+         "local": 9,
+         "name": "blind_37",
+         "tile": 1
+        }
+       ],
+       "id": 10,
+       "part": 1,
+       "rank": 10,
+       "volume": 364884
+      },
+      {
+       "contacts": [
+        {
+         "count": 1359,
+         "local": 11,
+         "name": "blind_26",
+         "tile": 0
+        },
+        {
+         "count": 2677,
+         "local": 10,
+         "name": "blind_37",
+         "tile": 1
+        }
+       ],
+       "id": 9,
+       "part": 1,
+       "rank": 11,
+       "volume": 543884
+      },
+      {
+       "contacts": [
+        {
+         "count": 1324,
+         "local": 10,
+         "name": "blind_26",
+         "tile": 0
+        },
+        {
+         "count": 1347,
+         "local": 12,
+         "name": "blind_37",
+         "tile": 1
+        }
+       ],
+       "id": 8,
+       "part": 1,
+       "rank": 12,
+       "volume": 457616
+      },
+      {
+       "contacts": [
+        {
+         "count": 563,
+         "local": 9,
+         "name": "blind_26",
+         "tile": 0
+        },
+        {
+         "count": 753,
+         "local": 13,
+         "name": "blind_37",
+         "tile": 1
+        }
+       ],
+       "id": 7,
+       "part": 1,
+       "rank": 13,
+       "volume": 235003
+      }
+     ]
+    },
+    "sha": "85929ed8267d9206d2c76abf79c8ccb61739a3ad1d7ab320c6d242bc49651079",
+    "tool": "55cae7180b994060a6179db7812995e078fe31706a47086c4ed44f795e6e1317",
+    "verified": [
+     {
+      "contacts": [
+       1454,
+       883
+      ],
+      "id": 15,
+      "reached": 354300
+     },
+     {
+      "contacts": [
+       1546,
+       2603
+      ],
+      "id": 14,
+      "reached": 484417
+     },
+     {
+      "contacts": [
+       938,
+       1306
+      ],
+      "id": 13,
+      "reached": 285421
+     },
+     {
+      "contacts": [
+       699,
+       972
+      ],
+      "id": 12,
+      "reached": 275092
+     },
+     {
+      "contacts": [
+       1098,
+       757
+      ],
+      "id": 11,
+      "reached": 175375
+     },
+     {
+      "contacts": [
+       1390,
+       2225
+      ],
+      "id": 10,
+      "reached": 364884
+     },
+     {
+      "contacts": [
+       1359,
+       2677
+      ],
+      "id": 9,
+      "reached": 543884
+     },
+     {
+      "contacts": [
+       1324,
+       1347
+      ],
+      "id": 8,
+      "reached": 457616
+     },
+     {
+      "contacts": [
+       563,
+       753
+      ],
+      "id": 7,
+      "reached": 235003
+     }
+    ]
+   }
+  },
+  "blind_08-y": {
+   "part": "part-1.xz",
+   "path": "e2fb8e8f3d214b39e3b6b7d03b9cd6986e2667c82109be6968436b07af2d1418",
+   "raw_faces": [
+    "847cadd1383c7400aba982ac2f0b41760f32f50b0f86d4e148379ee9b0b712f2",
+    "80aeb42c5953eeac4c470db0597fec4a677807ef0b711c6b16eb01de9a77dc19"
+   ],
+   "record": {
+    "code": "b0ea169c680ef2bdd948323d288fb609609fc227855bc97d09399db7339d5efb",
+    "protocol": "cebdbc076f90a4a36d3c16c8aa9bfdbce7ee7349a07540c9a6dcb3663d913327",
+    "run": {
+     "assignments": [
+      {
+       "file": "tile-0000.nrrd",
+       "labels": {
+        "10": 9,
+        "11": 10,
+        "12": 11,
+        "13": 12,
+        "14": 13,
+        "15": 14,
+        "16": 15,
+        "17": 16,
+        "2": 1,
+        "20": 17,
+        "21": 18,
+        "24": 19,
+        "3": 2,
+        "4": 3,
+        "5": 4,
+        "6": 5,
+        "7": 6,
+        "8": 7,
+        "9": 8
+       },
+       "name": "blind_22",
+       "origin": [
+        2512,
+        3792,
+        10192
+       ]
+      },
+      {
+       "file": "tile-0001.nrrd",
+       "labels": {
+        "10": 23,
+        "11": 24,
+        "12": 25,
+        "13": 26,
+        "14": 27,
+        "15": 28,
+        "16": 29,
+        "17": 30,
+        "2": 11,
+        "25": 31,
+        "3": 12,
+        "4": 13,
+        "5": 14,
+        "6": 15,
+        "7": 20,
+        "8": 21,
+        "9": 22
+       },
+       "name": "blind_13",
+       "origin": [
+        2512,
+        4304,
+        10192
+       ]
+      }
+     ],
+     "ct": "ab26288d3eac4d3193ef3977afc42844d9c15e39182307ec66cfb5da78e8edf4",
+     "flow": "65975f65615d8e92081982ca562cce4b9c69b3a81d5c1ba50d1867ec240624c0",
+     "format": "scrollphase/reconnection/1",
+     "origin": [
+      2512,
+      4048,
+      10192
+     ],
+     "outputs": {
+      "continuations.nrrd": "1498922cb56ffe3ff858f8a90dc67a777a710ad34668418d26bbc8ec7bd1bb59",
+      "evidence.json": "4d06d8c49810e7462427626646ea125a071947d34e0620026e69ad8ff0c8a693",
+      "local-ranks.nrrd": "bb97e72f0038d9a9dbdcae3214b66ee110dbd04adc0b6a463a7a5f8b5769f5d7",
+      "tile-0000.nrrd": "d73a60d549d064d47a7bc7be09cff0c07cf76b773da08cef90271293a4a0e64c",
+      "tile-0001.nrrd": "47e86e26736efbcfd6d154a18673abdbf4cafa6376c3279db497d0254d3581e4"
+     },
+     "rank": "0e40994d876a8236ef1c9dca2ead0353602ed21c6cc5fda76139db3f3b960f1c",
+     "shape_xyz": [
+      256,
+      256,
+      256
+     ],
+     "study": {
+      "format": "scrollphase/gap/1",
+      "gap": "gap.nrrd",
+      "initial": "individual",
+      "method": "connected26",
+      "tiles": [
+       {
+        "labels": "low.nrrd",
+        "name": "blind_22"
+       },
+       {
+        "labels": "high.nrrd",
+        "name": "blind_13"
+       }
+      ],
+      "volume_id": "PHercParis4-Scroll1A",
+      "voxel_um": 7.91
+     },
+     "summary": {
+      "connected": true,
+      "exported_tiles": true,
+      "extensions": 5,
+      "initial_conflicts": 0,
+      "merges": 5,
+      "new_conflicts": 0,
+      "voxels": 2121010
+     },
+     "witnesses": [
+      {
+       "contacts": [
+        {
+         "count": 2065,
+         "local": 12,
+         "name": "blind_22",
+         "tile": 0
+        },
+        {
+         "count": 727,
+         "local": 2,
+         "name": "blind_13",
+         "tile": 1
+        }
+       ],
+       "id": 11,
+       "part": 1,
+       "rank": 9,
+       "volume": 556147
+      },
+      {
+       "contacts": [
+        {
+         "count": 1675,
+         "local": 13,
+         "name": "blind_22",
+         "tile": 0
+        },
+        {
+         "count": 1633,
+         "local": 3,
+         "name": "blind_13",
+         "tile": 1
+        }
+       ],
+       "id": 12,
+       "part": 1,
+       "rank": 10,
+       "volume": 379495
+      },
+      {
+       "contacts": [
+        {
+         "count": 697,
+         "local": 14,
+         "name": "blind_22",
+         "tile": 0
+        },
+        {
+         "count": 1663,
+         "local": 4,
+         "name": "blind_13",
+         "tile": 1
+        }
+       ],
+       "id": 13,
+       "part": 1,
+       "rank": 11,
+       "volume": 376739
+      },
+      {
+       "contacts": [
+        {
+         "count": 1154,
+         "local": 15,
+         "name": "blind_22",
+         "tile": 0
+        },
+        {
+         "count": 1327,
+         "local": 5,
+         "name": "blind_13",
+         "tile": 1
+        }
+       ],
+       "id": 14,
+       "part": 6,
+       "rank": 12,
+       "volume": 348144
+      },
+      {
+       "contacts": [
+        {
+         "count": 1869,
+         "local": 16,
+         "name": "blind_22",
+         "tile": 0
+        },
+        {
+         "count": 1901,
+         "local": 6,
+         "name": "blind_13",
+         "tile": 1
+        }
+       ],
+       "id": 15,
+       "part": 1,
+       "rank": 13,
+       "volume": 460485
+      }
+     ]
+    },
+    "sha": "f95232699695907a0dfca9238a7402113693ec3ef17f0ca0a91ac6f0b6336c07",
+    "tool": "55cae7180b994060a6179db7812995e078fe31706a47086c4ed44f795e6e1317",
+    "verified": [
+     {
+      "contacts": [
+       2065,
+       727
+      ],
+      "id": 11,
+      "reached": 556147
+     },
+     {
+      "contacts": [
+       1675,
+       1633
+      ],
+      "id": 12,
+      "reached": 379495
+     },
+     {
+      "contacts": [
+       697,
+       1663
+      ],
+      "id": 13,
+      "reached": 376739
+     },
+     {
+      "contacts": [
+       1154,
+       1327
+      ],
+      "id": 14,
+      "reached": 348144
+     },
+     {
+      "contacts": [
+       1869,
+       1901
+      ],
+      "id": 15,
+      "reached": 460485
+     }
+    ]
+   }
+  },
+  "blind_11-y": {
+   "part": "part-1.xz",
+   "path": "68731beec464baa0ed4aa0aba56bcce5ea889319d243284c568c1d67e2f4d8f4",
+   "raw_faces": [
+    "ce55e065d050ae2f10dd512ad915bbdfd8548fcd0616129d3484da200e2912ce",
+    "d18d8607abe3a93b41755692260a15a14748f4dba2364125b0bf87f521d115d6"
+   ],
+   "record": {
+    "code": "b0ea169c680ef2bdd948323d288fb609609fc227855bc97d09399db7339d5efb",
+    "protocol": "cebdbc076f90a4a36d3c16c8aa9bfdbce7ee7349a07540c9a6dcb3663d913327",
+    "run": {
+     "assignments": [
+      {
+       "file": "tile-0000.nrrd",
+       "labels": {
+        "10": 8,
+        "11": 9,
+        "12": 10,
+        "13": 11,
+        "14": 12,
+        "15": 13,
+        "16": 14,
+        "17": 15,
+        "18": 16,
+        "2": 1,
+        "4": 2,
+        "5": 3,
+        "6": 4,
+        "7": 5,
+        "8": 6,
+        "9": 7
+       },
+       "name": "blind_37",
+       "origin": [
+        3792,
+        4048,
+        10192
+       ]
+      },
+      {
+       "file": "tile-0001.nrrd",
+       "labels": {
+        "10": 20,
+        "11": 21,
+        "12": 22,
+        "13": 23,
+        "16": 24,
+        "2": 11,
+        "24": 25,
+        "3": 12,
+        "4": 13,
+        "5": 14,
+        "6": 17,
+        "7": 15,
+        "8": 18,
+        "9": 19
+       },
+       "name": "blind_14",
+       "origin": [
+        3792,
+        4560,
+        10192
+       ]
+      }
+     ],
+     "ct": "b04448d4046bc2c892a4652cfd6f8305c2b6a69498fa78f4ccca44f91cd81d43",
+     "flow": "dcd7d9ab5c9b5811ca375129226b6423b168ce93aa0e668158165a5a251b83b8",
+     "format": "scrollphase/reconnection/1",
+     "origin": [
+      3792,
+      4304,
+      10192
+     ],
+     "outputs": {
+      "continuations.nrrd": "2b2f54409cce1418a7026f086cc27d2a3b833348612251cd9cec42e48e8e1c8b",
+      "evidence.json": "2b4dbaf0c77277fe1a192c72d6be8dd5f5cfd2f5ce9fb77c97c580b990cc14e7",
+      "local-ranks.nrrd": "54a9465b055abe55a0eb30175d66f1d7eaca49bd5d6ca030cf904b2c5a27ad6d",
+      "tile-0000.nrrd": "8bcf8ae46e5c8198f8af21b4dc6547f9a4f197318b7fc48b1bc0d81c628833be",
+      "tile-0001.nrrd": "1475db77744f0ab1a26f2654d0b267cad4b75d91e207b33c1034701ade0fad58"
+     },
+     "rank": "f0dbdb8c5fd2a264d795985fe6f9d2c3589797232cf5bc1330cd5aea1ebe4a36",
+     "shape_xyz": [
+      256,
+      256,
+      256
+     ],
+     "study": {
+      "format": "scrollphase/gap/1",
+      "gap": "gap.nrrd",
+      "initial": "individual",
+      "method": "connected26",
+      "tiles": [
+       {
+        "labels": "low.nrrd",
+        "name": "blind_37"
+       },
+       {
+        "labels": "high.nrrd",
+        "name": "blind_14"
+       }
+      ],
+      "volume_id": "PHercParis4-Scroll1A",
+      "voxel_um": 7.91
+     },
+     "summary": {
+      "connected": true,
+      "exported_tiles": true,
+      "extensions": 5,
+      "initial_conflicts": 0,
+      "merges": 5,
+      "new_conflicts": 0,
+      "voxels": 2056035
+     },
+     "witnesses": [
+      {
+       "contacts": [
+        {
+         "count": 1064,
+         "local": 13,
+         "name": "blind_37",
+         "tile": 0
+        },
+        {
+         "count": 626,
+         "local": 2,
+         "name": "blind_14",
+         "tile": 1
+        }
+       ],
+       "id": 11,
+       "part": 1,
+       "rank": 6,
+       "volume": 624272
+      },
+      {
+       "contacts": [
+        {
+         "count": 554,
+         "local": 14,
+         "name": "blind_37",
+         "tile": 0
+        },
+        {
+         "count": 1549,
+         "local": 3,
+         "name": "blind_14",
+         "tile": 1
+        }
+       ],
+       "id": 12,
+       "part": 1,
+       "rank": 7,
+       "volume": 316682
+      },
+      {
+       "contacts": [
+        {
+         "count": 1133,
+         "local": 15,
+         "name": "blind_37",
+         "tile": 0
+        },
+        {
+         "count": 1908,
+         "local": 4,
+         "name": "blind_14",
+         "tile": 1
+        }
+       ],
+       "id": 13,
+       "part": 1,
+       "rank": 8,
+       "volume": 396278
+      },
+      {
+       "contacts": [
+        {
+         "count": 678,
+         "local": 16,
+         "name": "blind_37",
+         "tile": 0
+        },
+        {
+         "count": 1886,
+         "local": 5,
+         "name": "blind_14",
+         "tile": 1
+        }
+       ],
+       "id": 14,
+       "part": 2,
+       "rank": 9,
+       "volume": 412716
+      },
+      {
+       "contacts": [
+        {
+         "count": 351,
+         "local": 17,
+         "name": "blind_37",
+         "tile": 0
+        },
+        {
+         "count": 2387,
+         "local": 7,
+         "name": "blind_14",
+         "tile": 1
+        }
+       ],
+       "id": 15,
+       "part": 7,
+       "rank": 11,
+       "volume": 306087
+      }
+     ]
+    },
+    "sha": "e97646b49328697e58819e19b877a977fb69a1d3082beb4d51f9596b57d9ca97",
+    "tool": "55cae7180b994060a6179db7812995e078fe31706a47086c4ed44f795e6e1317",
+    "verified": [
+     {
+      "contacts": [
+       1064,
+       626
+      ],
+      "id": 11,
+      "reached": 624272
+     },
+     {
+      "contacts": [
+       554,
+       1549
+      ],
+      "id": 12,
+      "reached": 316682
+     },
+     {
+      "contacts": [
+       1133,
+       1908
+      ],
+      "id": 13,
+      "reached": 396278
+     },
+     {
+      "contacts": [
+       678,
+       1886
+      ],
+      "id": 14,
+      "reached": 412716
+     },
+     {
+      "contacts": [
+       351,
+       2387
+      ],
+      "id": 15,
+      "reached": 306087
+     }
+    ]
+   }
+  },
+  "blind_12-x": {
+   "part": "part-1.xz",
+   "path": "080acf35a507ac9849cfcba47dc2ad83e01b75663a516279c8b9d243b719643e",
+   "raw_faces": [
+    "79ef6637fa40000a79dbc16c15883be3305bb73a2a82e9b9c5b395abcfdd9aba",
+    "b0dc1cbb61424835035596948e654c93f937dffd325495a4f8dd06ed548ed27b"
+   ],
+   "record": {
+    "code": "b0ea169c680ef2bdd948323d288fb609609fc227855bc97d09399db7339d5efb",
+    "protocol": "cebdbc076f90a4a36d3c16c8aa9bfdbce7ee7349a07540c9a6dcb3663d913327",
+    "run": {
+     "assignments": [
+      {
+       "file": "tile-0000.nrrd",
+       "labels": {
+        "10": 9,
+        "11": 10,
+        "12": 11,
+        "13": 12,
+        "14": 13,
+        "15": 14,
+        "16": 15,
+        "2": 1,
+        "21": 16,
+        "22": 17,
+        "23": 18,
+        "24": 19,
+        "25": 20,
+        "27": 21,
+        "3": 2,
+        "4": 3,
+        "5": 4,
+        "6": 5,
+        "7": 6,
+        "8": 7,
+        "9": 8
+       },
+       "name": "blind_24",
+       "origin": [
+        3536,
+        3280,
+        10192
+       ]
+      },
+      {
+       "file": "tile-0001.nrrd",
+       "labels": {
+        "10": 30,
+        "11": 31,
+        "12": 32,
+        "13": 33,
+        "14": 34,
+        "17": 35,
+        "19": 36,
+        "2": 22,
+        "21": 37,
+        "29": 38,
+        "3": 23,
+        "4": 24,
+        "5": 25,
+        "6": 26,
+        "7": 27,
+        "8": 28,
+        "9": 29
+       },
+       "name": "blind_34",
+       "origin": [
+        4048,
+        3280,
+        10192
+       ]
+      }
+     ],
+     "ct": "a71eeb7a26028b88bdb261e65c09ae9274611eaaa373496f07ffa5a2ab5a363b",
+     "flow": "dff27ff4318c48d1aa30cd819e4bfc91e94ad66ffbe36978889bb9877f2e8364",
+     "format": "scrollphase/reconnection/1",
+     "origin": [
+      3792,
+      3280,
+      10192
+     ],
+     "outputs": {
+      "continuations.nrrd": "45d07eb020f7178b5227f8bf507749216af6e2d7d4f7f9342e8524211ea3dcfa",
+      "evidence.json": "3b72d2c0fad596a5123cfd162a41313d83313de52eb4c48634347ba1cd0ed48b",
+      "local-ranks.nrrd": "ecde4b863651533f24c40ae35355b22b71604d8bf275da662eea023f012260d9",
+      "tile-0000.nrrd": "697b803b742e1e8629f302246d344ae330641dc10e41ee1f25fd73dd2cae5572",
+      "tile-0001.nrrd": "046f936d45d1f89a680c938e5cc86b08083ca8162b70a7d9eea54757cf1df878"
+     },
+     "rank": "382857bae6529258769c30c5e47cf3033d033efdd052a961c40a4c4afa9059d3",
+     "shape_xyz": [
+      256,
+      256,
+      256
+     ],
+     "study": {
+      "format": "scrollphase/gap/1",
+      "gap": "gap.nrrd",
+      "initial": "individual",
+      "method": "connected26",
+      "tiles": [
+       {
+        "labels": "low.nrrd",
+        "name": "blind_24"
+       },
+       {
+        "labels": "high.nrrd",
+        "name": "blind_34"
+       }
+      ],
+      "volume_id": "PHercParis4-Scroll1A",
+      "voxel_um": 7.91
+     },
+     "summary": {
+      "connected": true,
+      "exported_tiles": true,
+      "extensions": 0,
+      "initial_conflicts": 0,
+      "merges": 0,
+      "new_conflicts": 0,
+      "voxels": 0
+     },
+     "witnesses": []
+    },
+    "sha": "9cf1b421f1b8261410f3f6d59f1210c4f9de12e8e74b2bb733cb0932f79a040b",
+    "tool": "55cae7180b994060a6179db7812995e078fe31706a47086c4ed44f795e6e1317",
+    "verified": []
+   }
+  },
+  "blind_18-y": {
+   "part": "part-2.xz",
+   "path": "925c42ef1f90817746436fe4fa57db727a102f082ed595817130fa1cea088f94",
+   "raw_faces": [
+    "e9b024cbfa1d19f9563aa6d7c57be303203d689f675b35bb066de412e22eaf6a",
+    "af72c31b775cdba70235eff45877ddfb24154351e67b3cf0ace83a1e3cfb996d"
+   ],
+   "record": {
+    "code": "b0ea169c680ef2bdd948323d288fb609609fc227855bc97d09399db7339d5efb",
+    "protocol": "cebdbc076f90a4a36d3c16c8aa9bfdbce7ee7349a07540c9a6dcb3663d913327",
+    "run": {
+     "assignments": [
+      {
+       "file": "tile-0000.nrrd",
+       "labels": {
+        "10": 9,
+        "11": 10,
+        "12": 11,
+        "13": 12,
+        "14": 13,
+        "15": 14,
+        "19": 15,
+        "2": 1,
+        "22": 16,
+        "24": 17,
+        "3": 2,
+        "4": 3,
+        "5": 4,
+        "6": 5,
+        "7": 6,
+        "8": 7,
+        "9": 8
+       },
+       "name": "blind_27",
+       "origin": [
+        3536,
+        3536,
+        10192
+       ]
+      },
+      {
+       "file": "tile-0001.nrrd",
+       "labels": {
+        "10": 4,
+        "11": 19,
+        "12": 20,
+        "13": 21,
+        "14": 22,
+        "2": 18,
+        "3": 11,
+        "4": 10,
+        "5": 9,
+        "6": 8,
+        "7": 7,
+        "8": 6,
+        "9": 5
+       },
+       "name": "blind_28",
+       "origin": [
+        3536,
+        4048,
+        10192
+       ]
+      }
+     ],
+     "ct": "69b329140b2345425bf8cc5243d4da16152816ed52291861281508e054ec72cf",
+     "flow": "bfd416eb42be793a9ae8ccc104db26dd9c2aaf5a0d5e62eef8940a24e1783721",
+     "format": "scrollphase/reconnection/1",
+     "origin": [
+      3536,
+      3792,
+      10192
+     ],
+     "outputs": {
+      "continuations.nrrd": "1d2d82f8dccf2d14a6657dc276ddcbab31b514117fad90e466092be49291c808",
+      "evidence.json": "848c47be2584e724cb6027aba7a6603d77f3036ea2cfcdc63a0f7f82a2a52193",
+      "local-ranks.nrrd": "b007be29885856c9b7f3b957b81bfa7f23d2c04b2ce5c3d5df9e9a90bd1fff3a",
+      "tile-0000.nrrd": "846d1834f06325d2da108b94694bc8c0b6cc3cb1a1593539cab51fcdd995ef49",
+      "tile-0001.nrrd": "ff332a1f74bc8dacbef4c26802631032455ea209d04a21265cf29f674329081d"
+     },
+     "rank": "912cb3238bafbe8f5f1df5ff379567d9282ecb1f299955aff0eafc647a9dce82",
+     "shape_xyz": [
+      256,
+      256,
+      256
+     ],
+     "study": {
+      "format": "scrollphase/gap/1",
+      "gap": "gap.nrrd",
+      "initial": "individual",
+      "method": "connected26",
+      "tiles": [
+       {
+        "labels": "low.nrrd",
+        "name": "blind_27"
+       },
+       {
+        "labels": "high.nrrd",
+        "name": "blind_28"
+       }
+      ],
+      "volume_id": "PHercParis4-Scroll1A",
+      "voxel_um": 7.91
+     },
+     "summary": {
+      "connected": true,
+      "exported_tiles": true,
+      "extensions": 8,
+      "initial_conflicts": 0,
+      "merges": 8,
+      "new_conflicts": 0,
+      "voxels": 3660377
+     },
+     "witnesses": [
+      {
+       "contacts": [
+        {
+         "count": 1384,
+         "local": 12,
+         "name": "blind_27",
+         "tile": 0
+        },
+        {
+         "count": 1717,
+         "local": 3,
+         "name": "blind_28",
+         "tile": 1
+        }
+       ],
+       "id": 11,
+       "part": 1,
+       "rank": 6,
+       "volume": 497877
+      },
+      {
+       "contacts": [
+        {
+         "count": 488,
+         "local": 11,
+         "name": "blind_27",
+         "tile": 0
+        },
+        {
+         "count": 1811,
+         "local": 4,
+         "name": "blind_28",
+         "tile": 1
+        }
+       ],
+       "id": 10,
+       "part": 2,
+       "rank": 7,
+       "volume": 318536
+      },
+      {
+       "contacts": [
+        {
+         "count": 1595,
+         "local": 10,
+         "name": "blind_27",
+         "tile": 0
+        },
+        {
+         "count": 2082,
+         "local": 5,
+         "name": "blind_28",
+         "tile": 1
+        }
+       ],
+       "id": 9,
+       "part": 1,
+       "rank": 8,
+       "volume": 531487
+      },
+      {
+       "contacts": [
+        {
+         "count": 2345,
+         "local": 9,
+         "name": "blind_27",
+         "tile": 0
+        },
+        {
+         "count": 2543,
+         "local": 6,
+         "name": "blind_28",
+         "tile": 1
+        }
+       ],
+       "id": 8,
+       "part": 1,
+       "rank": 9,
+       "volume": 553951
+      },
+      {
+       "contacts": [
+        {
+         "count": 1609,
+         "local": 8,
+         "name": "blind_27",
+         "tile": 0
+        },
+        {
+         "count": 1797,
+         "local": 7,
+         "name": "blind_28",
+         "tile": 1
+        }
+       ],
+       "id": 7,
+       "part": 1,
+       "rank": 10,
+       "volume": 536550
+      },
+      {
+       "contacts": [
+        {
+         "count": 1801,
+         "local": 7,
+         "name": "blind_27",
+         "tile": 0
+        },
+        {
+         "count": 1536,
+         "local": 8,
+         "name": "blind_28",
+         "tile": 1
+        }
+       ],
+       "id": 6,
+       "part": 1,
+       "rank": 11,
+       "volume": 451453
+      },
+      {
+       "contacts": [
+        {
+         "count": 878,
+         "local": 6,
+         "name": "blind_27",
+         "tile": 0
+        },
+        {
+         "count": 1823,
+         "local": 9,
+         "name": "blind_28",
+         "tile": 1
+        }
+       ],
+       "id": 5,
+       "part": 1,
+       "rank": 12,
+       "volume": 435768
+      },
+      {
+       "contacts": [
+        {
+         "count": 856,
+         "local": 5,
+         "name": "blind_27",
+         "tile": 0
+        },
+        {
+         "count": 1366,
+         "local": 10,
+         "name": "blind_28",
+         "tile": 1
+        }
+       ],
+       "id": 4,
+       "part": 2,
+       "rank": 13,
+       "volume": 334755
+      }
+     ]
+    },
+    "sha": "247041a58f14e08d29771a4e121ad989e1f7fc6c99bba0f519ba4b1a59c7d09a",
+    "tool": "55cae7180b994060a6179db7812995e078fe31706a47086c4ed44f795e6e1317",
+    "verified": [
+     {
+      "contacts": [
+       1384,
+       1717
+      ],
+      "id": 11,
+      "reached": 497877
+     },
+     {
+      "contacts": [
+       488,
+       1811
+      ],
+      "id": 10,
+      "reached": 318536
+     },
+     {
+      "contacts": [
+       1595,
+       2082
+      ],
+      "id": 9,
+      "reached": 531487
+     },
+     {
+      "contacts": [
+       2345,
+       2543
+      ],
+      "id": 8,
+      "reached": 553951
+     },
+     {
+      "contacts": [
+       1609,
+       1797
+      ],
+      "id": 7,
+      "reached": 536550
+     },
+     {
+      "contacts": [
+       1801,
+       1536
+      ],
+      "id": 6,
+      "reached": 451453
+     },
+     {
+      "contacts": [
+       878,
+       1823
+      ],
+      "id": 5,
+      "reached": 435768
+     },
+     {
+      "contacts": [
+       856,
+       1366
+      ],
+      "id": 4,
+      "reached": 334755
+     }
+    ]
+   }
+  },
+  "blind_21-y": {
+   "part": "part-2.xz",
+   "path": "d4512e0cf1316f5c36dd62a76adbdac5e6a003e7bfc5ccc34bc22856bd0bcfc2",
+   "raw_faces": [
+    "973ba5d8383678069db7fba2031043b706c86b6e76f8795a35811a1f1f91f615",
+    "d33dc84b24219de5a313f7aae9970d24a25114dd00170ddca23a17c67b76fe97"
+   ],
+   "record": {
+    "code": "b0ea169c680ef2bdd948323d288fb609609fc227855bc97d09399db7339d5efb",
+    "protocol": "cebdbc076f90a4a36d3c16c8aa9bfdbce7ee7349a07540c9a6dcb3663d913327",
+    "run": {
+     "assignments": [
+      {
+       "file": "tile-0000.nrrd",
+       "labels": {
+        "10": 9,
+        "11": 10,
+        "12": 11,
+        "13": 12,
+        "14": 13,
+        "15": 14,
+        "16": 15,
+        "18": 16,
+        "2": 1,
+        "20": 17,
+        "24": 18,
+        "3": 2,
+        "4": 3,
+        "5": 4,
+        "6": 5,
+        "7": 6,
+        "8": 7,
+        "9": 8
+       },
+       "name": "blind_19",
+       "origin": [
+        2768,
+        3792,
+        10192
+       ]
+      },
+      {
+       "file": "tile-0001.nrrd",
+       "labels": {
+        "10": 25,
+        "11": 26,
+        "12": 27,
+        "13": 28,
+        "14": 29,
+        "15": 30,
+        "16": 31,
+        "17": 32,
+        "18": 33,
+        "2": 19,
+        "3": 20,
+        "4": 11,
+        "5": 21,
+        "6": 22,
+        "7": 14,
+        "8": 23,
+        "9": 24
+       },
+       "name": "fresh_01",
+       "origin": [
+        2768,
+        4304,
+        10192
+       ]
+      }
+     ],
+     "ct": "bd324fc245edf51618e82416f091847085d724a7e87263c5b4a44e3d092247e2",
+     "flow": "b2a84ab160a5c035b5fbd84f9df3de18d3e8d4b8cf6278ed7243820cc29937a1",
+     "format": "scrollphase/reconnection/1",
+     "origin": [
+      2768,
+      4048,
+      10192
+     ],
+     "outputs": {
+      "continuations.nrrd": "8d782cf74d23655db22dd2ba70dea04664ca6f7e400d8d79ff1be68dde218ad1",
+      "evidence.json": "7279f632ae34e28ccdc0f1e65b4fb76a4e6b8c47d5cc33638ebfe4e851bbf3ca",
+      "local-ranks.nrrd": "af6907c908497d4b073cfc14747c1526fe20833005b8dec2e8c74d120abb4fd9",
+      "tile-0000.nrrd": "5d03e0154263f1c3f93ee43215985065b9291ba1fa84bb71301a5a9acbfa6ed9",
+      "tile-0001.nrrd": "ca252289dfe44c678dd90e58dca7232a3965e3d4293d6aa6e3ff1a065f790fd0"
+     },
+     "rank": "b6841be461089bf08ee2332408d787c8f93cb432430440478c08fd7a6e166531",
+     "shape_xyz": [
+      256,
+      256,
+      256
+     ],
+     "study": {
+      "format": "scrollphase/gap/1",
+      "gap": "gap.nrrd",
+      "initial": "individual",
+      "method": "connected26",
+      "tiles": [
+       {
+        "labels": "low.nrrd",
+        "name": "blind_19"
+       },
+       {
+        "labels": "high.nrrd",
+        "name": "fresh_01"
+       }
+      ],
+      "volume_id": "PHercParis4-Scroll1A",
+      "voxel_um": 7.91
+     },
+     "summary": {
+      "connected": true,
+      "exported_tiles": true,
+      "extensions": 2,
+      "initial_conflicts": 0,
+      "merges": 2,
+      "new_conflicts": 0,
+      "voxels": 2655487
+     },
+     "witnesses": [
+      {
+       "contacts": [
+        {
+         "count": 2095,
+         "local": 12,
+         "name": "blind_19",
+         "tile": 0
+        },
+        {
+         "count": 2063,
+         "local": 4,
+         "name": "fresh_01",
+         "tile": 1
+        }
+       ],
+       "id": 11,
+       "part": 1,
+       "rank": 9,
+       "volume": 1718451
+      },
+      {
+       "contacts": [
+        {
+         "count": 608,
+         "local": 15,
+         "name": "blind_19",
+         "tile": 0
+        },
+        {
+         "count": 1778,
+         "local": 7,
+         "name": "fresh_01",
+         "tile": 1
+        }
+       ],
+       "id": 14,
+       "part": 3,
+       "rank": 10,
+       "volume": 937036
+      }
+     ]
+    },
+    "sha": "3f036f12bcfb853ae143d2f965a6710fd5b462728cdb5d8e5cb3f1ea342d8723",
+    "tool": "55cae7180b994060a6179db7812995e078fe31706a47086c4ed44f795e6e1317",
+    "verified": [
+     {
+      "contacts": [
+       2095,
+       2063
+      ],
+      "id": 11,
+      "reached": 1718451
+     },
+     {
+      "contacts": [
+       608,
+       1778
+      ],
+      "id": 14,
+      "reached": 937036
+     }
+    ]
+   }
+  },
+  "blind_25-y": {
+   "part": "part-2.xz",
+   "path": "080acf35a507ac9849cfcba47dc2ad83e01b75663a516279c8b9d243b719643e",
+   "raw_faces": [
+    "bbe937835198a55065383b720529c79e3907b644367f902d4bf976f2e29f5fb5",
+    "712e7623666b3ba94b25c5f27416b49ea87ea72c17ea66bf5bb7043682fe7209"
+   ],
+   "record": {
+    "code": "b0ea169c680ef2bdd948323d288fb609609fc227855bc97d09399db7339d5efb",
+    "protocol": "cebdbc076f90a4a36d3c16c8aa9bfdbce7ee7349a07540c9a6dcb3663d913327",
+    "run": {
+     "assignments": [
+      {
+       "file": "tile-0000.nrrd",
+       "labels": {
+        "10": 9,
+        "11": 10,
+        "12": 11,
+        "13": 12,
+        "14": 13,
+        "15": 14,
+        "16": 15,
+        "17": 16,
+        "2": 1,
+        "3": 2,
+        "4": 3,
+        "5": 4,
+        "6": 5,
+        "7": 6,
+        "8": 7,
+        "9": 8
+       },
+       "name": "external_10",
+       "origin": [
+        4048,
+        2000,
+        1744
+       ]
+      },
+      {
+       "file": "tile-0001.nrrd",
+       "labels": {
+        "10": 25,
+        "11": 26,
+        "12": 27,
+        "13": 28,
+        "14": 29,
+        "15": 30,
+        "16": 31,
+        "2": 17,
+        "25": 32,
+        "3": 18,
+        "4": 19,
+        "5": 20,
+        "6": 21,
+        "7": 22,
+        "8": 23,
+        "9": 24
+       },
+       "name": "external_04",
+       "origin": [
+        4048,
+        2512,
+        1744
+       ]
+      }
+     ],
+     "ct": "2f116e8881d345bfa32789d6bf70b6533b83bbc3c813fb3ff6437b150dfe1151",
+     "flow": "e2a3bc06a381bf888667bcdf50d62c1945170b20590a4e1d4f15a54b0ad06aee",
+     "format": "scrollphase/reconnection/1",
+     "origin": [
+      4048,
+      2256,
+      1744
+     ],
+     "outputs": {
+      "continuations.nrrd": "f3c868cf75dcea03ef39356c1d16babcb2dfb279a5f8c8db5290525462d400a5",
+      "evidence.json": "c5ea6e5e69a9f9a2369c53710c4c6644d93752a5014fa1c363d9e3baabe29e9c",
+      "local-ranks.nrrd": "eb6ac47fca8f44da5f9a5182a1632a1e4eb952ae8865b31235b72786d62caa9f",
+      "tile-0000.nrrd": "d09f5e7108898ef43fddc29c9d775bc7feb1044c4e45ed24479e9b847fb7c9fa",
+      "tile-0001.nrrd": "ce394b0e4aa493ff168f40deba97935e6ab2a15667eaedc20c6f6cc6d55977da"
+     },
+     "rank": "21dadbd19f896df38a992b92b130d6438acb840801d55b64e46278d8444147d6",
+     "shape_xyz": [
+      256,
+      256,
+      256
+     ],
+     "study": {
+      "format": "scrollphase/gap/1",
+      "gap": "gap.nrrd",
+      "initial": "individual",
+      "method": "connected26",
+      "tiles": [
+       {
+        "labels": "low.nrrd",
+        "name": "external_10"
+       },
+       {
+        "labels": "high.nrrd",
+        "name": "external_04"
+       }
+      ],
+      "volume_id": "PHercParis4-Scroll1A",
+      "voxel_um": 7.91
+     },
+     "summary": {
+      "connected": true,
+      "exported_tiles": true,
+      "extensions": 0,
+      "initial_conflicts": 0,
+      "merges": 0,
+      "new_conflicts": 0,
+      "voxels": 0
+     },
+     "witnesses": []
+    },
+    "sha": "6d9723481e3ad40a01afd8d696f4f1cfe60d7294efc1e80e65b518b98b390e1e",
+    "tool": "55cae7180b994060a6179db7812995e078fe31706a47086c4ed44f795e6e1317",
+    "verified": []
+   }
+  },
+  "blind_26-x": {
+   "part": "part-2.xz",
+   "path": "080acf35a507ac9849cfcba47dc2ad83e01b75663a516279c8b9d243b719643e",
+   "raw_faces": [
+    "d4c0e2840d2e634480b42c8930c79ac6c66a0c4ffab9a63beb4d5a50a81fbfc9",
+    "53a837c82fbbf3a9ff17d5274346c5a4c734c35691ed4903e3e247352ea231e3"
+   ],
+   "record": {
+    "code": "b0ea169c680ef2bdd948323d288fb609609fc227855bc97d09399db7339d5efb",
+    "protocol": "cebdbc076f90a4a36d3c16c8aa9bfdbce7ee7349a07540c9a6dcb3663d913327",
+    "run": {
+     "assignments": [
+      {
+       "file": "tile-0000.nrrd",
+       "labels": {
+        "10": 9,
+        "11": 10,
+        "12": 11,
+        "13": 12,
+        "14": 13,
+        "15": 14,
+        "19": 15,
+        "2": 1,
+        "22": 16,
+        "24": 17,
+        "3": 2,
+        "4": 3,
+        "5": 4,
+        "6": 5,
+        "7": 6,
+        "8": 7,
+        "9": 8
+       },
+       "name": "blind_27",
+       "origin": [
+        3536,
+        3536,
+        10192
+       ]
+      },
+      {
+       "file": "tile-0001.nrrd",
+       "labels": {
+        "10": 26,
+        "11": 27,
+        "12": 28,
+        "15": 29,
+        "16": 30,
+        "2": 18,
+        "3": 19,
+        "31": 31,
+        "4": 20,
+        "5": 21,
+        "6": 22,
+        "7": 23,
+        "8": 24,
+        "9": 25
+       },
+       "name": "blind_31",
+       "origin": [
+        4048,
+        3536,
+        10192
+       ]
+      }
+     ],
+     "ct": "2a0ac8c933194c08987f00d5e2b78badd0e0732a735b77a601c46ba94a134ad6",
+     "flow": "336ab1c485dc914bfe2aa8d67cf09182a9f120b10e472418631a23facec7eb6d",
+     "format": "scrollphase/reconnection/1",
+     "origin": [
+      3792,
+      3536,
+      10192
+     ],
+     "outputs": {
+      "continuations.nrrd": "98e19de58494aea00f6297cac3e9d89a699fdde37fa1247a29a029e1e218956d",
+      "evidence.json": "9bcdc832410f2948ae76a84d3aa2f97b2b742d1d2213ffe91a9966cf79dbc408",
+      "local-ranks.nrrd": "50841df83293065ad329df9b3297603a162c69f07eeb22645baeaaa9d58fbb30",
+      "tile-0000.nrrd": "846d1834f06325d2da108b94694bc8c0b6cc3cb1a1593539cab51fcdd995ef49",
+      "tile-0001.nrrd": "87aadac8c725b3ee3bc9173bcde1f5e746d1413ddc15d94b1a904c7f47ed63dd"
+     },
+     "rank": "7f02ee85522f37cf220abb7ada7566abaa8db41e9f2e2ed5075737eedfec8968",
+     "shape_xyz": [
+      256,
+      256,
+      256
+     ],
+     "study": {
+      "format": "scrollphase/gap/1",
+      "gap": "gap.nrrd",
+      "initial": "individual",
+      "method": "connected26",
+      "tiles": [
+       {
+        "labels": "low.nrrd",
+        "name": "blind_27"
+       },
+       {
+        "labels": "high.nrrd",
+        "name": "blind_31"
+       }
+      ],
+      "volume_id": "PHercParis4-Scroll1A",
+      "voxel_um": 7.91
+     },
+     "summary": {
+      "connected": true,
+      "exported_tiles": true,
+      "extensions": 0,
+      "initial_conflicts": 0,
+      "merges": 0,
+      "new_conflicts": 0,
+      "voxels": 0
+     },
+     "witnesses": []
+    },
+    "sha": "c0387293854683d51a42b6b34182af3b6ad4e29d703284170f0ca6a6e6649348",
+    "tool": "55cae7180b994060a6179db7812995e078fe31706a47086c4ed44f795e6e1317",
+    "verified": []
+   }
+  },
+  "blind_26-y": {
+   "part": "part-2.xz",
+   "path": "76193c80808b508375010ba8c7542fbdf363aa6981b8882feae4beea7c4b87b6",
+   "raw_faces": [
+    "afd593563408a47fec7342231012e9f2de7f349efcf5d53d8f72d9650a896ace",
+    "5848ddbed6f9512ed95fa6fed990c6807d3fc196cc19112eb2baa17e12b95687"
+   ],
+   "record": {
+    "code": "b0ea169c680ef2bdd948323d288fb609609fc227855bc97d09399db7339d5efb",
+    "protocol": "cebdbc076f90a4a36d3c16c8aa9bfdbce7ee7349a07540c9a6dcb3663d913327",
+    "run": {
+     "assignments": [
+      {
+       "file": "tile-0000.nrrd",
+       "labels": {
+        "10": 9,
+        "11": 10,
+        "12": 11,
+        "13": 12,
+        "14": 13,
+        "15": 14,
+        "16": 15,
+        "18": 16,
+        "2": 1,
+        "20": 17,
+        "24": 18,
+        "29": 19,
+        "3": 2,
+        "4": 3,
+        "5": 4,
+        "6": 5,
+        "7": 6,
+        "8": 7,
+        "9": 8
+       },
+       "name": "blind_12",
+       "origin": [
+        3792,
+        3280,
+        10192
+       ]
+      },
+      {
+       "file": "tile-0001.nrrd",
+       "labels": {
+        "10": 10,
+        "11": 23,
+        "12": 8,
+        "13": 6,
+        "14": 24,
+        "2": 20,
+        "23": 25,
+        "3": 21,
+        "4": 22,
+        "5": 15,
+        "6": 14,
+        "7": 13,
+        "8": 12,
+        "9": 11
+       },
+       "name": "blind_02",
+       "origin": [
+        3792,
+        3792,
+        10192
+       ]
+      }
+     ],
+     "ct": "2a0ac8c933194c08987f00d5e2b78badd0e0732a735b77a601c46ba94a134ad6",
+     "flow": "336ab1c485dc914bfe2aa8d67cf09182a9f120b10e472418631a23facec7eb6d",
+     "format": "scrollphase/reconnection/1",
+     "origin": [
+      3792,
+      3536,
+      10192
+     ],
+     "outputs": {
+      "continuations.nrrd": "c2b30749e590cb121448afe7b6ff357fbc2132cd48ba53cf3cd445b63af1ec2d",
+      "evidence.json": "9c19ee463ce2e08676feafe77b0c6f1a6f9fc5963880320afddd6e8dbd3f0613",
+      "local-ranks.nrrd": "50841df83293065ad329df9b3297603a162c69f07eeb22645baeaaa9d58fbb30",
+      "tile-0000.nrrd": "054ec41b94a4108533ec47586140b0b8a521df94df6097d1090cf60acc007e99",
+      "tile-0001.nrrd": "58306f6d9f1849b62301ee1aab7e2d041684b527d08a3f79c82f6327797cbe60"
+     },
+     "rank": "7f02ee85522f37cf220abb7ada7566abaa8db41e9f2e2ed5075737eedfec8968",
+     "shape_xyz": [
+      256,
+      256,
+      256
+     ],
+     "study": {
+      "format": "scrollphase/gap/1",
+      "gap": "gap.nrrd",
+      "initial": "individual",
+      "method": "connected26",
+      "tiles": [
+       {
+        "labels": "low.nrrd",
+        "name": "blind_12"
+       },
+       {
+        "labels": "high.nrrd",
+        "name": "blind_02"
+       }
+      ],
+      "volume_id": "PHercParis4-Scroll1A",
+      "voxel_um": 7.91
+     },
+     "summary": {
+      "connected": true,
+      "exported_tiles": true,
+      "extensions": 8,
+      "initial_conflicts": 0,
+      "merges": 8,
+      "new_conflicts": 0,
+      "voxels": 2353649
+     },
+     "witnesses": [
+      {
+       "contacts": [
+        {
+         "count": 924,
+         "local": 7,
+         "name": "blind_12",
+         "tile": 0
+        },
+        {
+         "count": 479,
+         "local": 13,
+         "name": "blind_02",
+         "tile": 1
+        }
+       ],
+       "id": 6,
+       "part": 1,
+       "rank": 7,
+       "volume": 199227
+      },
+      {
+       "contacts": [
+        {
+         "count": 1360,
+         "local": 9,
+         "name": "blind_12",
+         "tile": 0
+        },
+        {
+         "count": 505,
+         "local": 12,
+         "name": "blind_02",
+         "tile": 1
+        }
+       ],
+       "id": 8,
+       "part": 1,
+       "rank": 9,
+       "volume": 278990
+      },
+      {
+       "contacts": [
+        {
+         "count": 1533,
+         "local": 11,
+         "name": "blind_12",
+         "tile": 0
+        },
+        {
+         "count": 1165,
+         "local": 10,
+         "name": "blind_02",
+         "tile": 1
+        }
+       ],
+       "id": 10,
+       "part": 1,
+       "rank": 11,
+       "volume": 384481
+      },
+      {
+       "contacts": [
+        {
+         "count": 433,
+         "local": 12,
+         "name": "blind_12",
+         "tile": 0
+        },
+        {
+         "count": 1480,
+         "local": 9,
+         "name": "blind_02",
+         "tile": 1
+        }
+       ],
+       "id": 11,
+       "part": 8,
+       "rank": 12,
+       "volume": 184464
+      },
+      {
+       "contacts": [
+        {
+         "count": 965,
+         "local": 13,
+         "name": "blind_12",
+         "tile": 0
+        },
+        {
+         "count": 905,
+         "local": 8,
+         "name": "blind_02",
+         "tile": 1
+        }
+       ],
+       "id": 12,
+       "part": 1,
+       "rank": 13,
+       "volume": 238631
+      },
+      {
+       "contacts": [
+        {
+         "count": 1097,
+         "local": 14,
+         "name": "blind_12",
+         "tile": 0
+        },
+        {
+         "count": 1184,
+         "local": 7,
+         "name": "blind_02",
+         "tile": 1
+        }
+       ],
+       "id": 13,
+       "part": 1,
+       "rank": 14,
+       "volume": 346272
+      },
+      {
+       "contacts": [
+        {
+         "count": 817,
+         "local": 15,
+         "name": "blind_12",
+         "tile": 0
+        },
+        {
+         "count": 973,
+         "local": 6,
+         "name": "blind_02",
+         "tile": 1
+        }
+       ],
+       "id": 14,
+       "part": 2,
+       "rank": 15,
+       "volume": 295092
+      },
+      {
+       "contacts": [
+        {
+         "count": 711,
+         "local": 16,
+         "name": "blind_12",
+         "tile": 0
+        },
+        {
+         "count": 1671,
+         "local": 5,
+         "name": "blind_02",
+         "tile": 1
+        }
+       ],
+       "id": 15,
+       "part": 1,
+       "rank": 16,
+       "volume": 426492
+      }
+     ]
+    },
+    "sha": "665cc06b6ceac02643ea90ae18ead3d984ad429171c19fbf170b51aa31a7e132",
+    "tool": "55cae7180b994060a6179db7812995e078fe31706a47086c4ed44f795e6e1317",
+    "verified": [
+     {
+      "contacts": [
+       924,
+       479
+      ],
+      "id": 6,
+      "reached": 199227
+     },
+     {
+      "contacts": [
+       1360,
+       505
+      ],
+      "id": 8,
+      "reached": 278990
+     },
+     {
+      "contacts": [
+       1533,
+       1165
+      ],
+      "id": 10,
+      "reached": 384481
+     },
+     {
+      "contacts": [
+       433,
+       1480
+      ],
+      "id": 11,
+      "reached": 184464
+     },
+     {
+      "contacts": [
+       965,
+       905
+      ],
+      "id": 12,
+      "reached": 238631
+     },
+     {
+      "contacts": [
+       1097,
+       1184
+      ],
+      "id": 13,
+      "reached": 346272
+     },
+     {
+      "contacts": [
+       817,
+       973
+      ],
+      "id": 14,
+      "reached": 295092
+     },
+     {
+      "contacts": [
+       711,
+       1671
+      ],
+      "id": 15,
+      "reached": 426492
+     }
+    ]
+   }
+  },
+  "blind_27-y": {
+   "part": "part-3.xz",
+   "path": "63d6566dde34cf94d76497302b08d77f2be17a30bc32b4cfe7703359f566de67",
+   "raw_faces": [
+    "2266fefb1119df438f8a2b93a0e3ecaf95f78852b0c18eb891b1f844a3ee8582",
+    "e2cdba9aa339f61eb4807a5f5834a77a553f66eca4e789a8101ecd152e46be5a"
+   ],
+   "record": {
+    "code": "b0ea169c680ef2bdd948323d288fb609609fc227855bc97d09399db7339d5efb",
+    "protocol": "cebdbc076f90a4a36d3c16c8aa9bfdbce7ee7349a07540c9a6dcb3663d913327",
+    "run": {
+     "assignments": [
+      {
+       "file": "tile-0000.nrrd",
+       "labels": {
+        "10": 9,
+        "11": 10,
+        "12": 11,
+        "13": 12,
+        "14": 13,
+        "15": 14,
+        "16": 15,
+        "2": 1,
+        "21": 16,
+        "22": 17,
+        "23": 18,
+        "24": 19,
+        "25": 20,
+        "27": 21,
+        "3": 2,
+        "4": 3,
+        "5": 4,
+        "6": 5,
+        "7": 6,
+        "8": 7,
+        "9": 8
+       },
+       "name": "blind_24",
+       "origin": [
+        3536,
+        3280,
+        10192
+       ]
+      },
+      {
+       "file": "tile-0001.nrrd",
+       "labels": {
+        "10": 11,
+        "11": 10,
+        "12": 26,
+        "13": 8,
+        "14": 7,
+        "15": 27,
+        "2": 22,
+        "22": 28,
+        "3": 23,
+        "4": 24,
+        "5": 15,
+        "6": 14,
+        "7": 13,
+        "8": 25,
+        "9": 12
+       },
+       "name": "blind_18",
+       "origin": [
+        3536,
+        3792,
+        10192
+       ]
+      }
+     ],
+     "ct": "1a3015c406f479476e54dead7b962cf97aa1006eb86767fabce10e293aa50192",
+     "flow": "9ec1158255843beed1e7634e6f542a21832b89e567651eed49b64e66a1bdb2ea",
+     "format": "scrollphase/reconnection/1",
+     "origin": [
+      3536,
+      3536,
+      10192
+     ],
+     "outputs": {
+      "continuations.nrrd": "2574b7c374a7612112d7f1bf35ea7f5cbde914fb3d2bc91a584de2c9af3cd464",
+      "evidence.json": "f2d406c66ae749602754769f2d71b5e1ea1bd144028f4987c4e399176c2c2c08",
+      "local-ranks.nrrd": "b28fceaee9470f37ee7ad2ffc0ed3fe1b23ffb3800d883ce5f459f6ead1f6ff9",
+      "tile-0000.nrrd": "697b803b742e1e8629f302246d344ae330641dc10e41ee1f25fd73dd2cae5572",
+      "tile-0001.nrrd": "3cf66870e4cb8137ba0df779f34a1a6c29bce545b678c3cd52c55148b1ba1481"
+     },
+     "rank": "e5a3279d1828fd7f649cd07a1f370cd7a219042159953fdfd8f78d3598422d28",
+     "shape_xyz": [
+      256,
+      256,
+      256
+     ],
+     "study": {
+      "format": "scrollphase/gap/1",
+      "gap": "gap.nrrd",
+      "initial": "individual",
+      "method": "connected26",
+      "tiles": [
+       {
+        "labels": "low.nrrd",
+        "name": "blind_24"
+       },
+       {
+        "labels": "high.nrrd",
+        "name": "blind_18"
+       }
+      ],
+      "volume_id": "PHercParis4-Scroll1A",
+      "voxel_um": 7.91
+     },
+     "summary": {
+      "connected": true,
+      "exported_tiles": true,
+      "extensions": 8,
+      "initial_conflicts": 0,
+      "merges": 8,
+      "new_conflicts": 0,
+      "voxels": 3775367
+     },
+     "witnesses": [
+      {
+       "contacts": [
+        {
+         "count": 1059,
+         "local": 8,
+         "name": "blind_24",
+         "tile": 0
+        },
+        {
+         "count": 905,
+         "local": 14,
+         "name": "blind_18",
+         "tile": 1
+        }
+       ],
+       "id": 7,
+       "part": 1,
+       "rank": 4,
+       "volume": 358620
+      },
+      {
+       "contacts": [
+        {
+         "count": 2045,
+         "local": 9,
+         "name": "blind_24",
+         "tile": 0
+        },
+        {
+         "count": 1128,
+         "local": 13,
+         "name": "blind_18",
+         "tile": 1
+        }
+       ],
+       "id": 8,
+       "part": 1,
+       "rank": 5,
+       "volume": 577174
+      },
+      {
+       "contacts": [
+        {
+         "count": 1653,
+         "local": 11,
+         "name": "blind_24",
+         "tile": 0
+        },
+        {
+         "count": 481,
+         "local": 11,
+         "name": "blind_18",
+         "tile": 1
+        }
+       ],
+       "id": 10,
+       "part": 1,
+       "rank": 7,
+       "volume": 464399
+      },
+      {
+       "contacts": [
+        {
+         "count": 2879,
+         "local": 12,
+         "name": "blind_24",
+         "tile": 0
+        },
+        {
+         "count": 1763,
+         "local": 10,
+         "name": "blind_18",
+         "tile": 1
+        }
+       ],
+       "id": 11,
+       "part": 1,
+       "rank": 8,
+       "volume": 630855
+      },
+      {
+       "contacts": [
+        {
+         "count": 1152,
+         "local": 13,
+         "name": "blind_24",
+         "tile": 0
+        },
+        {
+         "count": 2243,
+         "local": 9,
+         "name": "blind_18",
+         "tile": 1
+        }
+       ],
+       "id": 12,
+       "part": 1,
+       "rank": 9,
+       "volume": 467919
+      },
+      {
+       "contacts": [
+        {
+         "count": 1247,
+         "local": 14,
+         "name": "blind_24",
+         "tile": 0
+        },
+        {
+         "count": 1719,
+         "local": 7,
+         "name": "blind_18",
+         "tile": 1
+        }
+       ],
+       "id": 13,
+       "part": 1,
+       "rank": 10,
+       "volume": 497171
+      },
+      {
+       "contacts": [
+        {
+         "count": 1310,
+         "local": 15,
+         "name": "blind_24",
+         "tile": 0
+        },
+        {
+         "count": 599,
+         "local": 6,
+         "name": "blind_18",
+         "tile": 1
+        }
+       ],
+       "id": 14,
+       "part": 3,
+       "rank": 11,
+       "volume": 415122
+      },
+      {
+       "contacts": [
+        {
+         "count": 1123,
+         "local": 16,
+         "name": "blind_24",
+         "tile": 0
+        },
+        {
+         "count": 1412,
+         "local": 5,
+         "name": "blind_18",
+         "tile": 1
+        }
+       ],
+       "id": 15,
+       "part": 1,
+       "rank": 12,
+       "volume": 364107
+      }
+     ]
+    },
+    "sha": "a699cf83c110a950674875f3c293f05e4f3dfa27a529b7ba449e726fd595685e",
+    "tool": "55cae7180b994060a6179db7812995e078fe31706a47086c4ed44f795e6e1317",
+    "verified": [
+     {
+      "contacts": [
+       1059,
+       905
+      ],
+      "id": 7,
+      "reached": 358620
+     },
+     {
+      "contacts": [
+       2045,
+       1128
+      ],
+      "id": 8,
+      "reached": 577174
+     },
+     {
+      "contacts": [
+       1653,
+       481
+      ],
+      "id": 10,
+      "reached": 464399
+     },
+     {
+      "contacts": [
+       2879,
+       1763
+      ],
+      "id": 11,
+      "reached": 630855
+     },
+     {
+      "contacts": [
+       1152,
+       2243
+      ],
+      "id": 12,
+      "reached": 467919
+     },
+     {
+      "contacts": [
+       1247,
+       1719
+      ],
+      "id": 13,
+      "reached": 497171
+     },
+     {
+      "contacts": [
+       1310,
+       599
+      ],
+      "id": 14,
+      "reached": 415122
+     },
+     {
+      "contacts": [
+       1123,
+       1412
+      ],
+      "id": 15,
+      "reached": 364107
+     }
+    ]
+   }
+  },
+  "blind_28-x": {
+   "part": "part-3.xz",
+   "path": "080acf35a507ac9849cfcba47dc2ad83e01b75663a516279c8b9d243b719643e",
+   "raw_faces": [
+    "351937f56982603e7f49163b645c1dfd5d71732c6e0552d5c37ff955c95f68d9",
+    "4fc45af095935f9e29a26ffd5e0216ecd29ad8d525e05a3da3b9609c5be5db85"
+   ],
+   "record": {
+    "code": "b0ea169c680ef2bdd948323d288fb609609fc227855bc97d09399db7339d5efb",
+    "protocol": "cebdbc076f90a4a36d3c16c8aa9bfdbce7ee7349a07540c9a6dcb3663d913327",
+    "run": {
+     "assignments": [
+      {
+       "file": "tile-0000.nrrd",
+       "labels": {
+        "10": 7,
+        "11": 8,
+        "12": 9,
+        "13": 10,
+        "14": 11,
+        "15": 12,
+        "2": 1,
+        "3": 2,
+        "4": 3,
+        "6": 4,
+        "7": 5,
+        "9": 6
+       },
+       "name": "external_16",
+       "origin": [
+        3280,
+        4048,
+        10192
+       ]
+      },
+      {
+       "file": "tile-0001.nrrd",
+       "labels": {
+        "10": 20,
+        "11": 21,
+        "12": 22,
+        "13": 23,
+        "14": 24,
+        "15": 25,
+        "16": 26,
+        "17": 27,
+        "18": 28,
+        "2": 13,
+        "4": 14,
+        "5": 15,
+        "6": 16,
+        "7": 17,
+        "8": 18,
+        "9": 19
+       },
+       "name": "blind_37",
+       "origin": [
+        3792,
+        4048,
+        10192
+       ]
+      }
+     ],
+     "ct": "6418d2adc79d12da29af4c0e6173a5e3b56283f8d609c80d7131a3b4dde1994c",
+     "flow": "93471391551de28ffcb96a12c4d15cd37166116a5112bf28446981dbef9705f8",
+     "format": "scrollphase/reconnection/1",
+     "origin": [
+      3536,
+      4048,
+      10192
+     ],
+     "outputs": {
+      "continuations.nrrd": "a46f36ca0d6fd2b101f0d2529383f47a25c6b982d14349a7c548b2c47408d849",
+      "evidence.json": "f2c06246875839777b41e95913bfb941d5f5e28fed859d46fcda2b75b7acf7fa",
+      "local-ranks.nrrd": "26523161a9511a5e8afc81785f859caaee9753ff606c2a3ea5205a936543f4b6",
+      "tile-0000.nrrd": "6ab547b5d80d2fe44fc31ff49375e56404c1d71bff74fe203ca40070369a3be4",
+      "tile-0001.nrrd": "23f5a533b3bba7ead3ec5b8c3b80105b86adfaf5d55df51abb3c4a31647b5ec6"
+     },
+     "rank": "24c6f88d2818875e7c69d6fe6bb49187ad67467925130eec82681dbdc25644ef",
+     "shape_xyz": [
+      256,
+      256,
+      256
+     ],
+     "study": {
+      "format": "scrollphase/gap/1",
+      "gap": "gap.nrrd",
+      "initial": "individual",
+      "method": "connected26",
+      "tiles": [
+       {
+        "labels": "low.nrrd",
+        "name": "external_16"
+       },
+       {
+        "labels": "high.nrrd",
+        "name": "blind_37"
+       }
+      ],
+      "volume_id": "PHercParis4-Scroll1A",
+      "voxel_um": 7.91
+     },
+     "summary": {
+      "connected": true,
+      "exported_tiles": true,
+      "extensions": 0,
+      "initial_conflicts": 0,
+      "merges": 0,
+      "new_conflicts": 0,
+      "voxels": 0
+     },
+     "witnesses": []
+    },
+    "sha": "f42bbfa47bafbc55d8b57bde8a7a7792497012cee628952dff15d452548e5129",
+    "tool": "55cae7180b994060a6179db7812995e078fe31706a47086c4ed44f795e6e1317",
+    "verified": []
+   }
+  },
+  "blind_36-x": {
+   "part": "part-3.xz",
+   "path": "080acf35a507ac9849cfcba47dc2ad83e01b75663a516279c8b9d243b719643e",
+   "raw_faces": [
+    "ed4ff032d5925dfe472049a8ca18c2a577301a599cfa1403ff508e3c9e898d27",
+    "bf50ddaf512d60b3c092482bb1eef52a4525e379bc16aedb09a8d01f7a44263c"
+   ],
+   "record": {
+    "code": "b0ea169c680ef2bdd948323d288fb609609fc227855bc97d09399db7339d5efb",
+    "protocol": "cebdbc076f90a4a36d3c16c8aa9bfdbce7ee7349a07540c9a6dcb3663d913327",
+    "run": {
+     "assignments": [
+      {
+       "file": "tile-0000.nrrd",
+       "labels": {
+        "10": 8,
+        "11": 9,
+        "12": 10,
+        "13": 11,
+        "14": 12,
+        "15": 13,
+        "16": 14,
+        "17": 15,
+        "18": 16,
+        "19": 17,
+        "2": 1,
+        "21": 18,
+        "25": 19,
+        "29": 20,
+        "3": 2,
+        "4": 3,
+        "5": 4,
+        "6": 5,
+        "7": 6,
+        "9": 7
+       },
+       "name": "blind_25",
+       "origin": [
+        4048,
+        2256,
+        1744
+       ]
+      },
+      {
+       "file": "tile-0001.nrrd",
+       "labels": {
+        "10": 29,
+        "11": 30,
+        "13": 31,
+        "14": 32,
+        "15": 33,
+        "16": 34,
+        "2": 21,
+        "20": 35,
+        "22": 36,
+        "23": 37,
+        "24": 38,
+        "3": 22,
+        "4": 23,
+        "5": 24,
+        "6": 25,
+        "7": 26,
+        "8": 27,
+        "9": 28
+       },
+       "name": "blind_01",
+       "origin": [
+        4560,
+        2256,
+        1744
+       ]
+      }
+     ],
+     "ct": "84a3783edf6ad45eac0efd7ab7fc06e11c1af6ecd7760aab4331e994ddea2aab",
+     "flow": "a40141a01b480951bac8ef2f5042d0e0072d1895efb651f16470c2910a234516",
+     "format": "scrollphase/reconnection/1",
+     "origin": [
+      4304,
+      2256,
+      1744
+     ],
+     "outputs": {
+      "continuations.nrrd": "641e04a64bde0c6350565b839e32aa0720e8df64c75632006abc8bb14d32e0c7",
+      "evidence.json": "47457d174a27bb7949c9952e5942667813983f8c9fbb24e79269d43597cc4075",
+      "local-ranks.nrrd": "7d27a1fbb0b8e5e1d0ce28b4a9e4767c68e864f11a216109ffbc42eec5efe3ce",
+      "tile-0000.nrrd": "b356f0316fae6738aa46f1a92b440e895374d328674d968f96ce3dde48b83d17",
+      "tile-0001.nrrd": "d21745213b35bdc1cc15a8e821cc6962b656aba77cb9e06746e0237877a84a67"
+     },
+     "rank": "bd45153556c7a73127dd0c96386327bc568b0cd1b4c06846b400aa3b62acdb71",
+     "shape_xyz": [
+      256,
+      256,
+      256
+     ],
+     "study": {
+      "format": "scrollphase/gap/1",
+      "gap": "gap.nrrd",
+      "initial": "individual",
+      "method": "connected26",
+      "tiles": [
+       {
+        "labels": "low.nrrd",
+        "name": "blind_25"
+       },
+       {
+        "labels": "high.nrrd",
+        "name": "blind_01"
+       }
+      ],
+      "volume_id": "PHercParis4-Scroll1A",
+      "voxel_um": 7.91
+     },
+     "summary": {
+      "connected": true,
+      "exported_tiles": true,
+      "extensions": 0,
+      "initial_conflicts": 0,
+      "merges": 0,
+      "new_conflicts": 0,
+      "voxels": 0
+     },
+     "witnesses": []
+    },
+    "sha": "30021af2c5dd2a8ac3b73394f722a50e73fb6c0225ec8010fc0df88aaef4ea35",
+    "tool": "55cae7180b994060a6179db7812995e078fe31706a47086c4ed44f795e6e1317",
+    "verified": []
+   }
+  },
+  "blind_36-y": {
+   "part": "part-3.xz",
+   "path": "95b449a39620ea3eb577f9eb4c8ec9ea55b514f468f6e0afcde9c0ea3956ccae",
+   "raw_faces": [
+    "c9a00ec759932379fe684db52d20cc2aa9eb73e8f9b162884b6fd5c3dbf73598",
+    "93258c2bf8fb8565c55b9ae1ae3ef7340ef6a185c892f42f75a29332b8d4cae5"
+   ],
+   "record": {
+    "code": "b0ea169c680ef2bdd948323d288fb609609fc227855bc97d09399db7339d5efb",
+    "protocol": "cebdbc076f90a4a36d3c16c8aa9bfdbce7ee7349a07540c9a6dcb3663d913327",
+    "run": {
+     "assignments": [
+      {
+       "file": "tile-0000.nrrd",
+       "labels": {
+        "10": 9,
+        "11": 10,
+        "12": 11,
+        "13": 12,
+        "14": 13,
+        "15": 14,
+        "16": 15,
+        "2": 1,
+        "3": 2,
+        "4": 3,
+        "5": 4,
+        "6": 5,
+        "7": 6,
+        "8": 7,
+        "9": 8
+       },
+       "name": "external_12",
+       "origin": [
+        4304,
+        2000,
+        1744
+       ]
+      },
+      {
+       "file": "tile-0001.nrrd",
+       "labels": {
+        "10": 20,
+        "11": 21,
+        "12": 22,
+        "13": 23,
+        "14": 24,
+        "15": 25,
+        "16": 26,
+        "17": 27,
+        "19": 28,
+        "2": 12,
+        "23": 29,
+        "3": 11,
+        "4": 10,
+        "5": 9,
+        "6": 16,
+        "7": 17,
+        "8": 18,
+        "9": 19
+       },
+       "name": "external_05",
+       "origin": [
+        4304,
+        2512,
+        1744
+       ]
+      }
+     ],
+     "ct": "84a3783edf6ad45eac0efd7ab7fc06e11c1af6ecd7760aab4331e994ddea2aab",
+     "flow": "a40141a01b480951bac8ef2f5042d0e0072d1895efb651f16470c2910a234516",
+     "format": "scrollphase/reconnection/1",
+     "origin": [
+      4304,
+      2256,
+      1744
+     ],
+     "outputs": {
+      "continuations.nrrd": "ce59a6ee57dff56347a80842aff347408053bd69ad3a2a4f71a76ba5f6a0eff5",
+      "evidence.json": "23f6ee71cedfd66d660343332f3f6f64b86f21707bea952748954f7e0344c533",
+      "local-ranks.nrrd": "7d27a1fbb0b8e5e1d0ce28b4a9e4767c68e864f11a216109ffbc42eec5efe3ce",
+      "tile-0000.nrrd": "50807ce6f160ccded7be7acf494f56a85c7e694b2186a2601ca419443a0b7c6f",
+      "tile-0001.nrrd": "94510efd3e1ce281b6991313ba3ed64db812a250f8ca9a827725b742e699c0f6"
+     },
+     "rank": "bd45153556c7a73127dd0c96386327bc568b0cd1b4c06846b400aa3b62acdb71",
+     "shape_xyz": [
+      256,
+      256,
+      256
+     ],
+     "study": {
+      "format": "scrollphase/gap/1",
+      "gap": "gap.nrrd",
+      "initial": "individual",
+      "method": "connected26",
+      "tiles": [
+       {
+        "labels": "low.nrrd",
+        "name": "external_12"
+       },
+       {
+        "labels": "high.nrrd",
+        "name": "external_05"
+       }
+      ],
+      "volume_id": "PHercParis4-Scroll1A",
+      "voxel_um": 7.91
+     },
+     "summary": {
+      "connected": true,
+      "exported_tiles": true,
+      "extensions": 4,
+      "initial_conflicts": 0,
+      "merges": 4,
+      "new_conflicts": 0,
+      "voxels": 2098964
+     },
+     "witnesses": [
+      {
+       "contacts": [
+        {
+         "count": 1836,
+         "local": 10,
+         "name": "external_12",
+         "tile": 0
+        },
+        {
+         "count": 1483,
+         "local": 5,
+         "name": "external_05",
+         "tile": 1
+        }
+       ],
+       "id": 9,
+       "part": 1,
+       "rank": 4,
+       "volume": 515402
+      },
+      {
+       "contacts": [
+        {
+         "count": 1687,
+         "local": 11,
+         "name": "external_12",
+         "tile": 0
+        },
+        {
+         "count": 2912,
+         "local": 4,
+         "name": "external_05",
+         "tile": 1
+        }
+       ],
+       "id": 10,
+       "part": 1,
+       "rank": 6,
+       "volume": 447142
+      },
+      {
+       "contacts": [
+        {
+         "count": 1544,
+         "local": 12,
+         "name": "external_12",
+         "tile": 0
+        },
+        {
+         "count": 2150,
+         "local": 3,
+         "name": "external_05",
+         "tile": 1
+        }
+       ],
+       "id": 11,
+       "part": 1,
+       "rank": 7,
+       "volume": 544063
+      },
+      {
+       "contacts": [
+        {
+         "count": 1624,
+         "local": 13,
+         "name": "external_12",
+         "tile": 0
+        },
+        {
+         "count": 3170,
+         "local": 2,
+         "name": "external_05",
+         "tile": 1
+        }
+       ],
+       "id": 12,
+       "part": 1,
+       "rank": 8,
+       "volume": 592357
+      }
+     ]
+    },
+    "sha": "2050869930e2e08d592c668b2bff8e581c5c57f23ea2b2819ed7c5b7736b0342",
+    "tool": "55cae7180b994060a6179db7812995e078fe31706a47086c4ed44f795e6e1317",
+    "verified": [
+     {
+      "contacts": [
+       1836,
+       1483
+      ],
+      "id": 9,
+      "reached": 515402
+     },
+     {
+      "contacts": [
+       1687,
+       2912
+      ],
+      "id": 10,
+      "reached": 447142
+     },
+     {
+      "contacts": [
+       1544,
+       2150
+      ],
+      "id": 11,
+      "reached": 544063
+     },
+     {
+      "contacts": [
+       1624,
+       3170
+      ],
+      "id": 12,
+      "reached": 592357
+     }
+    ]
+   }
+  },
+  "blind_37-y": {
+   "part": "part-3.xz",
+   "path": "ca82c9e4ca3c3b2e355453d028fe14a2da853aec5ce20c44d39aade30827f4b1",
+   "raw_faces": [
+    "0a57f225d46863e194c883913a1e5151a27177bd4362765f856cce1ee2933b7d",
+    "858e7f3b965c14768ded987100b88c6b047496f292cbf967a8449fbc4bb4bc57"
+   ],
+   "record": {
+    "code": "b0ea169c680ef2bdd948323d288fb609609fc227855bc97d09399db7339d5efb",
+    "protocol": "cebdbc076f90a4a36d3c16c8aa9bfdbce7ee7349a07540c9a6dcb3663d913327",
+    "run": {
+     "assignments": [
+      {
+       "file": "tile-0000.nrrd",
+       "labels": {
+        "10": 9,
+        "11": 10,
+        "12": 11,
+        "13": 12,
+        "14": 13,
+        "2": 1,
+        "23": 14,
+        "3": 2,
+        "4": 3,
+        "5": 4,
+        "6": 5,
+        "7": 6,
+        "8": 7,
+        "9": 8
+       },
+       "name": "blind_02",
+       "origin": [
+        3792,
+        3792,
+        10192
+       ]
+      },
+      {
+       "file": "tile-0001.nrrd",
+       "labels": {
+        "10": 13,
+        "11": 17,
+        "12": 18,
+        "13": 19,
+        "14": 20,
+        "15": 21,
+        "16": 22,
+        "19": 23,
+        "2": 15,
+        "4": 7,
+        "5": 8,
+        "6": 9,
+        "7": 10,
+        "8": 11,
+        "9": 16
+       },
+       "name": "blind_11",
+       "origin": [
+        3792,
+        4304,
+        10192
+       ]
+      }
+     ],
+     "ct": "5afb0838ccc9964aa49a47faeea2399173c5d31e11ecaca63e7b22d1bb8611fc",
+     "flow": "f3bb8c72bcf2caa42d867eca0879b9f461dc186b496c3869ad0953917bbae4b2",
+     "format": "scrollphase/reconnection/1",
+     "origin": [
+      3792,
+      4048,
+      10192
+     ],
+     "outputs": {
+      "continuations.nrrd": "969d705b14fabe89bfb2baad7db80a498b9270ec32732b96e2776add319fb305",
+      "evidence.json": "a18fd6e5093bbdac8f40647bd0af15708cc2c56b4004f3010e6438d49ef87f08",
+      "local-ranks.nrrd": "a43c2f71d286189dafbf9df13920ccf067d1681724f9764397fac38f7a9dbc3d",
+      "tile-0000.nrrd": "581f859c5f52d8865d496e304c6e3c046233dfdfd7e76d254a22969abdf0f539",
+      "tile-0001.nrrd": "881c47c29d91238400f60c994001211ac5ab7ea47a0682701a811098fe75bc30"
+     },
+     "rank": "75b0f952d586aee0e37c5da5f41894e323f6dbe7064b3b4f03cbcd21e3658459",
+     "shape_xyz": [
+      256,
+      256,
+      256
+     ],
+     "study": {
+      "format": "scrollphase/gap/1",
+      "gap": "gap.nrrd",
+      "initial": "individual",
+      "method": "connected26",
+      "tiles": [
+       {
+        "labels": "low.nrrd",
+        "name": "blind_02"
+       },
+       {
+        "labels": "high.nrrd",
+        "name": "blind_11"
+       }
+      ],
+      "volume_id": "PHercParis4-Scroll1A",
+      "voxel_um": 7.91
+     },
+     "summary": {
+      "connected": true,
+      "exported_tiles": true,
+      "extensions": 6,
+      "initial_conflicts": 0,
+      "merges": 6,
+      "new_conflicts": 0,
+      "voxels": 2461282
+     },
+     "witnesses": [
+      {
+       "contacts": [
+        {
+         "count": 919,
+         "local": 8,
+         "name": "blind_02",
+         "tile": 0
+        },
+        {
+         "count": 704,
+         "local": 4,
+         "name": "blind_11",
+         "tile": 1
+        }
+       ],
+       "id": 7,
+       "part": 1,
+       "rank": 6,
+       "volume": 356422
+      },
+      {
+       "contacts": [
+        {
+         "count": 2067,
+         "local": 9,
+         "name": "blind_02",
+         "tile": 0
+        },
+        {
+         "count": 1433,
+         "local": 5,
+         "name": "blind_11",
+         "tile": 1
+        }
+       ],
+       "id": 8,
+       "part": 1,
+       "rank": 7,
+       "volume": 464686
+      },
+      {
+       "contacts": [
+        {
+         "count": 2412,
+         "local": 10,
+         "name": "blind_02",
+         "tile": 0
+        },
+        {
+         "count": 1296,
+         "local": 6,
+         "name": "blind_11",
+         "tile": 1
+        }
+       ],
+       "id": 9,
+       "part": 1,
+       "rank": 8,
+       "volume": 437148
+      },
+      {
+       "contacts": [
+        {
+         "count": 1165,
+         "local": 11,
+         "name": "blind_02",
+         "tile": 0
+        },
+        {
+         "count": 824,
+         "local": 7,
+         "name": "blind_11",
+         "tile": 1
+        }
+       ],
+       "id": 10,
+       "part": 1,
+       "rank": 10,
+       "volume": 372896
+      },
+      {
+       "contacts": [
+        {
+         "count": 622,
+         "local": 12,
+         "name": "blind_02",
+         "tile": 0
+        },
+        {
+         "count": 1124,
+         "local": 8,
+         "name": "blind_11",
+         "tile": 1
+        }
+       ],
+       "id": 11,
+       "part": 1,
+       "rank": 11,
+       "volume": 492905
+      },
+      {
+       "contacts": [
+        {
+         "count": 486,
+         "local": 14,
+         "name": "blind_02",
+         "tile": 0
+        },
+        {
+         "count": 1077,
+         "local": 10,
+         "name": "blind_11",
+         "tile": 1
+        }
+       ],
+       "id": 13,
+       "part": 1,
+       "rank": 12,
+       "volume": 337225
+      }
+     ]
+    },
+    "sha": "54c25798701927e9f257d64832a9342e4c57bd47f507548f557559241a2a5356",
+    "tool": "55cae7180b994060a6179db7812995e078fe31706a47086c4ed44f795e6e1317",
+    "verified": [
+     {
+      "contacts": [
+       919,
+       704
+      ],
+      "id": 7,
+      "reached": 356422
+     },
+     {
+      "contacts": [
+       2067,
+       1433
+      ],
+      "id": 8,
+      "reached": 464686
+     },
+     {
+      "contacts": [
+       2412,
+       1296
+      ],
+      "id": 9,
+      "reached": 437148
+     },
+     {
+      "contacts": [
+       1165,
+       824
+      ],
+      "id": 10,
+      "reached": 372896
+     },
+     {
+      "contacts": [
+       622,
+       1124
+      ],
+      "id": 11,
+      "reached": 492905
+     },
+     {
+      "contacts": [
+       486,
+       1077
+      ],
+      "id": 13,
+      "reached": 337225
+     }
+    ]
+   }
+  },
+  "external_03-x": {
+   "part": "part-4.xz",
+   "path": "284da31372aae68e398c1145b97d1bd97fcf5182578748e87c0c9bdf3509275f",
+   "raw_faces": [
+    "a2b448c1196d7bc891421e7a04a3ff8e528af12259145079c560a6d612676eea",
+    "a15174c17d592c00c0f413fdec1e359a0c86bd5922956be3f70d1bc8c903257f"
+   ],
+   "record": {
+    "code": "b0ea169c680ef2bdd948323d288fb609609fc227855bc97d09399db7339d5efb",
+    "protocol": "cebdbc076f90a4a36d3c16c8aa9bfdbce7ee7349a07540c9a6dcb3663d913327",
+    "run": {
+     "assignments": [
+      {
+       "file": "tile-0000.nrrd",
+       "labels": {
+        "10": 9,
+        "11": 10,
+        "12": 11,
+        "13": 12,
+        "14": 13,
+        "15": 14,
+        "16": 15,
+        "17": 16,
+        "18": 17,
+        "2": 1,
+        "3": 2,
+        "4": 3,
+        "5": 4,
+        "6": 5,
+        "7": 6,
+        "8": 7,
+        "9": 8
+       },
+       "name": "fresh_01",
+       "origin": [
+        2768,
+        4304,
+        10192
+       ]
+      },
+      {
+       "file": "tile-0001.nrrd",
+       "labels": {
+        "10": 6,
+        "11": 7,
+        "12": 22,
+        "13": 23,
+        "14": 24,
+        "15": 25,
+        "2": 18,
+        "3": 19,
+        "4": 20,
+        "5": 1,
+        "6": 2,
+        "7": 3,
+        "8": 21,
+        "9": 5
+       },
+       "name": "relaxed_01",
+       "origin": [
+        3280,
+        4304,
+        10192
+       ]
+      }
+     ],
+     "ct": "90ec9f68e4395c5741204b5ec25ae21ed27e13755533f44e872ef73eca141673",
+     "flow": "428a3a800ebd9e5836bbc4a00e69b93fdb19ddd808393b93e0e65bb4bcd2b309",
+     "format": "scrollphase/reconnection/1",
+     "origin": [
+      3024,
+      4304,
+      10192
+     ],
+     "outputs": {
+      "continuations.nrrd": "fa47f24bab088c188942033597c1a3f508298f87f635db42f17403b43e122168",
+      "evidence.json": "4f0f455f2813685139e9e1c9f5cb65d3e73963099d6f2731aaf659cfac43c8ba",
+      "local-ranks.nrrd": "934bcdf5a09c9551ea301a186736d11773f12e37d7a31395522f6c9660d59246",
+      "tile-0000.nrrd": "16f77d9ea4c9cbb0dcdc60f79670f4a260a6794b9472f4e0f469d8c0e59dbc0b",
+      "tile-0001.nrrd": "b17cdf98c5e9063e5abb91840b3acb27cee8769960b3130c7fa3cb747245ed3d"
+     },
+     "rank": "1aa97bbbfaa5299effd086dd1c94fe15ba683bae31c4bcddb08e76e6ac62bc8e",
+     "shape_xyz": [
+      256,
+      256,
+      256
+     ],
+     "study": {
+      "format": "scrollphase/gap/1",
+      "gap": "gap.nrrd",
+      "initial": "individual",
+      "method": "connected26",
+      "tiles": [
+       {
+        "labels": "low.nrrd",
+        "name": "fresh_01"
+       },
+       {
+        "labels": "high.nrrd",
+        "name": "relaxed_01"
+       }
+      ],
+      "volume_id": "PHercParis4-Scroll1A",
+      "voxel_um": 7.91
+     },
+     "summary": {
+      "connected": true,
+      "exported_tiles": true,
+      "extensions": 6,
+      "initial_conflicts": 0,
+      "merges": 6,
+      "new_conflicts": 0,
+      "voxels": 3479154
+     },
+     "witnesses": [
+      {
+       "contacts": [
+        {
+         "count": 595,
+         "local": 2,
+         "name": "fresh_01",
+         "tile": 0
+        },
+        {
+         "count": 1941,
+         "local": 5,
+         "name": "relaxed_01",
+         "tile": 1
+        }
+       ],
+       "id": 1,
+       "part": 1,
+       "rank": 6,
+       "volume": 472423
+      },
+      {
+       "contacts": [
+        {
+         "count": 1048,
+         "local": 3,
+         "name": "fresh_01",
+         "tile": 0
+        },
+        {
+         "count": 2049,
+         "local": 6,
+         "name": "relaxed_01",
+         "tile": 1
+        }
+       ],
+       "id": 2,
+       "part": 1,
+       "rank": 7,
+       "volume": 548741
+      },
+      {
+       "contacts": [
+        {
+         "count": 1497,
+         "local": 4,
+         "name": "fresh_01",
+         "tile": 0
+        },
+        {
+         "count": 1728,
+         "local": 7,
+         "name": "relaxed_01",
+         "tile": 1
+        }
+       ],
+       "id": 3,
+       "part": 1,
+       "rank": 8,
+       "volume": 587306
+      },
+      {
+       "contacts": [
+        {
+         "count": 1897,
+         "local": 6,
+         "name": "fresh_01",
+         "tile": 0
+        },
+        {
+         "count": 1871,
+         "local": 9,
+         "name": "relaxed_01",
+         "tile": 1
+        }
+       ],
+       "id": 5,
+       "part": 1,
+       "rank": 9,
+       "volume": 805032
+      },
+      {
+       "contacts": [
+        {
+         "count": 1838,
+         "local": 7,
+         "name": "fresh_01",
+         "tile": 0
+        },
+        {
+         "count": 2759,
+         "local": 10,
+         "name": "relaxed_01",
+         "tile": 1
+        }
+       ],
+       "id": 6,
+       "part": 1,
+       "rank": 10,
+       "volume": 654835
+      },
+      {
+       "contacts": [
+        {
+         "count": 1744,
+         "local": 8,
+         "name": "fresh_01",
+         "tile": 0
+        },
+        {
+         "count": 941,
+         "local": 11,
+         "name": "relaxed_01",
+         "tile": 1
+        }
+       ],
+       "id": 7,
+       "part": 1,
+       "rank": 11,
+       "volume": 410817
+      }
+     ]
+    },
+    "sha": "8840db339502d1b9ccc4641fe7c4d426776f672c4c2a97e1103b3ec61ebd4f5e",
+    "tool": "55cae7180b994060a6179db7812995e078fe31706a47086c4ed44f795e6e1317",
+    "verified": [
+     {
+      "contacts": [
+       595,
+       1941
+      ],
+      "id": 1,
+      "reached": 472423
+     },
+     {
+      "contacts": [
+       1048,
+       2049
+      ],
+      "id": 2,
+      "reached": 548741
+     },
+     {
+      "contacts": [
+       1497,
+       1728
+      ],
+      "id": 3,
+      "reached": 587306
+     },
+     {
+      "contacts": [
+       1897,
+       1871
+      ],
+      "id": 5,
+      "reached": 805032
+     },
+     {
+      "contacts": [
+       1838,
+       2759
+      ],
+      "id": 6,
+      "reached": 654835
+     },
+     {
+      "contacts": [
+       1744,
+       941
+      ],
+      "id": 7,
+      "reached": 410817
+     }
+    ]
+   }
+  },
+  "external_04-y": {
+   "part": "part-4.xz",
+   "path": "080acf35a507ac9849cfcba47dc2ad83e01b75663a516279c8b9d243b719643e",
+   "raw_faces": [
+    "ea0bddfdc0cb0e761da19388ca1cb5431a3779f112134fc58d9bc598d5d4351f",
+    "c608d1315704880a65cba3d99b6f8c7d358d8dadbd055dcdb8205dac5e0fd7b6"
+   ],
+   "record": {
+    "code": "b0ea169c680ef2bdd948323d288fb609609fc227855bc97d09399db7339d5efb",
+    "protocol": "cebdbc076f90a4a36d3c16c8aa9bfdbce7ee7349a07540c9a6dcb3663d913327",
+    "run": {
+     "assignments": [
+      {
+       "file": "tile-0000.nrrd",
+       "labels": {
+        "10": 8,
+        "11": 9,
+        "12": 10,
+        "13": 11,
+        "14": 12,
+        "15": 13,
+        "16": 14,
+        "17": 15,
+        "18": 16,
+        "19": 17,
+        "2": 1,
+        "21": 18,
+        "25": 19,
+        "29": 20,
+        "3": 2,
+        "4": 3,
+        "5": 4,
+        "6": 5,
+        "7": 6,
+        "9": 7
+       },
+       "name": "blind_25",
+       "origin": [
+        4048,
+        2256,
+        1744
+       ]
+      },
+      {
+       "file": "tile-0001.nrrd",
+       "labels": {
+        "10": 29,
+        "11": 30,
+        "12": 31,
+        "13": 32,
+        "14": 33,
+        "15": 34,
+        "16": 35,
+        "19": 36,
+        "2": 21,
+        "21": 37,
+        "24": 38,
+        "3": 22,
+        "4": 23,
+        "5": 24,
+        "6": 25,
+        "7": 26,
+        "8": 27,
+        "9": 28
+       },
+       "name": "external_01",
+       "origin": [
+        4048,
+        2768,
+        1744
+       ]
+      }
+     ],
+     "ct": "fe683568daa78dd35a18a10d4bc16bd1f8c5a54dd74ad37aed77eda9a1ef4422",
+     "flow": "2e627cd6988833c3d42125e0845fe4ea19dbfcca2d5fdc68060efc620a585f22",
+     "format": "scrollphase/reconnection/1",
+     "origin": [
+      4048,
+      2512,
+      1744
+     ],
+     "outputs": {
+      "continuations.nrrd": "fb249818bd65115d2586a098aa35194032d39633108f7cd1cd050ef003b735b7",
+      "evidence.json": "eb21cb182468c4247eecc37815d731ff9756616d900ba4f39ac367cbc96bd256",
+      "local-ranks.nrrd": "620b8834ac38a721e202606f85c0b7742521768af4ba9cfea211f051f72bc0c8",
+      "tile-0000.nrrd": "b356f0316fae6738aa46f1a92b440e895374d328674d968f96ce3dde48b83d17",
+      "tile-0001.nrrd": "735f9e68ac363734581cc0c2c11b5baf259162f4eb0221248a3a020014fdfd7a"
+     },
+     "rank": "3237bd5fbd1d8c3e69dd26d33004e25ab29dc4744f125cf8203cf2f2e323c6ef",
+     "shape_xyz": [
+      256,
+      256,
+      256
+     ],
+     "study": {
+      "format": "scrollphase/gap/1",
+      "gap": "gap.nrrd",
+      "initial": "individual",
+      "method": "connected26",
+      "tiles": [
+       {
+        "labels": "low.nrrd",
+        "name": "blind_25"
+       },
+       {
+        "labels": "high.nrrd",
+        "name": "external_01"
+       }
+      ],
+      "volume_id": "PHercParis4-Scroll1A",
+      "voxel_um": 7.91
+     },
+     "summary": {
+      "connected": true,
+      "exported_tiles": true,
+      "extensions": 0,
+      "initial_conflicts": 0,
+      "merges": 0,
+      "new_conflicts": 0,
+      "voxels": 0
+     },
+     "witnesses": []
+    },
+    "sha": "b5cd9695ca4e734e438d4618abbb2b8669cb2c0b543cc09515eacec87ca6295d",
+    "tool": "55cae7180b994060a6179db7812995e078fe31706a47086c4ed44f795e6e1317",
+    "verified": []
+   }
+  },
+  "external_08-x": {
+   "part": "part-4.xz",
+   "path": "06c3872bf7a70ce09df9e65f42e55ba6580f2115d398a481e35277a58bea3f92",
+   "raw_faces": [
+    "2857c30afb8669f213abe98eb74391bb48372a6f380c36c7945be534753a5bc3",
+    "fd5a68a409738b9b43d0a7b6ec15e2e4f124ffb8a65a9130b08307e6ca792168"
+   ],
+   "record": {
+    "code": "b0ea169c680ef2bdd948323d288fb609609fc227855bc97d09399db7339d5efb",
+    "protocol": "cebdbc076f90a4a36d3c16c8aa9bfdbce7ee7349a07540c9a6dcb3663d913327",
+    "run": {
+     "assignments": [
+      {
+       "file": "tile-0000.nrrd",
+       "labels": {
+        "10": 7,
+        "11": 8,
+        "12": 9,
+        "13": 10,
+        "14": 11,
+        "17": 12,
+        "18": 13,
+        "2": 1,
+        "4": 2,
+        "5": 3,
+        "6": 4,
+        "8": 5,
+        "9": 6
+       },
+       "name": "external_02",
+       "origin": [
+        3280,
+        4560,
+        10192
+       ]
+      },
+      {
+       "file": "tile-0001.nrrd",
+       "labels": {
+        "10": 18,
+        "11": 19,
+        "12": 20,
+        "13": 21,
+        "16": 22,
+        "2": 7,
+        "24": 23,
+        "3": 8,
+        "4": 9,
+        "5": 11,
+        "6": 14,
+        "7": 15,
+        "8": 16,
+        "9": 17
+       },
+       "name": "blind_14",
+       "origin": [
+        3792,
+        4560,
+        10192
+       ]
+      }
+     ],
+     "ct": "0c569f6c989e5c36c74ea5be354530952bb55b2a6973fda9af6d556a16a8f41e",
+     "flow": "415c48c67f6bcf506765d7143c9a8e6b80387ee8108ac0be93fe9aec03dc4b13",
+     "format": "scrollphase/reconnection/1",
+     "origin": [
+      3536,
+      4560,
+      10192
+     ],
+     "outputs": {
+      "continuations.nrrd": "9ca5d31cb30dbcdcc8723c1838c5922c53bcda1860ee1caf6b59e70d9a509d8c",
+      "evidence.json": "73a49861338a44f1fba1b71bd033cb6c24ed82edd4cba211063a49c297f9f08f",
+      "local-ranks.nrrd": "250b845cc30ae9d0d93f771b26dc40693a9cd8f8421d09dfb57b7b7681bc7dce",
+      "tile-0000.nrrd": "395adc334410c9fe7d2fae96f4207096e68c8766711c4c88f7914aa3f22d1a8b",
+      "tile-0001.nrrd": "0483a6ca70f41863ae01af765cd66cd164f13d56f382003984a421497cc9d50b"
+     },
+     "rank": "a79cdc4dabec101c12fec7f60d5db02ed0ce9d1e4f066d2b9b0673923ca62f55",
+     "shape_xyz": [
+      256,
+      256,
+      256
+     ],
+     "study": {
+      "format": "scrollphase/gap/1",
+      "gap": "gap.nrrd",
+      "initial": "individual",
+      "method": "connected26",
+      "tiles": [
+       {
+        "labels": "low.nrrd",
+        "name": "external_02"
+       },
+       {
+        "labels": "high.nrrd",
+        "name": "blind_14"
+       }
+      ],
+      "volume_id": "PHercParis4-Scroll1A",
+      "voxel_um": 7.91
+     },
+     "summary": {
+      "connected": true,
+      "exported_tiles": true,
+      "extensions": 4,
+      "initial_conflicts": 0,
+      "merges": 4,
+      "new_conflicts": 0,
+      "voxels": 2223534
+     },
+     "witnesses": [
+      {
+       "contacts": [
+        {
+         "count": 2547,
+         "local": 10,
+         "name": "external_02",
+         "tile": 0
+        },
+        {
+         "count": 625,
+         "local": 2,
+         "name": "blind_14",
+         "tile": 1
+        }
+       ],
+       "id": 7,
+       "part": 1,
+       "rank": 9,
+       "volume": 782273
+      },
+      {
+       "contacts": [
+        {
+         "count": 1704,
+         "local": 11,
+         "name": "external_02",
+         "tile": 0
+        },
+        {
+         "count": 1502,
+         "local": 3,
+         "name": "blind_14",
+         "tile": 1
+        }
+       ],
+       "id": 8,
+       "part": 1,
+       "rank": 10,
+       "volume": 544623
+      },
+      {
+       "contacts": [
+        {
+         "count": 924,
+         "local": 12,
+         "name": "external_02",
+         "tile": 0
+        },
+        {
+         "count": 2766,
+         "local": 4,
+         "name": "blind_14",
+         "tile": 1
+        }
+       ],
+       "id": 9,
+       "part": 2,
+       "rank": 11,
+       "volume": 515182
+      },
+      {
+       "contacts": [
+        {
+         "count": 390,
+         "local": 14,
+         "name": "external_02",
+         "tile": 0
+        },
+        {
+         "count": 2229,
+         "local": 5,
+         "name": "blind_14",
+         "tile": 1
+        }
+       ],
+       "id": 11,
+       "part": 1,
+       "rank": 12,
+       "volume": 381456
+      }
+     ]
+    },
+    "sha": "7cf8b0fc3b961153a97721d4d7d527cd9b85ebd3fc52f851e1bf351b24ad3d86",
+    "tool": "55cae7180b994060a6179db7812995e078fe31706a47086c4ed44f795e6e1317",
+    "verified": [
+     {
+      "contacts": [
+       2547,
+       625
+      ],
+      "id": 7,
+      "reached": 782273
+     },
+     {
+      "contacts": [
+       1704,
+       1502
+      ],
+      "id": 8,
+      "reached": 544623
+     },
+     {
+      "contacts": [
+       924,
+       2766
+      ],
+      "id": 9,
+      "reached": 515182
+     },
+     {
+      "contacts": [
+       390,
+       2229
+      ],
+      "id": 11,
+      "reached": 381456
+     }
+    ]
+   }
+  },
+  "fresh_01-x": {
+   "part": "part-4.xz",
+   "path": "080acf35a507ac9849cfcba47dc2ad83e01b75663a516279c8b9d243b719643e",
+   "raw_faces": [
+    "d98aa7b2e60718f9dc9e829e55eb3ec5077cb0d4cc3fc2c5deba1f2a1b6c9ead",
+    "ff165d69ad0f58e2fe179063fc2c350462e59f7569402e5d8d40ef3a83d3c728"
+   ],
+   "record": {
+    "code": "b0ea169c680ef2bdd948323d288fb609609fc227855bc97d09399db7339d5efb",
+    "protocol": "cebdbc076f90a4a36d3c16c8aa9bfdbce7ee7349a07540c9a6dcb3663d913327",
+    "run": {
+     "assignments": [
+      {
+       "file": "tile-0000.nrrd",
+       "labels": {
+        "10": 9,
+        "11": 10,
+        "12": 11,
+        "13": 12,
+        "14": 13,
+        "15": 14,
+        "16": 15,
+        "17": 16,
+        "2": 1,
+        "25": 17,
+        "3": 2,
+        "4": 3,
+        "5": 4,
+        "6": 5,
+        "7": 6,
+        "8": 7,
+        "9": 8
+       },
+       "name": "blind_13",
+       "origin": [
+        2512,
+        4304,
+        10192
+       ]
+      },
+      {
+       "file": "tile-0001.nrrd",
+       "labels": {
+        "10": 26,
+        "11": 27,
+        "12": 28,
+        "13": 29,
+        "14": 30,
+        "2": 18,
+        "27": 31,
+        "3": 19,
+        "4": 20,
+        "5": 21,
+        "6": 22,
+        "7": 23,
+        "8": 24,
+        "9": 25
+       },
+       "name": "external_03",
+       "origin": [
+        3024,
+        4304,
+        10192
+       ]
+      }
+     ],
+     "ct": "c98f17faf22b2cf71904e61c713ee99123d25fea5b8db96702d02300237da4cb",
+     "flow": "5cdc7253257512c6050b6bb101ad254e6c9dfd4118b1307101705a780420cf2f",
+     "format": "scrollphase/reconnection/1",
+     "origin": [
+      2768,
+      4304,
+      10192
+     ],
+     "outputs": {
+      "continuations.nrrd": "57a8a325dc6fd0c0b0ffb44b6e2feb0f55da00971d48aae7d5da0df30b71ab48",
+      "evidence.json": "c68a1f1618af0c8a97b9886758b664830cd8352095a5b86dc10b92e6c851e9fd",
+      "local-ranks.nrrd": "efbcee4541d9fffaf559d3e7e1f51622e19c31fc348bfb718f42e3074ed995b8",
+      "tile-0000.nrrd": "acbbbf7fc997ac9248d2e5b5de9bf4dc3d01bdfbcbc58b4ef721706bcc94bd51",
+      "tile-0001.nrrd": "94ea465e76c60046508b0200f1b4179c0b7a5b81d0efbcf33c0f860191118798"
+     },
+     "rank": "2ac179fcfa6e21fd9a8398d5910782ec5130d5593ea35a43af606c06fc0c69dc",
+     "shape_xyz": [
+      256,
+      256,
+      256
+     ],
+     "study": {
+      "format": "scrollphase/gap/1",
+      "gap": "gap.nrrd",
+      "initial": "individual",
+      "method": "connected26",
+      "tiles": [
+       {
+        "labels": "low.nrrd",
+        "name": "blind_13"
+       },
+       {
+        "labels": "high.nrrd",
+        "name": "external_03"
+       }
+      ],
+      "volume_id": "PHercParis4-Scroll1A",
+      "voxel_um": 7.91
+     },
+     "summary": {
+      "connected": true,
+      "exported_tiles": true,
+      "extensions": 0,
+      "initial_conflicts": 0,
+      "merges": 0,
+      "new_conflicts": 0,
+      "voxels": 0
+     },
+     "witnesses": []
+    },
+    "sha": "c8e05c3dece0861e9823b48c4418c6d76993fb6a90aefcae8c2266366b68d1f2",
+    "tool": "55cae7180b994060a6179db7812995e078fe31706a47086c4ed44f795e6e1317",
+    "verified": []
+   }
+  },
+  "relaxed_01-y": {
+   "part": "part-4.xz",
+   "path": "080acf35a507ac9849cfcba47dc2ad83e01b75663a516279c8b9d243b719643e",
+   "raw_faces": [
+    "fe6bcad07004278c136c9e64a9b697ccad6efd60a8304f8c45ccdf4f6b1e4310",
+    "c8ef1317bdf49c9f21174addfede5c27a0834a5ad1e96d2a3a41547171527618"
+   ],
+   "record": {
+    "code": "b0ea169c680ef2bdd948323d288fb609609fc227855bc97d09399db7339d5efb",
+    "protocol": "cebdbc076f90a4a36d3c16c8aa9bfdbce7ee7349a07540c9a6dcb3663d913327",
+    "run": {
+     "assignments": [
+      {
+       "file": "tile-0000.nrrd",
+       "labels": {
+        "10": 7,
+        "11": 8,
+        "12": 9,
+        "13": 10,
+        "14": 11,
+        "15": 12,
+        "2": 1,
+        "3": 2,
+        "4": 3,
+        "6": 4,
+        "7": 5,
+        "9": 6
+       },
+       "name": "external_16",
+       "origin": [
+        3280,
+        4048,
+        10192
+       ]
+      },
+      {
+       "file": "tile-0001.nrrd",
+       "labels": {
+        "10": 19,
+        "11": 20,
+        "12": 21,
+        "13": 22,
+        "14": 23,
+        "17": 24,
+        "18": 25,
+        "2": 13,
+        "4": 14,
+        "5": 15,
+        "6": 16,
+        "8": 17,
+        "9": 18
+       },
+       "name": "external_02",
+       "origin": [
+        3280,
+        4560,
+        10192
+       ]
+      }
+     ],
+     "ct": "4e105e5dd6303cfb23f13836928e589655fecff3d44128c98e43bf2ad7c173d6",
+     "flow": "38392c774351659c95b40ab5899248f1fd423717a1c55edf7e9a3db337fd2f50",
+     "format": "scrollphase/reconnection/1",
+     "origin": [
+      3280,
+      4304,
+      10192
+     ],
+     "outputs": {
+      "continuations.nrrd": "2dafd47f492a4987e8b051a705f71f49bac0faf981ee2ce3ef0ab9e7d2f0e9a1",
+      "evidence.json": "c9ebc9f9800262f96979686022260b950cefb19bcb0a17eef071866543868669",
+      "local-ranks.nrrd": "030029605f6590f8f01c2fced7b38b6255ba5db8b3be5fe15cda795893554c08",
+      "tile-0000.nrrd": "6ab547b5d80d2fe44fc31ff49375e56404c1d71bff74fe203ca40070369a3be4",
+      "tile-0001.nrrd": "573a975e2290365af81c1039f286f8edb2bbb33facbe99cf22e554bc61859af9"
+     },
+     "rank": "161b7c71fb3e2e2583f3d7b410a618967c2cedc2cb8e10718858abcf4a7efa98",
+     "shape_xyz": [
+      256,
+      256,
+      256
+     ],
+     "study": {
+      "format": "scrollphase/gap/1",
+      "gap": "gap.nrrd",
+      "initial": "individual",
+      "method": "connected26",
+      "tiles": [
+       {
+        "labels": "low.nrrd",
+        "name": "external_16"
+       },
+       {
+        "labels": "high.nrrd",
+        "name": "external_02"
+       }
+      ],
+      "volume_id": "PHercParis4-Scroll1A",
+      "voxel_um": 7.91
+     },
+     "summary": {
+      "connected": true,
+      "exported_tiles": true,
+      "extensions": 0,
+      "initial_conflicts": 0,
+      "merges": 0,
+      "new_conflicts": 0,
+      "voxels": 0
+     },
+     "witnesses": []
+    },
+    "sha": "d1655e81bfa070ef75d1ce7e53806c4de14f40ec79c51f9a88ce97749a83b39c",
+    "tool": "55cae7180b994060a6179db7812995e078fe31706a47086c4ed44f795e6e1317",
+    "verified": []
+   }
+  }
+ }
+}
