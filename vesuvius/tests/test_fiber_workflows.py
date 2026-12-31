@@ -1,6 +1,7 @@
 """Restored entry points stay portable and delegate to the shared algorithms."""
 import ast
 import importlib
+import importlib.util
 import inspect
 import json
 from pathlib import Path
@@ -22,6 +23,8 @@ def test_every_workflow_import_resolves():
 def test_restored_modules_import():
     root=Path(workflows.__file__).parent
     for path in sorted(root.glob('fiber_*.py')):
+        if path.stem.endswith('_cuda') and importlib.util.find_spec('triton') is None:
+            continue  # Triton kernels are imported lazily, only on CUDA
         importlib.import_module('.'+path.stem,workflows.__package__)
 
 
