@@ -10,6 +10,7 @@ import sys
 import time
 import traceback
 
+from ..inference_provenance import portable_artifact_paths
 from .prefetch import execute_prefetch_request
 from .runs import atomic_json, utc_now
 
@@ -50,7 +51,9 @@ class _TeeText:
         return self.pane.fileno()
 
 
-def _load_completed_provenance(path: Path) -> tuple[list[object], dict | None, str | None]:
+def _load_completed_provenance(
+    path: Path, run_uuid: str | None,
+) -> tuple[list[object], dict | None, str | None]:
     if not path.is_file():
         return [], None, f"portable provenance was not created: {path.name}"
     try:
@@ -59,6 +62,8 @@ def _load_completed_provenance(path: Path) -> tuple[list[object], dict | None, s
         return [], None, f"portable provenance is unreadable: {error}"
     if not isinstance(value, dict):
         return [], None, "portable provenance must contain a JSON object"
+    if run_uuid is not None and value.get("run_uuid") != run_uuid:
+        return [], None, f"run UUID differs between durable record and {path.name}"
     artifacts = value.get("artifacts")
     inventory = list(artifacts) if isinstance(artifacts, list) else []
     inference = value.get("inference")
@@ -66,8 +71,10 @@ def _load_completed_provenance(path: Path) -> tuple[list[object], dict | None, s
     input_record = dict(input_record) if isinstance(input_record, dict) else None
     if value.get("status") != "completed":
         return inventory, input_record, f"portable provenance status is {value.get('status')!r}, expected 'completed'"
-    if not isinstance(artifacts, list):
-        return [], input_record, "portable provenance has no artifact inventory"
+    try:
+        portable_artifact_paths(artifacts, provenance_name=path.name)
+    except ValueError as error:
+        return [], input_record, str(error)
     return inventory, input_record, None
 
 
@@ -206,7 +213,9 @@ def main(argv: list[str] | None = None) -> int:
                 f"Fiberlet portable provenance validation failed: {error}"
             )
     provenance_path = run_dir / metadata.get("artifacts", {}).get("provenance", "artifacts/inference.json")
-    inventory, input_record, provenance_error = _load_completed_provenance(provenance_path)
+    inventory, input_record, provenance_error = _load_completed_provenance(
+        provenance_path, metadata.get("run_uuid"),
+    )
     metadata.setdefault("artifacts", {})["inventory"] = inventory
     if input_record is not None:
         metadata["input"] = input_record
