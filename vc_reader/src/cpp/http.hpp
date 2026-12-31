@@ -543,6 +543,7 @@ private:
                 if (status != 429 && status < 500) {
                     const std::string what = std::string(method) + " " + url + ": HTTP " + std::to_string(status) + ": " + transfer.snippet;
                     if (status == 401 || status == 403) throw HttpDenied(what);
+                    if (status == 412 || status == 416) throw HttpChanged(what);
                     throw std::runtime_error(what);
                 }
                 last_error = "HTTP " + std::to_string(status);

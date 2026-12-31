@@ -2,6 +2,8 @@
 #pragma once
 #include "chunk_io.hpp"
 #include "http.hpp"
+#include "lru.hpp"
+#include "single_flight.hpp"
 #include "shard_index.hpp"
 #include "channel_decode.hpp"
 #include "vc_reader/activity.hpp"
@@ -17,6 +19,7 @@ class ZarrStorage {
         std::vector<std::uint8_t> bytes;
         std::uint64_t total = 0, start = 0;
         std::string etag;
+        bool names_bytes = false;  // etag identifies this exact revision of the shard
     };
 public:
     ZarrStorage(std::string root, std::string prefix, std::string separator, Index shards,
@@ -45,19 +48,19 @@ public:
             return local_read(path, body, std::nullopt, 0, layout_.maxPayload);
         }
         if (!http_) return LocalShard(utf8Path(path), layout_).readEntry(*position, body);
-        auto index = shard_index(path);
-        if (!index) return false;
-        const auto entry = layout_.entry(index->bytes, *position, index->total);
-        if (!entry) return false;
-        const auto [offset, length] = *entry;
-        ++requests_;
-        const NetworkActivity net(activity_);
-        auto response = http_->get_range(path, body, std::to_string(offset)+"-"+std::to_string(offset+length-1),
-                                         length, index->etag);
-        bytes_ += response.bytes;
-        if (response.status == 404) throw std::runtime_error("shard disappeared after index read");
-        validate_range(response, offset, length, index->total);
-        return true;
+        return with_shard_entry(path, *position, [&](const IndexData& index, const ShardLayout::Entry& entry, bool retained) {
+            const auto [offset, length] = entry;
+            ++requests_;
+            const NetworkActivity net(activity_);
+            auto response = http_->get_range(path, body, std::to_string(offset)+"-"+std::to_string(offset+length-1),
+                                             length, index.etag);
+            bytes_ += response.bytes;
+            if (response.status == 404) throw HttpChanged("shard disappeared after index read");
+            validate_range(response, offset, length, index.total);
+            if (retained && response.etag != index.etag)
+                throw HttpChanged("shard changed after index read");
+            return true;
+        }).value_or(false);
     }
 
     std::optional<ChannelDecodeResult> read_channels(const std::string& key, const ChunkCodec& codec,
@@ -84,16 +87,15 @@ public:
             return decode_channels(codec, decodedBytes, channelBytes, requested, relevant, std::size_t(stat.size),
                 [&](auto offset, auto length, auto dst) { pread_exact(file.fd(), dst, length, offset, path); });
         }
-        std::uint64_t base = 0, length = 0, total = 0;
+        if (position)
+            return with_shard_entry(path, *position, [&](const IndexData& index, const ShardLayout::Entry& entry, bool retained) {
+                return remote_channels(path, codec, decodedBytes, channelBytes, requested, relevant,
+                                       entry.first, entry.second, index.total, index.etag, {}, retained);
+            });
+        std::uint64_t length = 0, total = 0;
         std::string etag;
         std::vector<std::uint8_t> prefix;
-        if (position) {
-            auto index = shard_index(path);
-            if (!index) return std::nullopt;
-            const auto entry = layout_.entry(index->bytes, *position, index->total);
-            if (!entry) return std::nullopt;
-            base = entry->first; length = entry->second; total = index->total; etag = index->etag;
-        } else {
+        {
             // Discover size and revision without a HEAD request. For Blosc this
             // is also the complete codec header, reused by the range planner.
             const std::size_t probe = codec == Codec::Blosc ? BLOSC_MIN_HEADER_LENGTH : 1;
@@ -108,6 +110,15 @@ public:
                 throw std::runtime_error("invalid channel object Content-Range");
             length = total = size; etag = response.etag;
         }
+        return remote_channels(path, codec, decodedBytes, channelBytes, requested, relevant, 0, length, total, etag, prefix, false);
+    }
+
+private:
+    ChannelDecodeResult remote_channels(const std::string& path, const ChunkCodec& codec,
+        std::size_t decodedBytes, std::size_t channelBytes, std::span<const std::size_t> requested,
+        std::span<const std::size_t> relevant, std::uint64_t base, std::uint64_t length, std::uint64_t total,
+        const std::string& etag, const std::vector<std::uint8_t>& prefix, bool retained)
+    {
         return decode_channels(codec, decodedBytes, channelBytes, requested, relevant, length,
             [&](std::size_t offset, std::size_t size, std::uint8_t* dst) {
                 if (offset < prefix.size()) {
@@ -122,15 +133,14 @@ public:
                 auto response = http_->get_range(path, body, std::to_string(base+offset)+"-"+
                     std::to_string(base+offset+size-1), size, etag);
                 bytes_ += response.bytes;
-                if (response.status == 404) throw std::runtime_error("channel object disappeared during ranged read");
+                if (response.status == 404) throw HttpChanged("channel object disappeared during ranged read");
                 validate_range(response, base+offset, size, total);
-                if (!etag.empty() && !response.etag.empty() && etag != response.etag)
-                    throw std::runtime_error("channel object changed during ranged read");
+                if (retained ? etag != response.etag : !etag.empty() && !response.etag.empty() && etag != response.etag)
+                    throw HttpChanged("channel object changed during ranged read");
                 std::memcpy(dst, body.data(), size);
             });
     }
 
-private:
     std::pair<std::string, std::optional<std::size_t>> location(const std::string& key) const
     {
         if (layout_.ratios.empty()) return {joinLocation(root_, prefix_ + key), std::nullopt};
@@ -155,7 +165,7 @@ private:
         unsigned long long first = 0, last = 0, size = 0;
         if (std::sscanf(response.content_range.c_str(), "bytes %llu-%llu/%llu", &first, &last, &size) != 3 ||
             first != offset || last < first || last-first+1 != length || size != total)
-            throw std::runtime_error("invalid HTTP Content-Range for shard read");
+            throw HttpChanged("invalid HTTP Content-Range for shard read");
     }
 
     static bool local_read(const std::string& path, std::vector<std::uint8_t>& body,
@@ -180,29 +190,90 @@ private:
         return true;
     }
 
-    std::shared_ptr<const IndexData> shard_index(const std::string& path)
+    // An index fetched since reads last moved to its shard is used as it is. One
+    // retained from an earlier visit is used only where the server confirms it: a
+    // stored chunk is requested with its ETag. A missing or invalid entry, or a
+    // changed shard, reads the index again.
+    struct IndexLookup {
+        std::shared_ptr<const IndexData> index;
+        bool current = true;
+    };
+
+    // use(index, entry, retained) for one stored chunk; nullopt when the shard or chunk is absent.
+    template<class Use>
+    auto with_shard_entry(const std::string& path, std::size_t position, Use&& use)
+        -> std::optional<decltype(use(std::declval<const IndexData&>(), std::declval<const ShardLayout::Entry&>(), true))>
     {
-        std::lock_guard lock(index_mutex_);
-        // Remote stores can reuse one index (at most 8 MiB).
-        if (cached_path_ == path && cached_index_) return cached_index_;
+        auto found = shard_index(path, true);
+        if (found.index && !found.current) {
+            std::optional<ShardLayout::Entry> entry;
+            try { entry = layout_.entry(found.index->bytes, position, found.index->total); }
+            catch (const std::runtime_error&) {}
+            if (entry) {
+                try { return use(*found.index, *entry, true); }
+                catch (const HttpChanged&) {}
+            }
+            found = shard_index(path, false);
+        }
+        if (!found.index) return std::nullopt;
+        const auto entry = layout_.entry(found.index->bytes, position, found.index->total);
+        if (!entry) return std::nullopt;
+        return use(*found.index, *entry, false);
+    }
+
+    IndexLookup shard_index(const std::string& path, bool allow_retained)
+    {
+        for (;;) {
+            {
+                std::lock_guard lock(index_mutex_);
+                if (visited_path_ != path) {
+                    visited_path_ = path;
+                    visited_index_.reset();
+                }
+                if (visited_index_) return {visited_index_, true};
+                if (allow_retained)
+                    if (const auto* index = indexes_.get(path)) return {*index, false};
+            }
+            // One request per shard at a time, without holding the lock.
+            auto claim = index_reads_.acquire(path);
+            if (claim.owner()) return {claim.resolve([&] { return fetch_index(path); }), true};
+            try { return {claim.resolve([&] { return fetch_index(path); }), true}; }
+            catch (...) {}  // another read's failure: make this read's own request
+        }
+    }
+
+    std::shared_ptr<const IndexData> fetch_index(const std::string& path)
+    {
+        {
+            // The read that just finished may have been for this shard.
+            std::lock_guard lock(index_mutex_);
+            if (visited_path_ == path && visited_index_) return visited_index_;
+        }
         auto index = std::make_shared<IndexData>();
         ++requests_;
         const NetworkActivity net(activity_);
         auto response = http_->get_range(path, index->bytes,
             layout_.indexEnd ? "-"+std::to_string(layout_.indexBytes) : "0-"+std::to_string(layout_.indexBytes-1), layout_.indexBytes);
         bytes_ += response.bytes;
-        if (response.status == 404) return nullptr;
+        if (response.status == 404) {
+            std::lock_guard lock(index_mutex_);
+            indexes_.erase(path);
+            return nullptr;
+        }
         unsigned long long first = 0, last = 0, total = 0;
         if (std::sscanf(response.content_range.c_str(), "bytes %llu-%llu/%llu", &first, &last, &total) != 3 || total < layout_.indexBytes)
             throw std::runtime_error("invalid HTTP shard index Content-Range");
         index->start = layout_.indexEnd ? total-layout_.indexBytes : 0;
         index->total = total;
         index->etag = response.etag;
+        index->names_bytes = response.etag_names_bytes && !response.etag.empty() && response.etag.rfind("W/", 0) != 0;
         validate_range(response, index->start, layout_.indexBytes, total);
         layout_.validate(index->bytes, index->total);
-        if (layout_.indexBytes <= (8ull<<20)) {
-            cached_path_ = path;
-            cached_index_ = index;
+        if (layout_.indexBytes <= kRetainedIndexBytes) {
+            std::lock_guard lock(index_mutex_);
+            if (index->names_bytes) indexes_.put(path, index, layout_.indexBytes);
+            visited_path_ = path;
+            visited_index_ = index;
         }
         return index;
     }
@@ -214,7 +285,10 @@ private:
     std::atomic<std::uint64_t>& bytes_;
     ActivityMeter* activity_ = nullptr;  // the owning array's; may be null
     std::mutex index_mutex_;
-    std::string cached_path_;
-    std::shared_ptr<const IndexData> cached_index_;
+    static constexpr std::size_t kRetainedIndexBytes = 8u << 20;
+    std::string visited_path_;
+    std::shared_ptr<const IndexData> visited_index_;
+    Lru<std::shared_ptr<const IndexData>> indexes_{kRetainedIndexBytes};
+    SingleFlight<std::shared_ptr<const IndexData>> index_reads_{1};
 };
 } // namespace vcr
