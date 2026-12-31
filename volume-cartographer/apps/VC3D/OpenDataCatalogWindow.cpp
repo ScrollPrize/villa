@@ -456,6 +456,8 @@ OpenDataCatalogWindow::OpenDataCatalogWindow(const vcr::catalog::OpenDataManifes
 OpenDataCatalogWindow::~OpenDataCatalogWindow()
 {
     if (_fetchWatcher) {
+        // cancel() does not stop a running QtConcurrent::run task; the flag stops its download.
+        _cancelFetch.store(true);
         _fetchWatcher->cancel();
         _fetchWatcher->waitForFinished();
     }
@@ -965,11 +967,12 @@ void OpenDataCatalogWindow::reloadManifest()
     connect(_fetchWatcher, &QFutureWatcher<ManifestLoadResult>::finished,
             this, &OpenDataCatalogWindow::onFetchFinished);
 
-    _fetchWatcher->setFuture(QtConcurrent::run([manifestUrl = _manifestUrl, cacheFile = _cacheFile]() {
+    _fetchWatcher->setFuture(QtConcurrent::run([manifestUrl = _manifestUrl, cacheFile = _cacheFile, cancel = &_cancelFetch]() {
         ManifestLoadResult result;
         result.sourceLabel = QString::fromStdString(manifestUrl);
         try {
-            auto loaded = vcr::catalog::loadCatalog(manifestUrl, {cacheFile, true});
+            auto loaded = vcr::catalog::loadCatalog(manifestUrl,
+                {.cacheFile = cacheFile, .refresh = true, .cancel = cancel});
             result.manifest = std::move(loaded.manifest);
             result.browseOnly = !loaded.onDisk;
             if (loaded.fromCache) result.sourceLabel += QStringLiteral(" (cached)");

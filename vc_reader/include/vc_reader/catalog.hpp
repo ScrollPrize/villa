@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <array>
+#include <atomic>
 #include <filesystem>
 #include <memory>
 #include <optional>
@@ -497,7 +498,14 @@ struct CatalogLoadOptions {
     std::filesystem::path cacheFile;
     bool refresh = false;
     double maxAgeSeconds = 3600;
-    double timeoutSeconds = 60;
+    // Give up when connecting, or waiting for more data, takes this long. A slow
+    // download that keeps arriving is not cut off.
+    double timeoutSeconds = 10;
+    // Give up when the whole download takes this long.
+    double totalTimeoutSeconds = 600;
+    // Once set, no download starts, one under way stops when more data arrives,
+    // and loadCatalog throws vcr::Cancelled even when a cached catalog exists.
+    const std::atomic<bool>* cancel = nullptr;
 };
 struct CatalogLoadResult {
     OpenDataManifest manifest;

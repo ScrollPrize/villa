@@ -237,7 +237,7 @@ template <class T> nb::dict byId(const std::vector<T>& values)
     for (const auto& value : values) out[value.id.c_str()] = nb::cast(value);
     return out;
 }
-Catalog loadCatalogFrom(nb::handle source, nb::handle cacheDir, bool useCache, double maxAge, bool refresh, double timeout)
+Catalog loadCatalogFrom(nb::handle source, nb::handle cacheDir, bool useCache, double maxAge, bool refresh, double timeout, double totalTimeout)
 {
     const auto location = fspath(source);
     CatalogLoadOptions options;
@@ -245,6 +245,7 @@ Catalog loadCatalogFrom(nb::handle source, nb::handle cacheDir, bool useCache, d
     options.refresh = refresh;
     options.maxAgeSeconds = maxAge;
     options.timeoutSeconds = timeout;
+    options.totalTimeoutSeconds = totalTimeout;
     std::string warning;
     std::optional<Catalog> catalog;
     {
@@ -599,7 +600,7 @@ NB_MODULE(_catalog, m) {
     auto catalogClass = nb::class_<Catalog>(m, "Catalog");
 
     scroll.def("__init__", [](ScrollSource* self, const std::string& name, nb::handle volume, nb::handle catalog) {
-            const Catalog owner = catalog.is_none() ? loadCatalogFrom(nb::str(std::string(kDefaultManifestUrl).c_str()), nb::none(), true, 3600., false, 60.) : nb::cast<Catalog>(catalog);
+            const Catalog owner = catalog.is_none() ? loadCatalogFrom(nb::str(std::string(kDefaultManifestUrl).c_str()), nb::none(), true, 3600., false, 10., 600.) : nb::cast<Catalog>(catalog);
             new (self) ScrollSource(owner.scroll(name, idOfAny(volume)));
         }, nb::arg("scroll"), nb::arg("volume") = nb::none(), nb::kw_only(), nb::arg("catalog") = nb::none())
         .def_prop_ro("id", &ScrollSource::id)
@@ -781,8 +782,9 @@ NB_MODULE(_catalog, m) {
 
     catalogClass.def("__init__", [](Catalog* self, nb::handle data, nb::handle source) { new (self) Catalog(catalogFrom(data, source)); }, nb::arg("data"), nb::arg("source") = nb::none())
         .def_static("load", &loadCatalogFrom, nb::arg("source") = std::string(kDefaultManifestUrl), nb::kw_only(), nb::arg("cache_dir") = nb::none(), nb::arg("use_cache") = true,
-                    nb::arg("max_age") = 3600., nb::arg("refresh") = false, nb::arg("timeout") = 60.,
-                    "Load from an http(s) URL (cached on disk) or a local file (plain or gzipped JSON).")
+                    nb::arg("max_age") = 3600., nb::arg("refresh") = false, nb::arg("timeout") = 10., nb::arg("total_timeout") = 600.,
+                    "Load from an http(s) URL (cached on disk) or a local file (plain or gzipped JSON). A download fails after timeout "
+                    "seconds without data, or total_timeout seconds in all.")
         .def_static("cache_file", [](nb::handle source, nb::handle cacheDir) {
             return catalogCacheFile(fspath(source), cacheDir.is_none() ? std::filesystem::path{} : vcr::utf8Path(fspath(cacheDir)));
         }, nb::arg("source") = std::string(kDefaultManifestUrl), nb::arg("cache_dir") = nb::none(), "Where load caches a manifest.")
