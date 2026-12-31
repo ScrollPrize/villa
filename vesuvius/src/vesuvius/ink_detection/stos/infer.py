@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import numpy as np
 import torch
@@ -29,7 +32,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--cache-dir", type=str, default=None)
     parser.add_argument("--cache-max-gb", type=float, default=None)
     parser.add_argument("--auth-json", type=Path, default=None)
-    parser.add_argument("--overwrite", action="store_true")
+    parser.add_argument("--overwrite", action="store_true", help="Replace an existing prediction at --out")
     parser.add_argument("--device", type=str, default=None)
     return parser.parse_args(argv)
 
@@ -354,6 +357,19 @@ def infer_surface(
     return prob_HW
 
 
+@contextmanager
+def _prediction_file(path: Path, *, overwrite: bool) -> Iterator[Path]:
+    """Publish a complete NPZ or TIFF, even when two runs target the same name."""
+    with TemporaryDirectory(dir=path.parent) as directory:
+        staged = Path(directory) / path.name
+        yield staged
+        if overwrite:
+            staged.replace(path)
+        else:
+            # The destination can appear during inference. Never replace it in this mode.
+            path.hardlink_to(staged)
+
+
 def write_ome_zarr(output_path: Path, data_u8_DHW: np.ndarray, *, overwrite: bool, levels: int = 4) -> None:
     from vc_reader.reader import create_group, ome_multiscales, write_pyramid_level
 
@@ -391,6 +407,9 @@ def write_ome_zarr(output_path: Path, data_u8_DHW: np.ndarray, *, overwrite: boo
 
 def main(argv: list[str] | None = None) -> None:
     args = parse_args(argv)
+    if args.tifxyz is not None or args.out.suffix == ".npz":
+        if not args.overwrite and (args.out.exists() or args.out.is_symlink()):
+            raise FileExistsError(f"output already exists: {args.out} (use --overwrite to replace it)")
     if (args.bbox is None) == (args.tifxyz is None):
         raise ValueError("pass exactly one of --bbox or --tifxyz")
     device = torch.device(args.device) if args.device else torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -423,12 +442,13 @@ def main(argv: list[str] | None = None) -> None:
         out_u8_DHW = np.rint(np.clip(prob_DHW, 0.0, 1.0) * 255.0).astype(np.uint8)
         if args.out.suffix == ".npz":
             args.out.parent.mkdir(parents=True, exist_ok=True)
-            np.savez_compressed(
-                args.out,
-                prob_DHW=prob_DHW,
-                bbox_zyx=np.array(args.bbox, dtype=np.int64),
-                output_stride=np.int64(args.output_stride),
-            )
+            with _prediction_file(args.out, overwrite=args.overwrite) as out:
+                np.savez_compressed(
+                    out,
+                    prob_DHW=prob_DHW,
+                    bbox_zyx=np.array(args.bbox, dtype=np.int64),
+                    output_stride=np.int64(args.output_stride),
+                )
         else:
             write_ome_zarr(args.out, out_u8_DHW, overwrite=args.overwrite)
         return
@@ -447,13 +467,14 @@ def main(argv: list[str] | None = None) -> None:
         use_autocast=use_autocast,
     )
     args.out.parent.mkdir(parents=True, exist_ok=True)
-    if args.out.suffix == ".npz":
-        np.savez_compressed(args.out, prob_HW=prob_HW)
-    else:
-        from vc_reader import images
+    with _prediction_file(args.out, overwrite=args.overwrite) as out:
+        if out.suffix == ".npz":
+            np.savez_compressed(out, prob_HW=prob_HW)
+        else:
+            from vc_reader import images
 
-        out_u8_HW = np.rint(np.nan_to_num(prob_HW, nan=0.0) * 255.0).astype(np.uint8)
-        images.write_tiff(args.out, out_u8_HW, compression="lzw")
+            out_u8_HW = np.rint(np.nan_to_num(prob_HW, nan=0.0) * 255.0).astype(np.uint8)
+            images.write_tiff(out, out_u8_HW, compression="lzw")
 
 
 if __name__ == "__main__":
