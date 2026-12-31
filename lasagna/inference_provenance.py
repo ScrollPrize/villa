@@ -206,3 +206,21 @@ def finalize_document(
         updated["error"] = str(error)
     atomic_write(path, updated)
     return updated
+
+
+def record_failure(
+    document: Mapping[str, Any],
+    *,
+    path: str | Path,
+    manifest_path: str | Path | None,
+    error: BaseException,
+) -> None:
+    """Report a failed run without replacing the exception the caller will re-raise."""
+    status = "interrupted" if isinstance(error, KeyboardInterrupt) else "failed"
+    try:
+        finalize_document(
+            document, path=path, status=status,
+            manifest_path=manifest_path, error=type(error).__name__,
+        )
+    except Exception as report_error:
+        error.add_note(f"Could not record {status} inference in {path}: {report_error!r}")
