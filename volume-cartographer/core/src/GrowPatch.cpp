@@ -42,6 +42,7 @@
 #include <sstream>
 #include <cmath>
 #include <queue>
+#include <set>
 #include <unordered_map>
 #include <mutex>
 #include <array>
@@ -434,6 +435,36 @@ static QuadSurface* finish_resume_surface(QuadSurface* working, const cv::Vec2f&
     output->setChannel("mask", mask);
     output->setChannel("growth_exclusions", marker);
     return output;
+}
+
+// Where the store lacks a slice, NormalConstraintPlane costs nothing: the patch
+// grows on its other losses alone, which do not keep it from running across the
+// sheets, and the surface looks like any other. Say how much of it that was.
+static void warn_absent_normal_slices(const cv::Mat_<cv::Vec3f>& points,
+                                      const vc::core::util::NormalGridVolume& normal_grids)
+{
+    size_t valid = 0, unconstrained = 0;
+    std::set<std::pair<int, int>> absent;  // (plane, slice)
+    for (const cv::Vec3f& p : points) {
+        if (!vc::geometry::validSurfacePoint(p)) continue;
+        ++valid;
+        bool lacks_slice = false;
+        for (int plane = 0; plane < 3; ++plane) {
+            const int slice = normal_grids.nearest_slice_index({p[0], p[1], p[2]}, plane);
+            if (!normal_grids.isAbsentSlice(plane, slice)) continue;
+            absent.emplace(plane, slice);
+            lacks_slice = true;
+        }
+        if (lacks_slice) ++unconstrained;
+    }
+    if (absent.empty()) return;
+    static constexpr const char* plane_names[] = {"xy", "xz", "yz"};
+    const auto [plane, slice] = *absent.begin();
+    std::cerr << "WARNING: the normal grids lack " << absent.size() << " slices this surface crosses (first: "
+              << plane_names[plane] << " slice " << slice << "). " << unconstrained << " of " << valid
+              << " points were grown without all of their normal constraints and may run across the sheets."
+              << " A complete store has a file for every slice: check that this one was generated or copied in full."
+              << std::endl;
 }
 
 // Tracer inpaint's support flags on the surface it returns: for each vertex a
@@ -4250,6 +4281,7 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
                   << " rejected_normal_jump=" << ml_rejected_normal_jump.load()
                   << " rejected_ct_gap=" << ml_rejected_ct_gap.load() << std::endl;
     }
+    if (ngv) warn_absent_normal_slices(*std::as_const(*surf).rawPointsPtr(), *ngv);
 
     return surf;
 }

@@ -231,6 +231,11 @@
          mutable std::mutex pin_mutex;
          mutable std::map<std::string, SlicePin> pins;  // by slice path
          mutable std::atomic<uint64_t> fetch_failures{0};
+         // Slices query_nearest asked for that the store does not have, by
+         // slice_key. Not read off grid_cache: it evicts, and read-ahead adds
+         // absent neighbours that no query asked for.
+         mutable std::shared_mutex absent_mutex;
+         mutable std::unordered_set<uint64_t> absent_slices;
          mutable std::mutex fetch_error_mutex;
          mutable std::string last_fetch_error;
          // Read-ahead: when a slice has to be fetched, its neighbours on the same plane (the
@@ -593,13 +598,31 @@
             const int slice_idx = nearest_slice_index(point, plane_idx);
             if (plane_idx < 0 || plane_idx > 2) return nullptr;
 
+            bool fetch_failed = false;
+            std::optional<cv::Rect> first_px;
             if (range_reads) {
                 range_read_ahead(point, plane_idx, slice_idx);
                 const cv::Point2f p = in_plane(point, plane_idx);
                 const int m = static_cast<int>(range_ahead_margin);
-                return get_grid(plane_idx, slice_idx, nullptr, cv::Rect(int(p.x) - m, int(p.y) - m, 2 * m, 2 * m));
+                first_px = cv::Rect(int(p.x) - m, int(p.y) - m, 2 * m, 2 * m);
             }
-            return get_grid(plane_idx, slice_idx);
+            auto grid = get_grid(plane_idx, slice_idx, &fetch_failed, first_px);
+            if (!grid && !fetch_failed) remember_absent(slice_key(plane_idx, slice_idx));
+            return grid;
+        }
+
+        void remember_absent(uint64_t key) const {
+            {
+                std::shared_lock<std::shared_mutex> lock(absent_mutex);
+                if (absent_slices.count(key)) return;
+            }
+            std::unique_lock<std::shared_mutex> lock(absent_mutex);
+            absent_slices.insert(key);
+        }
+
+        bool is_absent(int plane_idx, int slice_idx) const {
+            std::shared_lock<std::shared_mutex> lock(absent_mutex);
+            return absent_slices.count(slice_key(plane_idx, slice_idx)) != 0;
         }
 
         // In-plane coordinates of `point` on plane_idx's slices, in grid pixels.
@@ -1238,6 +1261,10 @@
 
     int NormalGridVolume::nearest_slice_index(const cv::Point3f& point, int plane_idx) const {
         return pimpl_->nearest_slice_index(point, plane_idx);
+    }
+
+    bool NormalGridVolume::isAbsentSlice(int plane_idx, int slice_idx) const {
+        return pimpl_->is_absent(plane_idx, slice_idx);
     }
 
     std::shared_ptr<const GridStore> NormalGridVolume::get_grid(int plane_idx, int slice_idx,

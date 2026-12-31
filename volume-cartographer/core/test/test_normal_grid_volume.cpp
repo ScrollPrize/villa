@@ -201,6 +201,20 @@ TEST_CASE("query_nearest: empty store returns null for all planes")
     fs::remove_all(d);
 }
 
+TEST_CASE("isAbsentSlice: a slice asked for without a file is absent, an empty file is not")
+{
+    auto d = makeEmptyNgvDir("absent", /*sparseVolume=*/1);
+    std::ofstream(d / "xy" / "000003.grid").flush();  // as vc_gen_normalgrids writes a slice without sheets
+    NormalGridVolume v(d.string());
+    CHECK(v.query_nearest(cv::Point3f(0, 0, 3), 0) != nullptr);
+    CHECK_FALSE(v.isAbsentSlice(0, 3));
+    CHECK_FALSE(v.isAbsentSlice(0, 4));  // not asked for yet
+    CHECK(v.query_nearest(cv::Point3f(0, 0, 4), 0) == nullptr);
+    CHECK(v.isAbsentSlice(0, 4));
+    CHECK_FALSE(v.isAbsentSlice(1, 4));  // the same index on another plane
+    fs::remove_all(d);
+}
+
 TEST_CASE("resetCacheStats zeros hit/miss counters")
 {
     auto d = makeEmptyNgvDir("reset");
