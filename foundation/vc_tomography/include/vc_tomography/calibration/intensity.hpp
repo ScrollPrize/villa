@@ -62,18 +62,30 @@ inline constexpr double kLitShare = 0.12;
 std::array<int, 2> lit_rows(const float* flat_less_dark, int rows, int cols, double share = kLitShare);
 
 // Flat series occluded by the sample or its mount (e.g. a post-scan flat taken without clearing the beam): among
-// `flats` (each `n_px` pixels, optional `dark`), the brightest series (highest median above dark) is the open-beam
-// reference, and any other series whose 5th-to-95th percentile ratio over lit pixels (>25% of reference's 99th
-// percentile) falls below `min_ratio` (default 0.90: >10% spatially non-uniform attenuation) is reported as occluded.
+// `flats` (each a mean image of rows x cols pixels, optional `dark`), the brightest series (highest median above
+// dark) is the open-beam reference. Another series is reported as occluded where either
+//  - its 5th-to-95th percentile ratio to the reference over lit pixels (>25% of the reference's 99th percentile)
+//    falls below `min_ratio` (default 0.90: >10% spatially non-uniform attenuation), or
+//  - its fine detail against the reference exceeds `max_detail` (default 0.25%): the ratio (series - dark) /
+//    max(reference - dark, 1), divided by its median, less its 31 px box mean (edges padded), robust sd
+//    (1.4826 MAD) over the frame without a 60 px margin. A scroll left in the beam adds its own fine structure
+//    even where it hardly darkens the flat (PHerc0846A HA's end flats: ratio 0.907, detail 2.0%; PHerc0500P2 HA's
+//    1.0%); flats of an open beam stay at 0.05 to 0.07% (PHerc0846B, 0814, 0483B, 0800, HA and TA), beam drift
+//    being smooth. The limit holds for series means: single frames carry more noise.
 struct OccludedFlat {
     std::size_t index = 0;
     double p5 = 1.0, p95 = 1.0;
+    double detail = 0.0;
 };
 struct FlatCheck {
     std::size_t reference = 0;
     std::vector<OccludedFlat> occluded;
 };
-FlatCheck check_occluded_flats(const std::vector<const float*>& flats, const float* dark, std::size_t n_px, double min_ratio = 0.90);
+inline constexpr double kMaxFlatDetail = 0.0025;
+FlatCheck check_occluded_flats(const std::vector<const float*>& flats, const float* dark, int rows, int cols, double min_ratio = 0.90,
+                               double max_detail = kMaxFlatDetail);
+// the fine detail of `flat` against `reference` as check_occluded_flats measures it (a fraction; NaN: frame too small)
+double flat_detail(const float* flat, const float* reference, const float* dark, int rows, int cols);
 
 // The horizontal apodisation widths (left, right) of the main scan and of the companion, as
 // prepare_weights_double --is_tetra writes them: on the main scan a slope beyond the rotation axis

@@ -193,11 +193,11 @@ bool replace_occluded_flats(DarksFlats& d, const std::string& label, const std::
     if (n < 2) return false;
     std::vector<const float*> ptrs(n);
     for (std::size_t i = 0; i < n; ++i) ptrs[i] = d.flats.data() + i * pixels;
-    const FlatCheck chk = check_occluded_flats(ptrs, d.dark.data(), pixels);
+    const FlatCheck chk = check_occluded_flats(ptrs, d.dark.data(), d.rows, d.cols);
     for (const OccludedFlat& bad : chk.occluded) {
-        char msg[256];
-        std::snprintf(msg, sizeof(msg), "[%s] flat series %zu of %s is occluded (ratio to series %zu: p5=%.3f, p95=%.3f); replaced by series %zu",
-                      label.c_str(), bad.index, scan_name.c_str(), chk.reference, bad.p5, bad.p95, chk.reference);
+        char msg[320];
+        std::snprintf(msg, sizeof(msg), "[%s] flat series %zu of %s is occluded (ratio to series %zu: p5=%.3f, p95=%.3f; fine detail %.2f%%); replaced by series %zu",
+                      label.c_str(), bad.index, scan_name.c_str(), chk.reference, bad.p5, bad.p95, 100.0 * bad.detail, chk.reference);
         say(log, msg);
         std::copy_n(ptrs[chk.reference], pixels, d.flats.data() + bad.index * pixels);
     }

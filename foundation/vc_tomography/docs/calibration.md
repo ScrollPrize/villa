@@ -464,6 +464,14 @@ file is valid for the dark and flat files it was made from (path, size, time of 
 and the flats' ring currents; when they change it is made again. The geometry calibration's dark and gain are then
 this dark and the mean of the flat series that are not occluded, less the dark.
 
+A flat series counts as occluded (taken with the sample or its mount still in the beam) where, against the
+brightest series, either its 5th-to-95th percentile ratio over the lit pixels is under 0.90, or its fine detail is
+over 0.25 %: the ratio of the two series' means (less the dark), divided by its median, less its 31 px box mean,
+as a robust standard deviation over the frame without a 60 px margin. A scroll left in the beam adds its own fine
+structure even where it hardly darkens the flat (PHerc0846A HA's end flats: ratio 0.907, detail 2.0 %; PHerc0500P2
+HA's 1.0 %), while flats of an open beam stay at 0.05 to 0.07 %. The intensity calibration replaces an occluded
+series by the brightest one and says so in its log.
+
 Darks and flats reduced elsewhere in the same way (ESRF's online pipeline writes them as `dark.h5` and `flats.h5`
 of its ETF folder) can be kept in the cache instead, so that the scan's dark and flat frames are never read:
 

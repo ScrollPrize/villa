@@ -310,6 +310,43 @@ void bind_intensity(nb::module_& m) {
         "flat_stacks"_a, "transition_width_vertical"_a = 15.0, "sigma"_a = 10.0, "crop_top"_a = 0, "crop_bottom"_a = 0,
         "prepare_weights_double: gaussian_filter(mean(all flats) / max, sigma) * vertical erf border. (vc_tomography::calibration::weight_map)");
     m.def(
+        "check_occluded_flats",
+        [](Arr<float> flats, std::optional<Arr<float>> dark, double min_ratio, double max_detail) {
+            require(flats.ndim() == 3, "check_occluded_flats: flats (n, rows, cols), one mean image per series");
+            const std::size_t n = flats.shape(0), rows = flats.shape(1), cols = flats.shape(2);
+            if (dark) require(dark->ndim() == 2 && dark->shape(0) == rows && dark->shape(1) == cols, "check_occluded_flats: dark (rows, cols)");
+            std::vector<const float*> ptrs(n);
+            for (std::size_t k = 0; k < n; ++k) ptrs[k] = flats.data() + k * rows * cols;
+            calibration::FlatCheck c;
+            {
+                nb::gil_scoped_release nogil;
+                c = calibration::check_occluded_flats(ptrs, dark ? dark->data() : nullptr, static_cast<int>(rows), static_cast<int>(cols), min_ratio, max_detail);
+            }
+            nb::list occluded;
+            for (const auto& o : c.occluded) {
+                nb::dict d;
+                d["index"] = o.index, d["p5"] = o.p5, d["p95"] = o.p95, d["detail"] = o.detail;
+                occluded.append(d);
+            }
+            nb::dict out;
+            out["reference"] = c.reference, out["occluded"] = occluded;
+            return out;
+        },
+        "flats"_a, "dark"_a = nb::none(), "min_ratio"_a = 0.90, "max_detail"_a = calibration::kMaxFlatDetail,
+        "The flat series occluded by the sample or its mount: {reference, occluded: [{index, p5, p95, detail}]} "
+        "(vc_tomography::calibration::check_occluded_flats)");
+    m.def(
+        "flat_detail",
+        [](Arr<float> flat, Arr<float> reference, std::optional<Arr<float>> dark) {
+            require(flat.ndim() == 2 && reference.ndim() == 2 && flat.shape(0) == reference.shape(0) && flat.shape(1) == reference.shape(1),
+                    "flat_detail: flat and reference (rows, cols)");
+            if (dark) require(dark->ndim() == 2 && dark->shape(0) == flat.shape(0) && dark->shape(1) == flat.shape(1), "flat_detail: dark (rows, cols)");
+            nb::gil_scoped_release nogil;
+            return calibration::flat_detail(flat.data(), reference.data(), dark ? dark->data() : nullptr, static_cast<int>(flat.shape(0)), static_cast<int>(flat.shape(1)));
+        },
+        "flat"_a, "reference"_a, "dark"_a = nb::none(),
+        "The fine detail of a flat series' mean against the reference's, as check_occluded_flats measures it (a fraction)");
+    m.def(
         "apodisation_widths",
         [](int n_cols, double est_cor_main_offset, double companion_dx, double transition_width_horizontal, double transition_width_borders) {
             const calibration::ApodisationWidths w = calibration::apodisation_widths(n_cols, est_cor_main_offset, companion_dx, transition_width_horizontal, transition_width_borders);

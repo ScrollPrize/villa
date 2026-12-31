@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <limits>
+#include <vector>
 
 #include "vc_tomography/calibration/intensity.hpp"
 #include "vc_tomography/raw_reader.hpp"
@@ -97,8 +99,54 @@ std::array<int, 2> lit_rows(const float* flat_less_dark, int rows, int cols, dou
     return {lo, hi};
 }
 
-FlatCheck check_occluded_flats(const std::vector<const float*>& flats, const float* dark, std::size_t n_px, double min_ratio) {
+double flat_detail(const float* flat, const float* reference, const float* dark, int rows, int cols) {
+    constexpr int box = 31, half = box / 2, margin = 60;
+    if (rows <= 2 * margin || cols <= 2 * margin) return std::numeric_limits<double>::quiet_NaN();
+    const std::size_t R = static_cast<std::size_t>(rows), Cn = static_cast<std::size_t>(cols), n = R * Cn;
+    std::vector<double> q(n);
+    for (std::size_t p = 0; p < n; ++p) {
+        const double d = dark ? static_cast<double>(dark[p]) : 0.0;
+        q[p] = (static_cast<double>(flat[p]) - d) / std::max(static_cast<double>(reference[p]) - d, 1.0);
+    }
+    const auto median = [](std::vector<double> v) {
+        std::nth_element(v.begin(), v.begin() + static_cast<std::ptrdiff_t>(v.size() / 2), v.end());
+        return v[v.size() / 2];
+    };
+    const double m = median(q);
+    if (!(m > 0.0)) return std::numeric_limits<double>::quiet_NaN();
+    for (double& v : q) v /= m;
+    // the 31 px box mean, edges padded (separable: along the rows, then the columns)
+    std::vector<double> h(n), b(n);
+    const auto clamp = [](long i, long size) { return static_cast<std::size_t>(std::clamp(i, 0L, size - 1)); };
+    for (std::size_t r = 0; r < R; ++r) {
+        const double* in = q.data() + r * Cn;
+        double s = 0.0;
+        for (long k = -half; k <= half; ++k) s += in[clamp(k, cols)];
+        for (long c = 0; c < cols; ++c) {
+            h[r * Cn + static_cast<std::size_t>(c)] = s / box;
+            s += in[clamp(c + half + 1, cols)] - in[clamp(c - half, cols)];
+        }
+    }
+    for (std::size_t c = 0; c < Cn; ++c) {
+        double s = 0.0;
+        for (long k = -half; k <= half; ++k) s += h[clamp(k, rows) * Cn + c];
+        for (long r = 0; r < rows; ++r) {
+            b[static_cast<std::size_t>(r) * Cn + c] = s / box;
+            s += h[clamp(r + half + 1, rows) * Cn + c] - h[clamp(r - half, rows) * Cn + c];
+        }
+    }
+    std::vector<double> hp;
+    hp.reserve((R - 2 * margin) * (Cn - 2 * margin));
+    for (std::size_t r = margin; r < R - margin; ++r)
+        for (std::size_t c = margin; c < Cn - margin; ++c) hp.push_back(q[r * Cn + c] - b[r * Cn + c]);
+    const double mid = median(hp);
+    for (double& v : hp) v = std::fabs(v - mid);
+    return 1.4826 * median(hp);
+}
+
+FlatCheck check_occluded_flats(const std::vector<const float*>& flats, const float* dark, int rows, int cols, double min_ratio, double max_detail) {
     FlatCheck out;
+    const std::size_t n_px = static_cast<std::size_t>(std::max(rows, 0)) * static_cast<std::size_t>(std::max(cols, 0));
     if (flats.size() < 2 || n_px == 0) return out;
     const std::size_t step = std::max<std::size_t>(1, n_px / 65536);
     const auto quantile = [](std::vector<double>& v, double q) {
@@ -136,7 +184,8 @@ FlatCheck check_occluded_flats(const std::vector<const float*>& flats, const flo
         if (buf.size() < 16) continue;
         const double p5 = quantile(buf, 0.05);
         const double p95 = quantile(buf, 0.95);
-        if (p95 > 0.0 && p5 < min_ratio * p95) out.occluded.push_back({i, p5, p95});
+        const double detail = flat_detail(cur, ref, dark, rows, cols);
+        if ((p95 > 0.0 && p5 < min_ratio * p95) || detail > max_detail) out.occluded.push_back({i, p5, p95, detail});
     }
     return out;
 }
