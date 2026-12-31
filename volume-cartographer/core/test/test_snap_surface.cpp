@@ -237,6 +237,33 @@ TEST_CASE("A single hard edge outweighs the cost of moving the smaller region")
     CHECK_THROWS_AS(solveOptimalSurfaceGrid(1, 2, 2, costs.data(), valid.data(), opts, pins), std::invalid_argument);
 }
 
+TEST_CASE("Single-layer graph cuts validate costs even when the only label is pinned")
+{
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    const uint8_t valid[] = {1, 0, 1, 1, 1, 255};
+    const int32_t pins[] = {-1, 99, -1, -1, -1, 0};
+    const std::vector<int32_t> expected{0, -1, 0, 0, 0, 0};
+    for (int tile_size : {0, 1}) {
+        GridSolveOptions opts;
+        opts.tile_size = tile_size;
+        opts.tile_overlap = 0;
+        float costs[] = {0, nan, 0, 0, 0, -107374.0f};
+        const auto solve = [&]() {
+            return solveOptimalSurfaceGrid(2, 3, 1, costs, valid, opts, pins);
+        };
+        CHECK(solve() == expected);
+        for (float bad : {nan, std::numeric_limits<float>::infinity(), -107375.0f, 107375.0f}) {
+            costs[5] = bad;
+            CHECK_THROWS_AS(solve(), std::invalid_argument);
+        }
+        costs[5] = 0;
+        for (float bad : {nan, -0.01f, 107375.0f}) {
+            opts.smooth_weight = bad;
+            CHECK_THROWS_AS(solve(), std::invalid_argument);
+        }
+    }
+}
+
 TEST_CASE("2. Multi-sheet trap: stays locked on true sheet across hole while greedy jumps")
 {
     constexpr int H = 20;

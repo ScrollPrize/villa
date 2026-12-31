@@ -277,9 +277,16 @@ SubgridResult solveSubgridExact(
         return res;
     }
 
+    if (smooth_weight < 0.0f) {
+        throw std::invalid_argument("Graph cut requires a nonnegative smoothness weight");
+    }
+    const int32_t smooth_cap = scaleCost(smooth_weight);
+
     if (num_layers == 1) {
         for (int32_t id = 0; id < num_valid; ++id) {
             const auto [lr, lc] = id_to_rc[static_cast<std::size_t>(id)];
+            const std::size_t gidx = static_cast<std::size_t>(r0 + lr) * full_width + (c0 + lc);
+            scaleCost(unary_costs[gidx]);
             res.layers[static_cast<std::size_t>(lr) * sw + lc] = 0;
         }
         return res;
@@ -289,10 +296,6 @@ SubgridResult solveSubgridExact(
     const int32_t S = num_valid * K;
     const int32_t T = S + 1;
     const int32_t delta = std::max(0, max_step_delta);
-    if (smooth_weight < 0.0f) {
-        throw std::invalid_argument("Graph cut requires a nonnegative smoothness weight");
-    }
-    const int32_t smooth_cap = scaleCost(smooth_weight);
 
     CsrDinic dinic(T + 1);
     // Estimate edge count: ~2K unary/mono + ~6K neighbor edges per valid vertex.
