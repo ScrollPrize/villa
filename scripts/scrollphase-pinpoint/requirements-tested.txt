@@ -1,0 +1,6 @@
+# 64-bit CPython 3.12.14, Linux x86-64. The portable runtime is declared in pyproject.toml.
+numpy==2.5.5
+scipy==1.17.0
+pillow==13.0.0
+tifffile==2026.12.12
+numcodecs==0.17.1

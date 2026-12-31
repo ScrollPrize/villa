@@ -1,0 +1,17 @@
+{
+ "files": {
+  "calls.npz": "d7a6c49491f425a577470e0ccca4890f2b00cdf5a0a70d862a68e4b7eba8581f",
+  "controls.json": "f79787f72b37b1c2069f57acf00625d333839a9da0d6b700eeb5f030e6f8c8b9",
+  "differences.csv": "5399cd69d0681a21cf44f296f142532b03e2489b3588c297aa0b49a3fe92b657",
+  "joint.npz": "91d5ed193b0fc90507062ff2fb5e7463623fefe6ed3c58aa264ae597541aa778",
+  "pairs.csv": "ebb5a1ed02f4eea68785a3dd6268adffb33f232b6663a805fc15323f7bca3fdf",
+  "pooled.csv": "ce6f84c22ed841de13e56530077bb986bc6497fa0857626175b95c070ca39af4",
+  "ranks.npz": "91d8cf02a08d410c83c3e54219b45389a93d79bde53eaa90a222d5987085cbc6",
+  "readers.json": "e63bfb5ede05937942961a29c326ea0f3388c47c623812cede5e09185eaba776",
+  "regions.csv": "873019f3dea9943c414be13cec11b4fdfe3866ea5bda938ccd538a8d8082e8de",
+  "roster.json": "fbe7a845fc1522e918a8991cc149f0dfb157385ca38b5518fc8c3b4c7e5b5d02",
+  "sources.json": "964bfae4f29c70a403663e57f584ac6abcf584998c8befc13bb079994c6b29dc",
+  "winding.csv": "b450fb83aaa7b83d3cf596a5d8ddbe2d554a4f47b8a98f7dde3dd44969b8d169",
+  "windings.svg": "531fd6e3b6a928dd605cf85e6714d983d6f22f2c302e439e81163b95a0d2bc7a"
+ }
+}

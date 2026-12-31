@@ -1,0 +1,2630 @@
+{
+  "PHerc0814-009": {
+    "case": "PHerc0814-009",
+    "readers": {
+      "auto": {
+        "geometry": "778551236a7a9f0610e56a0d209e0057f623eea04eb31d4cf871d83e67ffc0a0",
+        "logits": "ba8f469763b24532a7ac427959feaf1f650cf45cbd8055aaf8a9f5bbcd07d374",
+        "normalization": [
+          31.0,
+          180.0,
+          108.0,
+          44.477999999999994
+        ],
+        "stack": "6058322543e93c70f6ef7b7ca8074a01c47df82368b5ddd28ecff3a24f5ac33e"
+      },
+      "bit": {
+        "geometry": "18858a10f88628923261944311a58b9ad213a3d1f1249d615c0fd24560494e0b",
+        "logits": "da707f88cbba32da8de5770b864e1af6670e713b0ddbc232311a0b87312768d9",
+        "normalization": [
+          31.0,
+          180.0,
+          109.0,
+          44.477999999999994
+        ],
+        "stack": "80bdc8662eb29f5088d5e06ab65b9475dd16c1b159b44046b42b1c9395a07f34"
+      },
+      "guided": {
+        "geometry": "51f236cf263528e499e01d464ddd866ab10bfdf7474c9a0c1065868f84caea47",
+        "logits": "63789aa53bcdf97749f1e40712887438c26e61064c8e9a2618efdfaeef8848bd",
+        "normalization": [
+          31.0,
+          179.0,
+          108.0,
+          44.477999999999994
+        ],
+        "stack": "532a4559f4157804b5b4a530be9b78bd33b19c7ad42722a0f8f37f4ab81af7f6"
+      },
+      "pin": {
+        "geometry": "2b95c6ee16bb1aa712b3fae77aa398c0a421a2ae476b6d9040c1a4a9ea4fbb2b",
+        "logits": "2f14d909556ca4d63c526e2dd6dcbc886d7830a2b2e12465e3702448b50e735b",
+        "normalization": [
+          31.0,
+          180.0,
+          109.0,
+          44.477999999999994
+        ],
+        "stack": "802470415c3c91d580ef8cea9e3cfcbc79aefea5261ddf8361c0de52fd3ae092"
+      },
+      "reference": {
+        "geometry": "3d9b7d5897c9a6962c4f15b43577811db92d7a33202682b4d2ae65c9c3f1c779",
+        "logits": "2d89b9fb65eae2c97f4a2d0bcf0cefda76316a3e838ad7cd4c5a50c94a16c237",
+        "normalization": [
+          31.0,
+          180.0,
+          109.0,
+          44.477999999999994
+        ],
+        "stack": "4ea8e85ef2ebe05168f94c9bc144de4597da4791f2c5a601223c821b61ab236a"
+      },
+      "repair": {
+        "geometry": "a96016f0c3f61aeb0669c0e0186e660988ef0f1abe759959b5128cb3ed89b6b3",
+        "logits": "35f3ec9f920c7aa13a4015b34c4a733a367b384986311685c6cdd3261d31a6dc",
+        "normalization": [
+          31.0,
+          180.0,
+          108.0,
+          44.477999999999994
+        ],
+        "stack": "5d3af044639bdd526c6d67fa36dd77ea8e38c36acff0e328d5515521c1715c09"
+      }
+    },
+    "scroll": "PHerc0814",
+    "winding": "T042"
+  },
+  "PHerc0814-011": {
+    "case": "PHerc0814-011",
+    "readers": {
+      "auto": {
+        "geometry": "7441fa277f0da974a4c79acd2b4b7902f0042786a42b05e7807504b788889844",
+        "logits": "3652264b30da39be73f43dfb92a1946015426cb1e323a3f1dce5bf5df7a1a9be",
+        "normalization": [
+          24.0,
+          184.0,
+          112.0,
+          42.9954
+        ],
+        "stack": "f3103fc37383406703090017c978825e3cc1ba2b8f76f79441004de6cc94d8f8"
+      },
+      "bit": {
+        "geometry": "93aebc5b589b2fb21b1d775eaa5a11f3d3b940a2dd159365d0ac7d375b2ad7c7",
+        "logits": "509f2a24519cc06aa4beef3b0a6fc1a4455dbf04bcf15c2a32a8043f99851686",
+        "normalization": [
+          24.0,
+          184.0,
+          112.0,
+          42.9954
+        ],
+        "stack": "87622ef7d8aa8ac9115cd6e6ee06713dcdb4b24483f13f6122e0e8496dc76cf1"
+      },
+      "guided": {
+        "geometry": "7869d1a87801d9a9d399b82cd1989e42de21fb3f644b68c3a111d191f97f9892",
+        "logits": "15bac15788391185058c6f9069e3071de4bab1b1784d3dbff497d4b33f2fd82e",
+        "normalization": [
+          24.0,
+          184.0,
+          112.0,
+          42.9954
+        ],
+        "stack": "43fec0be33ed9a55fcbe61791cd73afff535a89782eec37cae2570917e820af4"
+      },
+      "pin": {
+        "geometry": "ba30b0f1eafc03f874ef6a0ecf10f07ef8714008e33698290b148031c7bb7e8e",
+        "logits": "ca3d5dc122390745281ebd6298c20f7a5c6c2dd87a387e4039ff5b5e15535d91",
+        "normalization": [
+          24.0,
+          184.0,
+          112.0,
+          42.9954
+        ],
+        "stack": "cf6e25f7625b8285efd107f774d1a85fbb4f4f0a604dd34fc1cadec91c41b39b"
+      },
+      "reference": {
+        "geometry": "f1659761f7464f271544490996dc2fedc2a1a8cdee52cf5ebe81ff5651fd3ceb",
+        "logits": "7e3167afd2eb9833bf8e066442652ef630e2968dfad865bc71dfb7b10bdbdf86",
+        "normalization": [
+          24.0,
+          184.0,
+          112.0,
+          42.9954
+        ],
+        "stack": "22f89fb1314981124c58828435cb987a060fd1bdd8bc3a317ea41b5123e70586"
+      },
+      "repair": {
+        "geometry": "bde6a3185c76a5eec6e076d3ff7923f4937647367b9e7aea7fe6f0bc0532452f",
+        "logits": "d1e4bdbac512b0b89f1284a827af53b742b63c75f1f49127b90059a04b288ab7",
+        "normalization": [
+          24.0,
+          184.0,
+          112.0,
+          42.9954
+        ],
+        "stack": "210257bd353013f3e355f9d21c6f80215c2c77d204ae8f870ba8f4735ab08c80"
+      }
+    },
+    "scroll": "PHerc0814",
+    "winding": "T042"
+  },
+  "PHerc0814-013": {
+    "case": "PHerc0814-013",
+    "readers": {
+      "auto": {
+        "geometry": "560abf51a200408dc1f4c743f0ba980537d166fa1eb360109222d55258b88740",
+        "logits": "b5cc5ba51365daa651aec8918bd65fb1f7501cba99774fc234f7d2527e405140",
+        "normalization": [
+          25.0,
+          180.0,
+          109.0,
+          47.4432
+        ],
+        "stack": "3702d708e66c49ffce2b3234bac49f3d4384a814af19f9881932415396723f37"
+      },
+      "bit": {
+        "geometry": "14fecd36d583ff07a43e26c424397b691c82fee686a4c372d38c472270f141ca",
+        "logits": "50c40562be4e16cddef1e0d09ca7ca35e2b5fd96cd6e6debc2308ff51214fd30",
+        "normalization": [
+          25.0,
+          180.0,
+          109.0,
+          47.4432
+        ],
+        "stack": "b9a9389748b5c45fcea25cf5c7fb6caacf8b208dc48963eba9acc7bbd375d6ae"
+      },
+      "guided": {
+        "geometry": "d9d7a86cd1a40b75479d5458b7c5f577ab2e81bc6c5cb193623fc750c6d774f1",
+        "logits": "da2c81ee2c9a28adbfd8f6196251ac7d14272ecb49ceb47c4c3c69fe7fd5db90",
+        "normalization": [
+          25.0,
+          180.0,
+          109.0,
+          47.4432
+        ],
+        "stack": "9d7fb5ac389b0b9c22a166093ac029950677541db2757221bddfe20b9dc93420"
+      },
+      "pin": {
+        "geometry": "3db69739b94745e0388db20984fef1bf679a841de924417cba141c4f2c6dfd3c",
+        "logits": "a91c911994d27333ee3bc3a23958b8aae360f2404b7ab844be4a22c0004a3bcd",
+        "normalization": [
+          25.0,
+          180.0,
+          109.0,
+          47.4432
+        ],
+        "stack": "5b64c145205d59ce83b94baa2d75a79a2e9c3ded3139c4544167e3269de8c67f"
+      },
+      "reference": {
+        "geometry": "7ca3f5089f3ab07a18d1be834b62555a8aed2c4192e62d9ebbb9f9a05e20c4c6",
+        "logits": "1eef1f7511d0361efc04baa13856d4ea50d904abceca7095ab196fe9ac11d22f",
+        "normalization": [
+          25.0,
+          180.0,
+          109.0,
+          47.4432
+        ],
+        "stack": "ac9ba599cfb172ea91e43f9c070601352eb164c6c09e30db6b1551a902729bda"
+      },
+      "repair": {
+        "geometry": "ceca09e2e14c4ad1daf7214c5278a28c2abcf3b4093b48fdf06265216aae1871",
+        "logits": "8c274cca812d3aa79076d8e16d8aacea30e4ee422861038b62ae435448fa8dac",
+        "normalization": [
+          25.0,
+          180.0,
+          109.0,
+          47.4432
+        ],
+        "stack": "baa9ec18649367dc28b96ab6385d5dab46c6e5f588c1c199ef74e3fea59faf29"
+      }
+    },
+    "scroll": "PHerc0814",
+    "winding": "T041"
+  },
+  "PHerc0814-017": {
+    "case": "PHerc0814-017",
+    "readers": {
+      "auto": {
+        "geometry": "b00c5c0551bc8fee90589ede204a0b6a5ff32abc73a3ce8cc65ed900317f9df3",
+        "logits": "66a6239f9829cc94a8ccb1f3c1906cfd2b9652c5c02247dade808cc4d0bf0720",
+        "normalization": [
+          29.0,
+          186.0,
+          119.0,
+          40.0302
+        ],
+        "stack": "548a4d2ee70059453bbc48c881a95797638a1a0cf37837459ccf8e15ab25a43f"
+      },
+      "bit": {
+        "geometry": "66c0ec78da519734c4565efebb4300ec2e3c039a21ef5a67e16b12d4cb7a1f65",
+        "logits": "190cb35186b778e652504f23580146e86ba418053beea40300f5984094827a34",
+        "normalization": [
+          29.0,
+          186.0,
+          119.0,
+          40.0302
+        ],
+        "stack": "41f0b773b03f1e42c3e9dce4a4697a75bf8bb98519cb92dacc0432aa47124b35"
+      },
+      "guided": {
+        "geometry": "08339ef1d466524765641bf2c9a9f405f73aad497e7ace37890533402ee4747a",
+        "logits": "f66d44ff7dbf919eac8a45ece29f4f3a6d97d693c15b2aff6d15e0de57a3a0c8",
+        "normalization": [
+          29.0,
+          186.0,
+          119.0,
+          40.0302
+        ],
+        "stack": "04aedc266487a2bfd1732db53058015c11edca3985cf80bd06fc2f3efe37a7e6"
+      },
+      "pin": {
+        "geometry": "4ccb3cd74253747c337c952ec4bfcbd73f8c614fe12a3fe5a80ebca523174179",
+        "logits": "f6708d2509c549a1aa11a31a7a1ffb61a027b7c4d69dd859b30509b7eb6c7855",
+        "normalization": [
+          29.0,
+          186.0,
+          119.0,
+          40.0302
+        ],
+        "stack": "e0330e47acc57093980feb02ad70933b2d1e5cfc43af8d9e98e5f99bf140c0b9"
+      },
+      "reference": {
+        "geometry": "58c22bf2dfcbe04efa2f4459946f1d3ddb1b68148c68260434a2a49a65bdcb8a",
+        "logits": "468541c8291e7307616827eb488556b021b39c699ad17a16b14d44c54009f4ac",
+        "normalization": [
+          29.0,
+          186.0,
+          120.0,
+          38.547599999999996
+        ],
+        "stack": "87a8447d326c1fddb3c8e349dcc15bf1523cb39ce17453688b35824e8d4a58dc"
+      },
+      "repair": {
+        "geometry": "ce31207fd63aeefbdd594ef0f326e610168f3321963b5b3962fe0011c8b16fa0",
+        "logits": "27f08e26fb6609649525132f02bef73d9ed62bd5ba7b75feecb9f1c890b5fb4c",
+        "normalization": [
+          29.0,
+          186.0,
+          119.0,
+          40.0302
+        ],
+        "stack": "0117237ad8493b2db6a53ef846cd0d982eb3004add2b2384e92bff6f51289ba0"
+      }
+    },
+    "scroll": "PHerc0814",
+    "winding": "T041"
+  },
+  "PHerc0841-072": {
+    "case": "PHerc0841-072",
+    "readers": {
+      "auto": {
+        "geometry": "afac95d87ff1b1e4829f660cdb400df3f5cd490d7cb4f78a2510e7e551bc985a",
+        "logits": "1e4f24dea0833432a1e07d1d63a4c67949e37524e827fd6248fd8afbf19700ff",
+        "normalization": [
+          22.0,
+          181.0,
+          100.0,
+          57.8214
+        ],
+        "stack": "b4f25ea520371b27d754f56551bc7e86840e6b7a4619806f95e5a757636f3697"
+      },
+      "bit": {
+        "geometry": "54d9d169e707cff4c5fe331cd363bccc681c9dee6ceeede1cb1ce87f7895c486",
+        "logits": "63cbd730e259ae378ef47564c53976ececfdaa701d0714b4584bc38c6f8ea7a2",
+        "normalization": [
+          23.0,
+          182.0,
+          100.0,
+          59.303999999999995
+        ],
+        "stack": "3e58ad4771c39926dc83e1c7abb1098c652b83e78c63378b04bb5ca05f08b310"
+      },
+      "guided": {
+        "geometry": "d515d59f64279ad8649482255c642e3b826ad096aaa4f64d5e47b06967304f84",
+        "logits": "60bbd67b1ae149124225184bfffa800db76e4f98254ff5e8c887621cc955bc1a",
+        "normalization": [
+          23.0,
+          180.0,
+          101.0,
+          56.3388
+        ],
+        "stack": "0a101e988b398985eccbf329df6ddf4c06a547ce965885410de20d3826e6cca4"
+      },
+      "pin": {
+        "geometry": "2f546c52a3fe11b24a796e4422095cf26262a144c7521f9eaede1970ed25edaa",
+        "logits": "4cca19c8d12ac9070968b8f5e06a580d5904061dbd3c07abbad59f502900a4e7",
+        "normalization": [
+          23.0,
+          182.0,
+          100.0,
+          59.303999999999995
+        ],
+        "stack": "be5b7c931c706501ac1c149a1c60328ab83cdda29f842d564e51423fe06f3a4d"
+      },
+      "reference": {
+        "geometry": "0a86662a30e86e1f422ea881bf40e80218250282e8b74fc4100faa07f89e0bfb",
+        "logits": "c3fb578914cfdd4a336c6f24816176cfd36539cb1a2af490ee14db0da19fb863",
+        "normalization": [
+          23.0,
+          182.0,
+          100.0,
+          59.303999999999995
+        ],
+        "stack": "f27069bf7b913b171bb89cfade4d6753444d942028d95335f1f119ff3a695261"
+      },
+      "repair": {
+        "geometry": "e6929c0c67a1039f0c339d6a834ed709179643546d03a202d0e943ad253e01a2",
+        "logits": "5211bee9e76fd8e3398d75ae76bc3adc3e3dcaa1761a0d51efb1c4a2f06bcfaa",
+        "normalization": [
+          23.0,
+          180.0,
+          100.0,
+          57.8214
+        ],
+        "stack": "9c4b0ba73c137ab3836f604c1cd8785806b3ca5f98202e9c14343f3f6416bd1f"
+      }
+    },
+    "scroll": "PHerc0841",
+    "winding": "T031"
+  },
+  "PHerc0841-080": {
+    "case": "PHerc0841-080",
+    "readers": {
+      "auto": {
+        "geometry": "e74db4fd7ac975da4a1d1ccbd1094622b1244feaa0ceaa0e83ca6d550744cee2",
+        "logits": "8fa99874e1897e04b443293943e2a361746250fb44c8dcfd5c7b48d2e193921e",
+        "normalization": [
+          22.0,
+          174.0,
+          99.0,
+          59.303999999999995
+        ],
+        "stack": "b3a88d9c6ca8c6e727b8e4b2c3ceeb84fe3493beaa4d223c0b76c13a8791bc9c"
+      },
+      "bit": {
+        "geometry": "d7a0dafba3c0ba78013a7424b817bd3806f4618dddc658315037b129cd2ffec8",
+        "logits": "907ccc71a1e47573578cf5cfa7de6f2df23ba6cda8425791e6a31f6fbc40469a",
+        "normalization": [
+          22.0,
+          174.0,
+          100.0,
+          57.8214
+        ],
+        "stack": "785c326f2224b8434759dab8a7b4694aeef4569ad5c3d7c1ab0281e866293109"
+      },
+      "guided": {
+        "geometry": "b04a31c8e18f2fc33032dfea40f1debe162f006f1fe7509f238d2dcdd42cb981",
+        "logits": "366cee567b20789ae3e3540970b7e18d513eaad3b24cd7d9cf926ffcd998f508",
+        "normalization": [
+          22.0,
+          174.0,
+          98.0,
+          59.303999999999995
+        ],
+        "stack": "c8ab8306b16764699f2d26d149a5ab9431436361c211ccc1986c4a8f0714a31f"
+      },
+      "pin": {
+        "geometry": "2e30af187a56e2bd8d85135a842995facc406287a40e15cdc1696cf211dc01bb",
+        "logits": "81a6990a40a5512c7f7c93d1b89d09825ca2724746b9bf645a4e071a38ad19a5",
+        "normalization": [
+          22.0,
+          174.0,
+          99.0,
+          59.303999999999995
+        ],
+        "stack": "e5e7ed9a537f57e673bb90eceb9f4ea8f9a4324b957d25a5938e56d757fd71c7"
+      },
+      "reference": {
+        "geometry": "9f667c62d69bfcdad2a6fed75eb27341a63ba7d7d722c2597170ea772fcc0b4f",
+        "logits": "52f063ed3e04e48a33a33656b0ba66e1b98baeac144f8fefd0d0cd8a87ecc0ca",
+        "normalization": [
+          22.0,
+          174.0,
+          100.0,
+          57.8214
+        ],
+        "stack": "139ff2c12858cd488a97253864ce73994df0a1b24432e3f2800bf71a038f91e3"
+      },
+      "repair": {
+        "geometry": "e527aff7e65717e97bbdaced50c13275db1a5f88d27328d373d0629763ed9f04",
+        "logits": "3b8c0228105006eb583e7bf871b5f578d308f2cf468051c2edf79cb29d8b4158",
+        "normalization": [
+          22.0,
+          174.0,
+          99.0,
+          59.303999999999995
+        ],
+        "stack": "d0b8998a3a29f993b155a9863434dc24c90d8fcdde0391348e5b0bc4398ab2b3"
+      }
+    },
+    "scroll": "PHerc0841",
+    "winding": "T031"
+  },
+  "PHerc0841-108": {
+    "case": "PHerc0841-108",
+    "readers": {
+      "auto": {
+        "geometry": "9f6e6f3e8ccfd5e0273ca09fc2ef325b4f06db63f934b663605620d7a9ecc9b5",
+        "logits": "f1a9930c7aa062dbdd8cc61edb92134d30db0ae898dd175b12298343f8243ca2",
+        "normalization": [
+          23.0,
+          177.0,
+          105.0,
+          40.0302
+        ],
+        "stack": "3e732915b68a5c656a3c764f6f87dc5b60ec5106da5715eefb90dbe3ce14bc06"
+      },
+      "bit": {
+        "geometry": "3692f837d976c27b346dac685a64e21b435814f6f2ef1fd8c30697c6db6f71da",
+        "logits": "2472c68382bbec9fa9b8f328fbfe88d4d8ad6606d69d72b5983cf9fe5e6de5d0",
+        "normalization": [
+          23.0,
+          177.0,
+          106.0,
+          38.547599999999996
+        ],
+        "stack": "c28ec65f0b42fdde23af6c2c6a4b97201bcf7a7bf3e6d7f0d794c9dc883b3cad"
+      },
+      "guided": {
+        "geometry": "e09e66970f999cc33f488ff9f66a3d3abb3824699e5d0857dbebaaa3605c9954",
+        "logits": "118290969a570a57fa3947533632b309d2e2bdd1e5fb83e7ada89fec0a756a0b",
+        "normalization": [
+          23.0,
+          177.0,
+          105.0,
+          40.0302
+        ],
+        "stack": "87ae3c5f9084d3a6da22ccd4b4a6f066c72838d74c42ee53da0bb9f22e6a4e0a"
+      },
+      "pin": {
+        "geometry": "8babd871a4e02819b40984407c0be6f107676faf24beb885d0bb2394581158e0",
+        "logits": "f9f0924301582d48126f926ec6790038598149ac49e1d08e2ff841168c379ce5",
+        "normalization": [
+          23.0,
+          177.0,
+          106.0,
+          38.547599999999996
+        ],
+        "stack": "71ccb322600b078d0d63658d2d8b5b2de1c8ea537fa9d0b650cec345cc829811"
+      },
+      "reference": {
+        "geometry": "049cf7b17168d8af42faf80ec61f6857660c5d9bfe0667f8988332fa26e32e02",
+        "logits": "831cc635c03b5af2f58af8323938b9a0fa0e65f03950530ae012af6c947c9f85",
+        "normalization": [
+          23.0,
+          178.0,
+          106.0,
+          38.547599999999996
+        ],
+        "stack": "326db8b0e496472a3d9549a06af786b138bc75d9a2c5ee4734487370dc4adc56"
+      },
+      "repair": {
+        "geometry": "6b4c40fc694001101beb6728f256d752bf0ecdf4315494e124da4a47bcab4958",
+        "logits": "83f3304ae6a8130b03c560d80515b427b948b4204383691268103b3527ae39ef",
+        "normalization": [
+          23.0,
+          177.0,
+          105.0,
+          40.0302
+        ],
+        "stack": "4f3e2c23b0e20b9edee6f523ffac57e9a312f58463cfd4b0859d8bff37579d50"
+      }
+    },
+    "scroll": "PHerc0841",
+    "winding": "T031"
+  },
+  "PHerc0841-131": {
+    "case": "PHerc0841-131",
+    "readers": {
+      "auto": {
+        "geometry": "5e0b4b0cc529bb3556a6d2e2755920aa237d2258a8245abe324b000788421815",
+        "logits": "05d4c56a8089935577f9c770ce11eb5bc00ef069fce528b22fd1d6d6d836d65f",
+        "normalization": [
+          0.0,
+          177.0,
+          98.0,
+          44.477999999999994
+        ],
+        "stack": "a0bc621a85c55c88213115ff91dd5f926c2c8e20e2e60f33fe64ce2702ea2e0d"
+      },
+      "bit": {
+        "geometry": "365de3cd55fda23b1fc8cc894c1731c7f4388bc4bb7fc6746e5ee21f92c030ec",
+        "logits": "6255b2aada2ccee49afaa1028fa0e8e5e2b12eaf1a36f728fda6ce44196f3e51",
+        "normalization": [
+          0.0,
+          177.0,
+          99.0,
+          44.477999999999994
+        ],
+        "stack": "9f2c07c834a29e588e47f52c68cd963dc0fb4afda9e8f71d06c420a53efa5ff1"
+      },
+      "guided": {
+        "geometry": "fc33f894e4da0c6f1aa32a992e2cba545a0d266179310188ab5b6b739d7d1697",
+        "logits": "a3c30f89cbd84657f74bb68410ca46e80dd7916c7509e00145d083c20cb8a515",
+        "normalization": [
+          0.0,
+          177.0,
+          99.0,
+          44.477999999999994
+        ],
+        "stack": "0e17d08a3e9138ca44e5588c924cb442c8b4e50c0a540155fbe358bba25e2c76"
+      },
+      "pin": {
+        "geometry": "c5604620fa2bd744d96aa843b8baec5db82ca74b863c53ea86a944a0ee5b9a03",
+        "logits": "282997204cbb01198bd560395fa376e3895061491b45d38b8296ab7a4c2ff1b6",
+        "normalization": [
+          0.0,
+          177.0,
+          99.0,
+          44.477999999999994
+        ],
+        "stack": "6f624cde87af034a824631201c14b2b705dde8c26e611bee62e87b6d324ffd50"
+      },
+      "reference": {
+        "geometry": "5c4d8d7ebcb218591778742c36638044d8ce6e8a866a9706d47bdb87c386b82c",
+        "logits": "f78a7c2709259400fffda10d5ab35c0ae15c5d326a6a456f5536326e3af70b21",
+        "normalization": [
+          0.0,
+          177.0,
+          99.0,
+          44.477999999999994
+        ],
+        "stack": "ca81f92b6a7363d493e6b2fafbdab65153992ac834fe1fce4da571494887845d"
+      },
+      "repair": {
+        "geometry": "95ab7f626d7cc69382310e71df79b61b05908b12c76a774058ac82b673bac54e",
+        "logits": "2ab561217851541ff021d06f56074110b6ae6424bd7fc4853148790f52798598",
+        "normalization": [
+          0.0,
+          178.0,
+          99.0,
+          44.477999999999994
+        ],
+        "stack": "e27363712fc6965f336a47ea3b6fffb0e09df15eb3cb5889c77cf02fd543eb1a"
+      }
+    },
+    "scroll": "PHerc0841",
+    "winding": "T036"
+  },
+  "PHerc0841-132": {
+    "case": "PHerc0841-132",
+    "readers": {
+      "auto": {
+        "geometry": "563cfb85205189b10adbe7c3164b1740d1a0598bff383ccc866ef19197840c30",
+        "logits": "a5e57f5c605c2d5f088437f245f36fadae82cce3cd049758268026e887b01229",
+        "normalization": [
+          20.0,
+          183.0,
+          91.0,
+          47.4432
+        ],
+        "stack": "b02a819b166ec7e01930f1d7027f39043efd162960a29d23b10e6f93e57578e0"
+      },
+      "bit": {
+        "geometry": "07cbbb40d4620eac27ded95c51c12deb1e2cd326a0ca2bbbf6fb1db85d526fb2",
+        "logits": "f6a8944f1805b24bf73f4411bf5f571ffcf647a33afcef9f2c7a0055714d76f1",
+        "normalization": [
+          20.0,
+          183.0,
+          91.0,
+          47.4432
+        ],
+        "stack": "69b7ef9408b582437d4d12f8e9ca789fe4e94fba9217c4d43c5ec3d06bd33ede"
+      },
+      "guided": {
+        "geometry": "2bc52327ac7e7351018e8d44dfa95dacc3f2af766c866cc4770f11e029b2894c",
+        "logits": "587dbe3a4a816741708542ab58af9047fed0f7c084af5ebbedd56556a6c255ff",
+        "normalization": [
+          20.0,
+          182.0,
+          91.0,
+          48.925799999999995
+        ],
+        "stack": "da354cc76ff863d17da25894e105255c4baaf87e8cf7ab6f42bfbb5c1f7d0088"
+      },
+      "pin": {
+        "geometry": "a4b4e708ee7f36865460d9c344ebe55b2d93b3441a6f6ddf8a943833fea37859",
+        "logits": "96cb1af1b340f970b53f4a9dbbe2afde3daf689ef838a255bba21676eccfa8b1",
+        "normalization": [
+          20.0,
+          183.0,
+          91.0,
+          47.4432
+        ],
+        "stack": "5ab3413a6264fa94821ac4a8a15d5e8a3c09c0b055ff8ee9c5ffb140cae51f0e"
+      },
+      "reference": {
+        "geometry": "9ab291ba8b93f857d6f5123e530298c3ee966165364bff62307231ecdea6dce5",
+        "logits": "0af01ff1198b51147f226f13ee542fa07e8b999b9c1c656551151daf63ddef15",
+        "normalization": [
+          20.0,
+          183.0,
+          92.0,
+          47.4432
+        ],
+        "stack": "111e4753abc30652ceb076ec33ada2c0e4438c4d42089cc18d07b8463de18427"
+      },
+      "repair": {
+        "geometry": "060f157cc7d68cd343335a4ab228f6321ba58ebda3eab0f23bcc2825c4707302",
+        "logits": "99e7360510168b444dcb34bcb88a5dd1f019f9228226a2b561e5a9907b0c1122",
+        "normalization": [
+          20.0,
+          183.0,
+          92.0,
+          47.4432
+        ],
+        "stack": "1ec12d50d86ab9ca97d3cf96e1e5d3623dd16ce6f1f85217d2afce1297398e64"
+      }
+    },
+    "scroll": "PHerc0841",
+    "winding": "T036"
+  },
+  "PHerc0841-135": {
+    "case": "PHerc0841-135",
+    "readers": {
+      "auto": {
+        "geometry": "f94b84ec5c6396848c966c8ac1f73a98205de1132fec9be0b06be741df18a88a",
+        "logits": "1fd650795a02038721cf2adc8105cdd3c6fa273d64aeb8735c200b8864591e54",
+        "normalization": [
+          25.0,
+          168.0,
+          107.0,
+          37.065
+        ],
+        "stack": "3e569aed1adab8a1d441316ac5ee3acb42bf6631902965e41d98702a8ef09325"
+      },
+      "bit": {
+        "geometry": "8e22360c37e9e9c3ee71f21d15ff2c8b894785f592d1ff06c3668e3d08bad84c",
+        "logits": "3593310444c7b7de08eb75bb6907a11f04d37470167db89f05caabb7ad925e6c",
+        "normalization": [
+          25.0,
+          169.0,
+          107.0,
+          38.547599999999996
+        ],
+        "stack": "332415667278f0c290dbb0587cb0e627edfde56090d82f512185a29b5b84a7e1"
+      },
+      "guided": {
+        "geometry": "3f03b90fc66baec9b8a765dfb4bba631a55ecd81e5d0aa186b501ea7b5f878dc",
+        "logits": "11fb726d14884ac7b77373eeb328070f2594337d7443e2122af54ffacf4f3d92",
+        "normalization": [
+          25.0,
+          167.0,
+          106.0,
+          37.065
+        ],
+        "stack": "b68b6160cc05d68f22227a7999500b68fa16e450b2f58b6e93fa6d835f5cdf7e"
+      },
+      "pin": {
+        "geometry": "0b02c85921e0972a5781e52a0c8b4cd863f9ed7a6e441e7cb3961633c4d56907",
+        "logits": "468444a7e5d399d90207002b16a8a51e58144ff5d8b27a43becff41988cd4072",
+        "normalization": [
+          25.0,
+          168.0,
+          107.0,
+          38.547599999999996
+        ],
+        "stack": "28a042d437ca48e848f3d67ce3884eea426df7905f2c5026b2fbe6765653e514"
+      },
+      "reference": {
+        "geometry": "90387f5b5a518a23548059cdda3a8989218ff8af0585b6f59b39f5f244ad7496",
+        "logits": "5d7544b9499cd9df959b0a7ae5e6ffb7397f48b9ebcb2dc6c65a65deaf2d75e5",
+        "normalization": [
+          25.0,
+          169.0,
+          107.0,
+          38.547599999999996
+        ],
+        "stack": "6f8452fca0eea398867b555c30ea438d7ff53cf6e3a690fbb800195c9f06009c"
+      },
+      "repair": {
+        "geometry": "64a726b71cc70b60fd46299c490f9adfd7bf9f8129757d2f597e93dad428f4d7",
+        "logits": "3a451a210d03500caa5112d971d1567a72b89df2b260f5475f4b30de445121a0",
+        "normalization": [
+          25.0,
+          169.0,
+          106.0,
+          38.547599999999996
+        ],
+        "stack": "c2bd94d590279e479b2bfa8d23c4f368b5a1e59d48e2f2469dd731810f530abb"
+      }
+    },
+    "scroll": "PHerc0841",
+    "winding": "T036"
+  },
+  "PHerc0841-143": {
+    "case": "PHerc0841-143",
+    "readers": {
+      "auto": {
+        "geometry": "4d9c716c22dbdfd21e5bdfcb57334ebf93ee702d09d86c118260d16a740b524c",
+        "logits": "e0fabb5263de3e36f889bdd025f251143e3667975b73b6308830a926d839eaff",
+        "normalization": [
+          0.0,
+          179.0,
+          108.0,
+          35.5824
+        ],
+        "stack": "7558c98c647f45f7338daa491492a53d4942d19637a7f7da42f3f76cf6a40a64"
+      },
+      "bit": {
+        "geometry": "b65564884083f2f9572f6e698294cf52f6720356b346c296f077275616a902ad",
+        "logits": "846062c3df93d533d3754f4938d7ee07f8cd2642033418c26a19836bf41377ab",
+        "normalization": [
+          0.0,
+          179.0,
+          108.0,
+          35.5824
+        ],
+        "stack": "6d047ad8044d5682254042fb1d19af936f1048c358ad14072f19cbde22749689"
+      },
+      "guided": {
+        "geometry": "fe72a35b0b18e73df9fd44f6a6ed1be63b1d499aa60be2512a1bade51ecd4225",
+        "logits": "5eb1c938039cf4ea05c5f8840423d27312c83f18ae602dbd0580605d2d211842",
+        "normalization": [
+          0.0,
+          178.0,
+          108.0,
+          35.5824
+        ],
+        "stack": "df48b951f56838443484334f6292a9422107886369839079a2577457a997126e"
+      },
+      "pin": {
+        "geometry": "8b0167a5bf007cebb49c4d62edeea51f8a1fcd6d8121b776653bd9bd3bf27d02",
+        "logits": "065f5768dba12e7d78114dd0055c76d4565957d5dbc420291a62b74de4867865",
+        "normalization": [
+          0.0,
+          179.0,
+          108.0,
+          35.5824
+        ],
+        "stack": "737042c15f2f109e8900ecc6c2ece25276380914ece0ab737232444e95652b3d"
+      },
+      "reference": {
+        "geometry": "2692e5330942c45bc3b53327d956e8ee7d73067bdb251c4828289d3181fd1182",
+        "logits": "8376cd7fdc51910259f80f201ab8b5af9f00ef3512c56a5718db0707329814a2",
+        "normalization": [
+          0.0,
+          179.0,
+          109.0,
+          35.5824
+        ],
+        "stack": "dd1d44f57cd05d1995a9317f1d3a7d41f237274a347dd7b338132e89ad8a69f9"
+      },
+      "repair": {
+        "geometry": "b06a2453bd5cbccb4d2173bfb7103e5bbf8db650b7e53ce15449e1289c037aa8",
+        "logits": "67fca5e0ad6c83e52cc621cf648816bcad9aa5cfd8336b57a14b1326d459bc21",
+        "normalization": [
+          0.0,
+          179.0,
+          108.0,
+          35.5824
+        ],
+        "stack": "5b96a61f37173819d0b775ab186fc506c8db8e4a0b91ebbb3f2a89ee65947bf0"
+      }
+    },
+    "scroll": "PHerc0841",
+    "winding": "T036"
+  },
+  "PHerc0841-148": {
+    "case": "PHerc0841-148",
+    "readers": {
+      "auto": {
+        "geometry": "c9a9f4cc0b2076ba26e4cb194c3e2c23c93ce76c87c6c4e7958e961052e4ce25",
+        "logits": "d9b6e5fb8a186ba87eada502c76ef188432401767ff43a77a71fc3ec74acea33",
+        "normalization": [
+          0.0,
+          174.0,
+          100.0,
+          44.477999999999994
+        ],
+        "stack": "7b6e2bc6496d24a84a7bc52221c13e508d2a8babc0882f78e6c26deb278df956"
+      },
+      "bit": {
+        "geometry": "6a33da9450719ce9ec7ce6cee5e4c365831b150ff86480ff874a6a6eeeb1c749",
+        "logits": "2d0ab3586204d9fbc40b3e9e72861a473b33c3c6874e69eef3feb10fa81609a3",
+        "normalization": [
+          0.0,
+          174.0,
+          100.0,
+          44.477999999999994
+        ],
+        "stack": "397adde99af1645bb30e14f538a48d49608211adceb0223d60e8e84f5e9015ad"
+      },
+      "guided": {
+        "geometry": "d67a186af851c70d9c53df0e791e806337ee1887063a192ad57a6f6052ad8f07",
+        "logits": "4866066d0070afc1b9689e7948892f3790956b61e4161f55fef57fd9babecbf8",
+        "normalization": [
+          0.0,
+          174.0,
+          101.0,
+          44.477999999999994
+        ],
+        "stack": "7c25188d26dff9fa12690005ffc23aa09117d8489f4716497e46dc385067446d"
+      },
+      "pin": {
+        "geometry": "a81c47458f792ccff62138af9607c26baa1b1752e24f0fb5a57cccb90334b66d",
+        "logits": "a81d83f6bdcadb73ced85b06257c2748217011618dc7dca72f4f92832ff49631",
+        "normalization": [
+          0.0,
+          174.0,
+          100.0,
+          44.477999999999994
+        ],
+        "stack": "7196cf378b1a6e9352c05d5dbd078e42b12f3e1b732886ccb6717ae32dbfbc06"
+      },
+      "reference": {
+        "geometry": "c9ac24f59119d519c588c4dfc4a9a6f1c31eaf653258ecfb3d4dbb5c7b58de55",
+        "logits": "e20df5bcd4653b4eb862cc65a34174e8994c8adf4562a77f3f7fd5d3554239f2",
+        "normalization": [
+          0.0,
+          174.0,
+          101.0,
+          44.477999999999994
+        ],
+        "stack": "281da4b9f1274101b4e1d5b308a9f4d97d1ac7af2b11dc09968d0d9b8f4a55e3"
+      },
+      "repair": {
+        "geometry": "d8bb8031f57dc1073246bb89acdf6ff7f618252dcd2b83db6ddca4ea0e5a2463",
+        "logits": "d50bd208d00b68c429ad3cf6caaa036f267cc988645a4cdf07ebd8f4af13474b",
+        "normalization": [
+          0.0,
+          174.0,
+          100.0,
+          44.477999999999994
+        ],
+        "stack": "66d5c1b6bfc4059ea304618d002f89fb7f446ae85be86d100f0f6e653158c7b6"
+      }
+    },
+    "scroll": "PHerc0841",
+    "winding": "T036"
+  },
+  "dev-w058-01": {
+    "case": "dev-w058-01",
+    "readers": {
+      "auto": {
+        "geometry": "73cb1c61c675bdd2ffc1b8ece142c166b6a533ca4e05b317049a8330e0229b65",
+        "logits": "961bde064eb32ced6cfdc8085b47ce9773f744b03354bde71f62bd3bdea3ef23",
+        "normalization": [
+          27.0,
+          160.0,
+          93.0,
+          42.9954
+        ],
+        "stack": "92e7b9557a66f14361657f610061cd30f28c6ff7c89936518fe81d03c71cbac4"
+      },
+      "bit": {
+        "geometry": "0384ae6ca6c34b3c167acaf46c9840ddb333aaec7dcf8ca41839a00516f76d87",
+        "logits": "dfcb33472ecd1bd84c0cc91ccfff6b7dd4ef306f609c6c4072eb0238d7b2c41c",
+        "normalization": [
+          27.0,
+          160.0,
+          93.0,
+          42.9954
+        ],
+        "stack": "40ba33bc3bf0cbb672348d38f1375ef2ca32f22746e4be33f02de3e2d41cf49c"
+      },
+      "guided": {
+        "geometry": "f85d922683cbd6deb22f7f5606fea1b80a953c30d20fe9950b405e7052ff72b3",
+        "logits": "4f1f48538d2b6eae4f19b07ae60fb2295a2d45db7f8b1cdfb8f9b6c857e7a830",
+        "normalization": [
+          27.0,
+          160.0,
+          93.0,
+          42.9954
+        ],
+        "stack": "85b7c3de73a93843e9926dd97f737aa2d7d7b83df8b57b37053d6ab81e7c6908"
+      },
+      "pin": {
+        "geometry": "dbd6ec522dd98b4b7cfe8263c96f9f0d0fc994c7d858180bfe7046835f239b26",
+        "logits": "026344f1557f53214cc4a8b31b2b919f2f9f4820afea2269098b13f6896e2f40",
+        "normalization": [
+          27.0,
+          160.0,
+          93.0,
+          42.9954
+        ],
+        "stack": "5917fb227c16616e46b85d073ce67ebda39327892b28eba5f93be137167f3b56"
+      },
+      "reference": {
+        "geometry": "7879495cfca6dd53312025c4448ac9808d52194724726b9348de683669c74781",
+        "logits": "01ed53e3d6f9a11e87b4308b2990c50bcb8cff7ebdc883e6255ccb683d1c0a45",
+        "normalization": [
+          27.0,
+          160.0,
+          92.0,
+          44.477999999999994
+        ],
+        "stack": "f7a2587f24a863f98cf50d50c209901f47414b71410b7802905cda403fa72858"
+      },
+      "repair": {
+        "geometry": "60a6156afc3822654fc170cbac2a067fa057e79870b914a3ebc10de9f9e29681",
+        "logits": "d8da369f92cb87f0b4d05c765203aa18e70ffbe591c594dd03d4485edebc6f54",
+        "normalization": [
+          28.0,
+          160.0,
+          93.0,
+          42.9954
+        ],
+        "stack": "43cc3b538c7596ee27c94d9b821e7fd6c438969fc267ca04ba97e0e0c9572417"
+      }
+    },
+    "scroll": "PHerc1447",
+    "winding": "w058"
+  },
+  "dev-w058-02": {
+    "case": "dev-w058-02",
+    "readers": {
+      "auto": {
+        "geometry": "62d148473d5a437a481362cc641cbe72db41d391b237b5b462eb3b5eb6ac2427",
+        "logits": "424f8802a7d44d7fbeb0016b877a2f27c310f90f8e6cb7fe9afa0539d0dca687",
+        "normalization": [
+          30.0,
+          163.0,
+          97.0,
+          45.9606
+        ],
+        "stack": "a04a0175a76bd45c28af133e40d2ab33632237efb774e7da5ad999ab209acfb5"
+      },
+      "bit": {
+        "geometry": "e08329235042b7a18f01491b80b48aa0b282460dfafe173315a859878872ccb0",
+        "logits": "43f2820a9bd69b192e8f9e87cea1853c91a931d2b722748d05e483e57068c033",
+        "normalization": [
+          30.0,
+          163.0,
+          97.0,
+          45.9606
+        ],
+        "stack": "48f9ea1045deb7ea8b834c5ee391ef399c5eef87601f3c1e761b8d9cea5658ee"
+      },
+      "guided": {
+        "geometry": "8e2e92a6d192607275891221b60cafc9a529a03db4b9f099e24081222e514133",
+        "logits": "a3eb30fa18f066ac45090e857d99ce8b9e6878c04361eaa298240e1d1d6d3997",
+        "normalization": [
+          29.0,
+          163.0,
+          96.0,
+          45.9606
+        ],
+        "stack": "39696b1c8593c2993b53b2ce2a97042c8f3697bd63b046c920ccc71d04a209fe"
+      },
+      "pin": {
+        "geometry": "456facee86b9ba931d4931e4930bf356f11d2f832eeec7b32ca6c02ec8b30d2b",
+        "logits": "b73303350a11274438a5c287bddf1887b2ff2112d64df0a6a990beb1ef6fc7cf",
+        "normalization": [
+          30.0,
+          163.0,
+          97.0,
+          45.9606
+        ],
+        "stack": "609a87b3d38d052c6aac6d55ea68c2a84c37032c78e7a589c6b95fa31b6fd201"
+      },
+      "reference": {
+        "geometry": "931ab5b1daf6ce1f73fbf2d82fa482e298928a1215780349182319a161e8612c",
+        "logits": "4ab03aa6460b37e09e96076644921f69d3c5fb881a36baa8dc8408f374d38d1c",
+        "normalization": [
+          30.0,
+          163.0,
+          97.0,
+          44.477999999999994
+        ],
+        "stack": "a4b8b6c81be95ef576570bbc00bbd504c96b078fd3d4d62306ea56fbb5a1570d"
+      },
+      "repair": {
+        "geometry": "89e1c2ae7b22d34dd455023819ce3cf84c7144fb5ccff906660c84d0b0d5f924",
+        "logits": "a616f1ee385a05db5a343901d7fb8693e4bc936d8293c0e097f87ced248b21d9",
+        "normalization": [
+          30.0,
+          163.0,
+          97.0,
+          45.9606
+        ],
+        "stack": "cde36ff667459b687148fc9355de32f89828975287bda7d459a2585b2411c8f8"
+      }
+    },
+    "scroll": "PHerc1447",
+    "winding": "w058"
+  },
+  "dev-w058-03": {
+    "case": "dev-w058-03",
+    "readers": {
+      "auto": {
+        "geometry": "8afa30972d984e96aa63def562e603cb7084ef040eae2c98ce59c47f8e77632f",
+        "logits": "6031ad533ef5c065a7862065e8fb6b6c5113a13a766e7a54fcadcd1a8b76a8aa",
+        "normalization": [
+          33.0,
+          164.0,
+          95.0,
+          45.9606
+        ],
+        "stack": "f8c2502696fa20bb90cf5899a294e69bbde8d8e7b605a3b0920d63622eb498bd"
+      },
+      "bit": {
+        "geometry": "a0a32a289ef7168cd7e1599908eccc1e595d5cc09240d3c573278f46e3e81350",
+        "logits": "f7806dc302726347fe23d8ce760faf9da8516fdf3d71f992826f6d4adbf12323",
+        "normalization": [
+          33.0,
+          164.0,
+          95.0,
+          45.9606
+        ],
+        "stack": "cfa3b46a26b3b29e14146d77b8507218a3cf9a105bcc29780671682d8c98fd25"
+      },
+      "guided": {
+        "geometry": "96b70748e415b8ec59b08bbd08765b22f9a4abb4b0d395c9e874d7e8def6d8bb",
+        "logits": "e047df3df21ff5c675ece226366ec3f3aee21b5fa5cc46d522156339e968b3b1",
+        "normalization": [
+          33.0,
+          164.0,
+          95.0,
+          45.9606
+        ],
+        "stack": "82c4b068df84e0905786326099ec17d187807e60c7b53977f3d9a592f06d7a7e"
+      },
+      "pin": {
+        "geometry": "0b194b5c232fe29a95822ff608de3c580553baeb96c70c39d2da3a14aba20e24",
+        "logits": "6c5f7c5c52729f0b267b7d4aeb53e446a52d61bba020c90d72ba62ecd84571e0",
+        "normalization": [
+          33.0,
+          164.0,
+          95.0,
+          45.9606
+        ],
+        "stack": "e2f7e3375e08f24a5cfb4a03340beb6d9b2ff73fca5e892f91cdc0befb5bb3f6"
+      },
+      "reference": {
+        "geometry": "e254a036a281bbf5ab08e427ea8cc36da3c993f82a3125a8fd1d04029173ee83",
+        "logits": "c3309ca91f5c34d7a5c37de1ae6b8a495a729b2c08d5fc60a0e7eea32856b3ac",
+        "normalization": [
+          33.0,
+          164.0,
+          95.0,
+          45.9606
+        ],
+        "stack": "a3c3e9ed22b77e8765a360b439b64ef1e2672c36452afc09bcd23dbd6ffc5927"
+      },
+      "repair": {
+        "geometry": "f35155b3435e4610a7e3f1f3d306ef82092a88039aa06f609ec481e92f3772b5",
+        "logits": "f9ef29b3a7ff8f592fb80451770acfc6c88a9fbf848a8791a71d930fc3756992",
+        "normalization": [
+          33.0,
+          164.0,
+          95.0,
+          45.9606
+        ],
+        "stack": "e81e808d0af0428fb06bc42fc865bacb0732cb13446015206d6664b9198a0973"
+      }
+    },
+    "scroll": "PHerc1447",
+    "winding": "w058"
+  },
+  "dev-w058-04": {
+    "case": "dev-w058-04",
+    "readers": {
+      "auto": {
+        "geometry": "38c40ff6ece8ce7ac5fcc0a17f7cc9c98ff895b8889210e6e66f42662bed60d2",
+        "logits": "69649b99e25a695e52dc4ee724398b33c1735828f32db4ce158b1e727f7ac1ef",
+        "normalization": [
+          0.0,
+          172.0,
+          92.0,
+          51.891
+        ],
+        "stack": "24e12b61d91d5dce2bd94f1164c1f186f79ba7b2b04de55a978201ea51989a19"
+      },
+      "bit": {
+        "geometry": "0e9e498fcc5af2538d1a05ecd52494ba3350cba925fb31b108e4a906c98f8443",
+        "logits": "621ff2f8b4f167a9689a98d43af991d1c40c02d0e9e012fc81dd4d8cc03a909b",
+        "normalization": [
+          0.0,
+          172.0,
+          92.0,
+          51.891
+        ],
+        "stack": "ebb030698193c2d05eebb0a4d13931948bea7d8fc4423bdce1e2dc31b1d71e2d"
+      },
+      "guided": {
+        "geometry": "0584b51a9288f2a5047654e2df70829e404938bd41cc2cc765d6b5667f21dee8",
+        "logits": "ab8a821f0755830299df13f72a86a277712f32367fb49ed3866ff22b43445df4",
+        "normalization": [
+          0.0,
+          173.0,
+          92.0,
+          51.891
+        ],
+        "stack": "97839572d809380e9699d9c80908eaea29f90fb7c4c55474652dbb541eb55c32"
+      },
+      "pin": {
+        "geometry": "35f07b0378e91218c3995324ac877751ae32a25acde5c7ffb39be6d32209b067",
+        "logits": "7aeb54359890b317fb679415f4ef09174d9d55716e343ad9666bf393775fee22",
+        "normalization": [
+          0.0,
+          172.0,
+          92.0,
+          51.891
+        ],
+        "stack": "ed33437b8c0208ea0b0eb257a06398645cfccd96a92ddd773dc2e1fc4002da10"
+      },
+      "reference": {
+        "geometry": "16471791c4180c38542ec27ed0f7a385256e6fb09bd7171f239d5c9579d4f8de",
+        "logits": "484e16ac16f3829fe8029f51c18475e15602407ff5f54214f6b95cbb1cdd1d38",
+        "normalization": [
+          0.0,
+          172.0,
+          93.0,
+          51.891
+        ],
+        "stack": "1cdff621f5982aa01bcf73a2b1bbb2c9118ff33498dde262ff1da69649cf100c"
+      },
+      "repair": {
+        "geometry": "d30606539753796688f3d682f8da358231cd1adf5819b847fbbcd24ff9d9b2fa",
+        "logits": "6c7957e633d6ba0964751c1e1d40e8284cfbc8ddb19a5353cf50008ac6a98524",
+        "normalization": [
+          0.0,
+          172.0,
+          91.0,
+          51.891
+        ],
+        "stack": "807ba51b0c27fef14a851e9f5fdf9ee388afdfc94882ed2f30c33448c506a743"
+      }
+    },
+    "scroll": "PHerc1447",
+    "winding": "w058"
+  },
+  "dev-w058-05": {
+    "case": "dev-w058-05",
+    "readers": {
+      "auto": {
+        "geometry": "5e129936b3d85122e9e96f30749ac8070ac112cc6f583e636cba18b652529cac",
+        "logits": "a212dba58c2b43a667b9f00c8120e83008567f4a39d92142945373b95f8af705",
+        "normalization": [
+          24.0,
+          165.0,
+          99.0,
+          40.0302
+        ],
+        "stack": "8da460b8ae5d98c67782b639cef4ec78da350fe86d8469e8bfc5b316ed3f5d23"
+      },
+      "bit": {
+        "geometry": "322577c1854c7e4c2179a58082823c6e8af5aaf6bd167b90880fafe6745c92a5",
+        "logits": "adc58dc4ca26103fda8c9e8825ac6618a8927faa39e01f783b0eec0b71643546",
+        "normalization": [
+          24.0,
+          165.0,
+          99.0,
+          41.5128
+        ],
+        "stack": "ce5670cd98ec6577fd823a1080898eba81fe8320acfb3036fdd8a489f8a7802a"
+      },
+      "guided": {
+        "geometry": "a0bd8c17ec87224f35ecc2079412085369554c6d5514044bfcea5440e045910e",
+        "logits": "bff1754b3404bf98247236e0f36ebd1902bb7b423edd6797ad3665fd01a68806",
+        "normalization": [
+          25.0,
+          165.0,
+          98.0,
+          41.5128
+        ],
+        "stack": "43101f1bf38a81d5e15dabc8d53f45ae03a7d9c96151594c14fa025df640f4d3"
+      },
+      "pin": {
+        "geometry": "1ea57d6028aa006f976fe5e2e4507492967da35c17b2beab36c29f60e481a31e",
+        "logits": "004726d6161ca19affe41f5212f9d380a76d0f67386290df3a4eaed79c16c20e",
+        "normalization": [
+          24.0,
+          165.0,
+          99.0,
+          40.0302
+        ],
+        "stack": "c7bc4d2129fed5d5494455419a83aa7e95d16a060bd80d6fde83d6df939f405c"
+      },
+      "reference": {
+        "geometry": "d7b3540c0f3a681b3153200e0c7d114da17fc043cf3c26e8af7d4f700640fd4c",
+        "logits": "230242f66ddc2c8d4710426c027878c361dc17a887a03e9db973e370e1d03944",
+        "normalization": [
+          24.0,
+          165.0,
+          99.0,
+          40.0302
+        ],
+        "stack": "d20fa67b73427a147b91db0fe5c3aaf66b82847aadcb7e7b37f756270a5dad0a"
+      },
+      "repair": {
+        "geometry": "51c33478a52bff3d187d76301521ca8d377be53d989238e21d9d65a70b4088c6",
+        "logits": "d3b9e06be619eb10de32734894d02cb7264999d8710088332b9f075e7ee9817a",
+        "normalization": [
+          25.0,
+          165.0,
+          99.0,
+          41.5128
+        ],
+        "stack": "47774eb972e002c26dfadb6acc250b4eb73b1d5a6d9f0ade089fbab956dc9b12"
+      }
+    },
+    "scroll": "PHerc1447",
+    "winding": "w058"
+  },
+  "dev-w058-06": {
+    "case": "dev-w058-06",
+    "readers": {
+      "auto": {
+        "geometry": "54f40837fc8c6ff0fa680bdc648cde55984525cbbcae14df00bb021cd3c2d94b",
+        "logits": "b9faf1bfa126f63c42daa6be84324bb84ec59978b6898b5e24dcc7f171d26c22",
+        "normalization": [
+          25.0,
+          167.0,
+          99.0,
+          44.477999999999994
+        ],
+        "stack": "da39cbf2d6cfb67cf9f9ba8be8061e890dfddf99b846de1e2868f212cca15ab2"
+      },
+      "bit": {
+        "geometry": "03773c7ec1b1dda409d49dffd2eaafef5a2e799e7a8b649fdacc6fab462630d0",
+        "logits": "24424830a2c27ac05189283baf6e4c92f631039682d78d57885c1e021d5edbcc",
+        "normalization": [
+          25.0,
+          167.0,
+          99.0,
+          44.477999999999994
+        ],
+        "stack": "8e0689c30473e3f6a571fe047f36d2792a68df7d92a9831017001a4d8c15987c"
+      },
+      "guided": {
+        "geometry": "073c09df23005431504c25772e89d6f22d82438a86d15cf0420850c791adc543",
+        "logits": "85c640bdc476dc20dbdfd62def492de4bd22f87c61af0aa5b7e8abe938552360",
+        "normalization": [
+          25.0,
+          167.0,
+          99.0,
+          44.477999999999994
+        ],
+        "stack": "415597670a87ec71e1e642b89038766ccd7cae12b1a380404fab47cce8702e1c"
+      },
+      "pin": {
+        "geometry": "7f025874e522f547ab6420b262cc34edd276503550cb31a056e5840c0e8501f2",
+        "logits": "4750ea478b6ea0bc659a49b2cf8ad38845d1713d7f09e77efda360ebd705728b",
+        "normalization": [
+          25.0,
+          166.0,
+          98.0,
+          44.477999999999994
+        ],
+        "stack": "f3346739cf513399cc1aa87c056375f8c5731e929bd4ff40fdbf6ddcd9e2afd3"
+      },
+      "reference": {
+        "geometry": "4e29ad9e66534d67775b4ea70cbe9aff8b3ee59ab030b03473e714cf7eb7b655",
+        "logits": "59231e925badcb026d81aa0790439982654e5a1cf3a4b55c9795c332e0b0fca3",
+        "normalization": [
+          25.0,
+          166.0,
+          98.0,
+          44.477999999999994
+        ],
+        "stack": "f327434ba956a72e3ba295c7a13274ec715760de76733b8669588ed0e000e665"
+      },
+      "repair": {
+        "geometry": "45720c013a72e49a2200abb8271d4eb645fce181a548894e88e5608842bd8969",
+        "logits": "f2c94e54c32a7bd62ca37f0cd22233a9a83cf5ca1b18d1cf143b325f501755d6",
+        "normalization": [
+          25.0,
+          167.0,
+          99.0,
+          44.477999999999994
+        ],
+        "stack": "8ab6c5e5fecf569d4232a18ff284e075dda77db32138f920c67ccd2d1a336f77"
+      }
+    },
+    "scroll": "PHerc1447",
+    "winding": "w058"
+  },
+  "dev-w058-07": {
+    "case": "dev-w058-07",
+    "readers": {
+      "auto": {
+        "geometry": "0a6f4e7c357f6f96602c4f2e8f25f6627b419438df66c5a697e76220588cb57d",
+        "logits": "e21478d7f8818085a3f00ba45add9aa03ad500fda339b2a568c020b168848d84",
+        "normalization": [
+          29.0,
+          165.0,
+          105.0,
+          32.6172
+        ],
+        "stack": "386029c1e61f0e496b88e9523b893933dd947ab51341e55c5f1549aa62289060"
+      },
+      "bit": {
+        "geometry": "3c6bfce721a4fc396a5a5a19cb3288bba31255d148644d97003a624cb3712b79",
+        "logits": "79aa566f361f82c727616f551b3253581565c1c0cfacce59c349ac1a8a7568fe",
+        "normalization": [
+          30.0,
+          165.0,
+          105.0,
+          32.6172
+        ],
+        "stack": "b47a479d7532c27bdf076eee99798a5097a69ef3d4db73c2ee45a620d48d3ced"
+      },
+      "guided": {
+        "geometry": "a95030976a6cae42cdb8beb879119aba9434e805e7baeb3e38b880681f8eee20",
+        "logits": "21de57a33af43910bc32e864c9211971d99cb8d675b88bdfe22a1cace7d9532d",
+        "normalization": [
+          30.0,
+          165.0,
+          106.0,
+          32.6172
+        ],
+        "stack": "b1184274177fd59dad52a8dd41ab3519f38ceaa9abeafc1567aa24c070f2d4f7"
+      },
+      "pin": {
+        "geometry": "11a9af1c8f0f9d528079a4bd1cde51869c76fa3495bcb9f0a07d10fdceff85a8",
+        "logits": "34b5c252ea7808206f3c355b4c2000e8f0d07686f80f2a961b34bfaa05ad6209",
+        "normalization": [
+          30.0,
+          165.0,
+          106.0,
+          32.6172
+        ],
+        "stack": "b2f3ebd0ee22419782933c77e8e40b771f3b7dbdc580650b103fbbabd649ba3f"
+      },
+      "reference": {
+        "geometry": "49c4a414f91146ac358dd9c6fd01dbaebaa746964e786167cfd1fdd09833ac65",
+        "logits": "0cad1b9e95c27ef73fa33b393ceb6547ee72da866ff66bcc9ef80a80318ff6f1",
+        "normalization": [
+          30.0,
+          165.0,
+          106.0,
+          32.6172
+        ],
+        "stack": "fc7f27f5a4bacb646e569ea83515aab23a4e8a870b79f6e7d115c1a04f7b8d01"
+      },
+      "repair": {
+        "geometry": "b7eb428d2826f245120ba29c896298d75a4651cb567b5181fb52c40f4058cee2",
+        "logits": "e13e7d70b2bf8605571223b5e40252c4c9044416b91f02ea8c5b6a470a5ece1a",
+        "normalization": [
+          30.0,
+          165.0,
+          105.0,
+          32.6172
+        ],
+        "stack": "5134b727af99272def8432498c7202af6671170da7e351dd0f77e7a05f3b19a6"
+      }
+    },
+    "scroll": "PHerc1447",
+    "winding": "w058"
+  },
+  "dev-w058-08": {
+    "case": "dev-w058-08",
+    "readers": {
+      "auto": {
+        "geometry": "f641f9ce5862f7d1c027e36d546d1488105196168eb91c37de89adf6808edada",
+        "logits": "1219d669f2d299f6a17f6b2cced18761ba62d18e73ab97637cb93a6e9e730e80",
+        "normalization": [
+          0.0,
+          183.0,
+          103.0,
+          41.5128
+        ],
+        "stack": "c9d071eab886ebfb0c1a969e11dca041c6ee35b7decd16f8b6452414cee79727"
+      },
+      "bit": {
+        "geometry": "ce63919f04c1d3431a65d8a7ad486290522c44607bf391b9c5ecd5f95ecb817b",
+        "logits": "a196a9ad996c83efe16d0d2be50a179f139009dba4e5027181c1baadb23bd006",
+        "normalization": [
+          0.0,
+          183.0,
+          103.0,
+          41.5128
+        ],
+        "stack": "f1c293cec8aacf5a7f36d89caf0bd9e8bf64c571c02dc86d4209ca79eca89131"
+      },
+      "guided": {
+        "geometry": "63312210c950c151c9fb3ab993b1e40202aefdc6a7831acb3ee687af267b7a95",
+        "logits": "50563175ec663c298b7f7cf9bc93df08e859b1c730316c8a2a43d445d8f54b3b",
+        "normalization": [
+          0.0,
+          181.0,
+          103.0,
+          41.5128
+        ],
+        "stack": "e212f1877f57ca8a5446bce4add30509bfb79f73357d5a928f1244b7b2b9782a"
+      },
+      "pin": {
+        "geometry": "caec82617b144666d7ef89f9463ec91d8e72c6748f6297b26dcfdc760788b36b",
+        "logits": "f67088c135049e6225b54f6eb04284a86af6cbfe7a0b584db02df135c789a3d3",
+        "normalization": [
+          0.0,
+          183.0,
+          103.0,
+          41.5128
+        ],
+        "stack": "9d7a0eec42320cb13c77c4543b388f9f3ef215333878f8bc3f235a7c5ffc9a3f"
+      },
+      "reference": {
+        "geometry": "d2f70614cbe796cdfba4ffcc6c97ed62ed86226d8ee8270919e118f8adca745f",
+        "logits": "e3ba9d24b1db320616bb11cff470a3e84cdf5c1ca346a4359501b3770ada87fd",
+        "normalization": [
+          0.0,
+          183.0,
+          104.0,
+          41.5128
+        ],
+        "stack": "12508bd488e1972a88b7fad77d867070293140f30bd61ab3d1f43a5cc9ccfdf6"
+      },
+      "repair": {
+        "geometry": "37676039f96f556ac93e2f9e1908aee91c8ca874ecc30f9d61386c612f1a6492",
+        "logits": "98011eb9344681dc4e3327aa7489f915c3c28ae3729a5029ddf593c67d9559b0",
+        "normalization": [
+          0.0,
+          183.0,
+          103.0,
+          41.5128
+        ],
+        "stack": "58c918856f92c35af07ad1eefec08b89fe08f20df6b4dcbe7460516a01b8a99f"
+      }
+    },
+    "scroll": "PHerc1447",
+    "winding": "w058"
+  },
+  "dev-w058-09": {
+    "case": "dev-w058-09",
+    "readers": {
+      "auto": {
+        "geometry": "98361ea53ff05dd32fc0c2a88cb108041aabc6c3e05e23fc02fb915d25304975",
+        "logits": "84678ce396c65f24e9e303f3eb2da870c86f8158b9eae1fb3e490310e9e4d986",
+        "normalization": [
+          0.0,
+          162.0,
+          106.0,
+          32.6172
+        ],
+        "stack": "7b98d4dc9abb254b07d1f8063f38e65ba157ca54ba9504502346bdd7826cce9c"
+      },
+      "bit": {
+        "geometry": "2753d40b0f4a1df34d56df63708a7ec663a00c43f22940a55c0899f10383eb75",
+        "logits": "573d231e55c84de93a4b0c5c984d168eddc0bf723ed8cf41f0ab1afacd47975e",
+        "normalization": [
+          0.0,
+          162.0,
+          106.0,
+          32.6172
+        ],
+        "stack": "11be16539414f198f4d19266e7c30187ffef4302a9317ebf8b4f4de954b36a9b"
+      },
+      "guided": {
+        "geometry": "af5afcf39d0241d91b1fdc612fa998f7c6ee4415f27e7a051178ff456cd32962",
+        "logits": "f66e76c18c5d3fd5125e21de5e6cb163cd57199f75edfe64cc479fbe6e947a44",
+        "normalization": [
+          0.0,
+          162.0,
+          106.0,
+          32.6172
+        ],
+        "stack": "86e9dde29ece0886910bba78d183239833f22975ea52e1139c8a94b9e21622a8"
+      },
+      "pin": {
+        "geometry": "d0987e71fd6c82d723949bb5cf56382117ed91a041500420593a46a8c3b90f78",
+        "logits": "1d6624e8355a2a9f09687d36e77622f33766d7c09bf518b1f83ed4793cce822e",
+        "normalization": [
+          0.0,
+          162.0,
+          106.0,
+          32.6172
+        ],
+        "stack": "c88e63901c7fc2186818dcaaa1d05af17a0eb7a2a703caa771a69d6d8d5ea617"
+      },
+      "reference": {
+        "geometry": "91c228218f71cedbe9f40937ce434ce1dbfc142a1aa9be0b7516d5348e2d45c9",
+        "logits": "2a7b86d80352048a1242c05403f71fd414ded3ccad07727d7f19b6c533c85e86",
+        "normalization": [
+          0.0,
+          162.0,
+          106.0,
+          32.6172
+        ],
+        "stack": "8d02c915009bc47af66891473a9bd9df65d045c1c9df53ec1817f84770d7109e"
+      },
+      "repair": {
+        "geometry": "b747566f949afcd7155e01bb319e6d890187dbfe507f3df1b8eaec0ceca54edd",
+        "logits": "d28f63b9ead89adfc4c8d505d728d28364937b45fe59b6caa2fdc0be4b245fe6",
+        "normalization": [
+          0.0,
+          162.0,
+          106.0,
+          32.6172
+        ],
+        "stack": "06b7a931c14fb790e0cfe2d0a06e5b14459e85d7c20c155f834abed2e95ec237"
+      }
+    },
+    "scroll": "PHerc1447",
+    "winding": "w058"
+  },
+  "dev-w058-10": {
+    "case": "dev-w058-10",
+    "readers": {
+      "auto": {
+        "geometry": "baa4ff734d4ae8815ed1013e19b9c42946fb7f8c1210e33406f913dc84e21b65",
+        "logits": "9abc97e6a910de22d9d87020c686832a1c58fc140f3d8a7e0b97edc4105292ca",
+        "normalization": [
+          0.0,
+          165.0,
+          100.0,
+          40.0302
+        ],
+        "stack": "cf725e16856ad73d92fd8f67e85513cfaffc88709023d6e2d1f26e095a6754d1"
+      },
+      "bit": {
+        "geometry": "94adf0868314f42a55cdf606bd2cba8053e1703ae15e0a8f2ec4b90fc927f3fe",
+        "logits": "5cef233b1ff8481ae0b1886573653fbfbf22994af289efea0f78d13732cbb73e",
+        "normalization": [
+          0.0,
+          165.0,
+          100.0,
+          40.0302
+        ],
+        "stack": "5b3c79db7eeb027d467d0a187a2eb82fb9c650827ee1204f3b26722d55a8f7c3"
+      },
+      "guided": {
+        "geometry": "6bc2196e61beea5101dc22e70f0a6c01fb804fb4f38b9cb026e0eb87c61a5d85",
+        "logits": "c5ca67d4a7f4ebd54002573ff21552b91bca7ae1f592349c4d965557d44cf14f",
+        "normalization": [
+          0.0,
+          165.0,
+          100.0,
+          40.0302
+        ],
+        "stack": "65dc6d3ff9ab4284ea8fe487cd99e16c20209d336466adcd99373371f5acf27d"
+      },
+      "pin": {
+        "geometry": "b123204b07a7f4ea79c631acfc373cd241a00aa0e3d8010313e14e7394dcefed",
+        "logits": "f7a27e91a17c0a110c99d1a984661847616c38fa2141db869628d78ec2b5e705",
+        "normalization": [
+          0.0,
+          165.0,
+          100.0,
+          40.0302
+        ],
+        "stack": "fedf9ff3ecb4147b8f276404a90494cb4b16a21891408879d271098b4a79118b"
+      },
+      "reference": {
+        "geometry": "5efae3bd6951069f20d65148b7f29f0756c2b716143796a1233719770823268e",
+        "logits": "409ce26fa764a22f09ee6f855091cef0c0769253c810d47ebea52f5f1e5fcb5c",
+        "normalization": [
+          0.0,
+          165.0,
+          100.0,
+          40.0302
+        ],
+        "stack": "72c658715be7437d3406acae99518a00acd5fa6c4fbd53ade6a49a01d38fb9df"
+      },
+      "repair": {
+        "geometry": "6c8dc1d51ebcc444a7db05f4864ba6eedf155bf718a2de3c4d53ca2dbd3b73d2",
+        "logits": "507ff8d512c6184651d37e98d6b80c04373c5a24ceacacf147606adebe57e1c4",
+        "normalization": [
+          0.0,
+          165.0,
+          99.0,
+          41.5128
+        ],
+        "stack": "776bb9839dd00d4cc5b495b20a284f87432b95178e94dcfc5f8d96e1537f37ee"
+      }
+    },
+    "scroll": "PHerc1447",
+    "winding": "w058"
+  },
+  "dev-w058-11": {
+    "case": "dev-w058-11",
+    "readers": {
+      "auto": {
+        "geometry": "d8e7efd321b597563f8c432cba89543ee8983f672bf255c526bde16aa6c11913",
+        "logits": "143465345ea7efdfd2e75fa65b1414cd97c879c720a7f566b98b6c221657099a",
+        "normalization": [
+          0.0,
+          162.0,
+          103.0,
+          34.099799999999995
+        ],
+        "stack": "08323ca2cd936fbb283abe80725c70a2335336e058649f97bb4df4a464cdf78d"
+      },
+      "bit": {
+        "geometry": "8152cf9af957b5b308c620be429df85069c18a2c4c0d9e6562d2f5ce81312566",
+        "logits": "88f5bef18edffecf21f12e8a0f01204239ad8ce54cbe1bd4705235e6ad4302da",
+        "normalization": [
+          0.0,
+          162.0,
+          103.0,
+          34.099799999999995
+        ],
+        "stack": "c0c9f78a99186334b4582cfcd3ea66b2ff353d179a6c4e07a606e7df4a260f00"
+      },
+      "guided": {
+        "geometry": "701b283639d6010a54b9c3eaa59a35086f0eca9cbb3dfaf4dc6348e83a46fc03",
+        "logits": "31436c38ba23cb2f5ada195592995fc71d867c260a72fc66926fd9b34d348f6a",
+        "normalization": [
+          0.0,
+          162.0,
+          103.0,
+          34.099799999999995
+        ],
+        "stack": "0e3a747b4571fbebe1fbc8957f48fdd8b7c6c35177c98cf72c8909913e32e112"
+      },
+      "pin": {
+        "geometry": "d1cedb6ba2b2a467a64ce7b3fb168c1d54b94751e97c992c0007a2eea42601d7",
+        "logits": "3b939a61b534362aa21618b829214dd3f919c4d8f845122989f236810297015d",
+        "normalization": [
+          0.0,
+          162.0,
+          103.0,
+          34.099799999999995
+        ],
+        "stack": "248224d45585b15c881bcf629fc8be27cb5dbe47f229abf2331a6491c8d80f01"
+      },
+      "reference": {
+        "geometry": "f1671cfc34a122b6d9a62ed02db9f4f1376d1188fb0379ce9d80163944ad214c",
+        "logits": "6589deee6bc3729c5a46ca4af60294c173a682f8c5c4a65ef112f8691dec1577",
+        "normalization": [
+          0.0,
+          162.0,
+          103.0,
+          34.099799999999995
+        ],
+        "stack": "d3f9e11dc07f0ad3c6f8b0a9f9045a8942b7a25e56f1dcd6c72c54e31ca2a566"
+      },
+      "repair": {
+        "geometry": "c5aaf590e3996ee4cda984b2ea013227bebb7017b3f457e7d4d47f4670687782",
+        "logits": "8217f3ef1a50d9ad7723b51fb456519bfb8ad49e9259bfb6e9c4558a5e40afc1",
+        "normalization": [
+          0.0,
+          162.0,
+          103.0,
+          34.099799999999995
+        ],
+        "stack": "84bfe3b9109694ef5c797d55cc30f0521f88f52fb85523d4505e162a905b096f"
+      }
+    },
+    "scroll": "PHerc1447",
+    "winding": "w058"
+  },
+  "dev-w058-12": {
+    "case": "dev-w058-12",
+    "readers": {
+      "auto": {
+        "geometry": "3e73ebf284f5e830f5655bc3427255d067ca34d8cdb7a27949653839c07e1e34",
+        "logits": "459254cdf4a378923703bd841766cb5b4bc1703f377f59a90ed27234c31fd1b1",
+        "normalization": [
+          0.0,
+          172.0,
+          105.0,
+          35.5824
+        ],
+        "stack": "2b108b675b80f9ca9d57006a1acfff8297cdd9ece3de2257bd391d84ecbf36c9"
+      },
+      "bit": {
+        "geometry": "f58200515edb264baf2fdbf177b00f03495731bace8e32a87794ce6f246a0ff6",
+        "logits": "20dba33a78ade00f9d8c0b096709e8f8b6c38ac09c325cf8aaac1aa7aaffed67",
+        "normalization": [
+          0.0,
+          173.0,
+          105.0,
+          35.5824
+        ],
+        "stack": "4c911a82f01b70c2813f064b987b9f3c9415da68254fa324f12f92beafb1193a"
+      },
+      "guided": {
+        "geometry": "1de8669a77b27f88cc078196f2caadd7d15c4d6956690ab6e04bc211ea7225ac",
+        "logits": "597b9f8f5d618b710d20fdbb6c8c5a9a6f1e69a853994605c049ccdc95642de7",
+        "normalization": [
+          0.0,
+          172.0,
+          105.0,
+          35.5824
+        ],
+        "stack": "3dcc543ba18fb6feedad63c6e42bf4aa7e5d2933a6a414cf816a27d867a18c7a"
+      },
+      "pin": {
+        "geometry": "b42f91bdd309f3e4d27700d5fec04a3d1a32566d9f417bf6128057c5601f4dd0",
+        "logits": "a76a1c1ce88513304f9d66b29714a38bbe27afb68c1b20638eef8aa7c373b8d9",
+        "normalization": [
+          0.0,
+          173.0,
+          105.0,
+          35.5824
+        ],
+        "stack": "37b418146c38090acd93524638fc210b31626b399e98b2244d5644625189c926"
+      },
+      "reference": {
+        "geometry": "80545dfdc2a8498a4ff43d9a2392f9b9c1310a5e3e0fdc8ab8b6b436af2ce01d",
+        "logits": "b3b4e55b012fb04af3d1c3629b6a52fe1f83653e7780096a52d92a74b7cd034a",
+        "normalization": [
+          0.0,
+          173.0,
+          105.0,
+          35.5824
+        ],
+        "stack": "746e113b65cfe24b22cc0683caf82f59c7453da359ab1a0f40278803137aaac0"
+      },
+      "repair": {
+        "geometry": "271a3ea80d13b416b40adf541d2c99b6bf68873ff6d3f5a23f339a9b8b5ef49f",
+        "logits": "90e059339db0acd34bccb2b732e2bdc7ef556a0ef4608d1511989f4d94367f0a",
+        "normalization": [
+          0.0,
+          172.0,
+          105.0,
+          35.5824
+        ],
+        "stack": "86e4804ea9f98e5fec816188ecf8bd74e995b95e4e0ea9f176927b39a735b116"
+      }
+    },
+    "scroll": "PHerc1447",
+    "winding": "w058"
+  },
+  "dev-w060-01": {
+    "case": "dev-w060-01",
+    "readers": {
+      "auto": {
+        "geometry": "8557213738b6e6c522dccc1b606f282473019e9e9f8756b450ea95c7c326920a",
+        "logits": "e10c478772113351728778c14f168e7083595aff4cf1f89ed6d70504d8440360",
+        "normalization": [
+          33.0,
+          155.0,
+          98.0,
+          38.547599999999996
+        ],
+        "stack": "46211d5040857cf36572251efc2a625453871d1dbbc2e78561009476b307b4b6"
+      },
+      "bit": {
+        "geometry": "94eddd661acea2869d2d1bc8ec8df6f45b2b7f163fc8466965db8b8ea37f4fe5",
+        "logits": "2c95116c70572f1fc16b73563dd4a5f79612212dd0c60dc88fe85059b1be657b",
+        "normalization": [
+          33.0,
+          155.0,
+          98.0,
+          38.547599999999996
+        ],
+        "stack": "b2d62056c1aeafc0901169404da5fe7866955082916441ed5c331645e28fcd7f"
+      },
+      "guided": {
+        "geometry": "326d13b56d3dad8dc144d8c5ce4228db354049d6b98be033e5f5c1ce341073f3",
+        "logits": "241b3ea887db5b1c469fd10fd2d54c905df03be482e5e5d1d8418b4ac75d6475",
+        "normalization": [
+          33.0,
+          154.0,
+          98.0,
+          38.547599999999996
+        ],
+        "stack": "74027b0162a7d57e3577742bc42cc8079329b51b395fdaf7c27497a3fb64b511"
+      },
+      "pin": {
+        "geometry": "13485e80ac6324bdd1171c198452467f14eb7479422654acb4077aee3496ef47",
+        "logits": "ddbd8588fe9dc708cdf6bca401cb3b3b234e67a0dafd6d20457606d1439af8e3",
+        "normalization": [
+          33.0,
+          154.0,
+          98.0,
+          38.547599999999996
+        ],
+        "stack": "4d4bad498242a4521701602e35d8e07b39974a8908dc8f49cfefcb0c03ae780a"
+      },
+      "reference": {
+        "geometry": "cffed3e6c4b67a70630c9532c70e7f2de3c0eb20afcb45a90cc0e5fb53ffa583",
+        "logits": "79cc52c03551e3455e4e6ae564311e8360aba1bdef89130f360cd1c99f437a6d",
+        "normalization": [
+          33.0,
+          154.0,
+          98.0,
+          38.547599999999996
+        ],
+        "stack": "8720a412e8220e45a544b08e3b5622ab99d61f26df9d869c0288f557111eb44e"
+      },
+      "repair": {
+        "geometry": "d1ee0cd1ba74293962b187b374bd5542d68de6cd42c46b0e8dcc7e7d714c6043",
+        "logits": "1643ebf6ca379cc1254a66e072fe7a1632961e79f1d7203b67a5e68a5ddab881",
+        "normalization": [
+          33.0,
+          155.0,
+          98.0,
+          38.547599999999996
+        ],
+        "stack": "c2f3c60d22c0cc9aaf247cd2901b22e6354b213ba9276ac407c5e413a6f25e4c"
+      }
+    },
+    "scroll": "PHerc1447",
+    "winding": "w060"
+  },
+  "dev-w060-02": {
+    "case": "dev-w060-02",
+    "readers": {
+      "auto": {
+        "geometry": "9a522bda066930d029d3de49346a761d1f5306afff8a684db250f6851def3027",
+        "logits": "833c397f248621c6609d42574cb530b4b0bbfa33ab2ca50eff8ab4a5d277947b",
+        "normalization": [
+          35.0,
+          162.0,
+          108.0,
+          29.651999999999997
+        ],
+        "stack": "ba16ba19a3ff04050164edc6635d8e44a44c4e6b9581aa6692aef36aeb6b92c4"
+      },
+      "bit": {
+        "geometry": "d712c788de132028ea2c0eab715031a439278467506566b0f55fe8ff50587e9a",
+        "logits": "3e0b200c53403dbe23d223a8bd2da89c201d34d4298e41cf83918f9c05fc8e9e",
+        "normalization": [
+          36.0,
+          162.0,
+          108.0,
+          29.651999999999997
+        ],
+        "stack": "59b7b173b166e039fb84afa62680b2367eeb1933f3353d570efede2ab1321785"
+      },
+      "guided": {
+        "geometry": "72665ddf58b589bf0568804e2b7d70fc1312b0574dd462425767600dee67344b",
+        "logits": "89cac2160ede597abf1bc22be526f353924a302756745f423dfd53063910a990",
+        "normalization": [
+          35.0,
+          161.0,
+          108.0,
+          29.651999999999997
+        ],
+        "stack": "f1f1dc7e7168478f7f53761917808ad58c33415fc3f279ba78be6bd481bb4dbe"
+      },
+      "pin": {
+        "geometry": "ec060f1cf1dd0124049f9ced09c817ae893cd75d49bbd8d19ee986067ccd6f71",
+        "logits": "5fed014171e91fbc06759bb8de63dfd2c56d9e9ed01da2116a3f5bc72aab0be3",
+        "normalization": [
+          36.0,
+          162.0,
+          108.0,
+          29.651999999999997
+        ],
+        "stack": "93519101721edbdc5463098110a13ed0406cd2cae0e002f88fd56573074f1c63"
+      },
+      "reference": {
+        "geometry": "05cb9faa8c69739f1f0f9f0fa54ec8a2371ee9513763fe248ac1bc9e22f88f23",
+        "logits": "10a9b9d591107d54da8ed937a854323fad872f0a37d0c72161a765856f7f3223",
+        "normalization": [
+          36.0,
+          162.0,
+          109.0,
+          28.1694
+        ],
+        "stack": "478748ab7ae064c5602becd30a91c63160d8fcf8e6fd361d3702818d0812fbc8"
+      },
+      "repair": {
+        "geometry": "4e575471389ec5be814ada807517f3c1aba64aa5d48663768762d34d550b9fc8",
+        "logits": "dafbd6608ba79b3fd4cb91f970724ab1409468aaeb83060ee0029b2cd72b4dae",
+        "normalization": [
+          35.0,
+          162.0,
+          108.0,
+          29.651999999999997
+        ],
+        "stack": "b95ebcf8dd985df5996d64ecb77b8798e5e8838172a6c4338cc03872581322c6"
+      }
+    },
+    "scroll": "PHerc1447",
+    "winding": "w060"
+  },
+  "dev-w060-03": {
+    "case": "dev-w060-03",
+    "readers": {
+      "auto": {
+        "geometry": "7e4225e22fed124612c00f0a262bab507bb552ea823e944e23f2f8bad541c53b",
+        "logits": "cf635f7ca513b0d1db384ca5a06ddd5251621df83e7b5a17ef14e0601f7fdb29",
+        "normalization": [
+          39.0,
+          163.0,
+          114.0,
+          25.2042
+        ],
+        "stack": "532f2a252cbfff5482bcf35b7a1e05c21775efac893e2be6f4d96e6072999470"
+      },
+      "bit": {
+        "geometry": "c3faaa40ac3ef8aaa311cdba1b0e2211cd54d32e0c298e00c2d3a3ad683449ce",
+        "logits": "b2692b0d2ab332e56bcf1d6f796f7602c389cb3187777bb26fbff50491010e00",
+        "normalization": [
+          39.0,
+          163.0,
+          114.0,
+          25.2042
+        ],
+        "stack": "f808a651d3f6ccb2ab04e8a91fda8ea31e5d5d2defa52991cab4d9caf9f760c3"
+      },
+      "guided": {
+        "geometry": "580d65ac53fcaac010968c1690e890d249d6d086388536c53e3a67e895d93e9a",
+        "logits": "e5025c5dc3072b3432cfbaa82fd9a18d8c61f66759714d37687200c32e6501ff",
+        "normalization": [
+          39.0,
+          164.0,
+          113.0,
+          25.2042
+        ],
+        "stack": "4d3030628793d6b71049b8f0164e71981b0098cd33dc941fabd0c3699e8f73a9"
+      },
+      "pin": {
+        "geometry": "8d09b7bc6596da694aab4cfd12e7df2e0e97f63c75755cef88869e2b41621c00",
+        "logits": "2373df1447adc41c9b49fed32820f104367afbd2c5db8e2a2031fe58e4865952",
+        "normalization": [
+          39.0,
+          163.0,
+          114.0,
+          25.2042
+        ],
+        "stack": "a257aedb3504539d58544d548ab6d4066b31bd739c05c9ea06693ad8038273de"
+      },
+      "reference": {
+        "geometry": "3430e99bd5ea2652ad51203c05204c3e4db6fb0b2a3a7411608dfa8f1488bd3c",
+        "logits": "9379f3efa88de2cecffe6d6b53c1c0e2bdf426844fb7d47718e2fe946eabcd28",
+        "normalization": [
+          40.0,
+          163.0,
+          114.0,
+          25.2042
+        ],
+        "stack": "4b70fcb38c836e2c3d36cbde6d881cd4b51ab8d7556e3ff027cc9fbb729ed412"
+      },
+      "repair": {
+        "geometry": "6d4043e4b2ec4dd22bbcf5ff3f612f5120cfab0d3c2eb5ebfc0bca2aede371e9",
+        "logits": "de2eed803a7f4e1c0025a3ca8680a2cbc45b4b8e61df81dc15ab96053b92d1df",
+        "normalization": [
+          39.0,
+          163.0,
+          114.0,
+          25.2042
+        ],
+        "stack": "87294f38143f01eeda9b0ba38fc7242bd83837f8cbb496626b5e749a63651314"
+      }
+    },
+    "scroll": "PHerc1447",
+    "winding": "w060"
+  },
+  "dev-w060-04": {
+    "case": "dev-w060-04",
+    "readers": {
+      "auto": {
+        "geometry": "7b18f50f9de5fb49ceebc0a5ff5d47ba8eaf2830b026818d9d269eac44784e6d",
+        "logits": "5870a4bbf7b870d948286e457f1cf12828d6eed01ea5bcdfcd3ed94dc423c4a1",
+        "normalization": [
+          0.0,
+          159.0,
+          107.0,
+          26.686799999999998
+        ],
+        "stack": "92dd56a4445e78b4c0a297b69fcaaa88e3e5a1351df8cf59d4e3a7c0524614fc"
+      },
+      "bit": {
+        "geometry": "592d5bc77fb6a82e2819f16fd071cef1368bd51b9fa97091445033d7485df6ad",
+        "logits": "646ff0fed8c9d9dbe5c41a6351b7e5cc4a37d0c0581fcd8ba1aa502dea53df37",
+        "normalization": [
+          0.0,
+          160.0,
+          107.0,
+          26.686799999999998
+        ],
+        "stack": "6ecaefc2283dacf97d118e82a5846e58f6f4b39e114d4d6c6379fe395cb4dd1f"
+      },
+      "guided": {
+        "geometry": "dbe2be799b43de87f8405d4023b220e90874a1910f9655dda9aa8d9443a738f2",
+        "logits": "214fd1d242055bdb4bba95fc8af9bdd11fb2321e67e0dd3fb16f4985fc5d182d",
+        "normalization": [
+          0.0,
+          161.0,
+          107.0,
+          28.1694
+        ],
+        "stack": "c8cc90cbbe1d19487d0cea2f2de05c239633a53da95857b2b15382e94806025c"
+      },
+      "pin": {
+        "geometry": "02997ba53cb5335be2088a32b991ab7aec157aac343f2dbcb79b3c1d88cd30ce",
+        "logits": "5deea6d1ab9384d2a0b128c0f5406ab6895acded9f7fb95211375740874e0254",
+        "normalization": [
+          0.0,
+          160.0,
+          107.0,
+          26.686799999999998
+        ],
+        "stack": "df83d369296cebafe6b8e4ca56a877fa3405485fc869e329b9cac70d39d1f7e3"
+      },
+      "reference": {
+        "geometry": "4117e981beda7358c257d0e14f4c90070ca7c9ffe288d2139d0553d5dd6c12c1",
+        "logits": "476d6687d6a6e9f37b6011ded5879de4c05361fa3057f1be0fd0734d4f133576",
+        "normalization": [
+          0.0,
+          160.0,
+          107.0,
+          26.686799999999998
+        ],
+        "stack": "d13c47676d39dc33493c5757124db0629372e32312ac6286d76afc0ef1888fee"
+      },
+      "repair": {
+        "geometry": "9dcb0cbe1243d446d8c690b0eef5b4e9f194c99e02513c0f9f3ef6c1c7897f41",
+        "logits": "d7cdc2f2686ce29fe8584796897d79b0828f2df4025d25534088b62bffc59f21",
+        "normalization": [
+          0.0,
+          159.0,
+          107.0,
+          26.686799999999998
+        ],
+        "stack": "de7fe6cba2df209f763d977f41554f3a96a18b62081f41dfce605b0a43ac0891"
+      }
+    },
+    "scroll": "PHerc1447",
+    "winding": "w060"
+  },
+  "dev-w060-05": {
+    "case": "dev-w060-05",
+    "readers": {
+      "auto": {
+        "geometry": "208a2af1d60259acf9df6cf758eefcac42ae3d4128a905426c2adf6f4ff04446",
+        "logits": "8e98fd727d580f2c7a4974a9be583f48b48431d5368a8f1f2d6412202827cf0d",
+        "normalization": [
+          38.0,
+          154.0,
+          103.0,
+          31.1346
+        ],
+        "stack": "8eaccf07fd2e0d589c0bbca2cfb65104b218371be3a789115dca52028ff0bdf6"
+      },
+      "bit": {
+        "geometry": "eaaea0206289289407b272c093d764ee02fff628e9104f8f97c2414d093e8622",
+        "logits": "3268bb10ec370ccbf5100b28f06b40fcc9c397b2084d0b708d8483012e7e6cd7",
+        "normalization": [
+          38.0,
+          154.0,
+          104.0,
+          29.651999999999997
+        ],
+        "stack": "cd67c6e4b8c75a96dbfa962093ae6f5ccfbfe5920e17c9ed7a8ef546a908c435"
+      },
+      "guided": {
+        "geometry": "bc5603085c36e094f761319e120bc65f654d11156f2fc8a5dfdae44dbd5f2a36",
+        "logits": "ef55eebedc68142df2cc86600502a604e7bf07e4088bb96bccb1fbee24e8a7ca",
+        "normalization": [
+          38.0,
+          154.0,
+          104.0,
+          29.651999999999997
+        ],
+        "stack": "683593d6b51068325517612b75c40b4b505188783b4bec359a0ac5a212f850c4"
+      },
+      "pin": {
+        "geometry": "ccd646b93350332c634e21609eb0c055ef11d30fa645ecff6eb27e9555b7ddac",
+        "logits": "4e2de07aa56ca78accf1cfbd704d5b0716542ac70fa306649b764e3313a8c9a5",
+        "normalization": [
+          38.0,
+          154.0,
+          104.0,
+          29.651999999999997
+        ],
+        "stack": "fc148ed065fa3dc6369cacc56b1a0517ce2c692cd63591d00270bc163311b91a"
+      },
+      "reference": {
+        "geometry": "fd99062cb0efb9467cecf7fffa1d034ca1a2c4c3e0c58f6f898a4ce3b16b36a8",
+        "logits": "46b6540a264e1cfbc221a89ca1dd608cac502facb07fb287191385c3088069e7",
+        "normalization": [
+          38.0,
+          154.0,
+          103.0,
+          31.1346
+        ],
+        "stack": "1b8f4032f3901cee96c1d5a1bf758e41b4a8821b86b365417f595e7b0bfabd00"
+      },
+      "repair": {
+        "geometry": "e56a611ffeb6702872b9d2dd35387e9403873c1f462ae043ce867fa2d9b2532f",
+        "logits": "2e470a8f8fb8fbab4cfe8a5f3103f4de42d8264b18c908ad891e428163b5b634",
+        "normalization": [
+          38.0,
+          154.0,
+          103.0,
+          31.1346
+        ],
+        "stack": "af459131d10f99a33f1f2587397883f61a36cd16e4c0cb82e2a883c7528951cc"
+      }
+    },
+    "scroll": "PHerc1447",
+    "winding": "w060"
+  },
+  "dev-w060-06": {
+    "case": "dev-w060-06",
+    "readers": {
+      "auto": {
+        "geometry": "5d2388a673bbae87f59d529f1e8bb4f82ba56bf580453e0b6f31b2aed60841b1",
+        "logits": "5ba0452a54474a727523240fa679f13773173087f8e51e8f9e5f4a4a28190a42",
+        "normalization": [
+          37.0,
+          153.0,
+          101.0,
+          31.1346
+        ],
+        "stack": "aa7916c9cd138da6a4c226300a5959749dc8c500843a0401bd1bdc9425fe4a34"
+      },
+      "bit": {
+        "geometry": "3f450f08d2a7256b98a1b184c05ec2fd95987dac4b8aaa0302d1f2b9a5d3092e",
+        "logits": "a46714b4a2d26640604d8ec944a6690f2ceefc294cfc1029e83541d7aa2a9306",
+        "normalization": [
+          37.0,
+          153.0,
+          101.0,
+          31.1346
+        ],
+        "stack": "97d5dded5c4666535af8f782994c234c5d9e9f1afafe97747868010413f993ad"
+      },
+      "guided": {
+        "geometry": "b770c5c884a46cb4116f4904abbe6c66dc250cda892d27f20d260c8a770747c7",
+        "logits": "d9e4254700eba032618fcd4b2a292316b58057c63baa1a91299395fad05b160f",
+        "normalization": [
+          37.0,
+          153.0,
+          101.0,
+          31.1346
+        ],
+        "stack": "5426f5a6b3cd0ad180235eca6fd0db2e9e0624bb68f0a6785cda0685a3410977"
+      },
+      "pin": {
+        "geometry": "8524dd12f6735d510f806fb451ecee1cbbf641067ae7ab24a10f88b69e1ac304",
+        "logits": "da33604d2c50ac40e365a18712236a30de789931059de6281413b2e92e423c2b",
+        "normalization": [
+          37.0,
+          153.0,
+          101.0,
+          31.1346
+        ],
+        "stack": "2bea16c75d55e4408a1e4d0ff163145d49f5523b57b3520480602a42ea81610f"
+      },
+      "reference": {
+        "geometry": "24004e492d9605b6bcaca0580eaafb0b61a2317966b5dee9864ab778bc8a6d51",
+        "logits": "a08ae8c932a502ba10f5557f0c847eb29fc7a9f92ecdf5f230b11e93ebe760a2",
+        "normalization": [
+          37.0,
+          153.0,
+          101.0,
+          31.1346
+        ],
+        "stack": "85be8042361bbe923bf851478f4c346da9c666effe7c7dd8b1f0cdcc2819092f"
+      },
+      "repair": {
+        "geometry": "8feaeccc67118185506123d5dcc4ee620e34345677b63414df4ba85942c5314a",
+        "logits": "f583e9092c65bcaf8e5f27b4182ddb7b3cfa427d52bbf3a893bef7da69a1c51b",
+        "normalization": [
+          37.0,
+          153.0,
+          101.0,
+          31.1346
+        ],
+        "stack": "61527b99cd4c70c1401182a29c62fc9a454b0a484e9c0a0484cc6503627fd8f2"
+      }
+    },
+    "scroll": "PHerc1447",
+    "winding": "w060"
+  },
+  "dev-w060-07": {
+    "case": "dev-w060-07",
+    "readers": {
+      "auto": {
+        "geometry": "1fc5667e7d13e0fc68ce3131d665433ca6922c2e1619425dd5b1ec410ceaae7b",
+        "logits": "9e2a7c1e05da2969cdbdfa1c970c3ee8ff89b19acaf49099084661e7d64029df",
+        "normalization": [
+          36.0,
+          171.0,
+          100.0,
+          29.651999999999997
+        ],
+        "stack": "2d2455693798bd4c472b850f5953a24a43f48278ec332740e849c401c742b7e6"
+      },
+      "bit": {
+        "geometry": "28514adc0af47fbe60ccec43101e8ee44d95befc93c45f4671ccde4ff70b2569",
+        "logits": "32612d2e168b784c3db5a6503f138d148968d81bc0555b91fc18f01a40aac441",
+        "normalization": [
+          36.0,
+          171.0,
+          100.0,
+          29.651999999999997
+        ],
+        "stack": "35813fad4dc05307c2bf04d4215d5b31f99ad34b59ae034728c5918a5aa53614"
+      },
+      "guided": {
+        "geometry": "26a9017c4a9ad4aaaa3525d3628897ea04496751b39f010df93233304ab721a7",
+        "logits": "c258f7b670fa6dcdfb30a8aacff19831f8f79af85b50b2c8590b132d3d906d30",
+        "normalization": [
+          36.0,
+          171.0,
+          100.0,
+          29.651999999999997
+        ],
+        "stack": "230a480a1828f651c110ea0d1c080d1bd2fadd299bddbdfa1b3c988f0540189a"
+      },
+      "pin": {
+        "geometry": "009ddc714442702ff6099b68e23628be3fe8d3babe1b41579c465886fce7242f",
+        "logits": "800c0f69cdc5976d74bbc28ee596bed5567b8aafc38f8652c04d1b22237a018a",
+        "normalization": [
+          36.0,
+          171.0,
+          100.0,
+          29.651999999999997
+        ],
+        "stack": "3ec5a7760f9705271e1d551a9ecb8a97d2cb7d608961b2f9738d4064c2e95591"
+      },
+      "reference": {
+        "geometry": "b1ac8bcdbac2a7ac35d0eb4a17f2de3504fafc163551bfab8b6b711479ac0e23",
+        "logits": "fdaccc99f9f4c2d2e7ea24205538cf0265c3e809a7b626e07fb4060a8b2c6b6a",
+        "normalization": [
+          36.0,
+          171.0,
+          100.0,
+          29.651999999999997
+        ],
+        "stack": "58ff02bd69e1301f81e01d394e915d63163dab05abeb6dd1b788255b2a83a108"
+      },
+      "repair": {
+        "geometry": "29d32b6dceb93974f133d59de86aa88455fa20091fb5a16ebff29567b84163e0",
+        "logits": "7a11b58ab1767574837d7140f3344a4273f0e6ed564e42eb06dc9d15b3f163ef",
+        "normalization": [
+          36.0,
+          171.0,
+          100.0,
+          29.651999999999997
+        ],
+        "stack": "920e116e6329c4ea64057490c8f17caac6f2e4a023060679c82faf93625e3e5b"
+      }
+    },
+    "scroll": "PHerc1447",
+    "winding": "w060"
+  },
+  "dev-w060-08": {
+    "case": "dev-w060-08",
+    "readers": {
+      "auto": {
+        "geometry": "ea777b5d80dbf60e2cb575f264525213d0bac9e6e724f0a8d447c452139eafe3",
+        "logits": "cb47a9ac2d88755c37e478b7ab730ba545fdbd9cfbf12ad55359b3867a3232f4",
+        "normalization": [
+          0.0,
+          156.0,
+          101.0,
+          26.686799999999998
+        ],
+        "stack": "cde8ff59e46445b61a25a88e10e8d4362cdd12b948d279be1da9b3da30cbbede"
+      },
+      "bit": {
+        "geometry": "6f4c7724a11609c696aceeb31005150f441dabfcfb5e6d3f20a09caaf1784715",
+        "logits": "ff6b1fe7912a65c3edafed271913689cc81fb153a345483f9e4ea90bd0a744c3",
+        "normalization": [
+          0.0,
+          156.0,
+          101.0,
+          26.686799999999998
+        ],
+        "stack": "17f5bc5d625ae8c242617774f17f4c2300a28c75f7ad575ce10a7b9f8493fdf4"
+      },
+      "guided": {
+        "geometry": "d78e0c1609ff55e173cd70cbe11102f8afbfcdb338fdd79b829efd5d46fc9208",
+        "logits": "5f7c4dd108badde0fc7c3a343d3c4ca5b639e0c6d027263adb6272f1a3d75769",
+        "normalization": [
+          0.0,
+          157.0,
+          100.0,
+          26.686799999999998
+        ],
+        "stack": "251845e1faf5ddcd3988d5b2ef28fa16346267532d4570f587b9d40337c6d083"
+      },
+      "pin": {
+        "geometry": "a6fe8287dfdf0d46f0c23865a71cf024b2f3f4c6e8752d469adab6f821ceecf5",
+        "logits": "ec03fd097850df7e1ad0d7a44bc1bf785a20f082b4b70a85e87469407e5d1f2e",
+        "normalization": [
+          0.0,
+          157.0,
+          101.0,
+          26.686799999999998
+        ],
+        "stack": "012bf17813306c8ca1935600cf2f944b7cdf1ce0a09407ca6db648885d213886"
+      },
+      "reference": {
+        "geometry": "aefa1b1b0e355d50da6766c27fba3571b1953d8e515186926e1afb9055d34ec8",
+        "logits": "5fcb812b2ae745b736a359834fda927a8c4f975dc9381767f58c417a7f6e4411",
+        "normalization": [
+          0.0,
+          157.0,
+          101.0,
+          26.686799999999998
+        ],
+        "stack": "984cb8c1cad4b04483d44ce2963cbb43006c975caf1597fa2783d3c287a34b02"
+      },
+      "repair": {
+        "geometry": "ed3fed559ca8a6a24f0c7865f0caa8eed20c91ef6936982b4ce4d19060019db9",
+        "logits": "390bdcf5ac1d4b1deb5de168b72df4a51835738c27ea78af47b688a19ab631b6",
+        "normalization": [
+          0.0,
+          156.0,
+          101.0,
+          26.686799999999998
+        ],
+        "stack": "a1f8d826b0f2d573bd2a39c2c85ce72baee3912cbb84c190c6a79f2a038e820c"
+      }
+    },
+    "scroll": "PHerc1447",
+    "winding": "w060"
+  },
+  "dev-w060-09": {
+    "case": "dev-w060-09",
+    "readers": {
+      "auto": {
+        "geometry": "4a3a992ad76c8fe33072ef9aa570b782085175c1b1a6fb31b16138943b016673",
+        "logits": "a68ba7d6bb263a159ddb6f12c2f6ada37b84c2a6cd2e612ad4d063fb5e9c18f7",
+        "normalization": [
+          0.0,
+          157.0,
+          103.0,
+          31.1346
+        ],
+        "stack": "d3cffbd3d1670c5cf2576833a5dabfba1a1ca481032576f9d4cade155af6c29c"
+      },
+      "bit": {
+        "geometry": "342153d2cf135847e23c7b65756fc4603e1e648fd604d40344398632c033429e",
+        "logits": "841d8e2e3a4720b0ad2b56921cace13caf216c6d43f208f36c774d492072933d",
+        "normalization": [
+          0.0,
+          157.0,
+          103.0,
+          31.1346
+        ],
+        "stack": "1bfc670c1a8c32fa4180813255d2067a2cbfa08cf1d9c138a845967c2a2d0675"
+      },
+      "guided": {
+        "geometry": "eb249ee9481fee5fd4fb4f3a80af48efbf78452ce5d977b1828512e37548e689",
+        "logits": "fb77067ee6ac319af8923af24a1e20a8f0b18719ceee4d28179af5bcbbfb6f49",
+        "normalization": [
+          0.0,
+          157.0,
+          103.0,
+          31.1346
+        ],
+        "stack": "86804b4b5643ddee2e7a443ddab068e0046ec7f4e3c231bab909916fc225617d"
+      },
+      "pin": {
+        "geometry": "7f437723a3e6d8a0df4344922c5900b3b7fb1df067bd726f49804e7e5b1627af",
+        "logits": "dcf5dac56b5e8b3263b44b44253596977eb216a2ea6fb78222f8c1214f619401",
+        "normalization": [
+          0.0,
+          157.0,
+          103.0,
+          31.1346
+        ],
+        "stack": "d0db6425c99d39f579e12a5f3c127e2283942c2cf9b5e4f83580dd114560ca8d"
+      },
+      "reference": {
+        "geometry": "ff1b087da55f3787940e19ceb316754b68cb0672b76386d629bfd3d9c5a970aa",
+        "logits": "28aa3e658d193b0641db7f2a5d13ff5311e94a1c2e3628ced1d03e2864dd55f7",
+        "normalization": [
+          0.0,
+          157.0,
+          103.0,
+          31.1346
+        ],
+        "stack": "70bcbaa48ab3ec062ac5c745f9dc250f4ce561e192aa4c4461136fb9ffb5f7f8"
+      },
+      "repair": {
+        "geometry": "cdbeb4f7bd9172c4fdbf689a15817e07644e4063110e6f9e2d2eab8bd71a6859",
+        "logits": "e158e3a53c69757f43b2eb2e89c94207ef1f1ee9b4dd149a0dd93a46e3e58826",
+        "normalization": [
+          0.0,
+          157.0,
+          103.0,
+          31.1346
+        ],
+        "stack": "43dce923b954bcc623585b0ccf95cab5cba3a382002fa34e84d5840f7fb0d347"
+      }
+    },
+    "scroll": "PHerc1447",
+    "winding": "w060"
+  },
+  "dev-w060-10": {
+    "case": "dev-w060-10",
+    "readers": {
+      "auto": {
+        "geometry": "b31cecadca121afb42f804414b8107ce0d0f14fee58238976280039b001d418f",
+        "logits": "094e6da584100b52188bdc01634c9c035c9d6ff0b0084883b4bc8f511f1a834c",
+        "normalization": [
+          0.0,
+          157.0,
+          104.0,
+          29.651999999999997
+        ],
+        "stack": "f89f95c2cfdf4b79aa355db1f4b1f3cea8c65e15dacc0c37c3c37be20ae7f911"
+      },
+      "bit": {
+        "geometry": "a077d9cbfa2266ed5243480ed53017f80f5fd7d84c55160225380cc159e882fe",
+        "logits": "7ffbe2d15db0542682603d59b40afd0ca5a4242779b8d808b8d2f1f961fa6342",
+        "normalization": [
+          0.0,
+          157.0,
+          105.0,
+          29.651999999999997
+        ],
+        "stack": "6e25fe47f794978e16b573adbfba477d3ca77b87c124a51a8d9e2458fd4249e3"
+      },
+      "guided": {
+        "geometry": "682b2623b41ce934f86dddc648ca563a0c9fed61792e4597efca3f1776bd3988",
+        "logits": "b952b43abecc772a907d7dca3e67748e72513f76e4101322c6289a9c3dbf4c5f",
+        "normalization": [
+          0.0,
+          157.0,
+          104.0,
+          29.651999999999997
+        ],
+        "stack": "e37ac2208cc1f512646d65133a44e020713561946304227ceef656190513213f"
+      },
+      "pin": {
+        "geometry": "bda4b36a1dadee97d37789af5b6db2c86e196bdd1927aecd9e7081ea45c638c0",
+        "logits": "748ee8186c091a93c355ec27abb5de05eb1f4dab6d90cf716aa005bf4db82ca2",
+        "normalization": [
+          0.0,
+          157.0,
+          104.0,
+          29.651999999999997
+        ],
+        "stack": "87f76122ba64dd7f4895db81bc160f35b77f1cecd296dd698b9362d6bb6fcb1b"
+      },
+      "reference": {
+        "geometry": "84e63494ccf9a49b1d905d3429cc0540a7d65f45b7dcde8084179edb66cfdb8a",
+        "logits": "ebcbf8fa9be3f919320698c3e3fbb4bda9a8a3d7069b59dc558114bf6f4be958",
+        "normalization": [
+          0.0,
+          158.0,
+          104.0,
+          29.651999999999997
+        ],
+        "stack": "4a5b65f0cd3e7717451f2f57c94d2715fb46a6eb43c265c781ccec6aee084cfb"
+      },
+      "repair": {
+        "geometry": "604f0c28345b065979e49cb1721089e111ad82a5e18e3a6626d048b5cf7ece6c",
+        "logits": "0005e653928ce3a25258de24ae528f08332b1928b0a69babf7d00da087f4ece7",
+        "normalization": [
+          0.0,
+          157.0,
+          104.0,
+          29.651999999999997
+        ],
+        "stack": "94de4163e68665fb2898e8175ecead3499a02e8c8f5753a698d64fa579455a40"
+      }
+    },
+    "scroll": "PHerc1447",
+    "winding": "w060"
+  },
+  "dev-w060-11": {
+    "case": "dev-w060-11",
+    "readers": {
+      "auto": {
+        "geometry": "26c8a39949b6432ebac51cefd76c3343511e4aeb144a83a1f7bb0933cffe0257",
+        "logits": "c81b89477ac1bec0e24b6aef840d692a4797e2f151087cbbe6bfb9c438521dab",
+        "normalization": [
+          0.0,
+          192.0,
+          104.0,
+          32.6172
+        ],
+        "stack": "da7256a15216695e3a71c5602f1595d70fd02c8fdc9dcf52dd4aeff5c246362a"
+      },
+      "bit": {
+        "geometry": "7d69aa06962a54c8b69ed3a5d80abd3abbf38fc0cc86d8e6f2be2a56f8bb453c",
+        "logits": "99107737e04d046d7e629a28834155d50c9648574fb3dbdc0f13330427b1c076",
+        "normalization": [
+          0.0,
+          192.0,
+          104.0,
+          32.6172
+        ],
+        "stack": "da00bc8fd24c4503fbf65b6cb0aae7a0acd2edca6f07f12731065d5a9356ee82"
+      },
+      "guided": {
+        "geometry": "bc1e2ba63f04690d9dc1485fbb700982bf369b80529bc88ed4cbaf559f3a7b6c",
+        "logits": "8dd3b2c33216e6b859cf79fede019673e5894a0cd296f463fdbe6041219fbf75",
+        "normalization": [
+          0.0,
+          191.0,
+          103.0,
+          32.6172
+        ],
+        "stack": "9f7f6fe96912be1e70af65b916f97fc863789155cf8c59d5f3f150adb9c1f9fa"
+      },
+      "pin": {
+        "geometry": "b5fa0bcc689bf834ae61ea0694cb5abdbf3a7ca177272bde56dbc34fbb95ad3a",
+        "logits": "6964b15bd1d733ef3a687576aefe3acf5137dab84fc5d954729dd795e41415c4",
+        "normalization": [
+          0.0,
+          192.0,
+          104.0,
+          32.6172
+        ],
+        "stack": "ebbae08693743e102d4d81274763c1fbde43c93a2e328546de32177506167bba"
+      },
+      "reference": {
+        "geometry": "000087a3d26b0295bd56372f700da881949234dce3947739d03eef6f3c581014",
+        "logits": "79df9ba4bffcdb048501696c949a0b56834dfb06b5c5a58912bf094505542a26",
+        "normalization": [
+          0.0,
+          192.0,
+          104.0,
+          32.6172
+        ],
+        "stack": "62d6bf8115496e5c5cd56711e7d1c71830adf7f15b3715eef842b06e59e2702b"
+      },
+      "repair": {
+        "geometry": "fa9f6e9b86d5cbe3410b20bb273b6e0d386d6627347b5c532cbd674b00419247",
+        "logits": "00a1d4d043e882b008d3dea842c28201b3126325a8571b1590383e254cd27d12",
+        "normalization": [
+          0.0,
+          191.0,
+          103.0,
+          34.099799999999995
+        ],
+        "stack": "717bcb1cf53d87897b5235031d39b3b741adec00cc62819ce32d69e80c7d0737"
+      }
+    },
+    "scroll": "PHerc1447",
+    "winding": "w060"
+  },
+  "dev-w060-12": {
+    "case": "dev-w060-12",
+    "readers": {
+      "auto": {
+        "geometry": "29c86a5ff754eddf69877123ad9bdbfce6292369f58c8c5c6deb2424059cfe15",
+        "logits": "b8e09417d406e8282d5a37ddecb102c58b8f8b3c42e806592bc4aea0b3f97b4c",
+        "normalization": [
+          0.0,
+          169.0,
+          103.0,
+          29.651999999999997
+        ],
+        "stack": "4f23067cf5e2deb4c01fe7af96fe75f95a125e334c388771a23a4c002c599164"
+      },
+      "bit": {
+        "geometry": "c0c48822ca7b732c731e037b6c76db2a7c15afd881568b77c2332633bd078545",
+        "logits": "963a74e926260f19cd0c64040c71c35c52acdecb7f89d0da2216ba6774444152",
+        "normalization": [
+          0.0,
+          169.0,
+          103.0,
+          29.651999999999997
+        ],
+        "stack": "e41655344529b41149b0347465013cd683cdb47081cd2f521146c75320dd87c2"
+      },
+      "guided": {
+        "geometry": "fa9c960d6801471d12b5a51f6594fb421647dc2fb10d3f4be5e74ad3ad003b56",
+        "logits": "544ee03e6cb232e73dc79d72c05c83ef5c0caadcb43d2f0e20bb121555ba008a",
+        "normalization": [
+          0.0,
+          170.0,
+          102.0,
+          31.1346
+        ],
+        "stack": "dfb32ce133bfb22cc1c31bfb482c834a8538fa397d608edc91db5cde372cf765"
+      },
+      "pin": {
+        "geometry": "2e069728ac3edab18d4aff283c4765947eff1689a82596bf7788dc05b480f2e8",
+        "logits": "c38f7c70e978683c395505772c2f5e54401668b39a6bad96b3cb5b580992af16",
+        "normalization": [
+          0.0,
+          169.0,
+          103.0,
+          29.651999999999997
+        ],
+        "stack": "b057ab103e1939131d92f075c8a8ae7ecb103960a09bf074ef036a7e23fa0c2d"
+      },
+      "reference": {
+        "geometry": "df940d94ef5733f61a380b4f53bc024da4b37da22d2c3b1d6fc726eabece7676",
+        "logits": "e5ab541ce874412c9c5f4c56f1384b4f8cdddbe09b436c97ab26fcbaa6cbcc76",
+        "normalization": [
+          0.0,
+          169.0,
+          103.0,
+          29.651999999999997
+        ],
+        "stack": "4f730195ccc331ded3213bc4bdbcd9c9b689bddd3ad175c903630f18dfb808ca"
+      },
+      "repair": {
+        "geometry": "7962ccf36bfa8d169ef45a75a524b9ce8aaa2b5b0b6689db6918d3823079a80c",
+        "logits": "f36776633ded328fbdc66787904fa6a1fa52c802ae3b718c9f0ef1245053d105",
+        "normalization": [
+          0.0,
+          169.0,
+          103.0,
+          29.651999999999997
+        ],
+        "stack": "2254bf0b0d35b304c13c2f1ecf7b90064dc101dcc87872b9618b2f1b3ba39e36"
+      }
+    },
+    "scroll": "PHerc1447",
+    "winding": "w060"
+  }
+}

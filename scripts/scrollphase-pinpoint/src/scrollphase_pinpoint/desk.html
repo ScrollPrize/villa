@@ -1,0 +1,147 @@
+<!DOCTYPE html><html lang="en"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; img-src data:; style-src 'unsafe-inline'; connect-src 'none'; font-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'">
+<title>Pinpoint · Surface review</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#eef1ef;color:#172b2e;font:15px/1.43 -apple-system,BlinkMacSystemFont,"Segoe UI",Arial,sans-serif;font-variant-numeric:tabular-nums}header{background:#0c2e32;color:#fcfbf4;border-bottom:4px solid #62daca}main,.bar{max-width:1450px;padding:0 clamp(14px,3vw,43px);margin:auto}.bar,.line,.pair,.spread,.legend,.stepper,.radio{display:flex;align-items:center;gap:12px;flex-wrap:wrap}.bar,.spread{justify-content:space-between}.bar{min-height:68px;padding-block:10px}.brand{font-size:20px;font-weight:650;letter-spacing:-.6px}.mark{width:32px;height:32px}header small{color:#bce2db}b,strong{font-weight:650}.mono,code,output{font-family:ui-monospace,SFMono-Regular,Consolas,monospace}.mono,code{overflow-wrap:anywhere;font-size:12px}.tag,.cap{font-size:11px;text-transform:uppercase;letter-spacing:1.45px;font-weight:700}.cap{color:#53706d}.tag{color:#a6f3df;border:1px solid #55817d;border-radius:5px;padding:5px 9px}h1,h2,h3,p{margin:0}h1{font-family:Georgia,serif;font-weight:400;letter-spacing:-1.1px;font-size:clamp(27px,3.2vw,40px);line-height:1.12}h2{font-size:17px;letter-spacing:-.25px}h3{font-size:14px}small,.note,.copy,summary{font-size:13px;color:#46635f}.intro{padding:22px 0 18px}.intro p{margin-top:6px}.intro .mono{font-size:13px}.stage{display:grid;grid-template-columns:minmax(0,1fr) 340px;gap:16px;align-items:start}.box{background:#fff;border:1px solid #d1dcda;border-radius:12px;min-width:0;overflow:hidden}.pad{padding:16px}.pair{gap:8px}button,select{font:inherit;line-height:1.1;color:#153a3b;background:white;border:1px solid #b7c9c6;border-radius:7px;padding:10px 13px;min-height:38px;cursor:pointer;touch-action:manipulation}button:hover,select:hover{background:#ecf7f4;border-color:#388179}button[aria-pressed=true]{color:white;background:#145451;border-color:#145451}button:disabled{opacity:.45;cursor:default}button:focus-visible,summary:focus-visible,select:focus-visible,input:focus-visible,canvas:focus-visible{outline:3px solid #ca710d;outline-offset:3px}input[type=checkbox],input[type=range]{accent-color:#00776f}label{cursor:pointer}input[type=checkbox]{width:16px;height:16px;vertical-align:middle;margin:0 5px 0 0}.viewhead{padding:13px 16px 10px;min-height:56px}.viewhead .note{font-size:12px}.dark{background:#071519;color:#fff}.duo{display:grid;grid-template-columns:1fr 1fr;gap:1px;background:#37494b}.duo>div{min-width:0}.frame{padding:10px 12px 8px;display:flex;flex-direction:column;gap:7px}.frame .spread{gap:3px}.frame small{color:#b6caca}.frame b{font-size:13px}.pill{font:11px ui-monospace,monospace;color:#b5fff1;border:1px solid #316462;padding:3px 6px;border-radius:3px}canvas{display:block;width:100%}.square{aspect-ratio:1.18;max-height:46vh;background:#081316}.legend{padding:10px 15px 11px;gap:8px 15px;font-size:12px;color:#d6e4e1}.key{display:inline-block;height:3px;width:18px;background:var(--color);vertical-align:middle;margin-right:5px}.legend .key.dot{width:9px;height:9px;border-radius:2px}.section{border-top:1px solid #dde7e4;padding:14px 16px}.section p{margin:5px 0}.stepper{gap:6px}.stepper button{min-width:42px;padding-inline:7px;font-size:18px}.stepper input{flex:1;min-width:60px;width:100%;height:28px}.depth{font-size:26px;color:#005a56;letter-spacing:-1px}.depthCtl{padding:14px 16px 16px}.track{height:134px;touch-action:pan-x;cursor:crosshair;border-radius:5px;background:#111d21;margin:10px 0 8px}.smalltabs button{font-size:12px;padding:7px 11px;min-height:32px}.row{display:grid;grid-template-columns:1fr 1fr;gap:10px}.stat{background:#f2f7f5;border-radius:7px;padding:9px 11px}.stat b{display:block;font-size:22px;line-height:1.2;letter-spacing:-.5px}.stat small{display:block;font-size:12px}.wide{width:100%;font-weight:650}.primary{background:#006c61;color:white;border-color:#006c61}.primary:hover{background:#005047;color:white}.warning{background:#fff6de;border:1px solid #eed399;color:#764d12;font-size:13px;border-radius:6px;padding:11px}.ok{background:#e5f5f2;color:#075d57;border:1px solid #b5dcd4}.rail{display:grid;gap:14px}.v{display:grid;gap:9px}.grid3{display:grid;grid-template-columns:repeat(3,1fr);gap:6px}.grid3 button{padding:8px 4px;font-size:14px}.proof{display:grid;grid-template-columns:145px 1fr;gap:16px;align-items:center}.proof canvas{aspect-ratio:1;background:#13262c;border-radius:6px}.note{line-height:1.5}.section .cap,.pad .cap{color:#466b67}.boldnum{font-size:24px;letter-spacing:-.8px;color:#164c49}details{margin-top:12px}summary{cursor:pointer;font-weight:bold}details p{margin-top:8px}footer{font-size:12px;color:#486462;padding:20px 0 30px}.warnText{color:#8d4806}.stack{display:grid;gap:14px;min-width:0}.name{max-width:400px;text-align:right;overflow-wrap:anywhere}.fn{font-size:12px;line-height:1.45;color:#b7cfca}.hint{font-size:12px;line-height:1.5;color:#4b6663}.strip{padding:0 16px 15px}.action button{font-size:14px;text-align:left}.action button.primary{text-align:center}.chip{font-size:12px;border-radius:4px;padding:4px 7px;background:#dbece8;color:#235b56}.tab{font-size:13px}.bar small{line-height:1}.tight{line-height:1.25}#outcome{word-break:break-word}.break{overflow-wrap:anywhere}.hi{color:#157367}#ready{font-weight:700}.smalltabs{gap:5px}
+@media(max-width:980px){.stage{grid-template-columns:minmax(0,1fr) 297px;gap:10px}.frame{padding:7px}.pad,.section,.depthCtl{padding:12px}.proof{grid-template-columns:115px 1fr}.frame .pill{display:none}}
+@media(max-width:780px){.stage{display:flex;flex-direction:column}.stack,.rail{width:100%}.stack{display:contents}.rail{display:contents}.imagecard{order:1}.controls{order:2}.proofcard{order:3}.action{order:4}.headernote{display:none}.intro{padding:15px 0}.name{text-align:left}.square{max-height:none;aspect-ratio:1}.note{font-size:13px}.legend{gap:10px}.track{height:139px}.frame b{font-size:12px}.proof{grid-template-columns:clamp(100px,27vw,165px) 1fr}.bar{min-height:58px}.frame{padding:7px 4px}.frame small{font-size:11px}button{min-height:42px}.smalltabs button{min-height:38px}.viewhead{gap:6px}.stepper button{min-height:45px}}
+@media(max-width:390px){.brand{font-size:18px}.bar .tag{font-size:10px;letter-spacing:1px}.frame small{display:none}.proof{display:block}.proof canvas{max-width:190px;margin:0 auto 9px}.smalltabs button{padding-inline:8px}.line{gap:7px}main,.bar{padding-inline:10px}}
+</style></head>
+<body><header><div class="bar"><div class="line"><svg viewBox="0 0 38 38" class="mark" aria-hidden="true" fill="none" stroke="#7beed7" stroke-width="2.3"><path d="M2 12q10-11 19-6t15-1M2 21q11-11 20-6t14-1M2 30q10-11 19-6t15-1M20 18v16"/><circle cx="20" cy="13" r="4" fill="#f4b76b" stroke="#0c2e32"/></svg><span class="brand">Scrollphase Pinpoint</span><small class="headernote">Local surface review</small></div><div class="tag" id="kind">Offline · CT</div></div></header>
+<main><div class="intro spread"><div><h1>Follow the sheet</h1><p class="copy">Move one point along the normal. Check how the full patch changes.</p></div><div class="name"><b id="name"></b><div class="mono" id="dims"></div></div></div>
+<div id="ready" role="status">Loading local measurements…</div>
+<div class="stage"><div class="stack"><section class="box imagecard">
+<div class="viewhead spread"><h2>Surface and section</h2><div class="pair"><label class="tab"><input id="lines" type="checkbox" checked>Traces</label><label class="tab"><input id="blocked" type="checkbox" checked>Warnings</label><select id="slice" class="tab" aria-label="Axial slice"></select></div></div>
+<div class="duo"><div class="frame dark"><div class="spread"><b>Surface texture</b><small>CT on mesh</small></div><canvas id="texture" class="square" role="img" aria-label="CT texture re-sampled on the proposed surface"></canvas><div class="spread"><span class="pill" id="frame">0.0 vx</span><small id="layer"></small></div></div>
+<div class="frame dark"><div class="spread"><b>Axial section</b><small>Native XY</small></div><canvas id="section" class="square" role="img" aria-label="Same CT section with input, Repair and selected contours"></canvas><div class="spread"><span class="pill" id="z"></span><small id="origin"></small></div></div></div>
+<div class="legend dark"><span><i class="key" style="--color:#ffb653"></i>Input</span><span><i class="key" style="--color:#b7b9ff"></i>Repair 1.0</span><span><i class="key" style="--color:#40f4dc"></i>Preview</span><span><i class="key dot" style="--color:#ff568b"></i>Always low</span></div>
+<div class="depthCtl"><div class="spread"><h2>Through the pin</h2><div class="pair smalltabs"><button id="row" aria-pressed="true">Along row</button><button id="col" aria-pressed="false">Along column</button></div></div>
+<canvas id="track" class="track" tabindex="0" aria-label="Choose a signed depth. Use up and down arrows for half a voxel, or click the section." role="slider" aria-valuemin="-24" aria-valuemax="24" aria-valuenow="0"></canvas>
+<div class="spread"><p class="hint">Select a height on the vertical guide. The turquoise curve shows its effect across the patch.</p><span id="level" class="mono"></span></div></div>
+</section>
+<section class="box pad proofcard"><div class="spread"><h2>What a single adjustment cannot reach</h2><span id="proofTag" class="chip"></span></div><div style="height:10px"></div>
+<div class="proof"><canvas id="map" role="img" aria-label="Map of directional constraints and unreachable points"></canvas><div class="v"><div><b class="boldnum" id="minimum"></b><span id="statement"></span></div>
+<p class="note" id="why"></p><p class="note">One correction has one sign. The bound covers any pin position and every depth within ±24 voxels. A dark measurement can also mean weak contrast or a real tear.</p></div></div>
+<div class="legend dark" style="border-radius:6px;margin-top:12px"><span><i class="key dot" style="--color:#ff568b"></i>Neither direction</span><span><i class="key dot" style="--color:#67dac7"></i>Requires positive</span><span><i class="key dot" style="--color:#ffc06b"></i>Requires negative</span><span><i class="key dot" style="--color:#49606a"></i>Undetermined</span></div>
+<details><summary>How to interpret this bound</summary><p class="note">Each ray is divided into half-voxel intervals. The highest measured voxel in every interpolation box bounds every trilinear sample it can contain. A ray whose upper bound stays below the cutoff cannot reach the cutoff. A missing measurement never proves a low reading. The lower bound adds the count impossible in either direction to the smaller of the two opposing groups. This does not prove sheet identity or ink. The threshold is fixed per review.</p></details></section>
+</div>
+<aside class="rail"><section class="box controls"><div class="pad v">
+<div class="spread"><h2>1 · Set the depth</h2><output class="depth" id="offset" for="slider"></output></div>
+<div class="stepper"><button id="dec" aria-label="Decrease by half a voxel">−</button><input aria-label="Pin displacement in voxels" type="range" id="slider" min="-24" max="24" step="0.5" value="0"><button id="inc" aria-label="Increase by half a voxel">+</button></div>
+<div class="grid3"><button data-set="-3">−3 vx</button><button data-set="0">Reset</button><button data-set="3">+3 vx</button></div>
+<p class="note">Try both sides. Zero shows the unassisted proposal. A darker trace alone cannot identify the correct layer.</p></div>
+<div class="section v"><div class="spread"><span class="cap">Effect of this pin</span><span class="mono" id="size"></span></div>
+<div class="row"><div class="stat"><b id="moved"></b><small>Moved ≥1 vx</small></div><div class="stat"><b id="low"></b><small>Below cutoff</small></div></div><p class="hint" id="changes" aria-live="polite"></p>
+<div class="warning" id="warning"></div>
+<details><summary>Point and scan coordinates</summary><p id="xyz" class="mono"></p><p class="note" id="ct"></p><p class="note" id="region"></p></details>
+</div>
+</section>
+<section class="box pad v action"><h2>2 · Save a decision</h2>
+<p class="note">Choose what the exporter should do. The original stays untouched.</p>
+<button id="adjust" data-act="adjust" aria-pressed="false">Use the preview</button>
+<button id="leave" data-act="leave-open" aria-pressed="false">Preview, leave unreachable knots open</button>
+<button id="reopen" data-act="reopen" aria-pressed="false">Original, reopen only unreachable knots</button>
+<button data-act="repair" aria-pressed="false">Use Repair 1.0</button>
+<button data-act="keep" aria-pressed="false">Keep the input</button>
+<button id="save" class="primary wide" disabled>Save decision JSON</button>
+<div id="outcome" role="status" class="note">No decision selected.</div>
+<details><summary>How to export the mesh</summary><p class="note">Use the command from the guide with your original chart, M7 and CT arrays, review folder and decision JSON. It rechecks the inputs, proposed coordinates and page, then writes a new tifxyz. An example page is for inspection only.</p><p class="mono" id="hash"></p></details></section></aside></div>
+<footer class="spread"><span>Pinpoint 0.1 · Local processing · No data leave this page</span><span>Intensity scale 0–255 · Voxels in level-zero CT</span></footer></main>
+<script id="data" type="application/json">__REVIEW__</script>
+<script>
+'use strict';
+const $=id=>document.getElementById(id), set=(id,text)=>{$(id).textContent=String(text)};
+const D=JSON.parse($('data').textContent),F=D.ready,H=D.size[0],W=D.size[1],i=D.pin[0],j=D.pin[1], G=D.limits;
+const pos=v=>(v>0?'+':'')+v.toFixed(1),int=v=>Number(v).toLocaleString('en-US');
+let step=48, across=true, action=null, setup=false, live;
+const load=async source=>{let im=new Image();im.src=source;await im.decode();return im};
+let atlas,row,col,sections;
+const colors=['#152729','#49606a','#ffc06b','#67dac7','#ff568b'];
+function board(id){
+ const el=$(id), f=Math.min(window.devicePixelRatio||1,2.5),r=el.getBoundingClientRect();
+ el.width=Math.max(1,Math.round(f*r.width));el.height=Math.max(1,Math.round(f*r.height));
+ const ctx=el.getContext('2d');ctx.scale(f,f);
+ ctx.fillStyle='#081316';ctx.fillRect(0,0,r.width,r.height);return [ctx,r.width,r.height];
+}
+function contain(ctx,w,h,u,v,pad=0){
+ const scale=Math.min((w-2*pad)/u,(h-2*pad)/v),x=(w-u*scale)/2,y=(h-v*scale)/2;
+ ctx.translate(x,y);ctx.scale(scale,scale);return scale;
+}
+function point(ctx,x,y,scale){
+ ctx.lineWidth=2.2/scale;ctx.strokeStyle='#081316';ctx.beginPath();ctx.arc(x,y,6/scale,0,2*Math.PI);ctx.stroke();ctx.strokeStyle='#fffeef';ctx.lineWidth=1.4/scale;ctx.stroke();ctx.beginPath();ctx.moveTo(x-3/scale,y);ctx.lineTo(x+3/scale,y);ctx.moveTo(x,y-3/scale);ctx.lineTo(x,y+3/scale);ctx.stroke()
+}
+function draw(){
+ if(!setup)return;
+ const item=F[step], cut=+$('slice').value, sl=D.cuts[cut],show=$('lines').checked;
+ const [a,w,h]=board('texture'),tw=D.atlas.w, th=D.atlas.h, s=contain(a,w,h,tw,th,2);
+ a.filter='contrast(145%) brightness(118%)';a.drawImage(atlas,(step%10)*tw,Math.floor(step/10)*th,tw,th,0,0,tw,th);a.filter='none';
+ if(show){a.strokeStyle='#ffffffa0';a.lineWidth=1/s;a.setLineDash([5/s,4/s]);a.strokeRect(14,14,(W-8)*4,(H-8)*4);a.setLineDash([])}
+ if($('blocked').checked){a.fillStyle='#ff568bd9';D.support.forEach((r,u)=>r.forEach((v,l)=>{if(v===4)a.fillRect(l*4-2,u*4-2,4,4)}))}
+ point(a,j*4,i*4,s);
+ const [b,cw,ch]=board('section'),u=contain(b,cw,ch,sl.w,sl.h,2);
+ b.filter='contrast(145%) brightness(118%)';b.drawImage(sections[cut],0,0);b.filter='none';
+ function route(points,stroke,lw){b.beginPath();for(const [x,y,q,r] of points){b.moveTo(x+.5,y+.5);b.lineTo(q+.5,r+.5)}b.strokeStyle=stroke;b.lineWidth=lw/u;b.lineCap="round";b.stroke()}
+ if(show){route(sl.source,'#ffb653',2.3);route(sl.original,'#b7b9ff',1.8);if(!item.error)route(item.curves[cut],'#40f4dc',1.55)}
+ set('z','z '+sl.z+(sl.partial?' · partial':''));set('origin','XY '+sl.origin.join(', '));
+ let [g,iw,ih]=board('track'), start=34,end=iw-10,t=10,bot=ih-10;
+ let stepX=(end-start)/(across?W:H), stepY=(bot-t)/97;
+ g.filter='contrast(155%) brightness(118%)';g.drawImage(across?row:col,start,t,end-start,bot-t);g.filter='none';
+ let cx=start+stepX*((across?j:i)+.5), cy=t+(96-step+.5)*stepY;
+ g.lineWidth=1;g.strokeStyle='#faeecd99';g.setLineDash([3,4]);g.beginPath();g.moveTo(cx,t);g.lineTo(cx,bot);g.moveTo(start,ih/2);g.lineTo(end,ih/2);g.stroke();g.setLineDash([]);
+ g.strokeStyle=item.error?'#ff568b':'#40f4dc';g.lineWidth=2;g.beginPath();
+ const K=across?D.kernel[i]:D.kernel.map(r=>r[j]);K.forEach((v,x)=>g.lineTo(start+(x+.5)*stepX,ih/2-(step-48)*v*stepY));g.stroke();
+ g.font='11px monospace';g.fillStyle='#dce6e5';g.textAlign='right';g.fillText('+24',29,t+7);g.fillText('0',29,ih/2+4);g.fillText('−24',29,bot);
+ point(g,cx,cy,1);
+ let [m,mw,mh]=board('map'),scale=contain(m,mw,mh,W,H,1);
+ D.support.forEach((r,x)=>r.forEach((v,y)=>{m.fillStyle=colors[v];m.fillRect(y,x,1.08,1.08)}));point(m,j+.5,i+.5,scale)
+}
+function choose(act){
+ action=act;
+ for(const el of document.querySelectorAll('[data-act]'))el.setAttribute('aria-pressed',el.dataset.act===act?'true':'false');
+ $('save').disabled=!act||D.example===true;
+ set('outcome',D.example?'Recorded example. Run the local demo to export a new surface.':act?'Decision ready. Exporting creates a separate file.':'No decision selected.');
+}
+function change(value,keep=false){
+ step=Math.min(96,Math.max(0,Math.round((+value+24)*2)));const v=(step-48)/2;let item=F[step];
+ $('slider').value=v;$('track').setAttribute('aria-valuenow',v);$('dec').disabled=step===0;$('inc').disabled=step===96;
+ set('offset',pos(v)+' vx');set('frame',pos(v)+' vx');set('level','CT '+D.profile[step].toFixed(1));
+ set('moved',item.error?'—':int(item.moved));set('low',item.error?'—':int(item.low));
+ const diff=item.low-D.baseline;
+ set('changes',item.error?'Invalid geometry. Choose another depth.':(diff===0?'Same count as zero':int(Math.abs(diff))+(diff<0?' fewer':' more')+' than zero')+' at cutoff '+D.cutoff.toFixed(1)+'.');
+ const issue=G.neither>0;
+ const notice=item.error?'Unavailable · '+item.error:issue?int(G.neither)+' knots cannot reach this cutoff from any pin. Check the pink regions before export.':G.min_unresolved>0?'The patch needs movements in both directions. Inspect the support map.':'No conflict proved at this cutoff. Check the trace in all available sections.';
+ set('warning',notice);$('warning').className='warning '+((!G.min_unresolved&&!item.error)?'ok':'');
+ $('adjust').disabled=!!item.error;$('leave').disabled=!!item.error;
+ $('leave').hidden=$('reopen').hidden=!issue;
+ if(!keep)choose(null);draw();
+}
+async function init(){
+ set('name',D.name);set('kind',D.example?'Recorded · CT':D.name.includes('synthetic')?'Synthetic · Offline':'Local · CT');
+ set('dims','Row '+D.selected[0]+'  ·  Col '+D.selected[1]+'  ·  '+D.box[2]+' × '+D.box[3]+' knots');
+ set('region','The rectangle contained '+int(D.input_count)+' populated positions before review. The surrounding four rings remain fixed.');
+ set('size',int(D.total)+' knots');set('layer','Row '+D.selected[0]+' · Col '+D.selected[1]);
+ set('proofTag','CT cutoff '+D.cutoff.toFixed(1));set('minimum',G.min_unresolved?int(G.min_unresolved):'');set('statement',G.min_unresolved?(' '+(G.min_unresolved===1?'knot':'knots')+' must stay below the CT cutoff'):'No positive lower bound at this cutoff.');
+ set('why',int(G.neither)+' cannot reach it in either direction. '+int(G.must_decrease)+' require a negative move and '+int(G.must_increase)+' a positive one to have any chance of reaching it.');
+ set('hash','Review '+D.key);set('xyz','XYZ '+D.xyz.map(v=>v.toFixed(2)).join(' / ')+' · normal '+D.ray.map(v=>v.toFixed(4)).join(' / '));
+ set('ct','The cross-section rises toward the positive normal. '+(typeof D.scale==='number'?'One voxel = '+D.scale+' µm. ':'')+'The texture samples CT on the mesh at four pixels per knot. Blue-gray means unavailable. The display contrast is fixed.');
+ D.cuts.forEach((s,k)=>$('slice').add(new Option('z '+s.z,k)));
+ [atlas,row,col,...sections]=await Promise.all([D.atlas.png,D.curve,D.column,...D.cuts.map(x=>x.png)].map(load));
+ setup=true;$('ready').hidden=true;change(0);
+ $('slider').oninput=e=>change(e.target.value);
+ $('dec').onclick=()=>change((step-49)/2);$('inc').onclick=()=>change((step-47)/2);
+ for(let el of document.querySelectorAll('[data-set]'))el.onclick=()=>change(el.dataset.set);
+ for(let el of document.querySelectorAll('[data-act]'))el.onclick=()=>choose(el.dataset.act);
+ $('row').onclick=$('col').onclick=e=>{across=e.currentTarget.id==='row';$('row').setAttribute('aria-pressed',String(across));$('col').setAttribute('aria-pressed',String(!across));draw()};
+ for(const n of ['slice','lines','blocked'])$(n).onchange=draw;
+ function scrub(e){let r=$('track').getBoundingClientRect();change((r.height/2-e.clientY+r.top)*48.5/(r.height-20))}
+ $('track').onpointerdown=e=>{e.preventDefault();$('track').focus();$('track').setPointerCapture(e.pointerId);scrub(e)};
+ $('track').onpointermove=e=>{if($('track').hasPointerCapture(e.pointerId))scrub(e)};
+ $('track').onkeydown=e=>{let v=(step-48)/2,k={ArrowUp:v+.5,ArrowRight:v+.5,ArrowDown:v-.5,ArrowLeft:v-.5,Home:-24,End:24,Escape:0};if(Object.hasOwn(k,e.key)){e.preventDefault();change(k[e.key])}};
+ $('save').onclick=()=>{if(!action||D.example)return;const c=(F[step].choices||{})[action]||D.other[action];if(!c)return;
+ let a=document.createElement('a');a.href=URL.createObjectURL(new Blob([JSON.stringify(c,null,2)+'\n'],{type:'application/json'}));a.download='choice-'+D.key.slice(0,10)+'.json';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000);set('outcome','Saved '+a.download+'. Use it with the apply command.')};
+ if(window.ResizeObserver){const watcher=new ResizeObserver(()=>requestAnimationFrame(draw));watcher.observe($('texture'));watcher.observe($('track'))}else window.onresize=draw;
+}
+init().catch(e=>{set('ready','Review could not load. '+e.message);console.error(e)});
+</script></body></html>

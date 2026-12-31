@@ -1,0 +1,36 @@
+{
+  "box": [
+    7,
+    5,
+    24,
+    20
+  ],
+  "changed": 480,
+  "choice": {
+    "action": "adjust",
+    "depth": -3,
+    "patch": "f638da5f2fca422733883275ef77ac4c0cb0e20415af23d10a3dfc3f21d73d64",
+    "review": "da4c1783350ab55dfd9080462f2a9fd73a92129aeb1761a62cf7863eb4c28ffa",
+    "schema": "pinpoint-choice-1"
+  },
+  "exterior": 660,
+  "exterior_sha256": "ec1869fd600b40aedf02eae52170e0d725e83ed6e51f611da87a7655067fe8c2",
+  "input_unchanged": true,
+  "result": {
+    "meta": "0b3a83eedd8070a389df5caf41905ef73105ecca3424e9b243b1b0acd6d12326",
+    "shape": [
+      38,
+      30
+    ],
+    "vertices": "49dd88ba1f791be8a4797cb8f415c36c789aa9d83a02efa1edba2888e1bad3af"
+  },
+  "source": {
+    "meta": "53940f803727c8707a0ff79a4b2bab163bb168976acd7830d8ac3b9728ad1e15",
+    "shape": [
+      38,
+      30
+    ],
+    "vertices": "9f3963b289052e8626b754a1bb4763dc3c767aa5d4b52b24d837cccf1d70a157"
+  },
+  "unresolved": 0
+}

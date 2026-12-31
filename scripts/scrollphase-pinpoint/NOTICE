@@ -1,0 +1,6 @@
+# License scope
+
+The MIT license in `LICENSE` covers the Scrollphase Pinpoint code
+only. Derived data under `evidence/` and `examples/` remain under
+their source terms (CC BY-NC 4.0 and applicable original terms) —
+see `SOURCES.md` for the per-source terms.
