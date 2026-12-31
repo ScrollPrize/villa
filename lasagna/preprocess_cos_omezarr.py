@@ -2439,6 +2439,8 @@ def run_integrate_directions(
 		_pred_shape = tuple(int(v) for v in _pred_check.shape)
 		if len(_pred_shape) != 3:
 			raise ValueError(f"pred-dt array must be 3D (Z,Y,X), got shape {_pred_shape}")
+		if not (_HAS_CUPY or _HAS_EDT):
+			raise ImportError("pred-dt requires CuPy (GPU) or 'edt' package (CPU)")
 		print(f"[integrate_directions] pred-dt={pred_dt_path} shape={_pred_shape}", flush=True)
 		del _pred_check, _pred_shape
 		channel_names.append("pred_dt")
