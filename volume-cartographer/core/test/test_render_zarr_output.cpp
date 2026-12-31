@@ -8,6 +8,7 @@
 
 #include <vc_reader/array.hpp>
 #include <vc_reader/image_write.hpp>
+#include <vc_reader/source_reader.hpp>
 #include <vc_reader/zarr.hpp>
 #include <vc_reader/zarr_write.hpp>
 
@@ -148,6 +149,23 @@ TEST_CASE("vc_render_tifxyz writes, resumes and partitions a Zarr pyramid")
             for (int part = 0; part < 2; ++part)
                 render(parts, "--num-parts 2 --part-id " + std::to_string(part), false);
             CHECK(readLevel(parts / "0") == reference[0]);
+
+            // Three tile rows over four parts: the last part has none, and is not an error.
+            const auto whole = root / "whole-tif", split = root / "split-tif", splitZarr = root / "split-zarr";
+            render(root / "whole-zarr", "--tif-output \"" + whole.string() + "\"");
+            render(splitZarr, "--pre");
+            const std::string splitTif = " --tif-output \"" + split.string() + "\"";
+            for (int part = 0; part < 4; ++part)
+                render(splitZarr, "--num-parts 4 --part-id " + std::to_string(part) + splitTif, false);
+            render(splitZarr, "--num-parts 4 --merge-tiff-parts" + splitTif, false);
+            CHECK(readLevel(splitZarr / "0") == reference[0]);
+            for (const char* name : {"00.tif", "01.tif", "02.tif"}) {
+                CAPTURE(name);
+                const auto expected = vcr::sources::readImage((whole / name).string());
+                const auto merged = vcr::sources::readImage((split / name).string());
+                REQUIRE(merged.nbytes == expected.nbytes);
+                CHECK(std::memcmp(merged.data.get(), expected.data.get(), expected.nbytes) == 0);
+            }
 
             // Rotation forces the on-disk pyramid builder instead of inline accumulation.
             const std::string crop = "--crop-width 256 --crop-height 256";
