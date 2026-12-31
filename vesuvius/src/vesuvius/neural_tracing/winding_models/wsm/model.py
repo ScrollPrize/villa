@@ -104,11 +104,21 @@ def normalize_ct(
         if x_in.dtype not in (torch.uint8, torch.float32, torch.float64):
             x_in = x_in.float()
         x_in = x_in.contiguous()
-        if use_mask:
-            valid = (x_in > 0).contiguous()
-            out = op.batch({"image": x_in, "valid": valid}, targets=_vc_masked_targets())["image"]
-        else:
-            out = op.batch(x_in)
+        try:
+            if use_mask:
+                valid = (x_in > 0).contiguous()
+                out = op.batch({"image": x_in, "valid": valid}, targets=_vc_masked_targets())["image"]
+            else:
+                out = op.batch(x_in)
+        except ValueError as exc:
+            if "CUDA transform is unavailable" not in str(exc):
+                raise
+            x_cpu = x_in.cpu()
+            if use_mask:
+                valid_cpu = (x_cpu > 0).contiguous()
+                out = op.batch({"image": x_cpu, "valid": valid_cpu}, targets=_vc_masked_targets())["image"].to(x.device, non_blocking=True)
+            else:
+                out = op.batch(x_cpu).to(x.device, non_blocking=True)
         return out.float() if out.dtype != torch.float32 else out
 
 
