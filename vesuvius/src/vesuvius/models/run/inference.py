@@ -30,6 +30,7 @@ from vesuvius.models.run.tta import infer_with_tta
 from vesuvius.models.run.patch_writer import BoundedPatchWriter
 from vesuvius.models.run.blending import InMemoryBlender, part_z_range, patches_in_z_range
 from vesuvius.utils.k8s import get_tqdm_kwargs
+from vesuvius.utils.models.helpers import compute_steps_for_sliding_window
 from vesuvius.utils.cli import HyphenUnderscoreParser
 
 
@@ -221,6 +222,18 @@ def _select_evenly_spaced_middle_indices(candidate_indices, limit):
     return [candidates[offset] for offset in selected_offsets]
 
 
+# Targets (by task_type or name) whose channels are directions in space. Mirroring a patch back
+# moves their voxels but does not turn the directions.
+_DIRECTION_TARGETS = ('normals', 'inplane_direction', 'nearest_component', 'structure_tensor',
+                      'surface_frame', 'mutex_')
+
+
+def _direction_targets(targets):
+    """Names of the targets whose channels are directions in space."""
+    return [name for name, config in targets.items()
+            if any(kind in f"{name} {config.get('task_type')}".lower() for kind in _DIRECTION_TARGETS)]
+
+
 class _InferenceDeepSupervisionWrapper(torch.nn.Module):
     """Collapse multi-scale train-time outputs to highest-resolution inference outputs."""
 
@@ -325,7 +338,7 @@ class Inferer():
                  model_path: str = None,
                  input_dir: str = None,
                  output_dir: str = None,
-                 tta_type: str = 'mirroring', # 'mirroring' or 'rotation'
+                 tta_type: str = 'mirroring', # 'mirroring', 'rotation' or 'alternating'
                  # tta_combinations: int = 3,
                  # tta_rotation_weights: [list, tuple] = (1, 1, 1),
                  do_tta: bool = True,
@@ -415,8 +428,8 @@ class Inferer():
                 raise ValueError(f"Invalid part_id {self.part_id} for num_parts {self.num_parts}.")
         if self.overlap < 0 or self.overlap > 1:
             raise ValueError(f"Invalid overlap value {self.overlap}. Must be between 0 and 1.")
-        if self.tta_type not in ['mirroring', 'rotation']:
-             raise ValueError(f"Invalid tta_type '{self.tta_type}'. Must be 'mirroring' or 'rotation'.")
+        if self.tta_type not in ['mirroring', 'rotation', 'alternating']:
+             raise ValueError(f"Invalid tta_type '{self.tta_type}'. Must be 'mirroring', 'rotation' or 'alternating'.")
         if self.max_patches is not None and self.max_patches < 1:
             raise ValueError(f"max_patches must be >= 1 when provided, got {self.max_patches}.")
         if self.chunk_cache_mb < 0:
@@ -634,6 +647,13 @@ class Inferer():
             except Exception as e:
                 raise RuntimeError(f"Warning: Could not automatically determine number of classes via dummy inference: {e}. \nEnsure your model is loaded correctly and check the expected input shape")
             
+        if self.do_tta and self.tta_type == 'alternating':
+            directions = _direction_targets(model_info.get('targets') or self.target_info or {})
+            if directions:
+                raise ValueError(
+                    f"tta_type 'alternating' cannot be used with the target(s) {', '.join(directions)}: their "
+                    "channels are directions in space, which mirroring does not transform. Use --disable_tta.")
+
         swapped = speed_up_3d_convs_on_mps(model, self.device)
         if self.verbose and swapped:
             print(f"MPS: running {swapped} 3D convolutions through 2D kernels")
@@ -1118,6 +1138,15 @@ class Inferer():
         
         return self.output_store
 
+    def _patch_grid_index(self):
+        """For each axis, the index of every patch start in the grid of the whole volume.
+
+        Always the whole volume, so --bbox, --num_parts and skipped patches do not change it.
+        """
+        return [{start: index for index, start in
+                 enumerate(compute_steps_for_sliding_window(size, patch, self.dataset.step_size))}
+                for size, patch in zip(self._original_volume_shape(), self.patch_size)]
+
     def _process_batches(self):
         self.current_patch_write_index = 0
         max_workers = self.writer_workers if self.writer_workers is not None else min(16, os.cpu_count() or 4)
@@ -1137,6 +1166,7 @@ class Inferer():
             print(f"Output store shape: {self.output_store.shape}")
 
         progress_lock = threading.Lock()
+        grid_index = self._patch_grid_index() if self.do_tta and self.tta_type == 'alternating' else None
 
         def to_device(tensor):
             return tensor.to(self.device, non_blocking=(self.device.type == 'cuda'))
@@ -1190,6 +1220,13 @@ class Inferer():
                     # Only perform inference if there are non-empty patches
                     if non_empty_indices:
                         non_empty_input = input_batch[non_empty_indices]
+                        mirror_axes = None
+                        if grid_index is not None:
+                            # Mirror each patch on the axes (-3, -2, -1) where its grid index is odd
+                            mirror_axes = [
+                                tuple(axis - 3 for axis, start in enumerate(batch_data['pos'][i])
+                                      if grid_index[axis][start] % 2)
+                                for i in non_empty_indices]
 
                         with torch.inference_mode(), torch.amp.autocast(
                                 self.device.type, enabled=(self.device.type == 'cuda')):
@@ -1199,7 +1236,8 @@ class Inferer():
                                     non_empty_input,
                                     self.tta_type,
                                     is_multi_task=self.is_multi_task,
-                                    concat_multi_task_outputs=self._concat_multi_task_outputs
+                                    concat_multi_task_outputs=self._concat_multi_task_outputs,
+                                    mirror_axes=mirror_axes
                                 )
                             else:
                                 non_empty_output = self.model(non_empty_input)
@@ -1346,8 +1384,9 @@ def build_parser():
                            'Required when reading from a public bucket while AWS credentials '
                            'are configured for writes to a different bucket.')
     parser.add_argument('--output_dir', type=str, required=True, help='Path to store output predictions')
-    parser.add_argument('--tta_type', type=str, default='mirroring', choices=['mirroring', 'rotation'],
-                      help='TTA type (mirroring or rotation). Default: rotation')
+    parser.add_argument('--tta_type', type=str, default='mirroring', choices=['mirroring', 'rotation', 'alternating'],
+                      help='TTA type (mirroring, rotation or alternating). alternating runs each patch once, '
+                           'mirrored on the axes where its index in the patch grid is odd. Default: mirroring')
     parser.add_argument('--disable_tta', action='store_true', help='Disable test time augmentation')
     parser.add_argument('--num_parts', type=int, default=1, help='Number of parts to split processing into')
     parser.add_argument('--part_id', type=int, default=0, help='Part ID to process (0-indexed)')

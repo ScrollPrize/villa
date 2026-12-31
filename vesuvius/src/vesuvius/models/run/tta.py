@@ -202,6 +202,26 @@ def infer_with_tta_sequential(model,
             return torch.mean(torch.stack(outputs, dim=0), dim=0)
 
 
+def _flip_each(batch: torch.Tensor, mirror_axes) -> torch.Tensor:
+    """Flip each patch of a batch on its own axes."""
+    return torch.stack([torch.flip(patch, dims=axes) for patch, axes in zip(batch, mirror_axes, strict=True)])
+
+
+def infer_with_alternating_mirror(model, inputs: torch.Tensor, mirror_axes,
+                                  *, is_multi_task: bool = False,
+                                  concat_multi_task_outputs=None) -> torch.Tensor:
+    """
+    Run each patch once, mirrored on its own axes, and mirror its output back.
+
+    Args:
+        inputs: Input tensor of shape (B, C, D, H, W) or (B, C, H, W)
+        mirror_axes: For each of the B patches, the axes to mirror as negative dims, e.g. (-3, -1)
+    """
+    outputs = model(_flip_each(inputs, mirror_axes))
+    outputs = _concat_if_multi_task(outputs, is_multi_task, concat_multi_task_outputs)
+    return _flip_each(outputs, mirror_axes)
+
+
 # Global flag to track if batched TTA has failed (to avoid repeated OOM errors)
 _batched_tta_disabled = False
 
@@ -212,7 +232,8 @@ def infer_with_tta(model,
                    *,
                    is_multi_task: bool = False,
                    concat_multi_task_outputs=None,
-                   use_batched: bool = True) -> torch.Tensor:
+                   use_batched: bool = True,
+                   mirror_axes=None) -> torch.Tensor:
     """
     Apply TTA for 3D or 2D models with automatic batched/sequential selection.
 
@@ -221,12 +242,14 @@ def infer_with_tta(model,
 
     - tta_type: 'mirroring' uses 8 flip combinations (batched by default)
                 'rotation' uses axis transpositions (sequential only)
+                'alternating' runs each patch once, mirrored on its own mirror_axes
     - use_batched: If True, try batched TTA first for mirroring (40-60% faster).
                    Falls back to sequential on OOM.
+    - mirror_axes: Only for 'alternating', see infer_with_alternating_mirror.
     """
     global _batched_tta_disabled
 
-    if tta_type not in ('mirroring', 'rotation'):
+    if tta_type not in ('mirroring', 'rotation', 'alternating'):
         raise ValueError(f"Unsupported tta_type: {tta_type}")
 
     ndim = inputs.ndim
@@ -235,6 +258,15 @@ def infer_with_tta(model,
     spatial_dims = ndim - 2
     if spatial_dims not in (2, 3):
         raise ValueError(f"infer_with_tta expects 2D or 3D spatial dims, got {spatial_dims}")
+
+    if tta_type == 'alternating':
+        if mirror_axes is None:
+            raise ValueError("tta_type 'alternating' needs the mirror_axes of each patch")
+        return infer_with_alternating_mirror(
+            model, inputs, mirror_axes,
+            is_multi_task=is_multi_task,
+            concat_multi_task_outputs=concat_multi_task_outputs
+        )
 
     # Use batched TTA for mirroring if enabled and not previously failed.
     # It needs ~8x the activation memory and its out-of-memory fallback only
