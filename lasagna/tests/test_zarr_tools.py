@@ -106,11 +106,56 @@ def test_rechunk_rebuild_scales_of_normal_pair(tmp_path, monkeypatch):
     np.testing.assert_array_equal(open_zarr(nx / "1")[...], _moment_pool2x_normals(nx_data, ny_data)[0])
 
 
-def _czyx(path: Path, data: np.ndarray, channels) -> Path:
+def _czyx(path: Path, data: np.ndarray, channels, *, scaledown=1) -> Path:
     array = ZarrWriter.create(path, shape=data.shape, chunks=(1, 8, 8, 8), dtype=np.uint8)
     array[:] = data
-    array.attrs["preprocess_params"] = {"scaledown": 1, "channels": channels}
+    array.attrs["preprocess_params"] = {"scaledown": scaledown, "channels": channels}
     return path
+
+
+@pytest.mark.parametrize("scaledown, levels, chunk, base_shape, error", [
+    (1, 0, 8, None, "--levels.*at least 1"),
+    (2, 1, 8, None, "--levels.*at least 2"),
+    (4, 1, 8, None, "--levels.*at least 3"),
+    (1, 1, 0, None, "--chunk.*positive"),
+    (1, 1, -1, None, "--chunk.*positive"),
+    (2, 2, 8, (16, 0, 16), "base shape.*positive"),
+    (2, 2, 8, (16, 16, -1), "base shape.*positive"),
+    (2, 2, 8, (14, 16, 16), "crop.*level 1"),
+])
+def test_convert_fit_rejects_invalid_pyramid_before_overwriting(tmp_path, scaledown, levels, chunk, base_shape, error):
+    data = _volume((1, 8, 8, 8))
+    src = _czyx(tmp_path / "fit.zarr", data, ["cos"], scaledown=scaledown)
+    out = tmp_path / "out_cos.ome.zarr"
+    out.mkdir()
+    marker = out / "keep"
+    marker.write_bytes(b"original")
+
+    with pytest.raises(ValueError, match=error):
+        convert.run(input_path=str(src), output_prefix=str(tmp_path / "out"), levels=levels,
+                    chunk=chunk, workers=1, base_shape=base_shape)
+    assert marker.read_bytes() == b"original"
+
+
+def test_convert_fit_checks_crop_offset_against_stored_shape(tmp_path):
+    src = _czyx(tmp_path / "fit.zarr", _volume((1, 8, 8, 8)), ["cos"])
+    array = ZarrWriter.open(src)
+    array.attrs["preprocess_params"] = {
+        "channels": ["cos"], "scaledown": 2, "crop_xyzwhd": [8, 0, 0, 8, 8, 8], "base_shape_zyx": [8, 8, 14],
+    }
+    # Four samples fit in seven columns, but columns 4 through 7 do not.
+    with pytest.raises(ValueError, match="crop.*level 1"):
+        convert.run(input_path=str(src), output_prefix=str(tmp_path / "out"), levels=2, chunk=8, workers=1)
+    assert not (tmp_path / "out_cos.ome.zarr").exists()
+
+
+@pytest.mark.parametrize("depth", [15, 16])
+def test_convert_fit_accepts_minimum_levels(tmp_path, depth):
+    data = _volume((1, 8, 8, 8))
+    src = _czyx(tmp_path / "fit.zarr", data, ["cos"], scaledown=2)
+    convert.run(input_path=str(src), output_prefix=str(tmp_path / "out"), levels=2, chunk=8, workers=1,
+                base_shape=(depth, 16, 16))
+    np.testing.assert_array_equal(open_zarr(tmp_path / "out_cos.ome.zarr" / "1")[...], data[0])
 
 
 def test_mix_channels_takes_named_channel_from_other(tmp_path, monkeypatch):
