@@ -7,10 +7,10 @@ import numpy as np
 import pytest
 import torch
 
-from . import dataset, infer_v15, neighbors, train
-from .losses import geometry as geometry_losses
-from .losses.phase import integer_crossing_slope_loss
-from .model import V15
+from .. import dataset, infer_v15, neighbors, train
+from ..losses import geometry as geometry_losses
+from ..losses.phase import integer_crossing_slope_loss
+from ..model import V15
 
 BASE_V15_CFG = {
     "architecture": V15,
@@ -172,7 +172,7 @@ def test_holdout_boxes_stop_jitter_and_neighbors(monkeypatch):
 
 
 def test_quads_binning_and_cuda_parity():
-    from ..kernels import quad_cuda as cuda, quad_sdf as cpu
+    from ...kernels import quad_cuda as cuda, quad_sdf as cpu
 
     if cpu._load_native_lib() is None:
         pytest.skip("No C++ compiler")

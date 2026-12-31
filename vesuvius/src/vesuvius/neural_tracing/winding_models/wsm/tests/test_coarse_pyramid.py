@@ -8,8 +8,8 @@ import numpy as np
 import pytest
 import torch
 
-from . import context_figures, model as atlas_model, train, val_overlap
-from .losses import coarse as coarse_losses, geometry as geometry_losses
+from .. import context_figures, model as atlas_model, train, val_overlap
+from ..losses import coarse as coarse_losses, geometry as geometry_losses
 
 
 def _tiny_coarse_pyramid(**overrides) -> atlas_model.AtlasV9Model:
@@ -193,7 +193,7 @@ def test_coarse_48_heads_warmstart_losses_val_overlap_and_config(tmp_path):
     ov_m, _ = val_overlap.run_overlap_validation(m48, [pair], torch.device("cpu"), is_ddp=False)
     assert ov_m.get("ov_pairs") == 1.0
 
-    a100_cfg = json.loads((Path(__file__).parent / "configs/atlas30k_coarse_pyramid_18k_coarse48_10k.json").read_text())
+    a100_cfg = json.loads((Path(__file__).parent.parent / "configs/atlas30k_coarse_pyramid_18k_coarse48_10k.json").read_text())
     a100_cfg["resume"] = ""
     a100_cfg["warm_start"] = ""
     cfg_p = tmp_path / "a100.json"

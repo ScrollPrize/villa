@@ -17,7 +17,7 @@ from torch import nn
 from torch.nn import functional as F
 from torch.utils.checkpoint import checkpoint
 
-from vesuvius.neural_tracing.winding_models.atlas_winding.atlas_mini_h import (
+from vesuvius.neural_tracing.winding_models.wsm.backbone import (
     AtlasMiniH,
     Block,
     UNFROZEN,

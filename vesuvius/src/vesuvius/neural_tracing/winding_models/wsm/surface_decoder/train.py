@@ -17,10 +17,10 @@ from torch.utils.data import DataLoader
 
 from vesuvius.neural_tracing.winding_models.wsm.augmentation.coarse_mesh import CoarseMeshGPUAugment
 from vesuvius.neural_tracing.winding_models.wsm.losses.mesh import compute_coarse3_mesh_loss
-from vesuvius.neural_tracing.winding_models.wsm.surface_decoder.coarse3_mesh_dataset import (
+from vesuvius.neural_tracing.winding_models.wsm.surface_decoder.dataset import (
     PromptedMeshCoarse3Dataset,
 )
-from vesuvius.neural_tracing.winding_models.wsm.surface_decoder.coarse3_mesh_model import (
+from vesuvius.neural_tracing.winding_models.wsm.surface_decoder.model import (
     PromptedMeshCoarse3Head,
 )
 from vesuvius.neural_tracing.winding_models.wsm.surface_decoder.common import (

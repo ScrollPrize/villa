@@ -15,7 +15,7 @@ from vesuvius.neural_tracing.winding_models.wsm.losses.mesh import (
     compute_coarse3_mesh_loss,
     symmetric_dirichlet_and_dihedral_reg,
 )
-from vesuvius.neural_tracing.winding_models.wsm.surface_decoder.coarse3_mesh_model import (
+from vesuvius.neural_tracing.winding_models.wsm.surface_decoder.model import (
     PromptedMeshCoarse3Head,
 )
 from vesuvius.neural_tracing.winding_models.wsm.surface_decoder.common import (

@@ -2217,7 +2217,7 @@ def run_certification(args: argparse.Namespace) -> None:
                 model = torch.compile(model)
         oracle_label = "AtlasV9"
     elif oracle_mode == "atlas_mini_h":
-        from vesuvius.neural_tracing.winding_models.atlas_winding.atlas_mini_h import AtlasMiniH
+        from vesuvius.neural_tracing.winding_models.wsm.backbone import AtlasMiniH
 
         model = AtlasMiniH.from_pretrained(args.atlas_mini_h_path or None).to(device).eval()
         if device.type == "cuda":

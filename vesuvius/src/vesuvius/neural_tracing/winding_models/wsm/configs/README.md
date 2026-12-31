@@ -102,8 +102,8 @@ Uses the frozen coarse branch of the `coarse_48_heads` winding model with
 `wsm/surface_decoder/PromptedMeshCoarse3Head`:
 
 - Cache coarse features: `python -m vesuvius.neural_tracing.winding_models.wsm.surface_decoder.build_coarse_cache ...`
-- Train 3-sheet decoder: `python -m vesuvius.neural_tracing.winding_models.wsm.surface_decoder.train_coarse3_mesh ...`
-- Multi-tile mesh growth: `python -m vesuvius.neural_tracing.winding_models.wsm.surface_decoder.grow_coarse3_mesh ...`
+- Train 3-sheet decoder: `python -m vesuvius.neural_tracing.winding_models.wsm.surface_decoder.train ...`
+- Multi-tile mesh growth: `python -m vesuvius.neural_tracing.winding_models.wsm.surface_decoder.grow ...`
 
 ## Tests
 

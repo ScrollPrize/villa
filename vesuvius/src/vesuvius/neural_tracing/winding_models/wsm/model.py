@@ -29,7 +29,7 @@ from vc_reader import transforms as vc_transforms
 
 from dinovol_2.model.backbone import build_backbone
 from dinovol_2.model.dinov2_eva import _save_convolutions_policy
-from vesuvius.neural_tracing.winding_models.atlas_winding.atlas_mini_h import (
+from vesuvius.neural_tracing.winding_models.wsm.backbone import (
     BACKBONE,
     Block,
     base_backbone_weights,

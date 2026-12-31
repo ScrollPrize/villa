@@ -59,8 +59,8 @@ from vesuvius.neural_tracing.winding_models.wsm.losses.band_orient import (
     band_and_orient_sums,
     supervised_band_positive,
 )
+from vesuvius.neural_tracing.winding_models.wsm.eval import evaluate_implicit_cube
 from vesuvius.neural_tracing.winding_models.wsm.losses.phase import (
-    evaluate_implicit_cube,
     integer_crossing_slope_loss,
     precompute_uncert_pair_bounds,
     snap_slope_loss,

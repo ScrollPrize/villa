@@ -25,8 +25,8 @@ import torch
 from vc_reader.reader import MemoryCache, open_group
 
 from vesuvius.neural_tracing.winding_models.wsm.surface_decoder.build_coarse_cache import _load_winding_model
-from vesuvius.neural_tracing.winding_models.wsm.surface_decoder.coarse3_mesh_dataset import MAX_FIBER_PTS
-from vesuvius.neural_tracing.winding_models.wsm.surface_decoder.coarse3_mesh_model import PromptedMeshCoarse3Head
+from vesuvius.neural_tracing.winding_models.wsm.surface_decoder.dataset import MAX_FIBER_PTS
+from vesuvius.neural_tracing.winding_models.wsm.surface_decoder.model import PromptedMeshCoarse3Head
 from vesuvius.neural_tracing.winding_models.wsm.surface_decoder.common import (
     CUBE_SIDE_VX,
     GRID_HALF,
