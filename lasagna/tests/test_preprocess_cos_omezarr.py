@@ -2410,6 +2410,22 @@ class PreprocessCosOmezarrTests(unittest.TestCase):
 
 
 class ValidateLocalOutputTests(unittest.TestCase):
+	def test_preprocess_rejects_output_that_would_replace_the_checkpoint(self):
+		with tempfile.TemporaryDirectory() as tmp:
+			root = Path(tmp)
+			checkpoint = root / "run" / "best.pt"
+			checkpoint.parent.mkdir()
+			checkpoint.touch()
+			for output in (checkpoint, checkpoint.parent):
+				with self.subTest(output=str(output)):
+					with mock.patch("preprocess_cos_omezarr.open_zarr", side_effect=AssertionError("opened input")):
+						with self.assertRaisesRegex(ValueError, "would overwrite the input"):
+							cli_main([
+								"--input", str(root / "scan.zarr"),
+								"--unet-checkpoint", str(checkpoint),
+								"--output", str(output),
+							])
+
 	def test_rejects_output_that_would_replace_an_input(self):
 		from preprocess_cos_omezarr import _validate_local_output
 

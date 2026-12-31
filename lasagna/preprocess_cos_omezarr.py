@@ -394,7 +394,7 @@ def run_preprocess(
 	chunk_yx: int,
 	measure_cuda_timings: bool = False,
 ) -> None:
-	_validate_local_output(output_path, input_path)
+	_validate_local_output(output_path, input_path, unet_checkpoint)
 	a_in = open_zarr(input_path)
 	sh = tuple(int(v) for v in a_in.shape)
 	if len(sh) != 3:
