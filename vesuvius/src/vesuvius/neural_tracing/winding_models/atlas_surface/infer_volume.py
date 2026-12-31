@@ -15,6 +15,9 @@ Architecture (bounded-RAM, multi-GPU, crash-resumable):
   Stage 1 (Multi-GPU, 1 process per GPU):
     - Discovers nonzero tiles via coarse pyramid level; orders tiles in 3D macro-blocks for locality.
     - Runs Atlas v14 (EMA weights, bf16, channels_last_3d, optional torch.compile) once per tile.
+    - Optional ``--scan-scales 0.85,0.75``: reads each tile again with the scan resized by each factor (same
+      model, same window, so it sees more of the scan) and keeps the middle value of the phase per voxel.
+      ``band`` and ``Q`` stay those of the plain reading.
     - Streams raised-cosine tapered ``band`` & ``Q`` directly into output Zarr chunks via a
       bounded-RAM chunk accumulator (spilling only incomplete/shared boundary chunks compressed
       with vc_reader zstd and merging them at the end of Stage 1).
@@ -89,6 +92,9 @@ _SPILL_CODEC = {"id": "blosc", "cname": "zstd", "clevel": 1, "shuffle": 1}
 _PHASE_TILE_MAGIC = b"AP97"
 _SPILL_FLD_MAGIC = b"AFL1"
 _Q_CHANNEL_NAMES = ("Q_zz", "Q_yy", "Q_zy", "Q_zx", "Q_yx")
+# Half-res cells on a sheet (band above 60 of 255) place one reading of a tile on another, all papyrus cells if they are few
+_LAY_ON_BAND_U8 = 60
+_LAY_ON_MIN_CELLS = 500
 
 
 @dataclass(frozen=True)
@@ -154,31 +160,18 @@ def load_atlas_checkpoint(
     return model, meta
 
 
-@torch.no_grad()
-def predict_tile_batch(
+def _run_tile_model(
     model: torch.nn.Module,
-    ct_batch: np.ndarray,
-    device: torch.device,
+    x_raw: torch.Tensor,
     *,
-    use_bf16: bool = True,
-    q_half_res: bool = False,
-    emit_tifxyz: bool = True,
-) -> dict[str, np.ndarray | None]:
-    """Run Atlas model on `(B, S, S, S)` raw CT batch (`uint8`/`uint16`/`float32`) with GPU-side downsampling.
-
-    Normalization is performed identically to training inside `AtlasV9Model.forward` via
-    `vc_reader.transforms.Normalize` (no `/255` prescaling or `>> 8` bit truncation).
-    """
-    side = int(ct_batch.shape[-1])
-    x_raw = torch.from_numpy(np.ascontiguousarray(ct_batch)).to(device=device, non_blocking=True)
-    if x_raw.dtype not in (torch.uint8, torch.float32):
-        x_raw = x_raw.float()
-    fg = (x_raw > 0).float()  # (B, S, S, S)
-    x = x_raw.unsqueeze(1)
-
-    amp_enabled = bool(use_bf16 and device.type == "cuda")
-    with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=amp_enabled):
-        out = model(x)
+    use_bf16: bool,
+    emit_tifxyz: bool,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    """One forward pass on raw `(B, S, S, S)` CT: `(band_p, Q, phi_96_refined, phi_192)`."""
+    side = int(x_raw.shape[-1])
+    amp_enabled = bool(use_bf16 and x_raw.device.type == "cuda")
+    with torch.amp.autocast(device_type=x_raw.device.type, dtype=torch.bfloat16, enabled=amp_enabled):
+        out = model(x_raw.unsqueeze(1))
 
     band_p = out["band"].float().sigmoid()[:, 0]  # (B, S, S, S)
     Q = out["Q"].float()  # (B, 5, S, S, S)
@@ -194,6 +187,29 @@ def predict_tile_batch(
         phi_al, c_cube, _ = align_phase_circular_3d(phi_up, band_p[:, None])
         phi_192 = phi_al[:, 0] if emit_tifxyz else None
         phi_96_ref = (phi_96_raw - c_cube.view(-1, 1, 1, 1, 1))[:, 0]
+    return band_p, Q, phi_96_ref, phi_192
+
+
+@torch.no_grad()
+def predict_tile_batch(
+    model: torch.nn.Module,
+    ct_batch: np.ndarray,
+    device: torch.device,
+    *,
+    use_bf16: bool = True,
+    q_half_res: bool = False,
+    emit_tifxyz: bool = True,
+) -> dict[str, np.ndarray | None]:
+    """Run Atlas model on `(B, S, S, S)` raw CT batch (`uint8`/`uint16`/`float32`) with GPU-side downsampling.
+
+    Normalization is performed identically to training inside `AtlasV9Model.forward` via
+    `vc_reader.transforms.Normalize` (no `/255` prescaling or `>> 8` bit truncation).
+    """
+    x_raw = torch.from_numpy(np.ascontiguousarray(ct_batch)).to(device=device, non_blocking=True)
+    if x_raw.dtype not in (torch.uint8, torch.float32):
+        x_raw = x_raw.float()
+    fg = (x_raw > 0).float()  # (B, S, S, S)
+    band_p, Q, phi_96_ref, phi_192 = _run_tile_model(model, x_raw, use_bf16=use_bf16, emit_tifxyz=emit_tifxyz)
 
     # GPU-side compact projections
     bp_u8 = (band_p * 255.0).round().clamp(0.0, 255.0).to(torch.uint8)
@@ -219,6 +235,111 @@ def predict_tile_batch(
         "Q": q_out_t.cpu().numpy().astype(np.float32, copy=False),
         "phi_96": phi_96_ref.cpu().numpy().astype(np.float32, copy=False),
         "phi_192_f16": phi_192.to(torch.float16).cpu().numpy() if (emit_tifxyz and phi_192 is not None) else None,
+    }
+
+
+@dataclass(frozen=True)
+class ScanScale:
+    """One more look at a tile: the scan round its middle, resized by `scale` until it fills the model's window."""
+
+    scale: float
+    seen: int  # voxels a side of the scan in the window
+    cubic: torch.Tensor  # (S, seen) cubic spline weights, the same for every axis
+    nearest: torch.Tensor  # (S, seen) 1 at the nearest scan voxel (at both where it lies half way), carries the mask
+    to_tile: torch.Tensor  # (1, S/2, S/2, S/2, 3) where the half-res cells of the tile lie in the window
+
+
+def make_scan_scale(side: int, scale: float, device: torch.device) -> ScanScale:
+    """Weights that bring the scan into the window at `scale`, and the phase from there back onto the tile."""
+    from scipy import ndimage
+
+    seen = 2 * math.ceil(side / (2.0 * scale))  # even, so the piece and the tile share their middle
+    mid_window, mid_scan = (side - 1) / 2.0, (seen - 1) / 2.0
+    at = mid_scan + (np.arange(side) - mid_window) / scale
+    cubic = np.stack([ndimage.map_coordinates(e, [at], order=3, mode="nearest") for e in np.eye(seen)], axis=1)
+    cubic = cubic.astype(np.float32)
+    # Middles of the tile's half-res cells: in scan voxels, then in half-res cells of the window, then in [-1, 1]
+    cells = (seen - side) / 2.0 + 2.0 * np.arange(side // 2) + 0.5
+    cells = (mid_window + (cells - mid_scan) * scale - 0.5) / 2.0
+    g = torch.from_numpy((2.0 * cells / (side // 2 - 1) - 1.0).astype(np.float32)).to(device)
+    return ScanScale(
+        scale=float(scale),
+        seen=seen,
+        cubic=torch.from_numpy(cubic).to(device),
+        nearest=torch.from_numpy((cubic == cubic.max(axis=1, keepdims=True)).astype(np.float32)).to(device),
+        to_tile=torch.stack(torch.meshgrid(g, g, g, indexing="ij")[::-1], dim=-1)[None],
+    )
+
+
+def _resize_to_window(pieces: torch.Tensor, view: ScanScale) -> torch.Tensor:
+    """Fill the window with the middle of raw `(B, P, P, P)` CT at `view.scale`, 0 exactly where the scan is 0."""
+    m = (int(pieces.shape[-1]) - view.seen) // 2
+    v = pieces[:, m : m + view.seen, m : m + view.seen, m : m + view.seen].float()
+    fg = (v > 0).float()
+    for axis in ("ai,nijk->najk", "bj,najk->nabk", "ck,nabk->nabc"):
+        v, fg = torch.einsum(axis, view.cubic, v), torch.einsum(axis, view.nearest, fg)
+    if pieces.dtype.is_floating_point:
+        v = v.clamp_min(torch.finfo(torch.float32).tiny)
+    else:
+        v = v.round().clamp(1, torch.iinfo(pieces.dtype).max)
+    x = (v * (fg > 0)).contiguous()
+    # Same shape and dtype as the plain reading, so a compiled model is not compiled again
+    return x.to(torch.uint8) if pieces.dtype == torch.uint8 else x
+
+
+@torch.no_grad()
+def read_at_scan_scale(
+    model: torch.nn.Module, pieces: torch.Tensor, view: ScanScale, *, use_bf16: bool = True
+) -> torch.Tensor:
+    """Refined phase the model reads at `view.scale`, on the tiles' own half-res grid `(B, S/2, S/2, S/2)`."""
+    phi = _run_tile_model(model, _resize_to_window(pieces, view), use_bf16=use_bf16, emit_tifxyz=False)[2]
+    grid = view.to_tile.expand(len(phi), -1, -1, -1, -1)
+    return torch.nn.functional.grid_sample(phi[:, None], grid, align_corners=True)[:, 0]
+
+
+def _lay_on(phi: torch.Tensor, plain: torch.Tensor, cells: torch.Tensor) -> torch.Tensor:
+    """Bring one reading of a tile onto the plain one: every forward pass has a sign and an offset of its own."""
+    fits = []
+    for sign in (1.0, -1.0):
+        diff = sign * phi[cells] - plain[cells]
+        shift = diff.median()
+        fits.append((float((diff - shift).abs().mean()), sign, shift))
+    _, sign, shift = min(fits, key=lambda fit: fit[0])
+    return sign * phi - shift
+
+
+@torch.no_grad()
+def middle_phase_of_scan_scales(
+    model: torch.nn.Module,
+    ct_pieces: np.ndarray,
+    views: list[ScanScale],
+    plain: dict[str, np.ndarray | None],
+    device: torch.device,
+    *,
+    use_bf16: bool = True,
+    emit_tifxyz: bool = True,
+) -> dict[str, np.ndarray | None]:
+    """Read the tiles again at every scan scale and keep the middle value of all readings of the phase per voxel.
+
+    `ct_pieces` is raw `(B, P, P, P)` CT round the middle of each tile, `plain` the result of `predict_tile_batch`.
+    The other readings are laid on the plain one, so a tile keeps one sign, one offset and its integer levels for
+    Stage 2 and tifxyz. Not the mean: where two readings are one sheet apart it lies half way between two sheets.
+    """
+    pieces = torch.from_numpy(np.ascontiguousarray(ct_pieces)).to(device=device, non_blocking=True)
+    side = 2 * int(plain["phi_96"].shape[-1])
+    first = torch.from_numpy(plain["phi_96"]).to(device)
+    fg = torch.from_numpy(plain["fg_96"]).to(device)
+    cells = fg & (torch.from_numpy(plain["band_96_u8"]).to(device) > _LAY_ON_BAND_U8)
+    cells = [c if int(c.sum()) > _LAY_ON_MIN_CELLS else f for c, f in zip(cells, fg)]
+    readings = [first]
+    for view in views:
+        phi = read_at_scan_scale(model, pieces, view, use_bf16=use_bf16)
+        readings.append(torch.stack([_lay_on(p, q, c) for p, q, c in zip(phi, first, cells)]))
+    phi_96 = torch.stack(readings).median(dim=0).values
+    phi_192 = trilinear_upsample_3d(phi_96[:, None], (side, side, side))[:, 0] if emit_tifxyz else None
+    return {
+        "phi_96": phi_96.cpu().numpy(),
+        "phi_192_f16": phi_192.to(torch.float16).cpu().numpy() if phi_192 is not None else None,
     }
 
 
@@ -743,6 +864,24 @@ def _downsample_q_2x_fg(q_f32: np.ndarray, fg_mask: np.ndarray) -> tuple[np.ndar
     return q_half.astype(np.float32, copy=False), fg_half
 
 
+def _read_ct_piece(reader: Any, origin_zyx: tuple[int, int, int], side: int, margin: int) -> np.ndarray:
+    """Raw CT of a tile with `margin` voxels round it, 0 outside the volume."""
+    size = side + 2 * margin
+    lo = [o - margin for o in origin_zyx]
+    a = [max(0, v) for v in lo]
+    b = [min(int(n), v + size) for v, n in zip(lo, reader.shape[:3])]
+    raw_in = np.asarray(reader[a[0] : b[0], a[1] : b[1], a[2] : b[2]])
+    if raw_in.dtype in (np.uint8, np.uint16, np.float32):
+        raw = np.ascontiguousarray(raw_in)
+    else:
+        raw = np.ascontiguousarray(raw_in, dtype=np.float32)
+    if raw.shape == (size, size, size):
+        return raw
+    piece = np.zeros((size, size, size), dtype=raw.dtype)
+    piece[tuple(slice(p - q, p - q + n) for p, q, n in zip(a, lo, raw.shape))] = raw
+    return piece
+
+
 def _stage1_worker(
     worker_id: int,
     gpu_id: int | None,
@@ -795,6 +934,11 @@ def _stage1_worker(
             vit_attention_mode_override=cfg.get("vit_attention_mode"),
             ct_norm_override=cfg.get("ct_norm"),
         )
+
+    # Extra scan scales read one larger piece round the tile (`own` is the tile in it), none means the tile itself
+    views = [make_scan_scale(side, s, device) for s in cfg["scan_scales"]]
+    margin = (max([side] + [v.seen for v in views]) - side) // 2
+    own = (slice(margin, margin + side),) * 3
 
     z_band = ZarrWriter.open(cfg["band_zarr"], skip_empty=True)
     z_q = ZarrWriter.open(cfg["q_zarr"], skip_empty=True)
@@ -883,20 +1027,8 @@ def _stage1_worker(
 
     # Async C++ Zarr/S3 tile reader overlapping I/O with GPU inference
     def _read_one_tile(sp: TileSpec) -> tuple[TileSpec, np.ndarray | None]:
-        oz, oy, ox = sp.origin_zyx
-        vd, vh, vw = sp.valid_shape_zyx
-        raw_in = np.asarray(reader[oz : oz + vd, oy : oy + vh, ox : ox + vw])
-        if raw_in.dtype in (np.uint8, np.uint16, np.float32):
-            raw = np.ascontiguousarray(raw_in)
-        else:
-            raw = np.ascontiguousarray(raw_in, dtype=np.float32)
-        if not (raw > 0).any():
-            return sp, None
-        if (vd, vh, vw) != (side, side, side):
-            ct_pad = np.zeros((side, side, side), dtype=raw.dtype)
-            ct_pad[:vd, :vh, :vw] = raw
-            return sp, ct_pad
-        return sp, raw
+        piece = _read_ct_piece(reader, sp.origin_zyx, side, margin)
+        return sp, (piece if (piece[own] > 0).any() else None)
 
     read_pool = concurrent.futures.ThreadPoolExecutor(max_workers=max(2, batch_size))
     prefetch_q: list[concurrent.futures.Future] = []
@@ -914,20 +1046,22 @@ def _stage1_worker(
     while prefetch_q:
         batch_specs: list[TileSpec] = []
         batch_ct: list[np.ndarray] = []
+        batch_pieces: list[np.ndarray] = []
         batch_fg: list[np.ndarray] = []
 
         while prefetch_q and len(batch_specs) < batch_size:
-            sp, ct_pad = prefetch_q.pop(0).result()
+            sp, piece = prefetch_q.pop(0).result()
             _refill_prefetch()
-            if ct_pad is None:
+            if piece is None:
                 band_acc.skip_tile(sp.origin_zyx, sp.valid_shape_zyx)
                 qo, qvs = _half_tile_geom(sp) if q_half_res else (sp.origin_zyx, sp.valid_shape_zyx)
                 q_acc.skip_tile(qo, qvs)
                 n_empty_skipped += 1
                 continue
             batch_specs.append(sp)
-            batch_ct.append(ct_pad)
-            batch_fg.append(ct_pad > 0)
+            batch_pieces.append(piece)
+            batch_ct.append(piece[own])
+            batch_fg.append(piece[own] > 0)
 
         if not batch_specs:
             continue
@@ -939,8 +1073,18 @@ def _stage1_worker(
             device,
             use_bf16=not bool(cfg["fp32"]),
             q_half_res=q_half_res,
-            emit_tifxyz=emit_tifxyz,
+            emit_tifxyz=emit_tifxyz and not views,
         )
+        if views:
+            preds |= middle_phase_of_scan_scales(
+                model,
+                np.stack(batch_pieces, axis=0),
+                views,
+                preds,
+                device,
+                use_bf16=not bool(cfg["fp32"]),
+                emit_tifxyz=emit_tifxyz,
+            )
         band_u8_b = preds["band_u8"]
         band_96_u8_b = preds["band_96_u8"]
         fg_96_b = preds["fg_96"]
@@ -2141,6 +2285,7 @@ def run_volume_inference(
     bbox_zyx: tuple[int, int, int, int, int, int] | None = None,
     side: int = 192,
     overlap: int = 38,
+    scan_scales: tuple[float, ...] = (),
     chunk_size: int = 128,
     q_phase_half_res: bool = True,
     q_dtype: str = "int8",
@@ -2183,6 +2328,14 @@ def run_volume_inference(
         raise ValueError(f"Unsupported q_dtype={q_dtype!r}")
     if phase_dtype not in ("float32", "float16"):
         raise ValueError(f"Unsupported phase_dtype={phase_dtype!r}")
+    scan_scales = tuple(sorted((float(s) for s in scan_scales), reverse=True))
+    if any(not 0.5 <= s < 1.0 for s in scan_scales):
+        raise ValueError(f"scan_scales must be in [0.5, 1), got {scan_scales}")
+    if len(scan_scales) % 2 != 0 or len(set(scan_scales)) != len(scan_scales):
+        raise ValueError(
+            f"scan_scales needs an even number of different values, got {scan_scales}: "
+            "with the plain reading that makes an odd number, so there is a middle one"
+        )
     if ct_norm is not None and str(ct_norm) not in CT_NORM_MODES:
         raise ValueError(f"Unsupported ct_norm={ct_norm!r}; expected one of {CT_NORM_MODES}")
 
@@ -2190,6 +2343,14 @@ def run_volume_inference(
     out_p = Path(out_dir)
     out_p.mkdir(parents=True, exist_ok=True)
     fields_zarr = out_p / "fields.zarr"
+    if resume_from_stage2:
+        zattrs = fields_zarr / ".zattrs"
+        read_at = tuple(json.loads(zattrs.read_text()).get("scan_scales", ())) if zattrs.is_file() else ()
+        if read_at != scan_scales:
+            raise ValueError(
+                f"The phase tiles of {out_p} were read with scan_scales={read_at}, not {scan_scales}: "
+                "resume with the same --scan-scales or run Stage 1 again"
+            )
     tifxyz_dir = out_p / "tifxyz"
     scratch_dir = out_p / "scratch"
     phase_tile_dir = scratch_dir / "phase_tiles"
@@ -2271,6 +2432,9 @@ def run_volume_inference(
         "band_encoding": "uint8_prob_0_255",
         "bbox_zyx": list(bbox),
     }
+    if scan_scales:
+        group_attrs["scan_scales"] = list(scan_scales)
+        print(f"[Atlas Infer] scan_scales={scan_scales}: {1 + len(scan_scales)} readings per tile, middle phase kept", flush=True)
     c3_full = (min(chunk_size, vol_shape[0]), min(chunk_size, vol_shape[1]), min(chunk_size, vol_shape[2]))
     c3_qp = (min(chunk_size, qp_shape[0]), min(chunk_size, qp_shape[1]), min(chunk_size, qp_shape[2]))
     band_path = str(fields_zarr / "band")
@@ -2349,6 +2513,7 @@ def run_volume_inference(
         "fp32": bool(fp32),
         "side": int(side),
         "overlap": int(overlap),
+        "scan_scales": scan_scales,
         "chunk_size": int(chunk_size),
         "batch_size": int(batch_size),
         "band_zarr": band_path,
@@ -2508,6 +2673,8 @@ def run_volume_inference(
         "stage3_phase": s3_stats,
         "elapsed_total_s": time.time() - t_all,
     }
+    if scan_scales:
+        summary["scan_scales"] = list(scan_scales)
     (out_p / "summary.json").write_text(json.dumps(summary, indent=2))
     print(f"[Atlas Infer DONE] total={summary['elapsed_total_s']:.1f}s -> {out_p}", flush=True)
     return summary
@@ -2528,6 +2695,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--bbox", type=int, nargs=6, default=None, metavar=("Z0", "Y0", "X0", "Z1", "Y1", "X1"), help="Optional 3D bounding box in volume-scale coords")
     p.add_argument("--side", type=int, default=192, help="Tile cube size")
     p.add_argument("--overlap", type=int, default=38, help="Voxel overlap between adjacent tiles (~20%% of 192)")
+    p.add_argument("--scan-scales", default="", help="Comma-separated extra scan scales in [0.5, 1), e.g. 0.85,0.75: read each tile again with the scan resized and keep the middle phase value (one more pass per scale)")
     p.add_argument("--chunk-size", type=int, default=128, help="Output Zarr spatial chunk size")
     p.add_argument("--q-phase-half-res", action=argparse.BooleanOptionalAction, default=True, help="Write Q and phase at half resolution (96^3 per 192^3 tile -> 8x smaller; phase is mathematically lossless); pass --no-q-phase-half-res for full resolution")
     p.add_argument("--q-dtype", choices=("int8", "float16", "float32"), default="int8", help="Dtype for 5-ch symmetric tensor Q (int8 scales [-1,1]->[-127,127], ~0.17 deg error)")
@@ -2576,6 +2744,7 @@ def main(argv: list[str] | None = None) -> None:
         bbox_zyx=tuple(args.bbox) if args.bbox else None,
         side=args.side,
         overlap=args.overlap,
+        scan_scales=tuple(float(s) for s in args.scan_scales.split(",") if s.strip()),
         chunk_size=args.chunk_size,
         q_phase_half_res=args.q_phase_half_res,
         q_dtype=args.q_dtype,

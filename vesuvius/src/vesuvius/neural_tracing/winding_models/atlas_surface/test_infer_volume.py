@@ -785,3 +785,211 @@ def test_normalize_ct_and_infer_training_parity(tmp_path):
 
 
 
+
+
+class _GreyPhaseModel(nn.Module):
+    """Reads the phase off the grey values: where the scan is a ramp, the phase is a plane at every scan scale.
+
+    `passes` holds `(sign, offset, jump)` of each forward pass in turn, a jump puts the window one sheet on beyond its first third.
+    """
+
+    def __init__(self, *passes: tuple[float, float, float], grey_per_sheet: float = 16.0):
+        super().__init__()
+        self.passes = passes
+        self.grey_per_sheet = grey_per_sheet
+        self.inputs: list[torch.Tensor] = []
+
+    def forward(self, x: torch.Tensor) -> dict[str, torch.Tensor]:
+        sign, offset, jump = self.passes[len(self.inputs) % len(self.passes)]
+        self.inputs.append(x.clone())
+        v = x.float()
+        phi = torch.nn.functional.avg_pool3d(v, 2) / self.grey_per_sheet
+        phi[..., phi.shape[-1] // 3 :] += jump
+        phi = sign * phi + offset
+        return {
+            "band": torch.where(v > 0, 4.0, -4.0),
+            "Q": torch.zeros(len(v), 5, *v.shape[2:]),
+            "base_96": phi,
+            "phasor_delta_96": torch.zeros_like(phi),
+            "phi_192": torch.nn.functional.interpolate(phi, scale_factor=2, mode="trilinear", align_corners=False),
+        }
+
+
+def _ramp(n: int, dtype=np.uint8) -> np.ndarray:
+    z, y, x = np.meshgrid(*[np.arange(n)] * 3, indexing="ij")
+    return (60 + z + 2 * y - x).astype(dtype)
+
+
+def _half(v: np.ndarray) -> np.ndarray:
+    n = v.shape[0] // 2
+    return v.astype(np.float32).reshape(n, 2, n, 2, n, 2).mean(axis=(1, 3, 5))
+
+
+def _window_positions(side: int, seen: int, scale: float) -> np.ndarray:
+    return (seen - 1) / 2 + (np.arange(side) - (side - 1) / 2) / scale
+
+
+@pytest.mark.parametrize("dtype", [np.uint8, np.uint16, np.float32])
+@pytest.mark.parametrize("scale", [0.85, 0.75])
+def test_scan_scale_brings_a_plane_back_onto_the_tile(scale, dtype):
+    """The window holds the scan at the scale asked for, and the phase read there lands on the tile's own grid."""
+    side = 32
+    view = IV.make_scan_scale(side, scale, torch.device("cpu"))
+    piece = _ramp(view.seen, dtype)
+    m = (view.seen - side) // 2
+    plane = torch.from_numpy(_half(piece[m:-m, m:-m, m:-m]) / 16.0)
+
+    model = _GreyPhaseModel((-1.0, 3.0, 0.0))
+    phi = IV.read_at_scan_scale(model, torch.from_numpy(piece)[None], view)[0]
+
+    window = model.inputs[0]
+    assert window.shape == (1, 1, side, side, side)
+    assert window.dtype == (torch.uint8 if dtype == np.uint8 else torch.float32)
+    at = _window_positions(side, view.seen, scale)
+    assert np.abs(window[0, 0].numpy() - (60 + at[:, None, None] + 2 * at[:, None] - at)).max() < 1.0
+
+    assert float((phi - (3.0 - plane)).abs().max()) < 0.05
+    laid = IV._lay_on(phi, plane, torch.ones_like(plane, dtype=torch.bool))
+    assert float((laid - plane).abs().max()) < 0.05
+
+
+@pytest.mark.parametrize("jumping", [0, 1, 2])
+def test_middle_of_three_readings_drops_the_jump_of_one(jumping):
+    side, cpu = 32, torch.device("cpu")
+    views = [IV.make_scan_scale(side, s, cpu) for s in (0.85, 0.75)]
+    piece = _ramp(views[1].seen)
+    m = (views[1].seen - side) // 2
+    tile = piece[m:-m, m:-m, m:-m]
+    plane = _half(tile) / 16.0
+
+    passes = [(1.0, 0.0, 0.0), (-1.0, 3.0, 0.0), (1.0, -5.0, 0.0)]
+    passes[jumping] = (*passes[jumping][:2], 1.0)
+    model = _GreyPhaseModel(*passes)
+    plain = IV.predict_tile_batch(model, tile[None], cpu)
+    out = IV.middle_phase_of_scan_scales(model, piece[None], views, plain, cpu)
+
+    assert (np.ptp(plain["phi_96"][0] - plane) > 0.9) == (jumping == 0)
+    assert np.ptp(out["phi_96"][0] - plane) < 0.1
+    # The phase tifxyz surfaces are cut from is the same one
+    assert np.abs(_half(out["phi_192_f16"][0]) - out["phi_96"][0]).max() < 0.1
+
+
+@pytest.mark.parametrize("dtype", [np.uint8, np.uint16, np.float32])
+def test_resized_window_keeps_the_mask(dtype):
+    side, scale = 32, 0.8  # no window voxel lies half way between two scan voxels here
+    view = IV.make_scan_scale(side, scale, torch.device("cpu"))
+    rng = np.random.default_rng(3)
+    piece = rng.integers(1, 256, size=(view.seen,) * 3).astype(dtype)  # hard contrast, so the splines swing below 0
+    if dtype == np.float32:
+        piece /= 255.0
+    piece[:7] = 0
+    piece[20:23, 18:21] = 0
+    piece[rng.random(piece.shape) < 0.05] = 0
+
+    window = IV._resize_to_window(torch.from_numpy(piece)[None], view)[0].numpy()
+    near = np.rint(_window_positions(side, view.seen, scale)).astype(int)
+    np.testing.assert_array_equal(window > 0, piece[np.ix_(near, near, near)] > 0)
+
+
+def _write_ramp_volume(root: Path) -> tuple[Path, np.ndarray]:
+    """A ramp in a round scan with a hole in it. Tiles of 32 all lie at the rim of its 48 voxels."""
+    ct = _ramp(48)
+    y, x = np.ogrid[:48, :48]
+    ct[:, (y - 23.5) ** 2 + (x - 23.5) ** 2 > 23.0**2] = 0
+    ct[20:26, 20:26, 20:26] = 0
+    create_group(root / "ramp.zarr", attrs={"multiscales": [{"datasets": [{"path": "0"}]}]}, version=2, overwrite=True)
+    zw = ZarrWriter.create(root / "ramp.zarr/0", shape=ct.shape, chunks=(32, 32, 32), dtype="uint8", version=2, overwrite=True)
+    zw[:] = ct
+    return root / "ramp.zarr", ct
+
+
+def _infer_ramp(volume: Path, out: Path, model: nn.Module | None, **kwargs) -> np.ndarray:
+    IV.run_volume_inference(
+        volume=str(volume), out_dir=out, model_override=model, volume_scale=0, side=32, overlap=8, chunk_size=16,
+        batch_size=2, emit_tifxyz=False, overwrite=True, **kwargs,
+    )
+    return np.asarray(open_zarr(str(out / "fields.zarr/phase"))[:])
+
+
+def _field_bytes(out: Path, field: str = "") -> dict[str, bytes]:
+    root = out / "fields.zarr" / field
+    return {str(p.relative_to(root)): p.read_bytes() for p in sorted(root.rglob("*")) if p.is_file()}
+
+
+def test_read_ct_piece_is_zero_outside_the_volume(tmp_path):
+    volume, ct = _write_ramp_volume(tmp_path)
+    reader = open_zarr(str(volume), level=0)
+    for margin in (0, 6):
+        padded = np.pad(ct, [(margin, margin + 32)] * 3)
+        for origin in np.ndindex(3, 3, 3):
+            o = [16 * v for v in origin]
+            want = padded[tuple(slice(v, v + 32 + 2 * margin) for v in o)]
+            np.testing.assert_array_equal(IV._read_ct_piece(reader, tuple(o), 32, margin), want)
+
+
+def test_no_scan_scales_is_one_plain_reading_per_tile(tmp_path):
+    volume, ct = _write_ramp_volume(tmp_path)
+    model = _GreyPhaseModel((1.0, 0.0, 0.0))
+    _infer_ramp(volume, tmp_path / "today", model)
+    _infer_ramp(volume, tmp_path / "empty", _GreyPhaseModel((1.0, 0.0, 0.0)), scan_scales=())
+
+    specs = IV.build_tile_specs(ct.shape, (0, 0, 0, *ct.shape), side=32, stride=24, chunk_size=16)
+    tiles = np.stack([ct[tuple(slice(o, o + 32) for o in sp.origin_zyx)] for sp in specs])
+    np.testing.assert_array_equal(torch.cat(model.inputs)[:, 0].numpy(), tiles)
+    assert _field_bytes(tmp_path / "today") == _field_bytes(tmp_path / "empty")
+    assert "scan_scales" not in json.loads(_field_bytes(tmp_path / "today")[".zattrs"])
+
+
+def test_scan_scales_end_to_end_mend_the_phase_and_nothing_else(tmp_path):
+    volume, ct = _write_ramp_volume(tmp_path)
+    plain = _infer_ramp(volume, tmp_path / "plain", _GreyPhaseModel((1.0, 0.0, 1.0)))
+    model = _GreyPhaseModel((1.0, 0.0, 1.0), (-1.0, 3.0, 0.0), (1.0, -5.0, 0.0))
+    phase = _infer_ramp(volume, tmp_path / "scales", model, scan_scales=(0.85, 0.75))
+
+    # Cells at least three away from the mask and from the rim of the volume, where the ramp ends
+    inside = np.zeros((24, 24, 24), dtype=bool)
+    inside[3:-3, 3:-3, 3:-3] = [
+        [[(ct[2 * z : 2 * z + 14, 2 * y : 2 * y + 14, 2 * x : 2 * x + 14] > 0).all() for x in range(18)] for y in range(18)]
+        for z in range(18)
+    ]
+    assert inside.sum() > 500
+    plane = _half(ct) / 16.0
+
+    def off(phi: np.ndarray) -> float:
+        return min(float(np.ptp((sign * phi - plane)[inside])) for sign in (1.0, -1.0))
+
+    assert off(plain) > 0.9
+    assert off(phase) < 0.1
+
+    assert not phase[_half(ct) == 0].any()
+    for field in ("band", "Q"):
+        assert _field_bytes(tmp_path / "plain", field) == _field_bytes(tmp_path / "scales", field)
+    # One shape and dtype for every pass, so `--compile` compiles once
+    assert len(model.inputs) == 3 * 4
+    assert {(tuple(x.shape), x.dtype, x.is_contiguous()) for x in model.inputs} == {((2, 1, 32, 32, 32), torch.uint8, True)}
+
+
+def test_resume_refuses_tiles_read_at_other_scan_scales(tmp_path):
+    volume, _ = _write_ramp_volume(tmp_path)
+    out = tmp_path / "out"
+    phase = _infer_ramp(volume, out, _GreyPhaseModel((1.0, 0.0, 0.0)), scan_scales=(0.85, 0.75), keep_scratch=True)
+    before = _field_bytes(out)
+    for other in ((), (0.9, 0.8)):
+        with pytest.raises(ValueError, match="scan_scales"):
+            _infer_ramp(volume, out, None, scan_scales=other, resume_from_stage2=True, keep_scratch=True)
+        assert _field_bytes(out) == before
+    again = _infer_ramp(volume, out, None, scan_scales=(0.75, 0.85), resume_from_stage2=True, keep_scratch=True)
+    np.testing.assert_array_equal(again, phase)
+
+
+def test_scan_scales_option(tmp_path, monkeypatch):
+    for bad in ((0.85,), (0.85, 0.85), (1.0, 0.8), (0.75, 0.4)):
+        with pytest.raises(ValueError, match="scan_scales"):
+            IV.run_volume_inference(volume="none", out_dir=tmp_path, ckpt="none", scan_scales=bad)
+    seen: dict = {}
+    monkeypatch.setattr(IV, "run_volume_inference", lambda **kwargs: seen.update(kwargs))
+    args = ["--volume", "v.zarr", "--ckpt", "c.pt", "--out", "o"]
+    IV.main(args)
+    assert seen["scan_scales"] == ()
+    IV.main([*args, "--scan-scales", "0.85,0.75"])
+    assert seen["scan_scales"] == (0.85, 0.75)

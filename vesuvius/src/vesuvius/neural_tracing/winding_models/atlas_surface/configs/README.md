@@ -41,6 +41,10 @@ By default `infer_volume` writes:
 - `fields.zarr/phase` (`float32` @ half resolution, globally Z₂ + offset synchronized)
 - `tifxyz/` per-tile extracted sheet surfaces
 
+`--scan-scales 0.85,0.75` reads every tile again with the scan resized to each factor and keeps the middle value of the
+phase per voxel. The window stays at 192 voxels and sees 226 and 256 voxels of the scan. Each scale costs one more
+pass over the volume, `band` and `Q` do not change.
+
 ## Legacy Inference Models
 
 Inference-only support for published Hugging Face checkpoints
