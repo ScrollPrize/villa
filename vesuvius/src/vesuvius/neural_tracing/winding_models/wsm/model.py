@@ -408,36 +408,6 @@ def align_phase_circular_3d(
     return ph_f - c_cube, c_cube.reshape(-1), circ_r
 
 
-def regional_phase_offset(
-    phi_list: list[torch.Tensor],
-    band_p_list: list[torch.Tensor],
-    *,
-    band_thresh: float = 0.50,
-) -> torch.Tensor:
-    """Single fractional circular phase offset shared across multiple fine crops from one coarse region.
-
-    Matches `align_phase_circular_3d` weighting exactly, preventing ±1-turn branch-cut jumps between
-    adjacent fine crops whose shared `phi_global` sits near ±0.5 modulo 1.
-    """
-    if not phi_list or len(phi_list) != len(band_p_list):
-        raise ValueError("phi_list and band_p_list must be non-empty and have matching lengths")
-    sin_sum = cos_sum = w_sum = None
-    for phi, band_p in zip(phi_list, band_p_list):
-        ph_f = phi.detach().float()
-        bp = band_p.detach().float()
-        if bp.shape[2:] != ph_f.shape[2:]:
-            bp = F.interpolate(bp, size=ph_f.shape[2:], mode="trilinear", align_corners=False)
-        w = phase_band_weights(bp, band_thresh)
-        ang = (2.0 * math.pi) * ph_f
-        s = (w * torch.sin(ang)).sum()
-        c = (w * torch.cos(ang)).sum()
-        ws = w.sum()
-        sin_sum = s if sin_sum is None else sin_sum + s
-        cos_sum = c if cos_sum is None else cos_sum + c
-        w_sum = ws if w_sum is None else w_sum + ws
-    return torch.where(w_sum > 1e-4, torch.atan2(sin_sum, cos_sum) / (2.0 * math.pi), torch.zeros_like(w_sum)).detach()
-
-
 def crop_coarse_with_halo(
     phi_global: torch.Tensor,
     fine_origin_cells: torch.Tensor | tuple[int, int, int] | list[int] | None = None,

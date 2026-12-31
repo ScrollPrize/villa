@@ -4,7 +4,6 @@ from __future__ import annotations
 import math
 
 import torch
-import torch.distributed as dist
 from torch.nn import functional as F
 
 from vesuvius.neural_tracing.winding_models.kernels.huber import solve_huber_offset_masked_fast
@@ -93,19 +92,6 @@ def _eval_case_a_loss(
     low_cost, high_cost = cost(lo), cost(hi)
     use_lo = low_cost.detach() <= high_cost.detach()
     return torch.where(use_lo, low_cost, high_cost), torch.where(use_lo, lo, hi)
-
-
-def _fit_certified(phases, ids, *, beta, integer_offset, sheet_weights=None):
-    """One sign and shared translation for every certified sheet in a cube."""
-    pos, cp = _eval_case_a_loss(
-        phases, ids, +1., beta=beta, integer_offset=integer_offset, sheet_weights=sheet_weights
-    )
-    neg, cn = _eval_case_a_loss(
-        phases, ids, -1., beta=beta, integer_offset=integer_offset, sheet_weights=sheet_weights
-    )
-    positive = pos.detach() <= neg.detach()
-    return (torch.where(positive, pos, neg), torch.where(positive, cp, cn),
-            torch.where(positive, pos.new_tensor(1.), pos.new_tensor(-1.)))
 
 
 @torch.no_grad()
@@ -363,40 +349,6 @@ def phase_refinement(delta48: torch.Tensor, delta96: torch.Tensor, delta192: tor
     return correction - correction.mean(dim=(2, 3, 4), keepdim=True)
 
 
-def _fine_localization(
-    phi: torch.Tensor,
-    residual: torch.Tensor,
-    pts: torch.Tensor,
-    normals: torch.Tensor,
-    cube_idx: torch.Tensor,
-    shape: tuple[int, int, int],
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Sample final phase with gradients through the supplied field or residual.
-
-    Use the detached normal slope to convert small phase errors to voxels.
-    Ignore near-boundary probes and slopes that reverse across the surface.
-    """
-    with torch.no_grad():
-        shift = 2.0 * F.normalize(normals.float(), dim=-1)
-        probes = torch.cat((pts - shift, pts, pts + shift), dim=1)
-        sampled = sample_grouped_3d(phi, cube_idx, probes, coord_shape=shape)[..., 0]
-        left, center, right = sampled.chunk(3, dim=1)
-        slope = ((right - left).abs() / 4.0).clamp(0.03, 0.20)
-        lo = pts - shift.abs()
-        hi = pts + shift.abs()
-        inside = (
-            (lo[..., 0] >= 0.5)
-            & (lo[..., 1] >= 0.5)
-            & (lo[..., 2] >= 0.5)
-            & (hi[..., 0] <= float(shape[0]) - 1.5)
-            & (hi[..., 1] <= float(shape[1]) - 1.5)
-            & (hi[..., 2] <= float(shape[2]) - 1.5)
-        )
-        reliable = inside & ((right - center) * (center - left) > 0)
-    correction = sample_grouped_3d(residual, cube_idx, pts, coord_shape=shape)[..., 0]
-    return center + (correction - correction.detach()), slope, reliable
-
-
 def phase_gt_loss(
     phi_96: torch.Tensor,
     phi_24_c: torch.Tensor,
@@ -409,9 +361,7 @@ def phase_gt_loss(
     coord_shape: tuple[int, int, int] = (192, 192, 192),
     beta: float = 0.10,
     deep_sup_weight: float = 0.25,
-    fine_residual: torch.Tensor | None = None,
     phi_192: torch.Tensor | None = None,
-    localization_weight: float = 0.0,
     fractional_weight: float = 0.25,
     min_wrap_thickness_vx: float = 2.8,
     max_uncert_pair_dist_vx: float = 50.0,
@@ -423,11 +373,6 @@ def phase_gt_loss(
     direct = phi_192 is not None
     final = phi_192 if direct else phi_96
     zero_g = final.float().sum() * 0.0 + phi_24_c.float().sum() * 0.0
-    fine = None
-    if localization_weight > 0:
-        if fine_residual is None:
-            raise ValueError("fine_residual is required for localization")
-        fine = _fine_localization(final, fine_residual, sheet_pts_zyx, sheet_normals, sheet_cube_idx, coord_shape)
 
     p_final = sample_grouped_3d(final, sheet_cube_idx, sheet_pts_zyx, coord_shape=coord_shape)[..., 0]
     if deep_sup_weight:
@@ -440,7 +385,6 @@ def phase_gt_loss(
     case_b_iso_losses, case_b_iso_w = [], []
     case_b_bound_losses, case_b_bound_w = [], []
     fractional_losses, fractional_w = [], []
-    localization_losses, localization_w = [], []
 
     # Use pre-extracted CPU metadata when available (zero GPU-CPU sync!).
     if sheet_meta is not None:
@@ -604,33 +548,6 @@ def phase_gt_loss(
                 act_vec=confidence.expand(len(frac_ids)),
             )
 
-        # Vectorized per-cube fine localization loss
-        if fine is not None:
-            values, slope, reliable = fine
-            s_idx_t = _h2d_async(s_indices, p_final.device, torch.long)
-            vals_s = values.index_select(0, s_idx_t)
-            slope_s = slope.index_select(0, s_idx_t)
-            vm_s = (sheet_valid.index_select(0, s_idx_t) & reliable.index_select(0, s_idx_t)).to(vals_s.dtype)
-            vm_cnt = vm_s.sum(dim=1)
-            has_vm = (vm_cnt > 0).to(vals_s.dtype)
-            if direct:
-                base_tgt = sheet_medians_all.index_select(0, s_idx_t).round()
-            else:
-                base_tgt = (vals_s * vm_s).sum(dim=1) / vm_cnt.clamp_min(1.0)
-            if cert_set:
-                is_c_t = _h2d_async([si in cert_set for si in s_indices], p_final.device, torch.bool)
-                wids_t = _h2d_async([float(wid_list[si]) for si in s_indices], p_final.device, vals_s.dtype)
-                cert_tgt = sigma * (c_a + wids_t)
-                loc_tgt = torch.where(is_c_t, cert_tgt, base_tgt)
-            else:
-                loc_tgt = base_tgt
-            err = (vals_s - loc_tgt[:, None]) / slope_s
-            loc_vec = (
-                F.smooth_l1_loss(err, torch.zeros_like(err), beta=1.0, reduction="none") * vm_s
-            ).sum(dim=1) / vm_cnt.clamp_min(1.0)
-            loc_ws = [float(sw_list[si]) if sw_list is not None else 1.0 for si in s_indices]
-            _reduce_cube_vec(loc_vec, loc_ws, localization_losses, localization_w, act_vec=has_vm)
-
         # Vectorized uncertified pairwise physical bounds (from CPU precomputed pairs -> 0 CUDA syncs!)
         pairs_ci = uncert_pair_bounds[ci] if uncert_pair_bounds is not None else ()
         if pairs_ci:
@@ -652,9 +569,9 @@ def phase_gt_loss(
 
     # Always participate, including ranks with no certified examples.
     groups = (case_a_losses, p24_losses, case_b_iso_losses, case_b_bound_losses,
-              fractional_losses, localization_losses, case_a_maes)
+              fractional_losses, case_a_maes)
     group_ws = (case_a_w, p24_w, case_b_iso_w, case_b_bound_w,
-                fractional_w, localization_w, case_a_mae_w)
+                fractional_w, case_a_mae_w)
     sums = torch.stack([torch.stack(g).sum() if g else zero_g for g in groups])
     cnt_list = []
     for w in group_ws:
@@ -666,9 +583,8 @@ def phase_gt_loss(
             cnt_list.append(_h2d_async(float(sum(w)), sums.device, sums.dtype))
     counts = torch.stack(cnt_list)
     means = ddp_weighted_means(sums, counts)
-    l_case_a, l_p24, l_b_iso, l_b_bnd, l_frac, l_loc, mae = means.unbind()
-    total = (l_case_a + deep_sup_weight * l_p24 + l_b_iso + l_b_bnd
-             + fractional_weight * l_frac + localization_weight * l_loc)
+    l_case_a, l_p24, l_b_iso, l_b_bnd, l_frac, mae = means.unbind()
+    total = l_case_a + deep_sup_weight * l_p24 + l_b_iso + l_b_bnd + fractional_weight * l_frac
     return total, {
         "phase_gt_loss": total.detach(),
         "phase_case_a_loss": l_case_a.detach(),
@@ -677,7 +593,6 @@ def phase_gt_loss(
         "phase_case_b_iso": l_b_iso.detach(),
         "phase_case_b_bounds": l_b_bnd.detach(),
         "phase_fractional_loss": l_frac.detach(),
-        "phase_localization_loss": l_loc.detach(),
     }
 
 

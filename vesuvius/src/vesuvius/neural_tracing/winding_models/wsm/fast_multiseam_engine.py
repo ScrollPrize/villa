@@ -37,7 +37,6 @@ import platform
 import shutil
 import sqlite3
 import subprocess
-import sys
 import tempfile
 import time
 from pathlib import Path
@@ -3332,7 +3331,6 @@ def main():
         # If K0_new <= K_max, re-run ONLY Seam 0's 2 Stage-2 jobs (~2s!) in-place so Stage 3's P_0 uses the REPAIRED wrap count!
         if K0_new <= K_max:
             t_r0 = time.perf_counter()
-            jK_0 = np.array([K0_new, K0_new], dtype=np.int32)
             jC_0 = np.array([1, 0], dtype=np.int32)
             sy_0 = np.zeros((2, Nz_sub, K0_new), dtype=np.float64)
             sx_0 = np.zeros((2, Nz_sub, K0_new), dtype=np.float64)

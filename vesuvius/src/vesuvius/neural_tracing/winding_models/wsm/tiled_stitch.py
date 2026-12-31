@@ -26,14 +26,13 @@ from vesuvius.neural_tracing.winding_models._robust_graph_solver import (
 )
 from vesuvius.neural_tracing.winding_models.wsm.model import (
     align_phase_circular_3d,
-    eigendecomp_Q_3x3,
     sample_volume_points,
 )
 from vesuvius.neural_tracing.winding_models.kernels.upsample import trilinear_upsample_3d
 
 
 # ---------------------------------------------------------------------------
-# 1) Single-Cube Implicit Isosurface Extraction + Parabolic Ridge Snap
+# 1) Single-Cube Implicit Isosurface Extraction
 # ---------------------------------------------------------------------------
 
 
@@ -174,57 +173,6 @@ def extract_level_set_mesh(
         return _surface_nets_isosurface(phi_3d, float(level), mask=band_mask)
     except (ValueError, RuntimeError):
         return np.zeros((0, 3), dtype=np.float32), np.zeros((0, 3), dtype=np.int32)
-
-
-@torch.no_grad()
-def parabolic_ridge_snap_vertices(
-    verts_zyx: torch.Tensor,
-    band_p: torch.Tensor,
-    Q: torch.Tensor,
-    *,
-    band_thresh: float = 0.50,
-    max_snap_vx: float = 1.5,
-) -> torch.Tensor:
-    """3-line parabolic sub-voxel ridge snap onto exact `band_p` peak along `Q`'s principal eigenvector.
-
-    For vertices where `band_p(v) > band_thresh`, recovers unit normal `n` from `Q(v) + (1/3)I`,
-    samples `band_p` at `(v - n, v, v + n)`, and snaps `v` by `delta in [-max_snap_vx, +max_snap_vx]`
-    onto the concave quadratic peak (clamped so vertices never cross adjacent wraps).
-    """
-    if verts_zyx.shape[0] == 0:
-        return verts_zyx.clone()
-    device = band_p.device
-    v = verts_zyx.to(device=device, dtype=torch.float32)
-    bp_5d = band_p[None, None].float() if band_p.ndim == 3 else (band_p[None].float() if band_p.ndim == 4 else band_p.float())
-    Q_5d = Q[None].float() if Q.ndim == 4 else Q.float()
-    c_shape = (int(bp_5d.shape[2]), int(bp_5d.shape[3]), int(bp_5d.shape[4]))
-
-    b0 = sample_volume_points(bp_5d, v[None], coord_shape=c_shape)[0, :, 0]
-    active = b0 > float(band_thresh)
-    if not bool(active.any()):
-        return v
-
-    v_act = v[active]
-    q_act = sample_volume_points(Q_5d, v_act[None], coord_shape=c_shape)[0]  # (N_act, 5)
-    n_act, _, _, _ = eigendecomp_Q_3x3(q_act, channel_dim=-1)  # (N_act, 3) in ZYX
-
-    bm = sample_volume_points(bp_5d, (v_act - n_act)[None], coord_shape=c_shape)[0, :, 0]
-    bp = sample_volume_points(bp_5d, (v_act + n_act)[None], coord_shape=c_shape)[0, :, 0]
-    b0_a = b0[active]
-
-    denom = bm - 2.0 * b0_a + bp
-    concave = denom < -1e-4
-    delta = torch.where(
-        concave,
-        (0.5 * (bm - bp) / torch.where(concave, denom, -torch.ones_like(denom))).clamp(-float(max_snap_vx), float(max_snap_vx)),
-        torch.zeros_like(b0_a),
-    )
-    out = v.clone()
-    out[active] = v_act + delta[:, None] * n_act
-    # Keep inside valid volume bounds
-    for ax, lim in enumerate(c_shape):
-        out[:, ax] = out[:, ax].clamp(0.0, float(lim - 1))
-    return out
 
 
 @torch.no_grad()

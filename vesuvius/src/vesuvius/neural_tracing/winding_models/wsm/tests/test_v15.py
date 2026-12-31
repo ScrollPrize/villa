@@ -87,6 +87,12 @@ def test_localization_placement_slip_and_plateau():
     assert phi_e.grad is not None and not phi_e.grad.any()
 
 
+@pytest.mark.parametrize("key", ["context_winding_weight", "context_direction_weight"])
+def test_v15_rejects_unused_context_weights(tmp_path, key):
+    with pytest.raises(ValueError, match=key):
+        _config(tmp_path, **{key: 1.0})
+
+
 def test_v15_config_step_and_infer_roundtrip(tmp_path):
     torch.manual_seed(15)
     cfg = _config(tmp_path, side=32, pooled_phasor_grid=8, neighbor_stride=16)

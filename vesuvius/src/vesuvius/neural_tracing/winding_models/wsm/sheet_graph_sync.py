@@ -29,7 +29,6 @@ import concurrent.futures
 import json
 import math
 import multiprocessing as mp
-import os
 import shutil
 import sqlite3
 import struct

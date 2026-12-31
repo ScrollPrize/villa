@@ -516,9 +516,6 @@ class PromptedMeshCoarse3Head(nn.Module):
             if int(vb.sum()) < 2:
                 continue
             pb = fp[b][vb]  # [M, 3]
-            # Densify polyline segments to ~2 vx spacing so splat is continuous with zero gaps
-            diffs = pb[1:] - pb[:-1]
-            seg_lens = diffs.norm(dim=-1)
             # Compute smooth per-point unit tangents
             tan = torch.zeros_like(pb)
             tan[1:-1] = pb[2:] - pb[:-2]

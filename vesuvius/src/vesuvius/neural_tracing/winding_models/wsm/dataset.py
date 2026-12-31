@@ -515,34 +515,28 @@ def _quad_fields(side, sheets, scale=1.):
     else:
         mask_coarse = np.zeros((size, size, size), dtype=bool)
         owner_coarse = np.full((size, size, size), -1, dtype=np.int16)
-        owner_quad = np.full((size, size, size), -1, dtype=np.int32)
         t_sub = (np.arange(SUB_COARSE, dtype=np.float32) + 0.5) / float(SUB_COARSE)
         u_s, v_s = (w.ravel()[None, :, None] for w in np.meshgrid(t_sub, t_sub, indexing="ij"))
         w00 = (1.0 - u_s) * (1.0 - v_s)
         w10 = u_s * (1.0 - v_s)
         w01 = (1.0 - u_s) * v_s
         w11 = u_s * v_s
-        n_sub2 = SUB_COARSE * SUB_COARSE
         for sid, sh in enumerate(sheets):
             sh["tree"] = cKDTree(sh["centroids"])
             q = sh["quads"]
             pts_r = (
                 q[:, 0:1] * w00 + q[:, 1:2] * w10 + q[:, 2:3] * w01 + q[:, 3:4] * w11
             ).reshape(-1, 3)
-            qid_r = np.repeat(np.arange(q.shape[0], dtype=np.int32), n_sub2)
             idx_r = np.rint(pts_r + float(MARGIN)).astype(np.int32)
             ok = ((idx_r >= 0) & (idx_r < size)).all(axis=-1)
             idx_r = idx_r[ok]
-            qid_r = qid_r[ok]
             mask_coarse[idx_r[:, 0], idx_r[:, 1], idx_r[:, 2]] = True
             owner_coarse[idx_r[:, 0], idx_r[:, 1], idx_r[:, 2]] = sid
-            owner_quad[idx_r[:, 0], idx_r[:, 1], idx_r[:, 2]] = qid_r
 
         dist_coarse, idx_coarse = nd.distance_transform_edt(~mask_coarse, return_indices=True)
         d1_coarse = dist_coarse[core].astype(np.float32)
         ic0, ic1, ic2 = idx_coarse[0][core], idx_coarse[1][core], idx_coarse[2][core]
         nid_coarse = owner_coarse[ic0, ic1, ic2]
-        qid_coarse = owner_quad[ic0, ic1, ic2]
         active_mask = d1_coarse <= (SHELL * scale + 2.0)
 
         d1_vol = np.full((side, side, side), np.inf, dtype=np.float32)
@@ -811,7 +805,7 @@ def _sheet_labels(d1, d2, facing, normals, padding, corridor, far, scale=1.):
 
 
 def _dense_targets(ct, sheets, enable_code3, enable_pseudo_code3, scale=1.):
-    side, n_sheets = len(ct), len(sheets)
+    side = len(ct)
     d1, d2, face, normal_int8, nid1_vol, nid2_vol, _, coarse = _quad_fields(side, sheets, scale)
     cav_neg_human, cav_neg_pseudo, far = _cavity_candidates(side, sheets, enable_code3, enable_pseudo_code3, coarse, scale)
     target_band, code, sheet_sup_mask, allowed, in_sep = _sheet_labels(
@@ -2375,7 +2369,6 @@ class AtlasV9Dataset(Dataset):
                 else:
                     ct_pair_aug = None
 
-                ct_plain = ct
                 # Nonlinear CT intensity aug applied INDEPENDENTLY to ct and ct_pair (after code=3!)
                 if self.enable_intensity_aug:
                     ct = apply_nonlinear_ct_aug(ct, rng)

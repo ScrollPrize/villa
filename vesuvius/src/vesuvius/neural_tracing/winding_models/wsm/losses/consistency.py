@@ -22,7 +22,6 @@ def uses_face_teacher(cfg):
         cfg.get("face_consistency_weight")
         or cfg.get("face_count_weight")
         or cfg.get("face_signed_weight")
-        or cfg.get("context_winding_weight")
     )
 
 
@@ -50,7 +49,7 @@ def _face_slice(vol, view, *, teacher):
 
 
 @torch.no_grad()
-def face_target(ema, view, *, include_context=False):
+def face_target(ema, view):
     """Run before the student forward so the two decoders never share activation memory."""
     if ema is None or ema.training or "ct_aug_plan" in view:
         raise ValueError("Face targets require an eval-mode EMA and an augmented view")
@@ -58,14 +57,7 @@ def face_target(ema, view, *, include_context=False):
     phase = _face_slice(out["phi_192"][0, 0], view, teacher=True).clone(memory_format=torch.contiguous_format)
     band = _face_slice(out["band"][0, 0], view, teacher=True).float().sigmoid()
     valid = _face_slice(view["ct"][0], view, teacher=True) != 0
-    target = phase, band.square() * valid
-    if not include_context:
-        return target
-
-    w = out["band"].float().sigmoid().square() * (view["ct"][:, None] != 0)
-    confidence = F.avg_pool3d(w, 8)
-    turns = F.avg_pool3d(w * out["phi_192"].float(), 8) / confidence.clamp_min(1.0e-8)
-    return (*target, (turns[0, 0], confidence[0, 0]))
+    return phase, band.square() * valid
 
 
 @lru_cache(maxsize=8)
@@ -105,58 +97,6 @@ def context_label_loss(phi_context, pairs, side):
     valid = span >= 0
     error = ((a - b).abs() - span).abs()
     return (error * valid).sum() / valid.sum().clamp_min(1), valid.any(1).float().mean()
-
-
-def _direction_loss(student, teacher, weights, shifts):
-    """Use one relative sign per view, then measure signed changes along each shifted axis."""
-    def centered(x):
-        return x - (x * weights).sum() / weights.sum().clamp_min(1.0e-8)
-
-    cov = (centered(student.detach()) * centered(teacher) * weights).sum()
-    error = student - torch.where(cov < 0, -teacher, teacher)
-    losses, predicted, reference = [], [], []
-    for axis, shift in enumerate(shifts):
-        if not shift:
-            continue
-
-        def outward(x):
-            v = x.movedim(axis, 0)
-            return v if shift > 0 else v.flip(0)
-
-        err, w, s, t = map(outward, (error, weights, student, teacher))
-        mid = (len(err) + 2) // 2
-        outer = slice(mid, None)
-        for start in (slice(2, mid), slice(mid - 1, mid)):
-            pair_w = w[start] * w[outer]
-            loss = (pair_w * (err[outer] - err[start]).abs()).sum() / pair_w.sum().clamp_min(1.0e-8)
-            losses.append(loss)
-        endpoint = w[mid] * w[-1]
-        for field, spans in ((s.detach(), predicted), (t, reference)):
-            spans.append((endpoint * (field[-1] - field[mid]).abs()).sum() / endpoint.sum().clamp_min(1.0e-8))
-    return tuple(torch.stack(values).mean() for values in (losses, predicted, reference))
-
-
-def context_winding_losses(phi_context, context_ct, view, target, *, directional):
-    """Match relative turns across the shifted EMA volume, including the outer half."""
-    turns, confidence = target
-    n = turns.shape[-1]
-    shifts = _shifts(view)
-    starts = [(1 + shift) * (n // 2) for shift in shifts]
-    box = [slice(i, i + n) for i in starts]
-    up = F.interpolate(phi_context[:1].float(), size=(2 * n,) * 3, mode="trilinear", align_corners=False)
-    valid = F.avg_pool3d((context_ct[:1, None] != 0).float(), 4)
-    student = invert_oh_to_vol(up[0, 0], *view["student_orientation"])[tuple(box)]
-    support = invert_oh_to_vol(valid[0, 0], *view["student_orientation"])[tuple(box)]
-    teacher = invert_oh_to_vol(turns, *view["teacher_orientation"])
-    weights = support * invert_oh_to_vol(confidence, *view["teacher_orientation"])
-    idx = tuple(slice(2 if shift < 0 else None, -2 if shift > 0 else None) for shift in shifts)
-    aligned = student[idx], teacher[idx], weights[idx]
-    count = face_count_loss(*aligned)
-    return count, _direction_loss(*aligned, shifts) if directional else None
-
-
-def context_winding_loss(phi_context, context_ct, view, target):
-    return context_winding_losses(phi_context, context_ct, view, target, directional=False)[0]
 
 
 @torch.no_grad()
@@ -208,48 +148,6 @@ def signed_phase_fit_loss(
     l_neg = eval_sign(-1.0)
     best = torch.where(l_pos.detach() <= l_neg.detach(), l_pos, l_neg)
     return torch.where(w_sum > 1e-8, best, zero_g)
-
-
-@torch.no_grad()
-def _outer_span_metrics(
-    student: torch.Tensor, teacher: torch.Tensor, weights: torch.Tensor, shifts
-) -> tuple[torch.Tensor, torch.Tensor]:
-    predicted, reference = [], []
-    for axis, shift in enumerate(shifts):
-        if not shift:
-            continue
-
-        def outward(x):
-            v = x.movedim(axis, 0)
-            return v if shift > 0 else v.flip(0)
-
-        w, s, t = map(outward, (weights, student.detach(), teacher.detach()))
-        mid = (len(w) + 2) // 2
-        endpoint = w[mid] * w[-1]
-        denom = endpoint.sum().clamp_min(1e-8)
-        predicted.append((endpoint * (s[-1] - s[mid]).abs()).sum() / denom)
-        reference.append((endpoint * (t[-1] - t[mid]).abs()).sum() / denom)
-    return torch.stack(predicted).mean(), torch.stack(reference).mean()
-
-
-def context_signed_winding_losses(phi_context, context_ct, view, target, *, beta: float = 0.25):
-    """Signed `(sigma, c)` Huber match across the shifted EMA teacher volume + outer-span diagnostics."""
-    turns, confidence = target
-    n = turns.shape[-1]
-    shifts = _shifts(view)
-    starts = [(1 + shift) * (n // 2) for shift in shifts]
-    box = [slice(i, i + n) for i in starts]
-    up = F.interpolate(phi_context[:1].float(), size=(2 * n,) * 3, mode="trilinear", align_corners=False)
-    valid = F.avg_pool3d((context_ct[:1, None] != 0).float(), 4)
-    student = invert_oh_to_vol(up[0, 0], *view["student_orientation"])[tuple(box)]
-    support = invert_oh_to_vol(valid[0, 0], *view["student_orientation"])[tuple(box)]
-    teacher = invert_oh_to_vol(turns, *view["teacher_orientation"])
-    weights = support * invert_oh_to_vol(confidence, *view["teacher_orientation"])
-    idx = tuple(slice(2 if shift < 0 else None, -2 if shift > 0 else None) for shift in shifts)
-    s_al, t_al, w_al = student[idx], teacher[idx], weights[idx]
-    loss = signed_phase_fit_loss(s_al, t_al, w_al, beta=beta, integer_offset=False)
-    pred_span, ref_span = _outer_span_metrics(s_al, t_al, w_al, shifts)
-    return loss, pred_span, ref_span
 
 
 def context_signed_label_loss(phi_context: torch.Tensor, points: torch.Tensor, side: int, *, beta: float = 0.25):
@@ -308,11 +206,6 @@ def face_consistency_losses(phi, ct, view, target, *, global_phi=None):
     base = _face_slice(base[0, 0], view, teacher=False)
     count = face_count_loss(student + (base - base.detach()), teacher, weights)
     return position, count
-
-
-def face_consistency_loss(phi, ct, view, target):
-    """Periodic position loss without winding supervision."""
-    return face_consistency_losses(phi, ct, view, target)[0]
 
 
 @torch.no_grad()

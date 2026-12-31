@@ -9,8 +9,6 @@ Outputs at full 128^3 voxel resolution:
 from __future__ import annotations
 
 import json
-import sys
-from pathlib import Path
 
 import torch
 from torch import nn
@@ -20,7 +18,6 @@ from torch.utils.checkpoint import checkpoint
 from vesuvius.neural_tracing.winding_models.wsm.backbone import (
     AtlasMiniH,
     Block,
-    UNFROZEN,
     WIDTHS,
     standardise,
 )
@@ -358,7 +355,6 @@ def infer_teacher_phase(
     Returns teacher_phase: (B, Z, Y, X) float32 aligned back to (Z, Y, X).
     """
     b = ct.shape[0]
-    device = ct.device
     # Permute each sample so its dominant normal axis sits at dim -1 (ray axis L)
     # axis 0 (Z): (Z,Y,X) -> (Y,X,Z) perm (1,2,0), inv (2,0,1)
     # axis 1 (Y): (Z,Y,X) -> (Z,X,Y) perm (0,2,1), inv (0,2,1)

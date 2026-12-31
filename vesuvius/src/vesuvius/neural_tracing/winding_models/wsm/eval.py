@@ -10,14 +10,12 @@ from vesuvius.neural_tracing.winding_models.kernels.upsample import trilinear_up
 from vesuvius.neural_tracing.winding_models.wsm.losses.band_orient import supervised_band_positive
 from vesuvius.neural_tracing.winding_models.wsm.losses.phase import (
     _eval_case_a_loss,
-    _fit_certified,
     midpoint_normal_a3_test,
     phase_refinement,
 )
 from vesuvius.neural_tracing.winding_models.wsm.model import (
     align_phase_circular_3d,
     eigendecomp_Q_3x3,
-    normal_to_Q,
     sample_grouped_3d,
 )
 

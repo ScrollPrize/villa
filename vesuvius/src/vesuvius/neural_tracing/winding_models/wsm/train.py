@@ -751,8 +751,7 @@ class _V9TrainStepModule(nn.Module):
         with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=(device.type == "cuda")), \
                 torch.profiler.record_function("atlas/model_forward"):
             view = batch.get("face_teacher")
-            target = (consistency_losses.face_target(ema_model, view, include_context=bool(cfg.get("context_winding_weight")))
-                      if view is not None else None)
+            target = consistency_losses.face_target(ema_model, view) if view is not None else None
             condition = neighbors.training_condition(batch, ct, ema_model)
             context = _context_kwargs(batch, device)
             out = self.model(ct, neighbor=condition, **context)
@@ -977,18 +976,6 @@ def pick_val_figures(windows: list[dict], names: list[str], n_fixed: int, n_rota
         key = rest[order[(turn * n_rotating + i) % len(rest)]]
         picked[key] = f"other{i}_x{key[1][0]}_y{key[1][1]}"
     return picked
-
-
-def context_indices(windows, names, count, side_groups):
-    """A fixed, shuffled subset of unique certified windows, excluding auxiliary holdouts."""
-    candidates = [w for w in windows if not side_groups.intersection(w.get("val_groups") or ())]
-    keys = pick_val_figures(candidates, names, 0, count, turn=0)
-    indices = []
-    for i, w in enumerate(windows):
-        key = (names[int(w["scroll_idx"])], tuple(w["low_xyz"]))
-        if keys.pop(key, None) is not None:
-            indices.append(i)
-    return indices
 
 
 @torch.no_grad()
@@ -1650,17 +1637,6 @@ def _v15_train_metrics(avg):
         face += f"face_signed_loss={avg['face_signed_loss']:.5f} face_signed_weight={avg['face_signed_weight']:.5f} "
     if "face_count_loss" in avg:
         face += f"face_count_loss={avg['face_count_loss']:.5f} face_count_weight={avg['face_count_weight']:.5f} "
-    if "context_winding_loss" in avg:
-        face += (f"context_winding_loss={avg['context_winding_loss']:.5f} "
-                 f"context_winding_weight={avg['context_winding_weight']:.5f} ")
-    if "context_direction_loss" in avg:
-        face += (f"context_direction_loss={avg['context_direction_loss']:.5f} "
-                 f"context_direction_weight={avg['context_direction_weight']:.5f} "
-                 f"outer_pred={avg['outer_pred']:.3f} outer_ref={avg['outer_ref']:.3f} "
-                 f"face_diagonal={avg['face_diagonal']:.1%} ")
-    elif "outer_pred" in avg:
-        face += (f"outer_pred={avg['outer_pred']:.3f} outer_ref={avg['outer_ref']:.3f} "
-                 f"face_diagonal={avg['face_diagonal']:.1%} ")
     if "context_label_loss" in avg:
         face += (f"context_label_loss={avg['context_label_loss']:.5f} "
                  f"context_label_weight={avg['context_label_weight']:.5f} "

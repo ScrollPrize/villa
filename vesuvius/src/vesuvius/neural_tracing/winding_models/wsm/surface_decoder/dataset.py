@@ -28,7 +28,6 @@ from vesuvius.neural_tracing.winding_models.wsm.surface_decoder.common import (
     CUBE_SIDE_VX,
     GRID_HALF,
     GRID_SIZE,
-    GRID_STEP_VX,
     canonical_frame_from_normal,
     normal_from_coarse_grad,
     resample_gt_sheet_canonical,

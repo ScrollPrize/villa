@@ -414,6 +414,8 @@ def main():
         best_err = float(ck.get("best_err", 1e9))
         if miss_m or args.reset_opt_lr:
             local_sched_start = start_step
+            if not (args.out / "best.pt").is_file():
+                best_err = 1e9
             print(
                 f"[resume] Warm-extended from {args.resume} at step {start_step} (best_err={best_err:.3f}vx) "
                 f"| fresh new params={len(miss_m)} | fresh opt+local cosine {start_step}->{args.steps} (lr={args.lr:.1e})",
