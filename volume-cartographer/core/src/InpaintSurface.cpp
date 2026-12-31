@@ -6,7 +6,8 @@
 #include <algorithm>
 #include <cmath>
 #include <iostream>
-#include <queue>
+#include <tuple>
+#include <utility>
 #include <vector>
 
 namespace vc::core::util {
@@ -21,35 +22,57 @@ inline bool isValid(const cv::Vec3f& p)
         && std::isfinite(p[2]);
 }
 
-// 4-neighbor mean fill: cheap initial guess so the Ceres solve starts from a
-// reasonable point and DistLoss isn't seeded at a singularity.
-void diffuseFill(cv::Mat_<cv::Vec3d>& pts, cv::Mat_<uchar>& unknown)
+// O(rows * cols) multi-source BFS wavefront mean fill: guarantees every
+// reachable unknown cell is seeded regardless of hole radius (no 64-iteration
+// cap leaving interior cells at (0,0,0)), while skipping excluded outer padding.
+void diffuseFill(cv::Mat_<cv::Vec3d>& pts, cv::Mat_<uchar>& unknown,
+                 const cv::Mat_<uchar>& excluded)
 {
     const int rows = pts.rows;
     const int cols = pts.cols;
-    for (int iter = 0; iter < 64; ++iter) {
-        cv::Mat_<cv::Vec3d> next = pts.clone();
-        cv::Mat_<uchar> next_unknown = unknown.clone();
-        int changed = 0;
-        for (int r = 0; r < rows; ++r) {
-            for (int c = 0; c < cols; ++c) {
-                if (!unknown(r, c)) continue;
-                cv::Vec3d sum(0, 0, 0);
-                int n = 0;
-                if (r > 0 && !unknown(r - 1, c)) { sum += pts(r - 1, c); ++n; }
-                if (r + 1 < rows && !unknown(r + 1, c)) { sum += pts(r + 1, c); ++n; }
-                if (c > 0 && !unknown(r, c - 1)) { sum += pts(r, c - 1); ++n; }
-                if (c + 1 < cols && !unknown(r, c + 1)) { sum += pts(r, c + 1); ++n; }
-                if (n > 0) {
-                    next(r, c) = sum * (1.0 / n);
-                    next_unknown(r, c) = 0;
-                    ++changed;
+    cv::Mat_<int> dist(rows, cols, -1);
+    std::vector<std::pair<int, int>> cur_ring, next_ring;
+    for (int r = 0; r < rows; ++r) {
+        for (int c = 0; c < cols; ++c) {
+            if (!unknown(r, c) && !excluded(r, c)) {
+                dist(r, c) = 0;
+                cur_ring.emplace_back(r, c);
+            }
+        }
+    }
+    constexpr int dr[4] = {-1, 1, 0, 0};
+    constexpr int dc[4] = {0, 0, -1, 1};
+    int depth = 0;
+    while (!cur_ring.empty()) {
+        next_ring.clear();
+        for (const auto& [r, c] : cur_ring) {
+            for (int k = 0; k < 4; ++k) {
+                const int nr = r + dr[k], nc = c + dc[k];
+                if (nr < 0 || nr >= rows || nc < 0 || nc >= cols) continue;
+                if (unknown(nr, nc) && !excluded(nr, nc) && dist(nr, nc) < 0) {
+                    dist(nr, nc) = depth + 1;
+                    next_ring.emplace_back(nr, nc);
                 }
             }
         }
-        pts = std::move(next);
-        unknown = std::move(next_unknown);
-        if (changed == 0) break;
+        for (const auto& [r, c] : next_ring) {
+            cv::Vec3d sum(0, 0, 0);
+            int n = 0;
+            for (int k = 0; k < 4; ++k) {
+                const int nr = r + dr[k], nc = c + dc[k];
+                if (nr < 0 || nr >= rows || nc < 0 || nc >= cols) continue;
+                if (!excluded(nr, nc) && dist(nr, nc) >= 0 && dist(nr, nc) <= depth) {
+                    sum += pts(nr, nc);
+                    ++n;
+                }
+            }
+            if (n > 0) {
+                pts(r, c) = sum * (1.0 / n);
+                unknown(r, c) = 0;
+            }
+        }
+        cur_ring.swap(next_ring);
+        ++depth;
     }
 }
 
@@ -61,7 +84,8 @@ void diffuseFill(cv::Mat_<cv::Vec3d>& pts, cv::Mat_<uchar>& unknown)
 // gradient and StraightLoss returns zero, so Ceres never separates them. The
 // harmonic solution has no coincident points and is exact wherever the
 // surface is linear in (row, col).
-void harmonicFill(cv::Mat_<cv::Vec3d>& pts, const cv::Mat_<uchar>& unknown, double tol)
+void harmonicFill(cv::Mat_<cv::Vec3d>& pts, const cv::Mat_<uchar>& unknown,
+                  const cv::Mat_<uchar>& excluded, double tol)
 {
     const int rows = pts.rows;
     const int cols = pts.cols;
@@ -72,13 +96,13 @@ void harmonicFill(cv::Mat_<cv::Vec3d>& pts, const cv::Mat_<uchar>& unknown, doub
         double max_step = 0.0;
         for (int r = 0; r < rows; ++r) {
             for (int c = 0; c < cols; ++c) {
-                if (!unknown(r, c)) continue;
+                if (!unknown(r, c) || excluded(r, c)) continue;
                 cv::Vec3d sum(0, 0, 0);
                 int k = 0;
-                if (r > 0) { sum += pts(r - 1, c); ++k; }
-                if (r + 1 < rows) { sum += pts(r + 1, c); ++k; }
-                if (c > 0) { sum += pts(r, c - 1); ++k; }
-                if (c + 1 < cols) { sum += pts(r, c + 1); ++k; }
+                if (r > 0 && !excluded(r - 1, c)) { sum += pts(r - 1, c); ++k; }
+                if (r + 1 < rows && !excluded(r + 1, c)) { sum += pts(r + 1, c); ++k; }
+                if (c > 0 && !excluded(r, c - 1)) { sum += pts(r, c - 1); ++k; }
+                if (c + 1 < cols && !excluded(r, c + 1)) { sum += pts(r, c + 1); ++k; }
                 if (k == 0) continue;
                 const cv::Vec3d step = omega * (sum * (1.0 / k) - pts(r, c));
                 pts(r, c) += step;
@@ -89,23 +113,33 @@ void harmonicFill(cv::Mat_<cv::Vec3d>& pts, const cv::Mat_<uchar>& unknown, doub
     }
 }
 
-// Median 4-neighbour spacing between known cells of the ROI: the grid step in
-// voxels (1 / scale for a tifxyz), used as the DistLoss target when the
-// caller does not give one.
-double medianKnownSpacing(const cv::Mat_<cv::Vec3d>& pts, const cv::Mat_<uchar>& unknown)
+// Per-axis median spacing (col-step, row-step) between known non-excluded ROI
+// cells so anisotropic tifxyz grids preserve separate horizontal/vertical
+// step lengths in DistLoss instead of collapsing both axes to one scalar.
+std::pair<double, double> medianKnownSpacingXY(const cv::Mat_<cv::Vec3d>& pts,
+                                               const cv::Mat_<uchar>& unknown,
+                                               const cv::Mat_<uchar>& excluded)
 {
-    std::vector<double> d;
+    std::vector<double> du, dv;
     for (int r = 0; r < pts.rows; ++r) {
         for (int c = 0; c < pts.cols; ++c) {
-            if (unknown(r, c)) continue;
-            if (c + 1 < pts.cols && !unknown(r, c + 1)) d.push_back(cv::norm(pts(r, c) - pts(r, c + 1)));
-            if (r + 1 < pts.rows && !unknown(r + 1, c)) d.push_back(cv::norm(pts(r, c) - pts(r + 1, c)));
+            if (unknown(r, c) || excluded(r, c)) continue;
+            if (c + 1 < pts.cols && !unknown(r, c + 1) && !excluded(r, c + 1))
+                du.push_back(cv::norm(pts(r, c) - pts(r, c + 1)));
+            if (r + 1 < pts.rows && !unknown(r + 1, c) && !excluded(r + 1, c))
+                dv.push_back(cv::norm(pts(r, c) - pts(r + 1, c)));
         }
     }
-    if (d.empty()) return 1.0;
-    std::nth_element(d.begin(), d.begin() + d.size() / 2, d.end());
-    const double m = d[d.size() / 2];
-    return m > 0.0 ? m : 1.0;
+    auto med = [](std::vector<double>& v) -> double {
+        if (v.empty()) return 0.0;
+        std::nth_element(v.begin(), v.begin() + v.size() / 2, v.end());
+        return v[v.size() / 2];
+    };
+    double mu = med(du), mv = med(dv);
+    if (mu <= 0.0 && mv <= 0.0) return {1.0, 1.0};
+    if (mu <= 0.0) mu = mv;
+    if (mv <= 0.0) mv = mu;
+    return {mu, mv};
 }
 
 // 4-neighbor edge-length preservation: ||a - b|| should equal _d.
@@ -155,9 +189,11 @@ struct StraightLoss {
     double _w;
 };
 
-// Solve a single ROI: cells with unknown==1 are optimized; the rest are fixed.
+// Solve a single ROI: target hole cells (unknown==1) are optimized; known
+// boundary cells are fixed; unrelated invalid cells (excluded==1) are omitted.
 void solveRoi(cv::Mat_<cv::Vec3d>& pts, const cv::Mat_<uchar>& unknown,
-              double unit, int max_iters)
+              const cv::Mat_<uchar>& excluded, double unit_u, double unit_v,
+              int max_iters)
 {
     const int rows = pts.rows;
     const int cols = pts.cols;
@@ -167,37 +203,42 @@ void solveRoi(cv::Mat_<cv::Vec3d>& pts, const cv::Mat_<uchar>& unknown,
         problem.AddParameterBlock(&pts(r, c)[0], 3);
     };
 
-    // 4-neighbor DistLoss
+    // 4-neighbor anisotropic DistLoss (skip excluded outer padding)
     for (int r = 0; r < rows; ++r) {
         for (int c = 0; c < cols; ++c) {
-            if (c + 1 < cols) {
+            if (excluded(r, c)) continue;
+            if (c + 1 < cols && !excluded(r, c + 1) && (unknown(r, c) || unknown(r, c + 1))) {
                 addParam(r, c); addParam(r, c + 1);
-                problem.AddResidualBlock(DistLoss::Create(unit, 1.0), nullptr,
+                problem.AddResidualBlock(DistLoss::Create(unit_u, 1.0), nullptr,
                                          &pts(r, c)[0], &pts(r, c + 1)[0]);
             }
-            if (r + 1 < rows) {
+            if (r + 1 < rows && !excluded(r + 1, c) && (unknown(r, c) || unknown(r + 1, c))) {
                 addParam(r, c); addParam(r + 1, c);
-                problem.AddResidualBlock(DistLoss::Create(unit, 1.0), nullptr,
+                problem.AddResidualBlock(DistLoss::Create(unit_v, 1.0), nullptr,
                                          &pts(r, c)[0], &pts(r + 1, c)[0]);
             }
         }
     }
 
-    // Collinearity on row and column triples
+    // Collinearity on row and column triples (skip excluded outer padding)
     for (int r = 0; r < rows; ++r) {
         for (int c = 1; c + 1 < cols; ++c) {
+            if (excluded(r, c - 1) || excluded(r, c) || excluded(r, c + 1)) continue;
+            if (!unknown(r, c - 1) && !unknown(r, c) && !unknown(r, c + 1)) continue;
             problem.AddResidualBlock(StraightLoss::Create(1.0), nullptr,
                                      &pts(r, c - 1)[0], &pts(r, c)[0], &pts(r, c + 1)[0]);
         }
     }
     for (int c = 0; c < cols; ++c) {
         for (int r = 1; r + 1 < rows; ++r) {
+            if (excluded(r - 1, c) || excluded(r, c) || excluded(r + 1, c)) continue;
+            if (!unknown(r - 1, c) && !unknown(r, c) && !unknown(r + 1, c)) continue;
             problem.AddResidualBlock(StraightLoss::Create(1.0), nullptr,
                                      &pts(r - 1, c)[0], &pts(r, c)[0], &pts(r + 1, c)[0]);
         }
     }
 
-    // Fix everything that wasn't originally invalid
+    // Fix all known non-hole cells
     for (int r = 0; r < rows; ++r) {
         for (int c = 0; c < cols; ++c) {
             if (!unknown(r, c) && problem.HasParameterBlock(&pts(r, c)[0])) {
@@ -260,17 +301,23 @@ int inpaintSurfaceHoles(cv::Mat_<cv::Vec3f>& points, double unit, int max_iters)
         const int H = rr1 - rr0 + 1;
         const int W = cc1 - cc0 + 1;
 
-        // 4. Extract ROI as double, mark unknowns (= all invalid cells inside).
+        // 4. Extract ROI as double; mark ONLY target hole component `comp` as
+        //    unknown and isolate unrelated invalid cells (e.g. outer padding).
         cv::Mat_<cv::Vec3d> roi(H, W);
         cv::Mat_<uchar> unknown(H, W, uchar(0));
+        cv::Mat_<uchar> excluded(H, W, uchar(0));
         int n_unknown = 0;
         for (int r = 0; r < H; ++r) {
+            const int* lr = labels.ptr<int>(rr0 + r);
             for (int c = 0; c < W; ++c) {
                 const cv::Vec3f& src = points(rr0 + r, cc0 + c);
-                if (invalid(rr0 + r, cc0 + c)) {
+                if (lr[cc0 + c] == comp) {
                     roi(r, c) = cv::Vec3d(0, 0, 0);
                     unknown(r, c) = 1;
                     ++n_unknown;
+                } else if (invalid(rr0 + r, cc0 + c)) {
+                    roi(r, c) = cv::Vec3d(0, 0, 0);
+                    excluded(r, c) = 1;
                 } else {
                     roi(r, c) = cv::Vec3d(src[0], src[1], src[2]);
                 }
@@ -278,15 +325,18 @@ int inpaintSurfaceHoles(cv::Mat_<cv::Vec3f>& points, double unit, int max_iters)
         }
         if (n_unknown == 0) continue;
 
-        // 5. Seed unknowns with diffusion, relax the seed to the harmonic
-        //    fill, then refine with Ceres. The DistLoss target is the grid
-        //    step measured on the known cells unless the caller gives one.
-        const double roi_unit = unit > 0.0 ? unit : medianKnownSpacing(roi, unknown);
+        // 5. Seed unknowns with O(H*W) BFS wavefront, relax to harmonic fill,
+        //    then refine with Ceres using per-axis spacing (unit_u, unit_v).
+        double unit_u = unit, unit_v = unit;
+        if (unit <= 0.0) {
+            std::tie(unit_u, unit_v) = medianKnownSpacingXY(roi, unknown, excluded);
+        }
+        const double tol_unit = std::min(unit_u, unit_v);
         cv::Mat_<uchar> diffuse_unknown = unknown.clone();
-        diffuseFill(roi, diffuse_unknown);
-        harmonicFill(roi, unknown, 1e-9 * roi_unit);
+        diffuseFill(roi, diffuse_unknown, excluded);
+        harmonicFill(roi, unknown, excluded, 1e-9 * tol_unit);
 
-        solveRoi(roi, unknown, roi_unit, max_iters);
+        solveRoi(roi, unknown, excluded, unit_u, unit_v, max_iters);
 
         // 6. Write back this component's cells only, so that outer padding
         //    inside the ROI stays invalid.
