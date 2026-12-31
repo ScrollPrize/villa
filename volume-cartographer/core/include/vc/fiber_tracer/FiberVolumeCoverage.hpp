@@ -15,6 +15,10 @@ public:
     ~FiberVolumeCoverage();
     void addOwned(const std::vector<cv::Vec3d>&,int64_t id,double width);
     void flushOwned();
+    struct OwnedFiber {std::vector<cv::Vec3d> path;int64_t id;double width;};
+    // Adds many owned fibers at once (resume): each bin's index is built once,
+    // bins in parallel. Queries return what one addOwned per fiber would give.
+    void addOwnedBulk(const std::vector<OwnedFiber>&,size_t threads);
     int64_t owner(const cv::Vec3d&,const cv::Vec3d&,double radius,
                   double width,double tolerance,int64_t exclude=-1) const;
     void addLive(const cv::Vec3d&,const cv::Vec3d&,int64_t pair,uint64_t epoch,double width);

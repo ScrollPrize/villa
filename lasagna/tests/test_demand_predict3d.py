@@ -18,6 +18,9 @@ LAYOUT_CASES = [("flat", False), ("chunk-major", False),
     pytest.param("chunk-major", True, marks=pytest.mark.skipif(
         not tiled.sys.platform.startswith("linux"), reason="Linux writable-prefault experiment"))]
 
+# A spawned child re-imports the test's modules; on a loaded host that alone can take many seconds.
+SPAWN_JOIN_SECONDS = 120
+
 
 def test_parallel_startup_matches_serial_registration(tmp_path):
     from lasagna.demand_predict3d import prepare_background_requests
@@ -160,7 +163,7 @@ def test_file_mapped_slot_pool_shares_bytes_across_spawn_and_unlinks(tmp_path):
         assert specs[0].mmap_offset == 0
         assert specs[1].mmap_offset == pool.stride
         process.start()
-        process.join(15)
+        process.join(SPAWN_JOIN_SECONDS)
         assert process.exitcode == 0
         assert result.get(timeout=1) == 8 * 8 * 17
     finally:
@@ -796,7 +799,7 @@ def test_shared_spill_broker_fd_survives_spawn(tmp_path):
         str(tmp_path), result))
     try:
         process.start()
-        process.join(15)
+        process.join(SPAWN_JOIN_SECONDS)
         broker.seal()
         assert process.exitcode == 0
         assert result.get(timeout=1) == (73, 73)

@@ -342,10 +342,14 @@ def run_cooperative_training(config_path, *, socket=None, resume_checkpoint=None
             for key, value in metrics.items():
                 if key.startswith('retained_'):
                     hub.writer.add_scalar(f'reviewed_trace/{key}', value, int(request['samples_seen']))
+            hub.writer.add_scalar("reviewed_trace/selection_score",
+                                  selection["candidate_selection_score"], int(request["samples_seen"]))
             hub.writer.flush()
         print(f"fiber cooperative: reviewed trace complete step={request['step']} "
               f"combined_restarts={metrics['restarts_combined']} "
+              f"selection_score={selection['candidate_selection_score']:.3f} "
               f"best_reviewed_trace={selection['best_restarts_combined']} "
+              f"best_selection_score={selection['best_selection_score']:.3f} "
               f"selected={selection['selected']}", flush=True)
         maintenance_mailbox.end_attempt(maintenance_token)
         maintenance_mailbox.complete(request)

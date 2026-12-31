@@ -663,6 +663,17 @@ TEST_CASE("Direction handles use a valid local frame even on two-column strips")
     CHECK_FALSE(vc3d::line_annotation::generatedStripFrame(nullptr,{0,0}));
 }
 
+TEST_CASE("Reading a strip's frame does not mark its points as edited")
+{
+    cv::Mat_<cv::Vec3f> points(7,4);
+    for (int y=0;y<7;++y)
+        for (int x=0;x<4;++x) points(y,x)={float(x*10),float(y+10),1};
+    QuadSurface surface(points,{1,1});
+    const auto stamp=surface.pointsStamp();
+    REQUIRE(vc3d::line_annotation::generatedStripFrame(&surface,surface.gridToSurface({1.5,3})));
+    CHECK(surface.pointsStamp()==stamp);
+}
+
 TEST_CASE("Arclength Hermite preserves samples and has continuous analytic tangents")
 {
     const std::vector<cv::Vec3d> p{{0,0,0},{10,0,0},{10,20,0},{20,30,0}};

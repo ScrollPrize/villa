@@ -290,6 +290,11 @@ Poses joint_scan_poses(const Json& cal, int rows, std::size_t s, const std::vect
     // the depth along the ray, which poses cannot hold: it is left out, and so is the spin. Like the place, it is a
     // rigid motion of the scan's volume, so the scan's own frame has none of it.
     double tilt[2] = {0, 0}, about = 0;
+    // The scan turned about the axis against the anchor (angle_offset_deg, where the calibration has it): its frame
+    // recorded at the angle a holds the sample at a + offset. Also a rigid motion of the scan's volume.
+    double turned = 0;
+    if (!own)
+        if (const Json* offset = p.find("angle_offset_deg"); offset && offset->is(Json::Number)) turned = offset->number;
     if (!own) {
         if (const Json* turn = p.find("rotation"))
             if (turn->is(Json::Array) && turn->array.size() >= 2) tilt[0] = number_of(turn->array[0], "a scan's rotation"), tilt[1] = number_of(turn->array[1], "a scan's rotation");
@@ -350,7 +355,7 @@ Poses joint_scan_poses(const Json& cal, int rows, std::size_t s, const std::vect
         const double along = tilt[1] * c - tilt[0] * sn;
         q.row_per_col[k] = -roll - along, q.col_per_row[k] = roll + along;
         q.axis[k] += along * (mid - q.row[k] - about);  // (the ray at the middle row is of the height mid - row)
-        q.angle_deg[k] = ang[k];
+        q.angle_deg[k] = ang[k] + turned;
         q.angle_deg_per_row[k] = step[k] * per_row;
         q.col_scale[k] = column_scale;
     }
@@ -415,6 +420,13 @@ std::vector<Poses> joint_poses(const Json& cal, int rows, const std::vector<std:
 }
 
 }  // namespace
+
+double Calibration::angle_offset_deg(std::size_t s) const {
+    const Json& scans = member(member(*doc_, "parameters", "the geometry"), "scans", "the parameters");
+    if (!scans.is(Json::Array) || s >= scans.array.size()) throw Error("geometry: the calibration does not hold scan " + std::to_string(s));
+    const Json* offset = scans.array[s].find("angle_offset_deg");
+    return offset && offset->is(Json::Number) ? offset->number : 0.0;
+}
 
 std::size_t Calibration::scan_named(const std::string& name) const {
     const Json& placed = member(member(*doc_, "layout", "the geometry"), "scans", "the layout");

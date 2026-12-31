@@ -1,0 +1,44 @@
+{
+ "version": 1,
+ "common": {
+  "workers": ${THREADS}
+ },
+ "stages": {
+  "winding": {
+   "optimizer": "irls",
+   "classification": "run",
+   "normal_sign": "run",
+   "umbilicus": "${UMBILICUS}",
+   "weights": {
+    "parallel": 0.1,
+    "perpendicular": 1.0,
+    "sign": 3.0,
+    "enclosure": 0.0,
+    "manual": 0.0
+   },
+   "normal_dot_weight_power": 2,
+   "winding_distance_weight": "inverse_square",
+   "devices": "${GPU}",
+   "workers": ${THREADS},
+   "crossing_filter": true,
+   "distance_override": "${RUN}/override.npz",
+   "distance_calibration": {
+    "v_outside": {
+     "scale": 0.739,
+     "offset": 1.34
+    },
+    "h_outside": {
+     "scale": 0.702,
+     "offset": 1.316
+    },
+    "farther_only": true
+   },
+   "at_least_bounds": true,
+   "gpu_manager": {
+    "exclusive": false,
+    "vram_bytes_per_gpu": 34359738368,
+    "cpu_cores": 16
+   }
+  }
+ }
+}

@@ -170,6 +170,20 @@ FiberTraceConstraint* storeConstraint(std::pmr::memory_resource& storage,T&& val
     return std::construct_at(p,std::forward<T>(value));
 }
 
+// A copy of an accepted score whose constraint and connectors live in `storage`,
+// so that the arena it was scored into can be released.
+ScoredCandidate retainScore(const ScoredCandidate& s,std::pmr::memory_resource& storage) {
+    ScoredCandidate out(&storage);
+    out.constraint=storeConstraint(storage,*s.constraint);
+    out.parallelConnectors.assign(s.parallelConnectors.begin(),s.parallelConnectors.end());
+    out.rejection=s.rejection;out.candidate=s.candidate;out.legacyConnectorCount=s.legacyConnectorCount;
+    out.failureCheck=s.failureCheck;out.perpendicularReciprocalEvaluated=s.perpendicularReciprocalEvaluated;
+    out.perpendicularReciprocalWindowFailure=s.perpendicularReciprocalWindowFailure;
+    out.perpendicularReciprocalEndpointFailure=s.perpendicularReciprocalEndpointFailure;
+    out.initialLocalRelation=s.initialLocalRelation;
+    return out;
+}
+
 // Dense canonical storage with parallel first-touch and teardown. Ordinary
 // vector growth constructs these large records serially before workers start.
 class ScoredCandidates {
@@ -359,7 +373,8 @@ void validateConfig(const FiberTraceConstraintConfig& config)
          !(config.localTangentSpanBaseVoxels > 0.) || !std::isfinite(config.localTangentSpanBaseVoxels) ||
          !(config.localParallelSpanBaseVoxels >= 2.*config.localTangentSpanBaseVoxels) || !std::isfinite(config.localParallelSpanBaseVoxels) ||
          !(config.localReciprocalToleranceBaseVoxels > 0.) || !std::isfinite(config.localReciprocalToleranceBaseVoxels) ||
-         !(config.localAngularToleranceDegrees > 0. && config.localAngularToleranceDegrees < 45.) ||
+         !(config.localAngularToleranceDegrees > 0. && config.localAngularToleranceDegrees <= 45.) ||
+         !(config.localParallelSpacingBaseVoxels >= 0.) || !std::isfinite(config.localParallelSpacingBaseVoxels) ||
          !(config.localDistanceTolerance > 0.) || !std::isfinite(config.localDistanceTolerance) ||
          config.localRefinementRounds > 4 || config.localPerpendicularProjectionIterations<1 ||
          config.localPerpendicularProjectionIterations>256 || !config.extraPieceCutsBaseVoxels.empty()))
@@ -781,7 +796,11 @@ ScoredCandidate scoreLocalCandidate(
     auto ta=tangent(ga,a,1);if(!ta)ta=tangent(ga,a,-1);
     auto tb=tangent(gb,b,1);if(!tb)tb=tangent(gb,b,-1);
     const int orientation = ta->dot(*tb) < 0. ? -1 : 1;
+    const auto centred=[&](const auto& g,double arc) {
+        return normalizedOrZero(samplePolylineArc(g,std::min(g.length(),arc+h)).point-samplePolylineArc(g,std::max(0.,arc-h)).point);
+    };
     FiberTraceConstraint c;
+    c.crossingAngleDegrees=std::acos(std::clamp(std::abs(centred(ga,a).dot(centred(gb,b))),0.,1.))*180./std::acos(-1.);
     c.pieceA=candidate.pieces.a; c.pieceB=candidate.pieces.b;
     c.arcABaseVoxels=a; c.arcBBaseVoxels=b;
     c.pointABaseXYZ=pointA; c.pointBBaseXYZ=pointB;
@@ -1172,6 +1191,30 @@ std::size_t deduplicateLocalEvents(std::span<ScoredCandidate> scored, FiberTrace
     return unique;
 }
 
+// One parallel event per `spacing` of arc along A per piece pair, kept in arc
+// order from the pair's first event, so every pair keeps at least one. The
+// dropped ones are rejected as "parallel_spacing" (counted with the outcomes).
+void thinLocalParallelEvents(std::span<ScoredCandidate> scored,double spacing)
+{
+    if(!(spacing>0.))return;
+    std::vector<std::size_t> ids;
+    for(std::size_t i=0;i<scored.size();++i)
+        if(scored[i].constraint && scored[i].constraint->parallelScore>.5)ids.push_back(i);
+    std::sort(ids.begin(),ids.end(),[&](auto x,auto y) {
+        const auto& a=*scored[x].constraint;const auto& b=*scored[y].constraint;
+        return std::tie(a.pieceA,a.pieceB,a.arcABaseVoxels,a.arcBBaseVoxels,x)<std::tie(b.pieceA,b.pieceB,b.arcABaseVoxels,b.arcBBaseVoxels,y);
+    });
+    const FiberTraceConstraint* last=nullptr;
+    for(auto i:ids) {
+        const auto& c=*scored[i].constraint;
+        if(last && last->pieceA==c.pieceA && last->pieceB==c.pieceB && c.arcABaseVoxels-last->arcABaseVoxels<spacing) {
+            scored[i].constraint=nullptr;scored[i].rejection=RejectReason::Consistency;scored[i].failureCheck="parallel_spacing";
+            continue;
+        }
+        last=&c;
+    }
+}
+
 void appendContinuity(FiberTraceConstraintReport& report,
     const std::vector<std::vector<std::size_t>>& piecesByTrace,
     const std::vector<std::optional<PolylineArcGeometry>>& geometries)
@@ -1233,7 +1276,9 @@ void measureCandidates(
     for(auto index:acceptedIndices)connectors.insert(connectors.end(),
         scored[index].parallelConnectors.begin(),scored[index].parallelConnectors.end());
     std::vector<double> windings;
-    if (!connectors.empty() && windingDistanceBatch) {
+    if (!config.measureWindingDistances) {
+        windings.assign(connectors.size(), std::numeric_limits<double>::quiet_NaN());
+    } else if (!connectors.empty() && windingDistanceBatch) {
         windings = windingDistanceBatch(
             connectors,
             config.windingIntegrationStepBaseVoxels,
@@ -1273,6 +1318,12 @@ void measureCandidates(
         const std::size_t allEnd = connectorOffsets[index + 1];
         const std::size_t end = result.legacyConnectorCount ? begin+result.legacyConnectorCount : allEnd;
         const double closestWinding = windings[begin];
+        if (!config.measureWindingDistances) {
+            // Geometry-only evidence: no distance, no winding rejections.
+            result.constraint->windingDistance = closestWinding;
+            result.constraint->parallelWindingDistance = closestWinding;
+            continue;
+        }
         if (!std::isfinite(closestWinding)) {
             result.failureCheck="invalid_central_winding";
             result.constraint=nullptr;
@@ -1701,6 +1752,22 @@ FiberTraceConstraintReport extractFiberTraceConstraints(
     if (!config.extraPieceCutsBaseVoxels.empty() &&
         (config.extraPieceCutsBaseVoxels.size() != lines.size() || config.preserveInputLinesAsPieces))
         throw std::invalid_argument("Piece cut hints require one entry per trace and ordinary splitting");
+    // Cancellation: the predicate is asked between blocks and its answer is
+    // kept in one flag, so a phase stops within a block rather than running
+    // to the end. OpenMP regions must not be left by an exception, so they
+    // skip their remaining blocks and the throw happens after the region.
+    std::atomic<bool> cancelRequested{false};
+    const auto cancelled = [&]() {
+        if (cancelRequested.load(std::memory_order_relaxed)) return true;
+        if (config.cancelled && config.cancelled()) {
+            cancelRequested.store(true, std::memory_order_relaxed);
+            return true;
+        }
+        return false;
+    };
+    const auto throwIfCancelled = [&]() {
+        if (cancelRequested.load(std::memory_order_relaxed)) throw FiberTraceCancelled();
+    };
     const auto prepareStarted = std::chrono::steady_clock::now();
     if(progress)progress({"prepare",0,lines.size()});
     {
@@ -1781,83 +1848,47 @@ FiberTraceConstraintReport extractFiberTraceConstraints(
     if(progress)progress({"spatial_index",0,report.resampledPoints});
     std::vector<PairCandidate> candidates;
     std::vector<std::vector<PairCandidate>> candidateShards;
-    // The spatial index and query scratch are not needed by scoring.
-    {
+    // Local events stream: every candidate of a piece pair (A, B), A < B, comes
+    // from querying A's own samples (samples are numbered piece by piece and a
+    // pair is kept from its lower sample only). So a run of whole pieces is
+    // queried, ordered, scored, deduplicated, refined and thinned on its own,
+    // from a work queue, after the index is built; no volume-wide candidate
+    // list exists. Same candidates per pair, same order, same results.
+    const bool streamSearch=config.localEvents && !config.pairOwnedGeometry;
     std::vector<SampleRecord> samples;
-    samples.reserve(report.resampledPoints);
-    std::vector<RTreeValue> values;
-    values.reserve(report.resampledPoints);
-    for (std::size_t pieceIndex = 0; pieceIndex < report.pieces.size(); ++pieceIndex) {
-        const auto& piece = report.pieces[pieceIndex];
-        for (std::size_t sampleIndex = 0;
-             sampleIndex < piece.samplePointsBaseXYZ.size();
-             ++sampleIndex) {
-            if(config.spatialWindow) {
-                const auto& w=*config.spatialWindow;
-                const auto extent=w.halo+config.maximumDistanceBaseVoxels;
-                const cv::Vec3d h(extent,extent,extent);
-                if(!pointInHalfOpenBox(piece.samplePointsBaseXYZ[sampleIndex],w.minimum-h,w.maximum+h))continue;
-            }
-            const std::size_t globalIndex = samples.size();
-            samples.push_back({pieceIndex, sampleIndex});
-            values.emplace_back(
-                point3(piece.samplePointsBaseXYZ[sampleIndex]), globalIndex);
-        }
-    }
-    const PointTree tree(values.begin(), values.end());
-    if(progress)progress({"spatial_index",report.resampledPoints,report.resampledPoints});
-    // Local sample-pair keys are unique: globalB>globalA visits each pair once.
-    // Use contiguous worker buffers rather than one tree allocation per pair.
-    // Legacy nearest-pair reduction uses an epsilon comparator, so preserve its
-    // serial visitation order. Arbitrary caller filters retain serial callbacks.
-    const int queryWorkers=static_cast<int>(std::min<std::size_t>(
-        config.localEvents && !tracePairFilter ? requestedThreads : 1,
-        std::max<std::size_t>(1,samples.size())));
+    std::unique_ptr<PointTree> tree;
+    struct SeedHit {std::size_t piece,sample,global;double distanceSquared;};
     struct alignas(64) QueryScratch {
         std::vector<RTreeValue> hits;
+        std::vector<SeedHit> seeds;
         std::vector<PairCandidate> candidates;
         std::map<PiecePair,PairCandidate> best;
         std::size_t spatialHits=0;
         std::exception_ptr failure;
     };
-    std::vector<QueryScratch> scratch(queryWorkers);
-    std::atomic<std::size_t> completedQueries{0},discovered{0};
-    std::atomic<bool> queryFailed{false};
     const double maximumDistanceSquared =
         config.maximumDistanceBaseVoxels * config.maximumDistanceBaseVoxels;
-    if(progress)progress({"search",0,samples.size()});
-    constexpr std::size_t queryBlock=1024;
-    const auto blocks=(samples.size()+queryBlock-1)/queryBlock;
-#ifdef _OPENMP
-#pragma omp parallel for schedule(guided, 1) num_threads(queryWorkers)
-#endif
-    for(std::ptrdiff_t block=0;block<static_cast<std::ptrdiff_t>(blocks);++block) {
-#ifdef _OPENMP
-        auto& local=scratch[omp_get_thread_num()];
-#else
-        auto& local=scratch[0];
-#endif
-        if(queryFailed.load(std::memory_order_relaxed))continue;
-        const auto first=static_cast<std::size_t>(block)*queryBlock;
-        const auto end=std::min(first+queryBlock,samples.size());
-        const auto before=local.spatialHits;
-        try {
-        for(std::size_t globalA=first;globalA<end;++globalA) {
+    // The candidates of one query sample (globalB > globalA), into local.
+    const auto querySample=[&](std::size_t globalA,QueryScratch& local) {
         const auto& sampleA = samples[globalA];
         const auto& pieceA = report.pieces[sampleA.piece];
-        if(config.crossQueryPrefix && pieceA.traceIndex>=config.crossQueryPrefix)continue;
+        if(config.crossQueryPrefix && pieceA.traceIndex>=config.crossQueryPrefix)return;
         const cv::Vec3d pointA = pieceA.samplePointsBaseXYZ[sampleA.sample];
         if(config.spatialWindow) {
             const auto& w=*config.spatialWindow;
             const cv::Vec3d h(w.halo,w.halo,w.halo);
-            if(!pointInHalfOpenBox(pointA,w.minimum-h,w.maximum+h))continue;
+            if(!pointInHalfOpenBox(pointA,w.minimum-h,w.maximum+h))return;
         }
         auto& hits=local.hits;
         hits.clear();
-        tree.query(
+        tree->query(
             bgi::intersects(queryBox(
                 pointA, config.maximumDistanceBaseVoxels)),
             std::back_inserter(hits));
+        // localMinimumSeeds: per query sample and partner piece only the
+        // partner samples at local distance minima along it seed.
+        auto& seeds=local.seeds;
+        seeds.clear();
         for (const auto& hit : hits) {
             const std::size_t globalB = hit.second;
             if (globalB <= globalA)
@@ -1880,6 +1911,26 @@ FiberTraceConstraintReport extractFiberTraceConstraints(
                 continue;
             }
             ++local.spatialHits;
+            seeds.push_back({sampleB.piece,sampleB.sample,globalB,distanceSquared});
+        }
+        if (config.localMinimumSeeds) {
+            std::sort(seeds.begin(),seeds.end(),[](const SeedHit& p,const SeedHit& q) {
+                return std::tie(p.piece,p.sample)<std::tie(q.piece,q.sample);
+            });
+            std::size_t kept=0;
+            for (std::size_t k=0;k<seeds.size();++k) {
+                const bool hasPrevious=k>0&&seeds[k-1].piece==seeds[k].piece&&seeds[k-1].sample+1==seeds[k].sample;
+                const bool hasNext=k+1<seeds.size()&&seeds[k+1].piece==seeds[k].piece&&seeds[k].sample+1==seeds[k+1].sample;
+                if ((!hasPrevious||seeds[k].distanceSquared<seeds[k-1].distanceSquared) &&
+                    (!hasNext||seeds[k].distanceSquared<=seeds[k+1].distanceSquared))
+                    seeds[kept++]=seeds[k];
+            }
+            seeds.resize(kept);
+        }
+        for (const auto& seed : seeds) {
+            const std::size_t globalB = seed.global;
+            const auto& sampleB = samples[globalB];
+            const double distanceSquared = seed.distanceSquared;
             PairCandidate candidate;
             if (sampleA.piece < sampleB.piece) {
                 candidate.pieces = {sampleA.piece, sampleB.piece};
@@ -1905,7 +1956,62 @@ FiberTraceConstraintReport extractFiberTraceConstraints(
             else if (betterCandidate(candidate, found->second))
                 found->second = candidate;
         }
+    };
+    // The spatial index and query scratch of the global search are not needed by scoring.
+    {
+    samples.reserve(report.resampledPoints);
+    std::vector<RTreeValue> values;
+    values.reserve(report.resampledPoints);
+    for (std::size_t pieceIndex = 0; pieceIndex < report.pieces.size(); ++pieceIndex) {
+        const auto& piece = report.pieces[pieceIndex];
+        for (std::size_t sampleIndex = 0;
+             sampleIndex < piece.samplePointsBaseXYZ.size();
+             ++sampleIndex) {
+            if(config.spatialWindow) {
+                const auto& w=*config.spatialWindow;
+                const auto extent=w.halo+config.maximumDistanceBaseVoxels;
+                const cv::Vec3d h(extent,extent,extent);
+                if(!pointInHalfOpenBox(piece.samplePointsBaseXYZ[sampleIndex],w.minimum-h,w.maximum+h))continue;
+            }
+            const std::size_t globalIndex = samples.size();
+            samples.push_back({pieceIndex, sampleIndex});
+            values.emplace_back(
+                point3(piece.samplePointsBaseXYZ[sampleIndex]), globalIndex);
         }
+    }
+    tree=std::make_unique<PointTree>(values.begin(), values.end());
+    std::vector<RTreeValue>().swap(values);
+    if(progress)progress({"spatial_index",report.resampledPoints,report.resampledPoints});
+    // Local sample-pair keys are unique: globalB>globalA visits each pair once.
+    // Use contiguous worker buffers rather than one tree allocation per pair.
+    // Legacy nearest-pair reduction uses an epsilon comparator, so preserve its
+    // serial visitation order. Arbitrary caller filters retain serial callbacks.
+    const bool parallelFilter=!tracePairFilter||config.parallelPairFilter;
+    const int queryWorkers=static_cast<int>(std::min<std::size_t>(
+        config.localEvents && parallelFilter ? requestedThreads : 1,
+        std::max<std::size_t>(1,samples.size())));
+    std::vector<QueryScratch> scratch(streamSearch?0:queryWorkers);
+    std::atomic<std::size_t> completedQueries{0},discovered{0};
+    std::atomic<bool> queryFailed{false};
+    if(!streamSearch && progress)progress({"search",0,samples.size()});
+    constexpr std::size_t queryBlock=1024;
+    const auto blocks=streamSearch?0:(samples.size()+queryBlock-1)/queryBlock;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(guided, 1) num_threads(queryWorkers)
+#endif
+    for(std::ptrdiff_t block=0;block<static_cast<std::ptrdiff_t>(blocks);++block) {
+#ifdef _OPENMP
+        auto& local=scratch[omp_get_thread_num()];
+#else
+        auto& local=scratch[0];
+#endif
+        if(queryFailed.load(std::memory_order_relaxed))continue;
+        if(cancelled())continue;
+        const auto first=static_cast<std::size_t>(block)*queryBlock;
+        const auto end=std::min(first+queryBlock,samples.size());
+        const auto before=local.spatialHits;
+        try {
+        for(std::size_t globalA=first;globalA<end;++globalA)querySample(globalA,local);
         const auto count=discovered.fetch_add(local.spatialHits-before,std::memory_order_relaxed)+local.spatialHits-before;
         const auto done=completedQueries.fetch_add(end-first,std::memory_order_relaxed)+end-first;
         if(progress)progress({"search",done,samples.size(),count});
@@ -1920,6 +2026,8 @@ FiberTraceConstraintReport extractFiberTraceConstraints(
         count+=local.candidates.size()+local.best.size();
         report.spatialHits+=local.spatialHits;
     }
+    throwIfCancelled();
+    if(!streamSearch) {
     if(progress)progress({"search",samples.size(),samples.size(),count});
     if(progress)progress({"candidate_order",0,count,count});
     if(config.pairOwnedGeometry) {
@@ -1960,28 +2068,39 @@ FiberTraceConstraintReport extractFiberTraceConstraints(
             std::vector<PairCandidate>().swap(scratch[w].candidates);
         }
     } else {
-    candidates.reserve(count);
-    for(auto& local:scratch) {
-        candidates.insert(candidates.end(),std::make_move_iterator(local.candidates.begin()),
-            std::make_move_iterator(local.candidates.end()));
+    // Worker buffers are concatenated in worker order on all query workers.
+    std::vector<std::size_t> starts(scratch.size()+1,0);
+    for(std::size_t w=0;w<scratch.size();++w)starts[w+1]=starts[w]+scratch[w].candidates.size()+scratch[w].best.size();
+    candidates.resize(count);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic,1) num_threads(queryWorkers)
+#endif
+    for(int w=0;w<int(scratch.size());++w) {
+        auto& local=scratch[w];auto out=candidates.begin()+std::ptrdiff_t(starts[w]);
+        out=std::move(local.candidates.begin(),local.candidates.end(),out);
         std::vector<PairCandidate>().swap(local.candidates);
-        for(const auto& [key,candidate]:local.best)candidates.push_back(candidate);
+        for(const auto& [key,candidate]:local.best)*out++=candidate;
     }
     if(config.localEvents)sortLocalCandidates(candidates,requestedThreads);
     }
     if(progress)progress({"candidate_order",count,count,count});
+    }
+    if(!streamSearch){std::vector<SampleRecord>().swap(samples);tree.reset();}
     }
     report.measuredCandidates = candidates.size();
     for(const auto& shard:candidateShards)report.measuredCandidates+=shard.size();
     report.searchSeconds = std::chrono::duration<double>(
         std::chrono::steady_clock::now() - searchStarted).count();
 
-    if (!candidates.empty() && !windingDistance && !windingDistanceBatch)
-        throw std::invalid_argument("Fiber trace constraint winding sampler is missing");
+    const auto requireSampler=[&](bool any) {
+        if (any && !windingDistance && !windingDistanceBatch && config.measureWindingDistances)
+            throw std::invalid_argument("Fiber trace constraint winding sampler is missing");
+    };
+    requireSampler(!candidates.empty());
     const auto scoreStarted = std::chrono::steady_clock::now();
     const int poolWorkers = static_cast<int>(std::min<std::size_t>(
         requestedThreads,
-        std::max<std::size_t>(1, report.measuredCandidates)));
+        std::max<std::size_t>(1, streamSearch ? samples.size() : report.measuredCandidates)));
     const auto& pieces=report.pieces;
     const bool projectionProfiling=std::getenv("VC_FIBER_PROJECTION_PROFILE")!=nullptr;
     std::vector<std::unique_ptr<std::pmr::monotonic_buffer_resource>> constraintStorage;
@@ -2047,10 +2166,12 @@ FiberTraceConstraintReport extractFiberTraceConstraints(
         } catch (...) {
             failures[static_cast<std::size_t>(index)] = std::current_exception();
         }
+        if(cancelRequested.load(std::memory_order_relaxed))continue;
         if(progress && ++localCompleted==256) {
             const auto done=completedScores.fetch_add(localCompleted,std::memory_order_relaxed)+localCompleted;
             localCompleted=0;
             progress({"score",done,candidates.size(),candidates.size()});
+            cancelled();
         }
     }
     if(progress && localCompleted) {
@@ -2063,6 +2184,7 @@ FiberTraceConstraintReport extractFiberTraceConstraints(
         if (failure)
             std::rethrow_exception(failure);
     }
+    throwIfCancelled();
     report.localPerpendicularReciprocalEvaluated+=reciprocalEvaluated;
     report.localPerpendicularReciprocalWindowFailures+=reciprocalWindowFailures;
     report.localPerpendicularReciprocalEndpointFailures+=reciprocalEndpointFailures;
@@ -2245,6 +2367,7 @@ FiberTraceConstraintReport extractFiberTraceConstraints(
                 for(const auto& candidate:extra)score(candidate,true);
                 if(!extra.empty())dedup();
             }
+            thinLocalParallelEvents(values,config.localParallelSpacingBaseVoxels);
             retained[shard]=values.size();
             for(auto& value:values)if(!value.constraint)
                 appendOutcomes(std::span<ScoredCandidate>(&value,1),audit);
@@ -2277,7 +2400,7 @@ FiberTraceConstraintReport extractFiberTraceConstraints(
     if(progress)progress({"score_batches",0,initialCandidateCount,0});
     // Pure geometry touches no volume data. Keep its cache-friendly source
     // order; all winding and normal reads below are independently ROI-batched.
-    const auto geometryScore=[&](const std::vector<PairCandidate>& input,bool refined) {
+    const auto geometryScore=[&](std::span<const PairCandidate> input,bool refined) {
         if(progress)progress({"geometry_cpu",0,input.size(),0});
         try {
         auto scored=scoreGeometry(input,report,poolWorkers,{},refined);
@@ -2286,7 +2409,7 @@ FiberTraceConstraintReport extractFiberTraceConstraints(
         }catch(...){if(stream.failed)stream.failed(std::current_exception());throw;}
     };
     using Range=std::pair<std::size_t,std::size_t>;
-    std::vector<Range> ranges;
+    std::vector<Range> pairRanges;
     const auto reductionSize=std::max<std::size_t>(4096,std::min(config.candidateBatchSize,
         (candidates.size()+poolWorkers-1)/poolWorkers));
     // Large CPU reduction blocks, not a container/job for each fiber pair.
@@ -2296,15 +2419,9 @@ FiberTraceConstraintReport extractFiberTraceConstraints(
         auto end=std::min(candidates.size(),begin+reductionSize);
         if(config.localEvents)while(end<candidates.size()&&candidates[end-1].pieces.a==candidates[end].pieces.a&&
               candidates[end-1].pieces.b==candidates[end].pieces.b)++end;
-        ranges.emplace_back(begin,end);begin=end;
+        pairRanges.emplace_back(begin,end);begin=end;
     }
-    auto scored=geometryScore(candidates,false);
-    // Score objects own the source keys needed by later reductions/refinement;
-    // the large discovery candidate array is no longer needed during I/O.
-    std::vector<PairCandidate>().swap(candidates);
-    // Pair grouping below is CPU-only reduction after spatial scoring. It never
-    // initiates reads; original candidate order keeps deduplication identical.
-    const auto deduplicate=[&] {
+    const auto deduplicate=[&](ScoredCandidates& scored,std::vector<Range>& ranges) {
         if(!config.localEvents)return;
         if(progress)progress({"cpu_deduplicate",0,scored.size(),0});
         std::vector<std::size_t> counts(ranges.size());
@@ -2354,44 +2471,182 @@ FiberTraceConstraintReport extractFiberTraceConstraints(
             if(progress)progress({"winding_roi",completed,accepted.size(),completed});
         });}catch(...){if(stream.failed)stream.failed(std::current_exception());throw;}
     };
-    deduplicate();
-    if(config.localEvents)for(std::size_t round=0;round<config.localRefinementRounds;++round) {
-        std::vector<std::vector<PairCandidate>> byPair(ranges.size());
-        parallel(ranges.size(),[&](std::size_t p,std::size_t){
-            const auto [begin,end]=ranges[p];
-            byPair[p]=refinementCandidates(std::span<const ScoredCandidate>(scored).subspan(begin,end-begin),round);
-        });
-        std::vector<Range> extraRanges(ranges.size());std::size_t total=0;
-        for(std::size_t p=0;p<ranges.size();++p){extraRanges[p]={total,total+byPair[p].size()};total+=byPair[p].size();}
-        // A later round lowers the minimum gap. No candidates at this scale
-        // does not imply that the finer scales are empty; stopping here would
-        // make refinement depend on unrelated candidates in the same batch.
-        if(!total)continue;
-        std::vector<PairCandidate> extra(total);
-        parallel(ranges.size(),[&](std::size_t p,std::size_t){
-            std::move(byPair[p].begin(),byPair[p].end(),extra.begin()+extraRanges[p].first);
-            std::vector<PairCandidate>().swap(byPair[p]);
-        });
-        byPair.clear();byPair.shrink_to_fit();
-        auto refined=geometryScore(extra,true);report.localRefinedCandidates+=refined.size();
-        std::vector<Range> next(ranges.size());std::size_t combined=0;
-        for(std::size_t p=0;p<ranges.size();++p){
-            const auto count=ranges[p].second-ranges[p].first+extraRanges[p].second-extraRanges[p].first;
-            next[p]={combined,combined+count};combined+=count;
+    // Waves of consecutive pair ranges: dedup and refinement read only their own
+    // range, so scoring the ranges a wave at a time gives the same survivors in
+    // the same order. Only the accepted scores outlive their wave (copied into
+    // retained arenas); the wave's scores and scoring arenas are released, so
+    // memory follows one wave, not every candidate of the volume.
+    std::vector<std::unique_ptr<std::pmr::monotonic_buffer_resource>> retainedStorage;
+    retainedStorage.reserve(poolWorkers);
+    for(int worker=0;worker<poolWorkers;++worker)
+        retainedStorage.push_back(std::make_unique<std::pmr::monotonic_buffer_resource>());
+    std::vector<ScoredCandidates> kept;std::size_t retainedTotal=0;
+    if(streamSearch) {
+        // Tasks: runs of whole pieces, about streamTaskSamples query samples each.
+        constexpr std::size_t streamTaskSamples=1024;
+        std::vector<std::size_t> firstSample(report.pieces.size()+1,0);
+        for(const auto& sample:samples)++firstSample[sample.piece+1];
+        for(std::size_t piece=0;piece<report.pieces.size();++piece)firstSample[piece+1]+=firstSample[piece];
+        std::vector<Range> tasks;
+        for(std::size_t begin=0;begin<report.pieces.size();) {
+            auto end=begin+1;
+            while(end<report.pieces.size()&&firstSample[end]-firstSample[begin]<streamTaskSamples)++end;
+            tasks.emplace_back(begin,end);begin=end;
         }
-        ScoredCandidates merged(combined,poolWorkers);
-        parallel(ranges.size(),[&](std::size_t p,std::size_t){
-            const auto [begin,end]=ranges[p];const auto at=next[p].first;
-            for(auto i=begin;i<end;++i)merged[at+i-begin]=std::move(scored[i]);
-            const auto [first,last]=extraRanges[p];
-            for(auto i=first;i<last;++i)merged[at+end-begin+i-first]=std::move(refined[i]);
-        });
-        scored=std::move(merged);ranges=std::move(next);deduplicate();
+        kept.resize(tasks.size());
+        const bool parallelFilter=!tracePairFilter||config.parallelPairFilter;
+        const int workers=parallelFilter?poolWorkers:1; // an arbitrary filter keeps its serial callbacks
+        std::vector<QueryScratch> streamScratch(workers);
+        std::vector<std::size_t> taskRetained(tasks.size()),taskCandidates(tasks.size());
+        std::atomic<std::size_t> doneSamples{0},doneCandidates{0},doneRetained{0};
+        std::exception_ptr failure;std::mutex failureMutex;std::atomic<bool> failed{false};
+        if(progress)progress({"stream",0,samples.size(),0});
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic,1) num_threads(workers) if(workers>1)
+#endif
+        for(std::ptrdiff_t task=0;task<static_cast<std::ptrdiff_t>(tasks.size());++task) {
+            if(failed.load(std::memory_order_relaxed)||cancelled())continue;
+            try {
+                const auto worker=workerIndex();
+                auto& local=streamScratch[worker];auto& audit=workerReports[worker];
+                const auto [firstPiece,endPiece]=tasks[std::size_t(task)];
+                local.candidates.clear();
+                for(auto g=firstSample[firstPiece];g<firstSample[endPiece];++g)querySample(g,local);
+                auto& input=local.candidates;
+                std::sort(input.begin(),input.end(),localCandidateLess);
+                std::pmr::monotonic_buffer_resource arena;
+                std::vector<ScoredCandidate> values;values.reserve(input.size()+input.size()/4);
+                const auto score=[&](const PairCandidate& candidate,bool refined) {
+                    auto value=scoreCandidate(candidate,pieces,geometries,config,arena);
+                    completeScore(value,refined);
+                    audit.localPerpendicularReciprocalEvaluated+=value.perpendicularReciprocalEvaluated;
+                    audit.localPerpendicularReciprocalWindowFailures+=value.perpendicularReciprocalWindowFailure;
+                    audit.localPerpendicularReciprocalEndpointFailures+=value.perpendicularReciprocalEndpointFailure;
+                    values.push_back(std::move(value));
+                };
+                const auto dedup=[&] {
+                    const auto count=deduplicateLocalEvents(values,audit);
+                    audit.localDeduplicatedCandidates+=values.size()-count;values.resize(count);
+                };
+                for(const auto& candidate:input)score(candidate,false);
+                dedup();
+                for(std::size_t round=0;round<config.localRefinementRounds;++round) {
+                    auto extra=refinementCandidates(values,round);
+                    audit.localRefinedCandidates+=extra.size();
+                    for(const auto& candidate:extra)score(candidate,true);
+                    if(!extra.empty())dedup();
+                }
+                thinLocalParallelEvents(values,config.localParallelSpacingBaseVoxels);
+                std::size_t accepted=0;
+                for(auto& value:values) {
+                    if(value.constraint)++accepted;
+                    else appendOutcomes(std::span<ScoredCandidate>(&value,1),audit);
+                }
+                ScoredCandidates block(accepted,1);std::size_t at=0;
+                for(const auto& value:values)if(value.constraint)block.data()[at++]=retainScore(value,*retainedStorage[worker]);
+                kept[std::size_t(task)]=std::move(block);
+                taskRetained[std::size_t(task)]=values.size();taskCandidates[std::size_t(task)]=input.size();
+                const auto samplesDone=doneSamples.fetch_add(firstSample[endPiece]-firstSample[firstPiece])+firstSample[endPiece]-firstSample[firstPiece];
+                const auto candidatesDone=doneCandidates.fetch_add(input.size())+input.size();
+                const auto retainedDone=doneRetained.fetch_add(accepted)+accepted;
+                if(progress)progress({"stream",samplesDone,samples.size(),candidatesDone});
+                (void)retainedDone;
+            } catch(...) {
+                std::lock_guard lock(failureMutex);if(!failure)failure=std::current_exception();
+                failed.store(true,std::memory_order_relaxed);
+            }
+        }
+        if(failure){if(stream.failed)stream.failed(failure);std::rethrow_exception(failure);}
+        throwIfCancelled();
+        for(const auto& local:streamScratch)report.spatialHits+=local.spatialHits;
+        report.measuredCandidates=std::accumulate(taskCandidates.begin(),taskCandidates.end(),std::size_t{0});
+        retainedTotal=std::accumulate(taskRetained.begin(),taskRetained.end(),std::size_t{0});
+        std::vector<SampleRecord>().swap(samples);tree.reset();
+        if(progress)progress({"stream",doneSamples.load(),doneSamples.load(),report.measuredCandidates});
+        requireSampler(doneRetained.load()>0);
     }
-    if(stream.geometryReady)parallel(scored.size(),[&](std::size_t i,std::size_t worker) {
-        if(!scored[i].constraint)appendOutcomes(std::span<ScoredCandidate>(&scored[i],1),workerReports[worker]);
-    });
-    if(progress&&!stream.geometryReady)progress({"geometry_complete",scored.size(),scored.size(),scored.size()});
+    const std::size_t rangesPerWave=std::size_t(poolWorkers)*8;
+    for(std::size_t first=0;first<pairRanges.size();first+=rangesPerWave) {
+        const auto last=std::min(pairRanges.size(),first+rangesPerWave);
+        const auto base=pairRanges[first].first;
+        std::vector<Range> ranges;ranges.reserve(last-first);
+        for(auto k=first;k<last;++k)ranges.emplace_back(pairRanges[k].first-base,pairRanges[k].second-base);
+        {
+        auto scored=geometryScore(std::span<const PairCandidate>(candidates).subspan(base,pairRanges[last-1].second-base),false);
+        deduplicate(scored,ranges);
+        if(config.localEvents)for(std::size_t round=0;round<config.localRefinementRounds;++round) {
+            std::vector<std::vector<PairCandidate>> byPair(ranges.size());
+            parallel(ranges.size(),[&](std::size_t p,std::size_t){
+                const auto [begin,end]=ranges[p];
+                byPair[p]=refinementCandidates(std::span<const ScoredCandidate>(scored).subspan(begin,end-begin),round);
+            });
+            std::vector<Range> extraRanges(ranges.size());std::size_t total=0;
+            for(std::size_t p=0;p<ranges.size();++p){extraRanges[p]={total,total+byPair[p].size()};total+=byPair[p].size();}
+            // A later round lowers the minimum gap. No candidates at this scale
+            // does not imply that the finer scales are empty; stopping here would
+            // make refinement depend on unrelated candidates in the same batch.
+            if(!total)continue;
+            std::vector<PairCandidate> extra(total);
+            parallel(ranges.size(),[&](std::size_t p,std::size_t){
+                std::move(byPair[p].begin(),byPair[p].end(),extra.begin()+extraRanges[p].first);
+                std::vector<PairCandidate>().swap(byPair[p]);
+            });
+            byPair.clear();byPair.shrink_to_fit();
+            auto refined=geometryScore(extra,true);report.localRefinedCandidates+=refined.size();
+            std::vector<Range> next(ranges.size());std::size_t combined=0;
+            for(std::size_t p=0;p<ranges.size();++p){
+                const auto count=ranges[p].second-ranges[p].first+extraRanges[p].second-extraRanges[p].first;
+                next[p]={combined,combined+count};combined+=count;
+            }
+            ScoredCandidates merged(combined,poolWorkers);
+            parallel(ranges.size(),[&](std::size_t p,std::size_t){
+                const auto [begin,end]=ranges[p];const auto at=next[p].first;
+                for(auto i=begin;i<end;++i)merged[at+i-begin]=std::move(scored[i]);
+                const auto [first,last]=extraRanges[p];
+                for(auto i=first;i<last;++i)merged[at+end-begin+i-first]=std::move(refined[i]);
+            });
+            scored=std::move(merged);ranges=std::move(next);deduplicate(scored,ranges);
+        }
+        if(config.localEvents)parallel(ranges.size(),[&](std::size_t p,std::size_t){
+            const auto [begin,end]=ranges[p];
+            thinLocalParallelEvents(std::span<ScoredCandidate>(scored).subspan(begin,end-begin),config.localParallelSpacingBaseVoxels);
+        });
+        retainedTotal+=scored.size();
+        // Rejected scores are counted now; accepted ones move to the retained arenas.
+        std::vector<std::size_t> offsets(ranges.size()+1,0);
+        parallel(ranges.size(),[&](std::size_t p,std::size_t worker){
+            for(auto i=ranges[p].first;i<ranges[p].second;++i) {
+                if(scored[i].constraint)++offsets[p+1];
+                else appendOutcomes(std::span<ScoredCandidate>(&scored[i],1),workerReports[worker]);
+            }
+        });
+        for(std::size_t p=0;p<ranges.size();++p)offsets[p+1]+=offsets[p];
+        ScoredCandidates block(offsets.back(),poolWorkers);
+        parallel(ranges.size(),[&](std::size_t p,std::size_t worker){
+            auto at=offsets[p];
+            for(auto i=ranges[p].first;i<ranges[p].second;++i)
+                if(scored[i].constraint)block[at++]=retainScore(scored[i],*retainedStorage[worker]);
+        });
+        kept.push_back(std::move(block));
+        }
+        for(auto& storage:constraintStorage)storage=std::make_unique<std::pmr::monotonic_buffer_resource>();
+        if(progress)progress({"geometry_waves",last,pairRanges.size(),retainedTotal});
+    }
+    std::vector<PairCandidate>().swap(candidates);
+    ScoredCandidates scored;
+    {
+        std::vector<std::size_t> offsets(kept.size()+1,0);
+        for(std::size_t b=0;b<kept.size();++b)offsets[b+1]=offsets[b]+kept[b].size();
+        if(kept.size()==1)scored=std::move(kept.front());
+        else {
+            scored=ScoredCandidates(offsets.back(),poolWorkers);
+            parallel(kept.size(),[&](std::size_t b,std::size_t){
+                for(std::size_t i=0;i<kept[b].size();++i)scored[offsets[b]+i]=std::move(kept[b][i]);
+            });
+        }
+        kept.clear();
+    }
+    if(progress&&!stream.geometryReady)progress({"geometry_complete",retainedTotal,retainedTotal,retainedTotal});
     if(stream.geometryReady) {
         // Geometry has completed globally, exactly once. Keep connector storage
         // alive while the application drives independent sampling/import jobs.
@@ -2402,7 +2657,7 @@ FiberTraceConstraintReport extractFiberTraceConstraints(
         }
         GeometryPointers geometry{accepted};
         if(config.localNormalizeEvidence)normalizeLocalParallelEvidence(geometry,pieces,geometries,config);
-        handoff(accepted,positions,scored.size());
+        handoff(accepted,positions,retainedTotal);
         return report;
     }
     // Stage 2: measure every retained geometrically valid encounter once.
@@ -3175,6 +3430,36 @@ FiberTraceConstraintObjReport writeFiberTraceConstraintObjs(
     result.parallelSameWinding = parallelSame.size();
     result.parallelSeparateWinding = parallelSeparate.size();
     return result;
+}
+
+FiberCrossingRefinement refineFiberCrossing(const PolylineArcGeometry& a, const PolylineArcGeometry& b,
+    double arcA, double arcB, const FiberTraceConstraintConfig& config)
+{
+    if (!config.localEvents) throw std::invalid_argument("refineFiberCrossing needs the local-event mode");
+    std::vector<std::optional<PolylineArcGeometry>> geometries;
+    geometries.emplace_back(a);
+    geometries.emplace_back(b);
+    std::vector<FiberTraceConstraintPiece> pieces(2);
+    for (std::size_t i = 0; i < 2; ++i) {
+        pieces[i].traceIndex = pieces[i].pieceIndex = i;
+        pieces[i].endArcBaseVoxels = geometries[i]->length();
+        pieces[i].sampleArcsBaseVoxels = {std::clamp(i ? arcB : arcA, 0., geometries[i]->length())};
+    }
+    PairCandidate candidate;
+    candidate.pieces.a = 0;
+    candidate.pieces.b = 1;
+    candidate.arcA = pieces[0].sampleArcsBaseVoxels[0];
+    candidate.arcB = pieces[1].sampleArcsBaseVoxels[0];
+    std::pmr::monotonic_buffer_resource storage;
+    const auto scored = scoreLocalCandidate(candidate, pieces, geometries, config, storage);
+    FiberCrossingRefinement out;
+    out.accepted = scored.constraint != nullptr;
+    if (!out.accepted) out.failure = scored.failureCheck ? scored.failureCheck : "rejected";
+    out.parallel = scored.initialLocalRelation == 1;
+    out.arcA = scored.candidate.arcA;
+    out.arcB = scored.candidate.arcB;
+    out.distance = length(samplePolylineArc(a, out.arcA).point - samplePolylineArc(b, out.arcB).point);
+    return out;
 }
 
 }  // namespace vc::fiber_tracer

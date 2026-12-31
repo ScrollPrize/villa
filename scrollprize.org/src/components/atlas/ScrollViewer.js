@@ -13,11 +13,13 @@
 // the component is safe under SSR.
 
 import React, { useEffect, useRef } from 'react';
-import { buildScene, meshUrl, disposeScene } from './threeScene';
+import { buildScene, meshUrl, loadMeshTexture, disposeScene } from './threeScene';
 
 /**
  * @param {object} props
- * @param {{ file: string, kind?: string }} props.mesh - manifest entry to render.
+ * @param {{ file: string, kind?: string, texture?: string }} props.mesh -
+ *   manifest entry to render. `texture` names an image next to the PLY, mapped
+ *   through the PLY's s/t coordinates.
  */
 export default function ScrollViewer({ mesh }) {
   // Container that fills its parent panel; the canvas + placeholder live inside.
@@ -78,16 +80,21 @@ export default function ScrollViewer({ mesh }) {
       };
       window.addEventListener('resize', r.onResize);
 
+      // Fetch the texture (if any) alongside the PLY.
+      const texturePromise = loadMeshTexture(THREE, mesh, renderer);
+
       // Load the PLY, then build the scene (reusing the shared material logic)
       // and attach interactive controls + a container-aspect camera.
       new PLYLoader().load(
         meshUrl(mesh.file),
-        (geom) => {
+        async (geom) => {
+          const texture = await texturePromise;
           if (cancelled) {
             geom.dispose && geom.dispose();
+            if (texture) texture.dispose();
             return;
           }
-          const { scene, camera } = buildScene(THREE, geom, mesh);
+          const { scene, camera } = buildScene(THREE, geom, mesh, texture);
           // Override the default camera with one sized to the container and
           // positioned per the reference detail viewer (z=3).
           camera.aspect = (container.clientWidth || 1) / (container.clientHeight || 1);

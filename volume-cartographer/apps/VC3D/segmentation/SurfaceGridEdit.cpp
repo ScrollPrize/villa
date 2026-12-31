@@ -116,7 +116,7 @@ bool resizeSurfaceGrid(QuadSurface& surface, int top, int bottom, int left, int 
 
 bool markMaskCellsValid(QuadSurface& surface, const std::vector<cv::Point>& cells)
 {
-    const cv::Mat_<cv::Vec3f>* points = surface.rawPointsPtr();
+    const cv::Mat_<cv::Vec3f>* points = std::as_const(surface).rawPointsPtr();
     if (!points || points->empty() || cells.empty()) {
         return false;
     }
