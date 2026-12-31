@@ -686,6 +686,9 @@ class PooledPhasorHead(nn.Module):
     global-context 3D U-Net, smooths via a cardinal cubic B-spline, and upsamples to 96³.
     """
 
+    # An instance can replace this function: `low_memory.py` sets a version that works in slabs.
+    demod_pool = staticmethod(phasor_demod_pool_3d)
+
     def __init__(
         self,
         channels: int,
@@ -756,7 +759,7 @@ class PooledPhasorHead(nn.Module):
                     bp_in = F.avg_pool3d(bp.detach().float(), scale, scale)
                     base_in = base_96 if base_96.shape[2:] == (df, hf, wf) else F.avg_pool3d(base_192.detach().float(), scale, scale)
 
-            pooled = phasor_demod_pool_3d(feat, ct_std_in, ct_raw_in, base_in, bp_in, g)
+            pooled = self.demod_pool(feat, ct_std_in, ct_raw_in, base_in, bp_in, g)
             if pooled is not None:
                 re_b, im_b, m_b, fg, re_f, im_f = pooled
                 ev_w = self.ev_proj.weight.float()
@@ -953,6 +956,9 @@ class Coarse48Decoder(nn.Module):
 
 class AtlasV9Model(nn.Module):
     """Full-cube Atlas winding surface model (wsm v2/v3 & v15 coarse-to-fine 2x pyramid)."""
+
+    # An instance can replace this function: `low_memory.py` sets a version that works in slabs.
+    _atlas_upsample = staticmethod(trilinear_upsample_3d)
 
     def __init__(
         self,
@@ -1536,17 +1542,17 @@ class AtlasV9Model(nn.Module):
                 raw_d48 = self.heads["delta_phi_48"](y_48.float())
                 m48 = self.coarse_delta_48_max_turns
                 delta_phi_48 = m48 * torch.tanh(raw_d48 / m48) if m48 > 0.0 else raw_d48
-                phi_48 = trilinear_upsample_3d(phi_24, (d // 4, h // 4, w // 4)) + delta_phi_48
+                phi_48 = self._atlas_upsample(phi_24, (d // 4, h // 4, w // 4)) + delta_phi_48
                 # Preserve the shared regional phase gauge established by phi_global (no per-crop mean-centering).
-                phi_96 = trilinear_upsample_3d(phi_48, (d // 2, h // 2, w // 2))
+                phi_96 = self._atlas_upsample(phi_48, (d // 2, h // 2, w // 2))
             else:
                 phi_24 = self.heads["phi_24"](y_24.float())
                 phi_24_c = phi_24 - phi_24.mean(dim=(2, 3, 4), keepdim=True)
 
                 delta_phi_48 = self.heads["delta_phi_48"](y_48.float())
-                phi_48 = trilinear_upsample_3d(phi_24, (d // 4, h // 4, w // 4)) + delta_phi_48
+                phi_48 = self._atlas_upsample(phi_24, (d // 4, h // 4, w // 4)) + delta_phi_48
 
-                phi_96_raw = trilinear_upsample_3d(phi_48, (d // 2, h // 2, w // 2))
+                phi_96_raw = self._atlas_upsample(phi_48, (d // 2, h // 2, w // 2))
                 if "delta_phi_96" in self.heads:
                     delta_phi_96 = self.heads["delta_phi_96"](y_96.float())
                     phi_96_raw = phi_96_raw + delta_phi_96
@@ -1571,7 +1577,7 @@ class AtlasV9Model(nn.Module):
             with torch.amp.autocast(device_type=x.device.type, enabled=False):
                 bp = band.sigmoid().detach()
                 phi_96_det = phi_96.detach()
-                phi_192_up = trilinear_upsample_3d(phi_96_det, (d, h, w))
+                phi_192_up = self._atlas_upsample(phi_96_det, (d, h, w))
                 if phase_offset is None:
                     base_192, c_cube, _ = align_phase_circular_3d(phi_192_up, bp)
                 else:
@@ -1585,7 +1591,7 @@ class AtlasV9Model(nn.Module):
                 base_96 = (phi_96_det - c_cube.view(-1, 1, 1, 1, 1)).detach()
             delta_96 = self.heads["phasor"](feat, x_dec, ct, base_192, base_96, bp)
             with torch.amp.autocast(device_type=x.device.type, enabled=False):
-                delta_192 = trilinear_upsample_3d(delta_96, (d, h, w))
+                delta_192 = self._atlas_upsample(delta_96, (d, h, w))
                 refined = base_192 + delta_192
             out.update(phasor_delta_96=delta_96, delta_phi_192=delta_192)
             if "snap" in self.heads:

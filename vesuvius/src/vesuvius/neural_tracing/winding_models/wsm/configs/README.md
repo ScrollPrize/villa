@@ -88,6 +88,41 @@ python -m vesuvius.neural_tracing.winding_models.wsm.infer_volume \
   --out /path/to/out_dir
 ```
 
+#### Small computers
+
+`--low-memory` runs the model on a part of the depth planes at a time, with a lower memory peak for each tile. It is
+slower, so use it for small boxes. On a computer without CUDA, add `--gpus cpu`:
+
+```bash
+python -m vesuvius.neural_tracing.winding_models.wsm.infer_volume \
+  --ckpt /path/to/winding_surface_model_v3.pt \
+  --volume /path/to/volume.zarr --volume-scale 0 \
+  --out /path/to/out_dir \
+  --bbox 16800 5664 1920 16992 5856 2112 \
+  --gpus cpu --low-memory
+```
+
+- **Models:** `wsm_v2`, `wsm_v3`, and plain `AtlasV9Model`, with or without the sheet snap head. Not `v15`. `--side` must
+  be a multiple of 8 and of the model's `pooled_phasor_grid`.
+- **Time and memory:** the default `--tta` runs the model three times for each tile. `--tta none` runs it once. On an
+  Apple M3 with `wsm_v3`, one tile of 192 voxels a side took 823 s with a peak of 2.44 GB by default, and 255 s with
+  1.42 GB with `--tta none`.
+- **Not tested on CUDA.** Everything below was measured on a Mac processor. With `bfloat16` autocast, the default on
+  CUDA, the differences can be larger. The code for several GPUs exists, and no real run has used it.
+- **Differences:** without the option, nothing changes. With it, the largest differences for one view, over 11 cubes of
+  PHerc. 0800 with 32 or 48 voxels a side and `wsm_v3`, were 0.0005 in band probability, 0.0002 in `Q`, and 0.0009 turns
+  in phase. With `--fp32`, they were 0.000005, 0.000002, and 0.0008. Most of the phase difference is rounding.
+- **Storage type:** one large feature map waits in memory in `float16`, or in `float32` with `--fp32`. The types of the
+  output files don't change.
+- **Phase shifts:** next to a branch cut, rounding can shift a whole tile by one turn. In a tile with almost no band, it
+  can also shift the phase by a part of a turn. So a new run with the option refuses `--reuse-stage2-sync`.
+- **Self-check:** before a run replaces any output, it compares both paths on a small cube of random noise, and stops if
+  they differ by more than 0.01. With `bfloat16` autocast, the limit is 3 times the error of the usual path if that is
+  more than 0.01.
+- **Output folder:** use a new one. After a stopped run, old files in `scratch` or `tifxyz` can mix with the new ones.
+- **Other memory:** `--max-ram-chunks`, `--reader-cache-mb`, `--tifxyz-workers`, and `--merge-workers` keep their
+  defaults, and the run prints how much they can add. Lower them if a box touches many output chunks.
+
 ### Region inference (`v15`)
 
 ```bash
