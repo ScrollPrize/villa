@@ -275,8 +275,8 @@ payload is read back and checked. The public reader checks a stored chunk, and
 source file signatures are checked again before an atomic directory exchange.
 The original is removed only after the verified array is published. Allow free
 space for one extra uncompressed array plus 1 GiB. Linux and macOS filesystems
-must support atomic directory exchange. Byte-budgeted caches and consolidated
-Zarr metadata are rejected to avoid stale accounting or codec metadata.
+must support atomic directory exchange. Caches with a byte limit (`cache_max_bytes`)
+and consolidated Zarr metadata are rejected to avoid stale accounting or codec metadata.
 
 Ctrl+C or a conversion error before publication leaves the original array
 intact and removes staging output. A forced kill can leave a hidden
