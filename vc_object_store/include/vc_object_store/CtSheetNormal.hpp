@@ -26,6 +26,7 @@ struct CtSheetNormal {
 // Bounded cached adapter over vc_reader's native structure-tensor estimator.
 // XYZ queries are scaled into the selected uint8 CT level. Insufficient
 // 109-cubed context or an ambiguous tensor returns an invalid sample.
+// Threads may share a sampler: only its cache is locked, not the estimate.
 class CtSheetNormalSampler {
 public:
     static constexpr const char* method = "ct-anisotropic-1-24-4-grid3-r48-v4";
