@@ -801,6 +801,7 @@ NB_MODULE(_catalog, m) {
         .def_prop_ro_static("PHOTO", [](nb::handle) { return artifact_type::photo; })
         .def_prop_ro_static("PHOTO_MASK", [](nb::handle) { return artifact_type::photoMask; })
         .def_prop_ro_static("OME_ZARR", [](nb::handle) { return artifact_type::omeZarr; })
+        .def_prop_ro_static("OME_ZARR_VCD3D", [](nb::handle) { return artifact_type::omeZarrVcd3d; })
         .def_prop_ro_static("SURFACE_PREDICTION_ZARR", [](nb::handle) { return artifact_type::surfacePredictionZarr; })
         .def_prop_ro_static("NORMAL_GRIDS", [](nb::handle) { return artifact_type::normalGrids; })
         .def_prop_ro_static("LASAGNA", [](nb::handle) { return artifact_type::lasagna; })
