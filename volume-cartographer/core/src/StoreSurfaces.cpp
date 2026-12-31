@@ -1,10 +1,13 @@
 #include "vc/core/util/StoreSurfaces.hpp"
+#include "vc/tracer/Tracer.hpp"
 
 #include <vc_object_store/Uuid.hpp>
 #include <vc_object_store/objects/StoreReader.hpp>
 #include <vc_object_store/store/GeometryViews.hpp>
 #include <vc_object_store/objects/GeometryCoordinates.hpp>
+#include <vc_object_store/objects/SurfaceCreate.hpp>
 
+#include <algorithm>
 #include <cmath>
 #include <stdexcept>
 
@@ -68,8 +71,17 @@ int64_t StoreSurfaces::update(const std::string& uuid, QuadSurface& surface)
     const auto pin = objects_.writable(canonical, request);
     session->readStore(objects_.attachment(), [&](const vc::objects::StoreReader& reader, const auto&) {
         const auto view = vc::objects::GeometrySnapshot(reader).viewStored(canonical, pin.geometryRevision);
-        if (auto edit = quad_rect_edit(view, surface, cv::Rect(0, 0, points.cols, points.rows)))
+        if (auto edit = quad_rect_edit(view, surface, cv::Rect(0, 0, points.cols, points.rows))) {
             request.operations.push_back(std::move(*edit));
+            // Inpaint flags and their summary were scored on the vertices this moves.
+            const auto& arrays = view.revision().arrays;
+            if (std::any_of(arrays.begin(), arrays.end(), [](const auto& a) { return a.name == INPAINT_SUPPORT_CHANNEL; }))
+                request.operations.push_back(vc::objects::SetSurfaceChannelsOp{canonical, {}, {INPAINT_SUPPORT_CHANNEL}, {}, true});
+            const auto current = reader.currentObject(canonical);
+            if (current && !current->record.meta.empty() &&
+                !vc::objects::surfaceInpaintSupport(nlohmann::json::parse(current->record.meta, nullptr, false)).is_null())
+                request.operations.push_back(vc::objects::SetMetaOp{canonical, INPAINT_SUPPORT_CHANNEL, "null"});
+        }
         vc::objects::expectRelationshipEndpoints(reader, request);
     });
     const auto receipt = session->submit(objects_.attachment(), request);
