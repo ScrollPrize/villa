@@ -21,6 +21,21 @@ inline QString pathToQString(const std::filesystem::path& path)
 #endif
 }
 
+// Inverse of pathToQString. QString::toStdString() yields UTF-8, but
+// std::filesystem::path's narrow-string constructor decodes that as the
+// process's ANSI code page on Windows, mangling any non-ASCII character
+// (e.g. accented letters in the user's profile directory). Going through
+// the native wide string instead avoids that round trip.
+inline std::filesystem::path qStringToPath(const QString& value)
+{
+#ifdef _WIN32
+    return std::filesystem::path(value.toStdWString());
+#else
+    const auto utf8 = value.toUtf8();
+    return std::filesystem::path(std::string(utf8.constData(), static_cast<std::size_t>(utf8.size())));
+#endif
+}
+
 inline constexpr auto kRemoteCacheDirectorySetting =
     vc::settings::kRemoteCacheDirectory;
 
