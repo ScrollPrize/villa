@@ -751,6 +751,37 @@ layouts, pass `--umbilicus /path/to/umbilicus.json`. Use `--lasagna-dir` if
 the Lasagna repository is not in its standard sibling or `~/villa` location.
 An existing output path is never overwritten.
 
+## Refining a fitted checkpoint with patches
+
+`refine_spiral_checkpoint.py` moves a finished fit onto a folder of TIFXYZ
+patches, without training. That takes minutes, also on a CPU:
+
+```sh
+python refine_spiral_checkpoint.py \
+    /path/to/checkpoint_fitted.ckpt \
+    /path/to/dataset/verified_patches \
+    /path/to/refined
+```
+
+Every patch belongs on one winding. The script measures how far each patch is
+from the winding nearest to it, solves for one smooth radial shift of all
+windings that closes these distances, and writes the shift into the
+checkpoint's gap logits; nothing else in the checkpoint changes. It is of use
+for patches the fit has not seen, or has seen and not followed. The output
+folder holds `checkpoint_refined.ckpt`, an ordinary fitted checkpoint (for
+`flatten_spiral_checkpoint.py`, for example), the moved windings as one
+TIFXYZ, and `report.json` with the fraction of the patch area that lies on one
+winding before and after.
+
+That fraction rises on the patches the shift was made from in any case. To see
+whether the surface is better, keep some patches or segments back and name
+their folder with `--held-out`: they are measured and not used.
+
+The umbilicus is found as described above. Patches must be in the voxels of
+the fitted volume, and fits with a `fit_volume_level` above 0 are refused.
+Refine a fit that was made on a GPU on a GPU too: on a CPU Spiral reads the
+flow field of such a fit slightly differently (`model_flow_field_direct_lr`).
+
 ## Hover descriptions (descriptions.json)
 
 The text VC3D shows when hovering a Spiral tab control or a setting in the
