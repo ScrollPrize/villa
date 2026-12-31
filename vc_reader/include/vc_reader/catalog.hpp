@@ -509,6 +509,11 @@ struct CatalogLoadResult {
 };
 CatalogLoadResult loadCatalog(const std::string& source = std::string(kDefaultManifestUrl),
                               const CatalogLoadOptions& options = {});
+// loadCatalog, for readers of options.cacheFile: brings the cache file up to date and, when
+// loadCatalog's manifest was read from that file, hands it to cachedManifest(options.cacheFile)
+// so the file is not parsed a second time. It is keyed by the file as it was before the call,
+// so a file that changed since is parsed again.
+void loadCatalogIntoCache(const std::string& source, const CatalogLoadOptions& options);
 // The winding direction the catalog's orientation of volume `volume` states,
 // with who states it ("catalog <sample>/<volume>"). Throws std::runtime_error
 // when the catalog lists the volume under no or several samples, or does not
