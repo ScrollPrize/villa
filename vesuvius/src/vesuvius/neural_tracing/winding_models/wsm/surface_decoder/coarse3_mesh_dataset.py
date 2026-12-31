@@ -18,15 +18,17 @@ import torch
 import torch.nn.functional as F
 from torch.utils.data import Dataset
 
-from vesuvius.neural_tracing.winding_models.surface_decoder.common import (
-    CUBE_SIDE_VX,
-    GRID_HALF,
-    GRID_SIZE,
-    GRID_STEP_VX,
+from vesuvius.neural_tracing.winding_models.wsm.augmentation.coarse_mesh import (
     _apply_flip_3d_coarse,
     _augment_coarse_fields,
     apply_flip_3d_q,
     build_continuation_prompt,
+)
+from vesuvius.neural_tracing.winding_models.wsm.surface_decoder.common import (
+    CUBE_SIDE_VX,
+    GRID_HALF,
+    GRID_SIZE,
+    GRID_STEP_VX,
     canonical_frame_from_normal,
     normal_from_coarse_grad,
     resample_gt_sheet_canonical,
@@ -395,6 +397,7 @@ class PromptedMeshCoarse3Dataset(Dataset):
         split: str = "train",
         *,
         augment: bool = True,
+        defer_gpu_aug: bool = False,
         val_prompt_mode: str = "single",
         seed_jitter_vx: float = 1.2,
         samples_per_val_cube: int = 2,
@@ -403,6 +406,7 @@ class PromptedMeshCoarse3Dataset(Dataset):
         self.split = split
         self.split_dir = self.cache_dir / split
         self.augment = augment
+        self.defer_gpu_aug = bool(defer_gpu_aug and augment)
         self.val_prompt_mode = val_prompt_mode
         self.seed_jitter_vx = seed_jitter_vx if augment else 0.0
 
@@ -539,10 +543,16 @@ class PromptedMeshCoarse3Dataset(Dataset):
             nrm = m["nrm_zyx"].numpy().astype(np.float32)
             val = m["valid"].numpy().astype(np.bool_)
 
-            ct_a, fg_a, phi_a, grad_a, cf_a, pts_a, nrm_a = _apply_flip_3d_coarse(
-                ct_192, fg_48, phi_24, grad_24, cfeat_24, pts, nrm, flip_axes
-            )
-            q_a = apply_flip_3d_q(q_48, flip_axes)
+            if self.defer_gpu_aug:
+                _, _, phi_a, grad_a, _, pts_a, nrm_a = _apply_flip_3d_coarse(
+                    None, None, phi_24, grad_24, None, pts, nrm, flip_axes
+                )
+                ct_a, fg_a, cf_a, q_a = ct_192, fg_48, cfeat_24, q_48
+            else:
+                ct_a, fg_a, phi_a, grad_a, cf_a, pts_a, nrm_a = _apply_flip_3d_coarse(
+                    ct_192, fg_48, phi_24, grad_24, cfeat_24, pts, nrm, flip_axes
+                )
+                q_a = apply_flip_3d_q(q_48, flip_axes)
 
             H, W = val.shape
             if H < 4 or W < 4:
@@ -623,17 +633,28 @@ class PromptedMeshCoarse3Dataset(Dataset):
                     p0_unflipped, rng, allow_unaligned=True, q_a=q_48, q_b=nb_cube.get("q_48"),
                 )
                 if used_seam:
-                    _, _, phi_a, grad_a, cf_a, _, _ = _apply_flip_3d_coarse(
-                        ct_192, fg_48, p_s, g_s, cf_s, pts, nrm, flip_axes
-                    )
-                    if q_s is not None:
-                        q_a = apply_flip_3d_q(q_s, flip_axes)
+                    if self.defer_gpu_aug:
+                        _, _, phi_a, grad_a, _, _, _ = _apply_flip_3d_coarse(
+                            None, None, p_s, g_s, None, pts, nrm, flip_axes
+                        )
+                        cf_a = cf_s
+                        if q_s is not None:
+                            q_a = q_s
+                    else:
+                        _, _, phi_a, grad_a, cf_a, _, _ = _apply_flip_3d_coarse(
+                            ct_192, fg_48, p_s, g_s, cf_s, pts, nrm, flip_axes
+                        )
+                        if q_s is not None:
+                            q_a = apply_flip_3d_q(q_s, flip_axes)
 
             if self.augment:
-                ct_a, phi_a, grad_a, cf_a = _augment_coarse_fields(ct_a, phi_a, grad_a, cf_a, rng)
-                # Mild Q dropout (8%) so model stays robust to weak-Q regions
-                if rng.random() < 0.08:
-                    q_a = q_a * 0.0
+                if self.defer_gpu_aug:
+                    _, phi_a, grad_a, _ = _augment_coarse_fields(None, phi_a, grad_a, None, rng)
+                else:
+                    ct_a, phi_a, grad_a, cf_a = _augment_coarse_fields(ct_a, phi_a, grad_a, cf_a, rng)
+                    # Mild Q dropout (8%) so model stays robust to weak-Q regions
+                    if rng.random() < 0.08:
+                        q_a = q_a * 0.0
                 # Keep sign of phi_clean/grad_clean synced with global Z2 flip applied to phi_a at seed!
                 mid_g = grad_a.shape[-1] // 2
                 if float((grad_a[:, mid_g, mid_g, mid_g].float() * grad_clean[:, mid_g, mid_g, mid_g].float()).sum()) < 0.0:
@@ -764,6 +785,9 @@ class PromptedMeshCoarse3Dataset(Dataset):
                 "mode_id": mode_id,
                 "meta": meta,
             }
+            if self.defer_gpu_aug:
+                chosen["aug_flip_axes"] = torch.tensor(flip_axes, dtype=torch.bool)
+                chosen["aug_seed"] = torch.tensor(int(rng.integers(0, (1 << 63) - 1)), dtype=torch.int64)
             if self.split != "train":
                 # Build real cross-coarse-tile seam val fields on val cubes with a real overlapping neighbor!
                 val_has_seam = False

@@ -36,8 +36,12 @@ from torch.nn.parallel import DistributedDataParallel as DDP
 from torch.utils.data import DataLoader, Subset
 
 from vesuvius.neural_tracing.winding_models.wsm import neighbors, val_overlap, val_pairs
-from vesuvius.neural_tracing.winding_models.wsm.augmentation import NativeCTAugment
-from vesuvius.neural_tracing.winding_models.wsm.losses import v15 as losses_v15
+from vesuvius.neural_tracing.winding_models.wsm.augmentation.ct import NativeCTAugment
+from vesuvius.neural_tracing.winding_models.wsm.losses import (
+    coarse as coarse_losses,
+    consistency as consistency_losses,
+    geometry as geometry_losses,
+)
 from vesuvius.neural_tracing.winding_models.wsm.context_figures import save_context_figure
 from vesuvius.neural_tracing.winding_models.wsm.certify_wrap_ids import (
     draw_sheet_contours_on_ax,
@@ -50,14 +54,16 @@ from vesuvius.neural_tracing.winding_models.wsm.dataset import (
     rasterize_sheet_slice_masks_from_targets,
     save_dataset_target_audit_figure,
 )
-from vesuvius.neural_tracing.winding_models.wsm.losses import (
+from vesuvius.neural_tracing.winding_models.wsm.losses.band_orient import (
     band_and_orient_loss,
     band_and_orient_sums,
+    supervised_band_positive,
+)
+from vesuvius.neural_tracing.winding_models.wsm.losses.phase import (
     evaluate_implicit_cube,
     integer_crossing_slope_loss,
     precompute_uncert_pair_bounds,
     snap_slope_loss,
-    supervised_band_positive,
 )
 from vesuvius.neural_tracing.winding_models.wsm.model import (
     CT_NORM_MODES,
@@ -65,6 +71,7 @@ from vesuvius.neural_tracing.winding_models.wsm.model import (
     AtlasV9Model,
     V15,
     build_v9_model,
+    sample_grouped_3d,
     align_phase_circular_3d,
     eigendecomp_Q_3x3,
 )
@@ -744,7 +751,7 @@ class _V9TrainStepModule(nn.Module):
         with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=(device.type == "cuda")), \
                 torch.profiler.record_function("atlas/model_forward"):
             view = batch.get("face_teacher")
-            target = (losses_v15.face_target(ema_model, view, include_context=bool(cfg.get("context_winding_weight")))
+            target = (consistency_losses.face_target(ema_model, view, include_context=bool(cfg.get("context_winding_weight")))
                       if view is not None else None)
             condition = neighbors.training_condition(batch, ct, ema_model)
             context = _context_kwargs(batch, device)
@@ -755,7 +762,7 @@ class _V9TrainStepModule(nn.Module):
         out_b = None
         if (run_siamese and float(cfg.get("siamese_overlap_weight", 0.)) > 0.
                 and "pair_ct" in batch):
-            out_b = losses_v15.siamese_pair_target(
+            out_b = consistency_losses.siamese_pair_target(
                 ema_model, out["phi_global"], out["c_cube"], batch, device,
                 Q_global_a=out.get("Q_global"),
             )
@@ -763,7 +770,7 @@ class _V9TrainStepModule(nn.Module):
         if (run_siamese and float(cfg.get("coarse_siamese_weight", 0.)) > 0.
                 and "coarse_pair_ct" in batch):
             c_fn = ema_coarse_fn if ema_coarse_fn is not None else ema_model.predict_coarse
-            phi_global_b = losses_v15.coarse_siamese_target(c_fn, batch, device)
+            phi_global_b = consistency_losses.coarse_siamese_target(c_fn, batch, device)
 
         t_norm = batch["target_normal"].to(device, non_blocking=True)
         t_band = batch["target_band"].to(device, non_blocking=True)
@@ -774,21 +781,21 @@ class _V9TrainStepModule(nn.Module):
             separation_weight=float(cfg.get("band_sep_weight", 10.0)),
             background_weight=float(cfg.get("band_bg_weight", 0.15)),
         )
-        geom, metrics = losses_v15.geometry_loss(
+        geom, metrics = geometry_losses.geometry_loss(
             out, ct, code, sheets, sheet_meta_in, uncert_pair_bounds, cfg,
             slope_fn=self._int_slope_192, snap_fn=self._snap_slope,
         )
         total = cfg["band_weight"] * l_band + cfg["orientation_weight"] * l_orient + geom
-        if losses_v15.uses_face_teacher(cfg):
+        if consistency_losses.uses_face_teacher(cfg):
             count_weight = cfg.get("face_count_weight", 0.) * mv_scale * winding_aux_scale
             signed_face_weight = cfg.get("face_signed_weight", 0.) * mv_scale
             face_loss = count_loss = signed_face_loss = total.new_zeros(())
             if target is not None:
                 if cfg.get("face_consistency_weight") or count_weight:
-                    face_loss, count_loss = losses_v15.face_consistency_losses(
+                    face_loss, count_loss = consistency_losses.face_consistency_losses(
                         out["phi_192"], ct, view, target, global_phi=out["phi_96"] if count_weight else None)
                 if cfg.get("face_signed_weight"):
-                    signed_face_loss = losses_v15.face_signed_loss(
+                    signed_face_loss = consistency_losses.face_signed_loss(
                         out["phi_192"], ct, view, target, global_phi=out["phi_96"])
             weight = cfg["face_consistency_weight"] * mv_scale
             if cfg.get("face_consistency_weight"):
@@ -806,17 +813,17 @@ class _V9TrainStepModule(nn.Module):
             phi_ctx_field = out["phi_global"]
             lw = cfg["context_label_weight"] * context_supervision_scale
             if bool(cfg.get("context_signed_loss", False)):
-                label_loss, coverage = losses_v15.context_signed_label_loss(
+                label_loss, coverage = consistency_losses.context_signed_label_loss(
                     phi_ctx_field, batch["context_points"].to(device, non_blocking=True), ct.shape[-1])
             else:
-                label_loss, coverage = losses_v15.context_label_loss(
+                label_loss, coverage = consistency_losses.context_label_loss(
                     phi_ctx_field, batch["context_pairs"].to(device, non_blocking=True), ct.shape[-1])
             total = total + lw * label_loss
             metrics.update(context_label_loss=label_loss.detach(),
                            context_label_weight=total.new_tensor(lw), context_labeled=coverage)
         if out_b is not None:
             siam_w = float(cfg["siamese_overlap_weight"]) * mv_scale
-            siam_loss, sm = losses_v15.siamese_overlap_loss(
+            siam_loss, sm = consistency_losses.siamese_overlap_loss(
                 out, out_b, ct, batch["pair_ct"].to(device, non_blocking=True), batch,
                 band_weight=float(cfg.get("siamese_band_weight", 0.25)),
                 coarse_cell_vx=16,
@@ -826,7 +833,7 @@ class _V9TrainStepModule(nn.Module):
             metrics["siamese_overlap_weight"] = total.new_tensor(siam_w)
         if phi_global_b is not None:
             csiam_w = float(cfg["coarse_siamese_weight"]) * mv_scale
-            csiam_loss, csm = losses_v15.coarse_siamese_loss(
+            csiam_loss, csm = consistency_losses.coarse_siamese_loss(
                 out["phi_global"], phi_global_b, context["context_ct"],
                 batch["coarse_pair_ct"].to(device, non_blocking=True), batch,
                 coarse_cell_vx=16,
@@ -835,26 +842,26 @@ class _V9TrainStepModule(nn.Module):
             metrics.update(csm)
             metrics["coarse_siamese_weight"] = total.new_tensor(csiam_w)
         if bool(cfg.get("coarse_48_heads", False)) and float(cfg.get("coarse_q_weight", 0.0)) > 0.0 and "Q_coarse_24" in out:
-            cq_loss, cqm = losses_v15.coarse_q_loss(
+            cq_loss, cqm = coarse_losses.coarse_q_loss(
                 out["Q_coarse_24"], *sheets[:4], coord_shape=tuple(int(v) for v in ct.shape[-3:]),
             )
             total = total + float(cfg["coarse_q_weight"]) * cq_loss
             metrics.update(cqm)
         if bool(cfg.get("coarse_48_heads", False)) and float(cfg.get("coarse_int_lock_weight", 0.0)) > 0.0 and "phi_coarse_24" in out:
-            cil_loss, cilm = losses_v15.coarse_int_lock_loss(
+            cil_loss, cilm = coarse_losses.coarse_int_lock_loss(
                 out["phi_coarse_24"], sheets[0], sheets[2], sheets[3], sheets[4],
                 coord_shape=tuple(int(v) for v in ct.shape[-3:]), sheet_meta=sheet_meta_in,
             )
             total = total + float(cfg["coarse_int_lock_weight"]) * cil_loss
             metrics.update(cilm)
         if bool(cfg.get("coarse_48_heads", False)) and float(cfg.get("coarse_context_q_weight", 0.0)) > 0.0 and "context_q_points" in batch:
-            ccq_loss, ccqm = losses_v15.coarse_context_q_loss(
+            ccq_loss, ccqm = coarse_losses.coarse_context_q_loss(
                 out["Q_global"], batch["context_q_points"].to(device, non_blocking=True), ct.shape[-1],
             )
             total = total + float(cfg["coarse_context_q_weight"]) * ccq_loss
             metrics.update(ccqm)
         if bool(cfg.get("coarse_48_heads", False)) and float(cfg.get("coarse_context_int_lock_weight", 0.0)) > 0.0 and "context_q_points" in batch and "phi_global" in out:
-            ccil_loss, ccilm = losses_v15.coarse_context_int_lock_loss(
+            ccil_loss, ccilm = coarse_losses.coarse_context_int_lock_loss(
                 out["phi_global"], batch["context_q_points"].to(device, non_blocking=True), ct.shape[-1],
             )
             total = total + float(cfg["coarse_context_int_lock_weight"]) * ccil_loss
@@ -1195,7 +1202,7 @@ def run_validation(
                 if bool(s_val_c.any()):
                     pc_i = out["phi_coarse_24"][out_i : out_i + 1].detach().float()
                     cidx_0 = torch.zeros(int(s_pts_c.shape[0]), dtype=torch.long, device=device)
-                    ph_s = losses_v15.sample_grouped_3d(pc_i, cidx_0, s_pts_c, coord_shape=tuple(int(v) for v in ct_i.shape))[..., 0]
+                    ph_s = sample_grouped_3d(pc_i, cidx_0, s_pts_c, coord_shape=tuple(int(v) for v in ct_i.shape))[..., 0]
                     frac_c = (ph_s - torch.round(ph_s)).abs()[s_val_c]
                     cube_m["coarse_int_err"] = float(frac_c.median().item())
             for key in ("extract_recall", "extract_err", "wrap_count_exact_acc"):
@@ -1370,7 +1377,7 @@ def load_v9_config(cfg_path: Path | None, *, resume: str = "", extra_defaults: d
         "val_every": 500,
         "ckpt_every": 1000,
         "val_on_start": True,
-        **losses_v15.DEFAULTS,
+        **geometry_losses.DEFAULTS,
         "neighbor_batch_prob": 0.,
         "neighbor_stride": 128,
         "face_start_step": 0,
@@ -1447,12 +1454,12 @@ def load_v9_config(cfg_path: Path | None, *, resume: str = "", extra_defaults: d
             raise FileNotFoundError(f"Warm-start checkpoint does not exist: {defaults['warm_start']}")
     if defaults["resume"] and not Path(defaults["resume"]).is_file():
         raise FileNotFoundError(f"Resume checkpoint does not exist: {defaults['resume']}")
-    losses_v15.validate_config(defaults)
+    geometry_losses.validate_config(defaults)
     for key in ("face_start_step", "face_ramp_steps", "winding_aux_start_step", "winding_aux_ramp_steps",
                 "context_supervision_start_step", "context_supervision_ramp_steps"):
         if type(defaults[key]) is not int or defaults[key] < 0:
             raise ValueError(f"{key} must be a nonnegative integer")
-    if losses_v15.uses_face_teacher(defaults) and not defaults["native_ct_aug"]:
+    if consistency_losses.uses_face_teacher(defaults) and not defaults["native_ct_aug"]:
         raise ValueError("Shifted EMA losses require native_ct_aug")
     diag = defaults["face_diagonal_prob"]
     if type(diag) not in (int, float) or not 0 <= diag <= 1:
@@ -1560,7 +1567,7 @@ def build_train_dataset(cfg: dict, index_data: dict, *, start_step: int = 0, ran
         coarse_siamese_pair=bool(float(cfg.get("coarse_siamese_weight", 0.0)) > 0.0),
         coarse_siamese_max_shift_cells=int(cfg.get("coarse_siamese_max_shift_cells", 8)),
         defer_ct_aug=cfg.get("native_ct_aug") is not None,
-        face_teacher=losses_v15.uses_face_teacher(cfg),
+        face_teacher=consistency_losses.uses_face_teacher(cfg),
         face_diagonal_prob=cfg.get("face_diagonal_prob", 0.),
         context_labels=bool(cfg.get("context_label_weight")),
         context_signed_labels=bool(cfg.get("context_signed_loss", False)),
@@ -2299,7 +2306,7 @@ def main() -> None:
             if is_ddp:
                 dist.all_reduce(max_wait, op=dist.ReduceOp.MAX)
                 keys = ("conditioned", "overlap_loss")
-                if losses_v15.uses_face_teacher(cfg):
+                if consistency_losses.uses_face_teacher(cfg):
                     keys += ("face_loss", "face_weight", "face_paired")
                 if cfg["face_signed_weight"]:
                     keys += ("face_signed_loss", "face_signed_weight")

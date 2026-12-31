@@ -21,15 +21,13 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint
 
-from vesuvius.neural_tracing.winding_models.surface_decoder.common import (
+from vesuvius.neural_tracing.winding_models.wsm.surface_decoder.common import (
     CUBE_SIDE_VX,
     GRID_SIZE,
     GRID_STEP_VX,
     _ResBlock3D,
     _gn,
-    _single_iter_loss,
     compute_mesh_frame,
-    symmetric_dirichlet_and_dihedral_reg,
 )
 
 
@@ -982,89 +980,3 @@ class PromptedMeshCoarse3Head(nn.Module):
             exist_list.append(ex_3)
 
         return {"pts_list": pts_list, "exist_list": exist_list}
-
-
-def compute_coarse3_mesh_loss(
-    out: dict[str, list[torch.Tensor]],
-    phi_24: torch.Tensor,         # [B, 1, 24, 24, 24]
-    band_96: torch.Tensor,        # [B, 1, 96, 96, 96]
-    gt_pts: torch.Tensor,         # [B, 3, G, G, 3]
-    gt_nrm: torch.Tensor,         # [B, 3, G, G, 3]
-    gt_valid: torch.Tensor,       # [B, 3, G, G] bool
-    gt_has_sheet: torch.Tensor,   # [B, 3] bool
-    *,
-    w_adj: float = 0.60,
-    w_order: float = 2.0,
-    w_phase_unlab: float = 0.50,
-    min_gap_vx: float = 3.5,
-) -> tuple[torch.Tensor, dict[str, float]]:
-    """Deep-supervised 3-sheet geometric loss + non-crossing ordering hinge + unlabeled +-1 coarse-phase anchor."""
-    pts_list = out["pts_list"]
-    exist_list = out["exist_list"]
-    T = len(pts_list)
-    gamma = 0.72
-    weights = [gamma ** (T - 1 - i) for i in range(T)]
-    w_sum = sum(weights)
-
-    total = pts_list[0].new_zeros(())
-    final_metrics: dict[str, float] = {}
-    phi_f = phi_24.float()
-
-    for ti, (pts_3, ex_3) in enumerate(zip(pts_list, exist_list)):
-        is_last = ti == (T - 1)
-        # 1. Center sheet (k = 0, slot 1) full supervision
-        l_c, m_c = _single_iter_loss(
-            pts_3[:, 1], ex_3[:, 1], gt_pts[:, 1], gt_nrm[:, 1], gt_valid[:, 1], band_96, compute_metrics=is_last
-        )
-        iter_loss = l_c
-
-        # 2. Adjacent sheets (k = -1 slot 0, k = +1 slot 2): supervised where GT exists, regularized everywhere!
-        adj_n_errs = []
-        for slot, k_dir in ((0, -1.0), (2, +1.0)):
-            has_k = gt_has_sheet[:, slot]  # [B]
-            if has_k.any():
-                lk, mk = _single_iter_loss(
-                    pts_3[has_k, slot], ex_3[has_k, slot],
-                    gt_pts[has_k, slot], gt_nrm[has_k, slot], gt_valid[has_k, slot],
-                    band_96[has_k], compute_metrics=is_last,
-                )
-                iter_loss = iter_loss + w_adj * lk
-                if is_last and "norm_err_vx" in mk:
-                    adj_n_errs.append(mk["norm_err_vx"])
-
-            # Symmetric Dirichlet + mild dihedral + coarse-phase anchor on unlabeled +-1 samples
-            unlab = ~has_k
-            if unlab.any():
-                pu = pts_3[unlab, slot]
-                l_sd_u, _, l_dih_u, l_fold_u = symmetric_dirichlet_and_dihedral_reg(pu, gt_valid=None)
-                # Coarse phase lock: phi_24(P_{+-1}) should equal phi_24(P_0.detach()) +- 1.0
-                g_u = (2.0 * pu[..., [2, 1, 0]] / CUBE_SIDE_VX) - 1.0
-                g_0 = (2.0 * pts_3[unlab, 1].detach()[..., [2, 1, 0]] / CUBE_SIDE_VX) - 1.0
-                ph_u = F.grid_sample(phi_f[unlab], g_u.unsqueeze(1), mode="bilinear", padding_mode="border", align_corners=False).squeeze(1).squeeze(1)
-                ph_0 = F.grid_sample(phi_f[unlab], g_0.unsqueeze(1), mode="bilinear", padding_mode="border", align_corners=False).squeeze(1).squeeze(1)
-                l_ph = F.smooth_l1_loss(ph_u - ph_0, torch.full_like(ph_u, k_dir), beta=0.25)
-                iter_loss = iter_loss + 0.20 * l_sd_u + 0.06 * l_dih_u + 0.20 * l_fold_u + w_phase_unlab * l_ph
-
-        # 3. Non-crossing / ordering hinge loss across ALL 3 sheets (lower bound ONLY — NO upper gap cap!)
-        n_center = gt_nrm[:, 1]  # [B, G, G, 3], oriented toward +1 wrap!
-        vm_c = gt_valid[:, 1].float()
-        nv = vm_c.sum().clamp_min(1.0)
-        gap_01 = ((pts_3[:, 1] - pts_3[:, 0]) * n_center).sum(dim=-1)  # should be > min_gap_vx
-        gap_12 = ((pts_3[:, 2] - pts_3[:, 1]) * n_center).sum(dim=-1)  # should be > min_gap_vx
-        l_ord = (
-            (F.relu(min_gap_vx - gap_01) + F.relu(min_gap_vx - gap_12)) * vm_c
-        ).sum() / nv
-        iter_loss = iter_loss + w_order * l_ord
-
-        total = total + (weights[ti] / w_sum) * iter_loss
-        if is_last:
-            final_metrics = dict(m_c)
-            with torch.no_grad():
-                viol = (((gap_01 < 1.0) | (gap_12 < 1.0)) & gt_valid[:, 1]).float().sum() / nv
-                final_metrics["order_viol"] = float(viol.item())
-                final_metrics["loss_order"] = float(l_ord.item())
-                if adj_n_errs:
-                    final_metrics["adj_norm_err_vx"] = float(sum(adj_n_errs) / len(adj_n_errs))
-
-    final_metrics["loss_total"] = float(total.item())
-    return total, final_metrics

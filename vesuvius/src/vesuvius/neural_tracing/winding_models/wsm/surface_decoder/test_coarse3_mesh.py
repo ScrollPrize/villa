@@ -5,11 +5,20 @@ import numpy as np
 import pytest
 import torch
 
-from vesuvius.neural_tracing.winding_models.surface_decoder.coarse3_mesh_model import (
-    PromptedMeshCoarse3Head,
-    compute_coarse3_mesh_loss,
+from vesuvius.neural_tracing.winding_models.wsm.augmentation.coarse_mesh import (
+    CoarseMeshGPUAugment,
+    apply_flip_3d_q,
+    build_continuation_prompt,
 )
-from vesuvius.neural_tracing.winding_models.surface_decoder.common import (
+from vesuvius.neural_tracing.winding_models.wsm.augmentation.spatial import apply_nonlinear_ct_aug
+from vesuvius.neural_tracing.winding_models.wsm.losses.mesh import (
+    compute_coarse3_mesh_loss,
+    symmetric_dirichlet_and_dihedral_reg,
+)
+from vesuvius.neural_tracing.winding_models.wsm.surface_decoder.coarse3_mesh_model import (
+    PromptedMeshCoarse3Head,
+)
+from vesuvius.neural_tracing.winding_models.wsm.surface_decoder.common import (
     CUBE_SIDE_VX,
     GRID_HALF,
     GRID_SIZE,
@@ -18,13 +27,10 @@ from vesuvius.neural_tracing.winding_models.surface_decoder.common import (
     _cube_origin_coarse,
     _is_large_atlas_patch,
     _lr_scale,
-    apply_flip_3d_q,
-    build_continuation_prompt,
     canonical_frame_from_normal,
     collate_coarse_mesh_batch,
     normal_from_coarse_grad,
     resample_gt_sheet_canonical,
-    symmetric_dirichlet_and_dihedral_reg,
 )
 
 
@@ -187,3 +193,34 @@ def test_prompted_mesh_coarse3_forward_and_loss(use_coarse_q: bool, cross_sheet:
     loss.backward()
     has_grad = any(p.grad is not None and torch.isfinite(p.grad).all() for p in model.parameters())
     assert has_grad
+
+
+def test_vc_reader_ct_and_coarse_mesh_device_augmentations():
+    rng = np.random.default_rng(123)
+    ct_np = rng.integers(20, 220, size=(16, 16, 16), dtype=np.uint8)
+    ct_np[:4] = 0
+    aug_np = apply_nonlinear_ct_aug(ct_np, rng)
+    assert aug_np.dtype == np.uint8 and aug_np.shape == ct_np.shape
+    assert (aug_np[:4] == 0).all() and (aug_np[4:] >= 1).all()
+
+    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    ct_t = torch.from_numpy(ct_np).to(dev)
+    aug_t = apply_nonlinear_ct_aug(ct_t, 42)
+    assert aug_t.device == ct_t.device and aug_t.dtype == torch.uint8
+    assert (aug_t[:4] == 0).all() and (aug_t[4:] >= 1).all()
+
+    # On-device CoarseMeshGPUAugment runs flip + vc_reader CT jitter + Q equivariant flip on device
+    gpu_aug = CoarseMeshGPUAugment(cfeat_drop_p=0.0, q_drop_p=0.0)
+    ct_192 = torch.randn((2, 16, 16, 16), device=dev, dtype=torch.bfloat16)
+    fg_48 = torch.zeros((2, 8, 8, 8), device=dev, dtype=torch.bool)
+    fg_48[0, 0, 0, 0] = True
+    cfeat = torch.randn((2, 4, 8, 8, 8), device=dev, dtype=torch.bfloat16)
+    q_48 = torch.randn((2, 5, 8, 8, 8), device=dev, dtype=torch.bfloat16)
+    flips = torch.tensor([[True, False, True], [False, True, False]], dtype=torch.bool)
+    seeds = torch.tensor([11, 22], dtype=torch.int64)
+    ct_o, fg_o, cf_o, q_o = gpu_aug(ct_192, fg_48, cfeat, q_48, flips, seeds)
+    assert ct_o.device == ct_192.device and ct_o.dtype == torch.bfloat16
+    assert bool(fg_o[0, -1, 0, -1].item()) is True
+    assert torch.equal(cf_o[0], cfeat[0].flip([1, 3]))
+    assert torch.equal(q_o[0], apply_flip_3d_q(q_48[0], (True, False, True)))
+

@@ -5,7 +5,8 @@ import torch
 from vc_reader import tifxyz
 
 from . import dataset
-from .losses import v15 as losses_v15
+from .losses import geometry as geometry_losses
+from .losses.phase import evaluate_implicit_cube
 from .coarse_index import crop_origin
 
 
@@ -42,8 +43,8 @@ def test_half_voxel_probes():
     pts[1, :, 0] = 8
     normal = torch.zeros_like(pts)
     normal[..., 0] = 1
-    cfg = dict(losses_v15.DEFAULTS, geometry_scale=.5, placement_slope_max=.4, placement_beta_vx=.5)
-    place, cross, metrics = losses_v15.surface_localization_loss(
+    cfg = dict(geometry_losses.DEFAULTS, geometry_scale=.5, placement_slope_max=.4, placement_beta_vx=.5)
+    place, cross, metrics = geometry_losses.surface_localization_loss(
         phi, phi, pts, normal, torch.ones((2, 16), dtype=torch.bool), torch.tensor([0, 0]),
         torch.tensor([0, 1]), code=code, cfg=cfg)
     assert metrics["scaled_fraction"] == 1
@@ -52,8 +53,6 @@ def test_half_voxel_probes():
 
 
 def test_one_voxel_error_separates_recall_tolerances():
-    from .losses import evaluate_implicit_cube
-
     # Both integer crossings are one voxel away from their certified planes.
     phi = ((torch.arange(32) - 9.) / 8).view(1, 32, 1, 1).expand(1, 32, 32, 32)
     pts = torch.full((2, 16, 3), 8.)

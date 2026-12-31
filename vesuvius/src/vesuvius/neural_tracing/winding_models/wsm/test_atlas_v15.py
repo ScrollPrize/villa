@@ -8,7 +8,8 @@ import pytest
 import torch
 
 from . import dataset, infer_v15, neighbors, train
-from .losses import integer_crossing_slope_loss, v15 as losses_v15
+from .losses import geometry as geometry_losses
+from .losses.phase import integer_crossing_slope_loss
 from .model import V15
 
 BASE_V15_CFG = {
@@ -45,8 +46,8 @@ def _planes(spacing=8, ids=(0, 1), displacement=0.0, sign=1.0):
 def _localize(phi, sheets, coarse=None, code=None):
     if code is None:
         code = torch.ones_like(phi[:, 0], dtype=torch.uint8)
-    return losses_v15.surface_localization_loss(
-        phi, coarse if coarse is not None else phi, *sheets, code=code, cfg=losses_v15.DEFAULTS
+    return geometry_losses.surface_localization_loss(
+        phi, coarse if coarse is not None else phi, *sheets, code=code, cfg=geometry_losses.DEFAULTS
     )
 
 

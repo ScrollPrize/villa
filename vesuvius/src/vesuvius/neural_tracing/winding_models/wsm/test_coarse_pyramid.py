@@ -9,7 +9,7 @@ import pytest
 import torch
 
 from . import context_figures, model as atlas_model, train, val_overlap
-from .losses import v15 as losses_v15
+from .losses import coarse as coarse_losses, geometry as geometry_losses
 
 
 def _tiny_coarse_pyramid(**overrides) -> atlas_model.AtlasV9Model:
@@ -87,8 +87,8 @@ def test_coarse_pyramid_forward_bounds_and_all_param_grads():
     cidx = torch.tensor([0, 0, 1, 1], dtype=torch.long)
     wids = torch.tensor([0, 2, 0, 2], dtype=torch.long)
     code = torch.ones((2, 32, 32, 32), dtype=torch.uint8)
-    cfg = dict(losses_v15.DEFAULTS, coarse_deep_sup_weight=0.25, coarse_delta_24_max_turns=2.0, coarse_delta_48_max_turns=1.0)
-    geom, metrics = losses_v15.geometry_loss(out, ct, code, (pts, nrm, val, cidx, wids), None, None, cfg)
+    cfg = dict(geometry_losses.DEFAULTS, coarse_deep_sup_weight=0.25, coarse_delta_24_max_turns=2.0, coarse_delta_48_max_turns=1.0)
+    geom, metrics = geometry_losses.geometry_loss(out, ct, code, (pts, nrm, val, cidx, wids), None, None, cfg)
     (geom + out["band"].square().mean() + out["Q"].square().mean()).backward()
     assert "coarse_winding_loss" in metrics and torch.isfinite(metrics["coarse_winding_loss"])
     missing = [n for n, p in m.named_parameters() if p.requires_grad and p.grad is None]
@@ -163,14 +163,14 @@ def test_coarse_48_heads_warmstart_losses_val_overlap_and_config(tmp_path):
     s_val = torch.ones((4, 32), dtype=torch.bool)
     s_cidx = torch.tensor([0, 0, 1, 1], dtype=torch.long)
     s_wid = torch.tensor([0, 1, 0, 1], dtype=torch.long)
-    cq_loss, _ = losses_v15.coarse_q_loss(o_tr["Q_coarse_24"], s_pts, s_nrm, s_val, s_cidx, coord_shape=(64, 64, 64))
-    cil_loss, _ = losses_v15.coarse_int_lock_loss(o_tr["phi_coarse_24"], s_pts, s_val, s_cidx, s_wid, coord_shape=(64, 64, 64))
+    cq_loss, _ = coarse_losses.coarse_q_loss(o_tr["Q_coarse_24"], s_pts, s_nrm, s_val, s_cidx, coord_shape=(64, 64, 64))
+    cil_loss, _ = coarse_losses.coarse_int_lock_loss(o_tr["phi_coarse_24"], s_pts, s_val, s_cidx, s_wid, coord_shape=(64, 64, 64))
     ctx_q_pts = torch.zeros((2, 32, 7), dtype=torch.float32)
     ctx_q_pts[..., :3] = torch.rand((2, 32, 3)) * 100.0 + 14.0
     ctx_q_pts[..., 3] = 1.0
     ctx_q_pts[..., 6] = 1.0
-    ccq_loss, _ = losses_v15.coarse_context_q_loss(o_tr["Q_global"], ctx_q_pts, side=64)
-    ccil_loss, _ = losses_v15.coarse_context_int_lock_loss(o_tr["phi_global"], ctx_q_pts, side=64)
+    ccq_loss, _ = coarse_losses.coarse_context_q_loss(o_tr["Q_global"], ctx_q_pts, side=64)
+    ccil_loss, _ = coarse_losses.coarse_context_int_lock_loss(o_tr["phi_global"], ctx_q_pts, side=64)
     (o_tr["phi_global"].square().mean() + cq_loss + ccq_loss + cil_loss + ccil_loss).backward()
     assert m48.heads["delta_phi_coarse_48"].weight.grad is not None
     assert m48.heads["Q_coarse"][3].weight.grad is not None

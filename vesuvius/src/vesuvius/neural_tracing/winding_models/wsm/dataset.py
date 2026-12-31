@@ -21,7 +21,7 @@ from vc_reader.reader import MemoryCache, open_group, open_zarr
 from vesuvius.neural_tracing.winding_models.kernels.quad_sdf import (
     compute_exact_quad_sdf_native,
 )
-from vesuvius.neural_tracing.winding_models.wsm.augmentation import (
+from vesuvius.neural_tracing.winding_models.wsm.augmentation.spatial import (
     _transform_positions,
     _transform_sheet_points,
     apply_nonlinear_ct_aug,

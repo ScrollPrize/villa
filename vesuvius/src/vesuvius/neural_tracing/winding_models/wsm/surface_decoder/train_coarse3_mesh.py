@@ -15,14 +15,15 @@ import torch
 import torch.nn.functional as F
 from torch.utils.data import DataLoader
 
-from vesuvius.neural_tracing.winding_models.surface_decoder.coarse3_mesh_dataset import (
+from vesuvius.neural_tracing.winding_models.wsm.augmentation.coarse_mesh import CoarseMeshGPUAugment
+from vesuvius.neural_tracing.winding_models.wsm.losses.mesh import compute_coarse3_mesh_loss
+from vesuvius.neural_tracing.winding_models.wsm.surface_decoder.coarse3_mesh_dataset import (
     PromptedMeshCoarse3Dataset,
 )
-from vesuvius.neural_tracing.winding_models.surface_decoder.coarse3_mesh_model import (
+from vesuvius.neural_tracing.winding_models.wsm.surface_decoder.coarse3_mesh_model import (
     PromptedMeshCoarse3Head,
-    compute_coarse3_mesh_loss,
 )
-from vesuvius.neural_tracing.winding_models.surface_decoder.common import (
+from vesuvius.neural_tracing.winding_models.wsm.surface_decoder.common import (
     CUBE_SIDE_VX,
     _lr_scale,
     _update_ema,
@@ -338,7 +339,8 @@ def main():
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     args.out.mkdir(parents=True, exist_ok=True)
 
-    train_ds = PromptedMeshCoarse3Dataset(args.cache_dir, split="train", augment=True)
+    train_ds = PromptedMeshCoarse3Dataset(args.cache_dir, split="train", augment=True, defer_gpu_aug=True)
+    gpu_aug = CoarseMeshGPUAugment()
     val_ds = PromptedMeshCoarse3Dataset(args.cache_dir, split="val", augment=False, val_prompt_mode="single", samples_per_val_cube=2)
     print(f"[data] coarse3 train cubes={len(train_ds)}, val mesh prompts={len(val_ds)}", flush=True)
 
@@ -505,6 +507,10 @@ def main():
             grad_24 = batch["grad_24"].to(device, dtype=torch.bfloat16, non_blocking=True)
             cfeat_24 = batch["cfeat_24"].to(device, dtype=torch.bfloat16, non_blocking=True)
             q_48 = batch["q_48"].to(device, dtype=torch.bfloat16, non_blocking=True) if "q_48" in batch else None
+            if "aug_flip_axes" in batch:
+                ct_192, fg_48, cfeat_24, q_48 = gpu_aug(
+                    ct_192, fg_48, cfeat_24, q_48, batch["aug_flip_axes"], batch["aug_seed"]
+                )
             seed = batch["seed_zyx"].to(device, non_blocking=True)
             frame = batch["frame_uvn"].to(device, non_blocking=True)
             gt_pts = batch["gt_pts"].to(device, non_blocking=True)
