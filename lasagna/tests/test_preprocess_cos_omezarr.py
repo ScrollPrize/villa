@@ -224,6 +224,45 @@ class _RaisingProductAdapter(_IdentityProductAdapter):
 		raise AssertionError("resume should skip completed product chunks")
 
 
+class CosFusionTests(unittest.TestCase):
+	def test_equal_cos_survives_tile_fusion(self):
+		# Exercise every byte with different directions and nonzero gradients.
+		cos = np.arange(256, dtype=np.uint8).reshape(1, 16, 16)
+		axes = []
+		for direction in (22, 23, 24):
+			tile = np.zeros((5, *cos.shape), dtype=np.float32)
+			tile[0], tile[1], tile[2], tile[4] = cos, 90, direction, 255
+			axes.append(tile)
+
+		for kernel in (preprocess_wrapper._fuse_tile_3axis_numpy, preprocess_wrapper._fuse_tile_3axis):
+			if kernel is None:
+				continue
+			with self.subTest(kernel=kernel.__name__):
+				out = np.empty((4, *cos.shape), dtype=np.uint8)
+				kernel(*axes, out, np.float32(1e-7))
+				np.testing.assert_array_equal(out[0], cos)
+
+	@mock.patch.object(preprocess_wrapper, "_fuse_tile_3axis", None)
+	def test_slab_preserves_agreement_per_voxel(self):
+		with tempfile.TemporaryDirectory() as tmp:
+			paths = []
+			for axis, other in zip("zyx", (0, 0, 255)):
+				path = str(Path(tmp) / f"{axis}.zarr")
+				tile = np.zeros((5, 1, 1, 2), dtype=np.uint8)
+				tile[0, 0, 0] = [25, other]
+				tile[1], tile[4] = 90, 255
+				ZarrWriter.create(path, shape=tile.shape, chunks=tile.shape, dtype="uint8")[:] = tile
+				paths.append(path)
+
+			out = str(Path(tmp) / "fused.zarr")
+			preprocess_wrapper.run_integrate_directions(
+				z_volume_path=paths[0], y_volume_path=paths[1], x_volume_path=paths[2], output_path=out)
+			cos = open_zarr(out)[0, 0, 0, :]
+			self.assertEqual(cos[0], 25)
+			self.assertGreater(cos[1], 0)
+			self.assertLess(cos[1], 255)
+
+
 class PreprocessCosOmezarrTests(unittest.TestCase):
 	def test_native_accumulator_matches_numpy_for_half_float_and_strides(self):
 		module = shared_predict3d._accumulator_native_module()
