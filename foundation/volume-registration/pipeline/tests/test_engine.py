@@ -138,3 +138,64 @@ def test_a_result_waits_while_a_stage_before_it_runs_again(tmp_path):
     assert states["draw"] == STALE and states["judge"] == BLOCKED
     assert states["fit"] == BLOCKED and states["score"] == BLOCKED   # not run on the old draw
     assert more.advance(lambda name: None)[1] == ["draw"]
+
+
+class Finished:
+    """A job that ran while it was launched."""
+
+    def __init__(self, stamp):
+        self.returncode = int(stamp["status"] != "ok")
+
+    def poll(self):
+        return self.returncode
+
+
+def test_run_through_stops_at_a_person_and_goes_on_after_the_answers(tmp_path):
+    pipeline, ran = make(tmp_path), []
+
+    def launch(name):
+        ran.append(name)
+        return Finished(pipeline.run_stage(name))
+
+    states = pipeline.run_through(launch, poll_s=0)
+    assert ran == ["draw", "fit"]
+    assert states == {"draw": DONE, "judge": WAITING, "fit": DONE, "score": BLOCKED}
+    write(pipeline, "answers.json", {"a": 1, "b": 2})
+    assert set(pipeline.run_through(launch, poll_s=0).values()) == {DONE}
+    assert ran == ["draw", "fit", "score"]
+
+
+def test_run_through_recognizes_a_job_run_with_updated_settings(tmp_path):
+    pipeline = Pipeline(tmp_path, [make(tmp_path).stages["draw"]], params_file="params.json")
+
+    def launch(name):
+        assert pipeline.stamp(name) is None
+        params = {"draw": {"count": 20}}
+        pipeline.record.write("params.json", params)
+        return Finished(make(tmp_path, params=params).run_stage(name))
+
+    assert pipeline.run_through(launch, poll_s=0) == {"draw": DONE}
+
+
+def test_run_through_tries_a_failing_stage_once(tmp_path):
+    pipeline, ran = make(tmp_path, fail=True), []
+
+    def launch(name):
+        ran.append(name)
+        return Finished(pipeline.run_stage(name))
+
+    assert pipeline.run_through(launch, poll_s=0)["fit"] == FAILED
+    assert ran == ["draw", "fit"]
+
+
+def test_a_stage_runs_after_another_without_resting_on_it(tmp_path):
+    pipeline = make(tmp_path)
+    stages = [replace(stage, needs=(), after=("draw",)) if stage.name == "fit" else stage
+              for stage in pipeline.stages.values()]
+    pipeline = Pipeline(tmp_path, stages)
+    assert pipeline.states()["fit"] == BLOCKED
+    pipeline.run_stage("draw")
+    assert pipeline.states()["fit"] == READY
+    pipeline.run_stage("fit")
+    pipeline = Pipeline(tmp_path, stages, {"draw": {"count": 11}})
+    assert pipeline.states()["draw"] == STALE and pipeline.states()["fit"] == DONE

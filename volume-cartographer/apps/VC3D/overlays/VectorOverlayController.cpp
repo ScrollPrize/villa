@@ -8,6 +8,7 @@
 
 #include <QFontMetricsF>
 
+#include <utility>
 #include <algorithm>
 #include <cmath>
 #include <vector>
@@ -158,7 +159,7 @@ void VectorOverlayController::collectSurfaceNormals(VolumeViewerBase* viewer,
             return;
         }
 
-        cv::Mat_<cv::Vec3f>* points = quad->rawPointsPtr();
+        const cv::Mat_<cv::Vec3f>* points = std::as_const(*quad).rawPointsPtr();
         if (!points || points->empty()) {
             return;
         }

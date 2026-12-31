@@ -911,8 +911,9 @@ int main(int argc, char *argv[])
         // slice stack grows in front of the sheet rather than behind it.
         ("flip-normals", po::bool_switch()->default_value(false), "Negate surface normals (reverses slice ordering along the normal)")
         // The output size comes from the surface's scale (meta.json). A surface whose measured vertex spacing is more
-        // than kScaleTolerance off that scale is rendered anyway with a warning; this switch stops with an error instead.
-        ("strict-scale", po::bool_switch()->default_value(false), "Stop with an error instead of rendering a surface whose scale disagrees with its measured vertex spacing by more than 10%")
+        // than kScaleTolerance off that scale is rendered anyway with a warning; this switch stops with an error instead,
+        // and also when the spacing cannot be measured along an axis (no valid neighbouring vertices).
+        ("strict-scale", po::bool_switch()->default_value(false), "Stop with an error instead of rendering a surface whose scale disagrees with its measured vertex spacing by more than 10%, or whose spacing cannot be measured along an axis")
         // How the surface itself is resampled, as opposed to how the volume is
         // sampled along the normal (trilinear slices, nearest-voxel composites).
         ("surface-interpolation", po::value<std::string>()->default_value("bicubic"),
@@ -1482,7 +1483,17 @@ int main(int argc, char *argv[])
                               seg_folder.string().c_str(), scale[a], 1.0 / scale[a], names[a], *spacing[a],
                               100.0 * *check.deviation[a], *check.deviation[a] > 0 ? "squeezed" : "stretched");
                 }
-            if (off && strictScale) {
+            // An axis without usable vertex pairs has no verdict; --strict-scale cannot verify it, so it does not
+            // render the surface.
+            bool unmeasured = false;
+            if (strictScale)
+                for (int a = 0; a < 2; ++a)
+                    if (!spacing[a]) {
+                        unmeasured = true;
+                        logPrintf(stderr, "%s: scale check: %s axis unmeasured (no usable vertex pairs); "
+                                  "--strict-scale cannot verify it.\n", seg_folder.string().c_str(), names[a]);
+                    }
+            if ((off || unmeasured) && strictScale) {
                 logPrintf(stderr, "Not rendering %s (--strict-scale).\n", seg_folder.string().c_str());
                 return false;
             }

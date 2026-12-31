@@ -337,17 +337,16 @@ std::int64_t recorded_values(hid_t f, const std::string& e, const std::vector<st
 
 // The frames of a projection entry that its record describes. A fly scan's record can end one exposure short of its
 // frames (PHerc0306B's HA helix: 181 999 angles and heights for 182 000 frames, the last missing): that last frame
-// has no recorded angle or height and is left out. Likewise, a detector can stop a few frames short of the trigger
-// train (e.g. 220 000 recorded motor triggers for 219 997 saved frames in the final file): the trailing unmatched
-// motor values have no frame and are ignored. Any other disagreement is an error; before, the motor's one position
-// at the start of the entry silently stood for every frame.
+// has no recorded angle or height and is left out. An entry stopped before its end can record more positions than
+// frames were written (ESRF 2026-12-01, PHerc1482 D_TA: 102 000 angles for 101 998 frames; a detector a few frames
+// short of the trigger train, 220 000 triggers for 219 997 frames): the frames are the first ones, each at its own
+// position, and the positions past them are of none. Any other disagreement is an error; before, the motor's one
+// position at the start of the entry silently stood for every frame.
 std::int64_t described_frames(hid_t f, const std::string& e, std::int64_t n, std::initializer_list<const std::vector<std::string>*> motors) {
-    constexpr std::int64_t kMaxTrailingTriggers = 16;
     std::int64_t described = n;
     for (const std::vector<std::string>* names : motors) {
         const std::int64_t recorded = recorded_values(f, e, *names, n);
-        if (recorded < 0 || recorded == n) continue;
-        if (recorded > n && recorded - n <= kMaxTrailingTriggers && n >= 2) continue;
+        if (recorded < 0 || recorded >= n) continue;  // (more: the first n are the frames')
         if (recorded != n - 1 || n < 2)
             throw Error("/" + e + ": " + std::to_string(recorded) + " values of " + names->front() + " are recorded for " + std::to_string(n) + " frames");
         described = std::min(described, n - 1);
@@ -578,11 +577,19 @@ bool compatible(const Scan& a, const Scan& b) {
     const double ra = a.unwrapped_angles_deg.back() - a.unwrapped_angles_deg.front();
     const double rb = b.unwrapped_angles_deg.back() - b.unwrapped_angles_deg.front();
     const std::size_t na = a.projections.size(), nb = b.projections.size();
-    // (the one frame more is one step more of angular range)
-    const double one_more = na == nb || na < 2 || nb < 2 ? 0.0 : std::max(std::fabs(ra) / static_cast<double>(na - 1), std::fabs(rb) / static_cast<double>(nb - 1));
-    return a.rows == b.rows && a.cols == b.cols && (na > nb ? na - nb : nb - na) <= 1 &&
+    const std::size_t d = na > nb ? na - nb : nb - na;
+    const double step_a = na < 2 ? 0.0 : std::fabs(ra) / static_cast<double>(na - 1);
+    const double step_b = nb < 2 ? 0.0 : std::fabs(rb) / static_cast<double>(nb - 1);
+    // (the one frame more is one step more of angular range). More frames than one apart: a scan stopped a few
+    // frames early (PHerc1482 D_TA, ESRF 2026-12-01: 101 998 frames of 102 000), at the step of the other, its
+    // range short by less than a degree like any companion's or by at most a hundredth of the frames; a different
+    // step (frames per turn) is not one.
+    const double one_more = d == 0 ? 0.0 : std::max(step_a, step_b);
+    const bool same_step = d <= 1 || (na >= 2 && nb >= 2 && is_close(step_a, step_b, 1e-3, 0.0));
+    const bool few_missing = d > 1 && same_step && 100 * d <= std::max(na, nb);
+    return a.rows == b.rows && a.cols == b.cols && same_step &&
            is_close(a.pixel_size_m, b.pixel_size_m, 1e-6, 1e-8) && is_close(a.energy_kev, b.energy_kev, 1e-6, 1e-8) &&
-           std::fabs(ra - rb) < 1.0 + one_more;
+           (std::fabs(ra - rb) < 1.0 + one_more || few_missing);
 }
 
 // whether the scan stays at one height (a circular scan; a helix travels), and that height
@@ -1081,6 +1088,8 @@ std::vector<std::vector<int>> group_companions(const std::vector<Scan>& scans) {
 
 std::vector<int> pair_companions(const std::vector<Scan>& scans) {
     const auto groups = group_companions(scans);
+    // a scan alone (a folder of one acquisition without companions): itself; its axis must lie in its field
+    if (groups.empty() && scans.size() == 1) return {0};
     if (groups.size() != 1) {
         std::string list;
         for (const auto& g : groups) {
@@ -1094,6 +1103,27 @@ std::vector<int> pair_companions(const std::vector<Scan>& scans) {
     for (std::size_t k = 1; k < g.size(); ++k)
         if (!compatible(scans[static_cast<std::size_t>(g[0])], scans[static_cast<std::size_t>(g[k])]))
             throw Error(scans[static_cast<std::size_t>(g[0])].name + " and " + scans[static_cast<std::size_t>(g[k])].name + " are not compatible companions");
+    return g;
+}
+
+std::vector<int> given_companions(const std::vector<Scan>& scans) {
+    if (scans.empty()) throw Error("no scans given");
+    std::vector<int> g;
+    for (std::size_t k = 0; k < scans.size(); ++k) {
+        const Scan& b = scans[k];
+        if (k && !compatible(scans[0], b))
+            throw Error(scans[0].name + " and " + b.name + " are not compatible companions (detector frame, pixel size, energy, angular range or number of projections differ)");
+        for (std::size_t j = 0; j < k; ++j) {
+            // another place across the beam: another lateral position of the stage; of two scans that each stay at
+            // one height (circular scans, a grid), also another height
+            const Scan& a = scans[j];
+            const bool beside = !is_close(a.y_translation_m, b.y_translation_m, 1e-5, 1e-6);
+            const bool above = at_one_height(a) && at_one_height(b) && !is_close(a.z_translation_m.front(), b.z_translation_m.front(), 1e-5, 1e-6);
+            if (!beside && !above)
+                throw Error(a.name + " and " + b.name + " were recorded at the same place (the same lateral position of the stage): not companions");
+        }
+        g.push_back(static_cast<int>(k));
+    }
     return g;
 }
 

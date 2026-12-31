@@ -2,10 +2,13 @@
 #include <map>
 
 #include "vc/fiber_tracer/FiberletCropTrace.hpp"
+#include "vc/fiber_tracer/PolylineGeometry.hpp"
 
 #include <cstddef>
 #include <filesystem>
 #include <functional>
+#include <limits>
+#include <stdexcept>
 #include <exception>
 #include <optional>
 #include <span>
@@ -52,6 +55,11 @@ struct FiberTraceConstraintConfig {
     double correspondenceGridLengthWeight = 0.0;
     bool collectParallelCorrespondenceDiagnostics = false;
     double windingIntegrationStepBaseVoxels = 8.0;
+    // When false no winding sampler is consulted: accepted constraints keep
+    // NaN winding distances (the signed delta stays unset) and the
+    // winding-based rejections do not apply. For evidence whose consumers
+    // only need geometry and normals (enclosures, manual scaffolds).
+    bool measureWindingDistances = true;
     double maximumWindingDistance = 1.5;
     bool enforceMaximumWindingDistance = true;
     bool preserveInputLinesAsPieces = false;
@@ -77,6 +85,11 @@ struct FiberTraceConstraintConfig {
     bool localOnePerPair = false;
     bool localReplicateOverlap = false;
     bool localIncludeParallel = true;
+    // Seed only from the samples of each partner piece that are local distance
+    // minima along it (per query sample). Keeps the perpendicular encounters
+    // (crossing searches) at a fraction of the candidates; parallel events are
+    // seeded per sample pair and are thinned, so ordinary extraction keeps false.
+    bool localMinimumSeeds = false;
     // Whole input prefix queried only against the suffix. Zero disables this
     // native bipartite mode; unlike arbitrary callbacks it stays parallel.
     std::size_t crossQueryPrefix = 0;
@@ -90,7 +103,13 @@ struct FiberTraceConstraintConfig {
     // False reproduces historical seed-fixed refinement for saved benchmarks.
     bool localMovingProjectionWindows = true;
     std::size_t localPerpendicularProjectionIterations = 16;
+    // Parallel needs every tangent pair within this angle, perpendicular every
+    // pair beyond 90 minus it; 45 splits all crossings into the two kinds
+    // (none dropped by angle), smaller values drop the band between.
     double localAngularToleranceDegrees = 30.0;
+    // One parallel event per this much arc along fibre A per fibre pair, in arc
+    // order from the pair's first event (so every pair keeps one). 0 keeps all.
+    double localParallelSpacingBaseVoxels = 0.0;
     double localDistanceTolerance = 0.25;
     std::size_t localRefinementRounds = 2;
     // Optional arc boundaries per input trace; geometry/continuity is preserved.
@@ -106,6 +125,15 @@ struct FiberTraceConstraintConfig {
     // scoring/refinement/deduplication/normalization independently. Requires
     // the unsigned whole-fiber geometry handoff; scientific rules unchanged.
     bool pairOwnedGeometry = false;
+    // Asked between blocks of every phase, from worker threads: true takes
+    // the extraction back with FiberTraceCancelled. It must be cheap,
+    // thread-safe and must not throw.
+    std::function<bool()> cancelled;
+    // The caller's trace-pair filter answers from the pair alone and is
+    // thread-safe, so the search keeps its workers. Without this a filtered
+    // search runs serially, because an arbitrary filter may depend on the
+    // order its callbacks arrive in.
+    bool parallelPairFilter = false;
 };
 
 struct FiberTraceConstraintPiece {
@@ -153,6 +181,9 @@ struct FiberTraceConstraint {
     double parallelMeanConnectorLengthChangeFraction = 0.0;
     double parallelMeanConnectorDirectionChange = 0.0;
     double parallelLimitHitFraction = 0.0;
+    // Acute angle between the two fibres' tangents at the event (degrees,
+    // 0-90; centred over the tangent span); NaN when not measured.
+    double crossingAngleDegrees = std::numeric_limits<double>::quiet_NaN();
 };
 
 struct FiberTraceConstraintReport {
@@ -296,6 +327,13 @@ struct FiberTraceConstraintProgress {
     std::size_t total = 0;
     std::size_t candidates = 0;
 };
+// Thrown by the extraction when the caller's `cancelled` predicate returned
+// true. Nothing is reported: the caller asked for the work back.
+class FiberTraceCancelled : public std::runtime_error {
+public:
+    FiberTraceCancelled() : std::runtime_error("fiber trace constraints: cancelled") {}
+};
+
 using FiberTraceConstraintProgressCallback =
     std::function<void(const FiberTraceConstraintProgress&)>;
 
@@ -392,5 +430,19 @@ pruneFiberTraceConstraintsByStrength(
 [[nodiscard]] FiberTraceConstraintObjReport writeFiberTraceConstraintObjs(
     const FiberTraceConstraintReport& report,
     const std::filesystem::path& outputBase);
+
+// The local-event refinement of one stated encounter: seeded at two arcs, as
+// the extraction refines and certifies a candidate it found itself (`config`
+// with localEvents). This is how a relation asserted from outside - an
+// annotation link - is brought to the position and the acceptance rules of the
+// extracted crossings. `failure` names the check that rejected it.
+struct FiberCrossingRefinement {
+    bool accepted = false;
+    std::string failure;
+    bool parallel = false; // the geometry's verdict; meaningful once a relation was found
+    double arcA = 0, arcB = 0, distance = 0;
+};
+[[nodiscard]] FiberCrossingRefinement refineFiberCrossing(const PolylineArcGeometry& a, const PolylineArcGeometry& b,
+    double arcA, double arcB, const FiberTraceConstraintConfig& config);
 
 }  // namespace vc::fiber_tracer

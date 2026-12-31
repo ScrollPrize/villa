@@ -1,5 +1,6 @@
 #include "LineAnnotationGeneratedViews.hpp"
 
+#include <utility>
 #include <QPainterPath>
 
 #include "overlays/ViewerOverlayControllerBase.hpp"
@@ -45,7 +46,7 @@ QPointF generatedStripControlPointToScene(
     // helper reports failure as a default (finite) QPointF, which must
     // not shadow the fallback.
     if (viewer && surface && std::isfinite(control.linePosition)) {
-        const auto* points = surface->rawPointsPtr();
+        const auto* points = std::as_const(*surface).rawPointsPtr();
         const cv::Vec2f scale = surface->scale();
         // A control known to lie on the line is placed at its arc length
         // along the strip's centre line. Line positions index the session's
@@ -166,7 +167,7 @@ QPointF generatedStripLinePositionToScene(CChunkedVolumeViewer* viewer,
     if (!viewer || !surface) {
         return {};
     }
-    const auto* points = surface->rawPointsPtr();
+    const auto* points = std::as_const(*surface).rawPointsPtr();
     if (!points || points->empty()) {
         return {};
     }
@@ -188,7 +189,7 @@ double generatedStripGridColumnFromScene(CChunkedVolumeViewer* viewer, const QPo
         return std::numeric_limits<double>::quiet_NaN();
     }
     auto* quad = dynamic_cast<QuadSurface*>(viewer->currentSurface());
-    const auto* points = quad ? quad->rawPointsPtr() : nullptr;
+    const auto* points = quad ? std::as_const(*quad).rawPointsPtr() : nullptr;
     if (!points || points->cols <= 0) {
         return std::numeric_limits<double>::quiet_NaN();
     }
@@ -601,7 +602,7 @@ std::string applyGeneratedOverlay(CChunkedVolumeViewer* viewer,
         auto* quad = overlay.projectionSurface
             ? overlay.projectionSurface.get()
             : dynamic_cast<QuadSurface*>(viewer->currentSurface());
-        const auto* points = quad ? quad->rawPointsPtr() : nullptr;
+        const auto* points = quad ? std::as_const(*quad).rawPointsPtr() : nullptr;
         if (points && !points->empty()) {
             const double maximumLinePosition = overlay.stripPositionMap.valid()
                 ? static_cast<double>(overlay.stripPositionMap.originalArclengths.size() - 1)
@@ -715,7 +716,7 @@ std::string applyGeneratedOverlay(CChunkedVolumeViewer* viewer,
                         const double col=overlay.stripPositionMap.valid()
                             ? overlay.stripPositionMap.originalPositionToStripGridColumn(control.linePosition)
                             : control.linePosition;
-                        const auto uv=quad->gridToSurface({col,double(quad->rawPointsPtr()->rows/2)});
+                        const auto uv=quad->gridToSurface({col,double(std::as_const(*quad).rawPointsPtr()->rows/2)});
                         if (const auto frame=generatedStripFrame(quad,uv)) {
                             const QPointF origin=viewer->surfaceCoordsToScene(uv[0],uv[1]);
                             const QPointF projected=viewer->surfaceCoordsToScene(

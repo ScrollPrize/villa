@@ -418,6 +418,36 @@ def test_a_fraction_of_a_frame_on_deep_content():
     assert 0.04 < off_axis[2] - moved[1] < 0.16, off_axis                          # (a frame is 4.4 columns there)
 
 
+def test_a_helix_stopped_early_is_its_frames(tmp_path, monkeypatch):
+    """An entry stopped before its end records the angle and height of every exposure planned and writes fewer
+    frames, its timers empty (PHerc1482 D_TA, ESRF 2026-12-01: 102 000 positions, 101 998 frames). The record keeps
+    the first positions, one per frame, as the scan's reader does: a geometry calibrated from it is of the frames
+    the reconstruction finds ("the record holds 101998 frames of a scan, the geometry more")."""
+    import sys
+    module = sys.modules[__name__]
+    monkeypatch.setattr(module, "ROWS", 48)
+    monkeypatch.setattr(module, "COLS", 80)
+    monkeypatch.setattr(module, "PER_TURN", 40)
+    (tmp_path / "whole").mkdir()
+    (tmp_path / "stopped").mkdir()
+    whole = _write_record(tmp_path / "whole", np.random.default_rng(11))
+    stopped = _write_record(tmp_path / "stopped", np.random.default_rng(11))
+    with h5py.File(stopped, "r+") as f:
+        i = f["5.1/instrument"]
+        for name in ("mrsrot_trig", "mrsrot_delta", "mrsrot_cen360", "mrsz_trig", "mrsz_delta", "mrsz_center"):
+            v = i[name + "/data"][()]
+            del i[name + "/data"]
+            i[name + "/data"] = np.concatenate([v, v[-1] + 2 * (v[-1] - v[-2]) * np.arange(1, 3) / 2])
+        for name in ("timer_trig", "timer_delta", "timer_period", "epoch_trig"):
+            del i[name + "/data"]
+            i[name + "/data"] = np.zeros(0)
+    a, b = _core.CalibrationSession([str(stopped)]), _core.CalibrationSession([str(whole)])
+    assert [x["n_frames"] for x in a.stretches(0)] == [x["n_frames"] for x in b.stretches(0)]
+    helix = next(x["index"] for x in a.stretches(0) if x["helical"])
+    for name in ("angle_deg", "height_mm", "z_center"):
+        np.testing.assert_array_equal(a.series(0, helix, name), b.series(0, helix, name))
+
+
 def test_session_reads_and_measures(tmp_path, monkeypatch):
     """CalibrationSession: the record's series, the raw frames, and a comparison placed by the caller, cut and
     registered as the view checks do it (here a block against itself: no displacement, correlation 1)."""
@@ -1179,6 +1209,52 @@ def test_read_acquisition_binned_narrow_overlap(tmp_path, monkeypatch):
     assert summary["anchor"] == 0 and summary["window_columns"] == 32
     assert summary["scans"][0]["axis_in_field"] and summary["scans"][0]["coarse_axis"] == pytest.approx(axis_ha, abs=1.0)
     assert not summary["scans"][1]["axis_in_field"] and summary["scans"][1]["coarse_axis"] == pytest.approx(axis_ta, abs=2.0)
+
+
+def test_layout_falls_back_to_the_motors(tmp_path, monkeypatch):
+    """Motor and relative profile estimates need registration even inside the field."""
+    import sys
+    module = sys.modules[__name__]
+    rows, cols, n = 256, 320, 240
+    monkeypatch.setattr(module, "ROWS", rows)
+    monkeypatch.setattr(module, "COLS", cols)
+    monkeypatch.setattr(module, "PER_TURN", n)
+    rng = np.random.default_rng(5)
+    dark_img = np.full((4, rows, cols), 290, dtype=np.uint16)
+    flat_img = np.full((4, rows, cols), 20290, dtype=np.uint16)
+
+    def make_scan(label, axis, rest):
+        d = tmp_path / label
+        d.mkdir()
+        master = _write_record(d, rng, name="sample_" + label, frames={
+            "2.1": dark_img, "3.1": flat_img, "7.1": flat_img,
+            "4.1": rest, "5.1": rest[:1], "6.1": rest[:1],
+        })
+        with h5py.File(master, "r+") as f:
+            for where in ("positioners_start", "positioners_end"):
+                f[f"4.1/instrument/{where}/yrot"][...] = (axis - (cols - 1) / 2.0) * 8.0e-3
+        (d / "scan0005" / "det3_0000.h5").unlink()
+        (d / "scan0006" / "det3_0000.h5").unlink()
+        return str(master)
+
+    axis = cols - 1 - 41.0
+    blank = np.broadcast_to(flat_img[0], (n, rows, cols))
+    ta = make_scan("TA", axis, blank)
+    said = []
+    acq = _core.geometry_read_acquisition(_core.CalibrationSession([ta]), "cpu", said.append)
+    summary = json.loads(acq.summary)
+    assert summary["anchor"] == 0 and summary["window_columns"] == 32
+    assert summary["scans"][0]["axis_in_field"] and summary["scans"][0]["coarse_axis"] == pytest.approx(axis, abs=1e-6)
+    assert any("WARNING: scan 0 (TA)" in line for line in said)
+    with pytest.raises(ValueError, match="no opposite views registered"):
+        _core.calibrate_geometry([ta], device="cpu", row_time=0)
+
+    half = rng.integers(9000, 11000, (n // 2, rows, cols), dtype=np.uint16)
+    ha = make_scan("HA", (cols - 1) / 2, np.concatenate([half, half[:, :, ::-1]]))
+    tb = make_scan("TB", axis, np.concatenate([half, blank[n // 2:]]))
+    for other in (ta, tb):
+        with pytest.raises(ValueError, match="only 0 patches register"):
+            _core.calibrate_geometry([ha, other], device="cpu", row_time=0, order=0)
 
 
 def _repeating_helix(tmp_path, monkeypatch, rows=256, cols=256, per_turn=200):

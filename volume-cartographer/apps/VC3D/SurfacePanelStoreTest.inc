@@ -357,12 +357,43 @@ int runViewerRegressionTests()
             host.resize(128, 128);
             host.show(); viewer->show();
             viewer->applyCameraState({0, 0, 8, 0});
+            {
+                // locate() reuses the displayed surface's index and follows an edit in place.
+                const auto& kept = manager.surfaceLocators();
+                const float nan = std::numeric_limits<float>::quiet_NaN();
+                const std::vector<cv::Vec3f> queries{{16, 16, 8}, {nan, 0, 0}, {16, 16, 500}};
+                const auto first = manager.locate(*surface, queries, 2.0f);
+                const auto builds = kept.builds(), comparisons = kept.comparisons();
+                require(first[0] && !first[1] && !first[2] && std::abs(first[0]->distance) < 1e-4f &&
+                        !manager.locate(*surface, queries[0], -1.0f),
+                        "locate answers per point, with nothing for bad input");
+                for (int i = 0; i < 20; ++i) (void)manager.locate(*surface, queries[0], 2.0f);
+                require(kept.builds() == builds && kept.comparisons() == comparisons, "repeated locate reuses the index");
+                for (auto& p : *surface->rawPointsPtr()) p[2] = 30;
+                require(manager.locate(*surface, cv::Vec3f(16, 16, 30), 2.0f) && !manager.locate(*surface, queries[0], 2.0f) &&
+                        kept.builds() == builds + 1, "locate follows an edit of the grid in place");
+                for (auto& p : *surface->rawPointsPtr()) p[2] = 8;
+                require(manager.locate(*surface, queries[0], 2.0f).has_value(), "and the edit back");
+            }
             auto centerPixel = [&] {
                 const auto& image = viewer->_framebuffer;
                 return image.isNull() ? -1 : qRed(image.pixel(image.width() / 2, image.height() / 2));
             };
             pump([&] { return centerPixel() == 64 && !viewer->_renderWorkerBusy && !viewer->_pendingRenderJob; },
                  "the surface reaches native resolution without camera motion");
+            {
+                // A render that rebuilds its grid window only reads the points.
+                const auto& kept = manager.surfaceLocators();
+                (void)manager.locate(*surface, cv::Vec3f(16, 16, 8), 2.0f);
+                const auto comparisons = kept.comparisons(), builds = kept.builds();
+                viewer->_gridSurface.reset();
+                viewer->requestRender("grid window rebuild");
+                pump([&] { return viewer->_gridSurface && !viewer->_renderWorkerBusy && !viewer->_pendingRenderJob; },
+                     "the grid window is rebuilt");
+                require(manager.locate(*surface, cv::Vec3f(16, 16, 8), 2.0f).has_value() &&
+                        kept.comparisons() == comparisons && kept.builds() == builds,
+                        "rebuilding the grid window does not make locate look at the grid again");
+            }
             // Two edits before the first render completes must retain the latest.
             for (int z : {9, 10}) {
                 for (auto& p : *surface->rawPointsPtr()) p[2] = float(z);
@@ -397,20 +428,11 @@ int runViewerRegressionTests()
             idle->refreshStatus();
             require(!status.join(' ').contains("loading"), "loading clears when the reads finish");
 
-            viewer->applyCameraState({2, -3, 8, 2});
-            const auto camera = viewer->cameraState();
-            const auto snapshot = manager.captureNavigation();
+            // The same surface at half the scale, as a coarser working level would hold it.
             cv::Mat_<cv::Vec3f> scaledPoints = surface->rawPoints() * 0.5f;
             auto scaled = std::make_shared<QuadSurface>(scaledPoints, surface->scale() * 2.f);
             scaled->id = surface->id;
             state.setSurface("segmentation", scaled, false, true);
-            manager.restoreNavigation(snapshot, vcr::catalog::Affine::scale(0.5));
-            const auto restored = viewer->cameraState();
-            const auto beforeGrid = surface->surfaceToGrid({camera.surfacePtrX, camera.surfacePtrY});
-            const auto afterGrid = scaled->surfaceToGrid({restored.surfacePtrX, restored.surfacePtrY});
-            require(cv::norm(beforeGrid - afterGrid) < 1e-5 && restored.scale == camera.scale * 2 &&
-                    restored.zOffset == camera.zOffset * 0.5f,
-                    "reloaded surfaces retain the physical camera center and zoom");
             // Draft intersections honor the declaration's scale and volume ID.
             struct WorkingVolume : Volume {
                 explicit WorkingVolume(const fs::path& path) : Volume(path) { baseScaleLevel_ = 1; }

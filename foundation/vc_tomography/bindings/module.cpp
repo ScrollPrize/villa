@@ -17,6 +17,7 @@
 #include "vc_tomography/accumulate.hpp"
 #include "vc_tomography/band.hpp"
 #include <nanobind/stl/optional.h>
+#include <limits>
 #include <nanobind/stl/array.h>
 #include <nanobind/stl/tuple.h>
 #include "vc_tomography/helical.hpp"
@@ -59,7 +60,7 @@ struct PyOutputMask {
 
 nb::ndarray<nb::numpy, std::uint8_t> to_uint8_py(HostIn img, double lo, double hi,
                                                  std::optional<std::array<int, 3>> disk, const std::string& device,
-                                                 nb::object mask) {
+                                                 nb::object mask, int kept_min) {
     require(img.ndim() >= (disk ? 2 : 1), "img must be (..., ny, nx)");
     require(hi > lo, "the window needs hi > lo");
     const std::size_t ny = img.ndim() >= 2 ? img.shape(img.ndim() - 2) : 1, nx = img.shape(img.ndim() - 1), plane = ny * nx;
@@ -67,6 +68,8 @@ nb::ndarray<nb::numpy, std::uint8_t> to_uint8_py(HostIn img, double lo, double h
     Uint8Window w;
     w.lo = lo;
     w.hi = hi;
+    require(kept_min >= 0 && kept_min <= 255, "kept_min must be 0..255");
+    w.kept_min = static_cast<std::uint8_t>(kept_min);
     if (disk) { w.disk_n = (*disk)[0]; w.x0 = (*disk)[1]; w.y0 = (*disk)[2]; }
     // the mask: an array of img's shape, or an OutputMask over the frames (possibly coarser)
     OutputMask k;
@@ -902,6 +905,10 @@ class PySliceReconstructor {
         f("angle_subsets", cfg.angle_subsets);
         f("angle_subset", cfg.angle_subset);
         f("angle_bin", cfg.angle_bin);
+        f("angle_subset_phase", cfg.angle_subset_phase);   // (fixed phases and exposure slots: a mosaic's tiles take the anchor's)
+        f("angle_grid_phase", cfg.angle_grid_phase);
+        f("angle_slot_origin", cfg.angle_slot_origin);
+        f("angle_slot_step", cfg.angle_slot_step);
         f("noise_split_scale", cfg.noise_split_scale);
         f("noise_split_gain", cfg.noise_split_gain);
         f("noise_split_floor", cfg.noise_split_floor);
@@ -954,7 +961,7 @@ class PySliceReconstructor {
                            std::optional<std::array<int, 2>> next, std::optional<std::tuple<double, double, bool>> uint8,
                            bool float32, ProgressBar* progress, nb::object mask,
                            std::optional<std::array<int, 4>> region, OmeZarrWriter* float32_to, OmeZarrWriter* uint8_to,
-                           std::int64_t z_to) {
+                           std::int64_t z_to, int uint8_kept_min) {
         const int N = impl_->grid_size();
         SliceRoi r{0, N, 0, N};
         if (roi) r = SliceRoi{(*roi)[0], (*roi)[1], (*roi)[2], (*roi)[3]};
@@ -996,6 +1003,8 @@ class PySliceReconstructor {
             o.u8_lo = std::get<0>(*uint8);
             o.u8_hi = std::get<1>(*uint8);
             o.u8_zero_outside = std::get<2>(*uint8);
+            require(uint8_kept_min >= 0 && uint8_kept_min <= 255, "uint8_kept_min must be 0..255");
+            o.u8_kept_min = static_cast<std::uint8_t>(uint8_kept_min);
         }
         if (region) {
             require((*region)[0] < (*region)[1] && (*region)[2] < (*region)[3], "region (x0, x1, y0, y1) is empty");
@@ -1539,6 +1548,7 @@ NB_MODULE(_core, m) {
              "timing"_a = false, "roi"_a = nb::none(), "next"_a = nb::none(), "uint8"_a = nb::none(), "float32"_a = true,
              nb::arg("progress").none() = nb::none(), "mask"_a = nb::none(), "region"_a = nb::none(),
              nb::arg("float32_to").none() = nb::none(), nb::arg("uint8_to").none() = nb::none(), "z_to"_a = 0,
+             "uint8_kept_min"_a = 0,
              "slices for view heights [h_lo, h_hi) -> (n, N, N), or (n, y1 - y0, x1 - x0) with roi=(x0, x1, y0, y1); "
              "uint8=(lo, hi, zero_outside): also the uint8 slices of that window (to_uint8; 0 outside the "
              "reconstruction disk with zero_outside), converted on the device with CUDA -> (float32, uint8), or the "
@@ -1547,7 +1557,7 @@ NB_MODULE(_core, m) {
              "per-stage 'seconds' (GPU synchronised per stage); next=(h_lo, h_hi): the chunk that will follow, read "
              "in the background (CUDA); progress: a ProgressBar advanced by one per slice; mask: the uint8 slices are 0 "
              "where it is 0: a uint8 array of the output's shape, or an OutputMask (possibly coarser, e.g. "
-             "ReferenceMask.read); region=(x0, x1, y0, y1): only these pixels of the slice are computed, the rest of "
+             "ReferenceMask.read), and at least uint8_kept_min in every other pixel that is computed; region=(x0, x1, y0, y1): only these pixels of the slice are computed, the rest of "
              "the output is 0. With uint8 slices alone, only the pixels within the bounds of what the mask keeps are "
              "computed (the others are 0 either way); the pixels computed are those of a whole-slice run. "
              "float32_to / uint8_to: an OmeZarrWriter that takes the float32 / uint8 slices as slices [z_to, z_to + n) of "
@@ -1674,19 +1684,21 @@ NB_MODULE(_core, m) {
         .def(
             "__init__",
             [](Reconstruction* self, const std::string& projections, const std::string& params, const std::string& cache_dir, const std::string& device,
-               std::optional<std::function<void(const std::string&)>> log, bool progress, const std::string& projection_store, int reduce, int bin) {
+               std::optional<std::function<void(const std::string&)>> log, bool progress, const std::string& projection_store, int reduce, int bin,
+               const std::vector<std::string>& scans) {
                 Reconstruction::Options o;
                 o.cache_dir = cache_dir;
                 o.device = parse_device(device);
                 o.progress = progress;
                 o.projection_store = projection_store, o.reduce = reduce, o.bin = bin;
+                o.scans = scans;
                 o.log = vc_tomography::py::python_log(log);
                 o.external_backprojector = python_backprojector;
                 nb::gil_scoped_release nogil;
                 new (self) Reconstruction(projections, params, std::move(o));
             },
             "projections"_a, "params"_a = "{}", "cache_dir"_a = "", "device"_a = "cuda", "log"_a = nb::none(), "progress"_a = false, "projection_store"_a = "",
-            "reduce"_a = 0, "bin"_a = 1,
+            "reduce"_a = 0, "bin"_a = 1, "scans"_a = std::vector<std::string>{},
             "bin b > 1: the frames read in bins of b x b stored pixels, each the bin's mean (a detector's mean binning done on reading); "
             "the slices are of the binned frames")
         .def("set_parameters", [](Reconstruction& r, const std::string& changes) {
@@ -1843,10 +1855,12 @@ NB_MODULE(_core, m) {
              "file_index"_a, "frame_index"_a, "n_threads"_a = 0);
     m.def("minus_log", &minus_log_py, "x"_a, "clip_min"_a = 1e-6f, "clip_max"_a = 10.f, "device"_a = "cpu");
     m.def("to_uint8", &to_uint8_py, "img"_a, "lo"_a, "hi"_a, "disk"_a = nb::none(), "device"_a = "cpu", "mask"_a = nb::none(),
+          "kept_min"_a = 0,
           "(..., ny, nx) float32 -> uint8: rint(clip((img - lo) / (hi - lo), 0, 1) * 255) in float32, NaN -> 0. "
           "disk=(n, x0, y0): the frames are the ROI at (x0, y0) of (n, n) slices, 0 outside their reconstruction disk "
           "(x - c)^2 + (y - c)^2 > (n // 2)^2, c = (n - 1) / 2; mask: the result is 0 where it is 0: a uint8 array of "
-          "img's shape, or an OutputMask over the frames (possibly coarser)");
+          "img's shape, or an OutputMask over the frames (possibly coarser); every other pixel is at least kept_min, "
+          "including NaNs");
 
     nb::class_<PyOutputMask>(m, "OutputMask",
                              "A mask of a chunk's uint8 slices, possibly coarser than them: output voxel (s, y, x) is 0 "
@@ -1915,7 +1929,7 @@ NB_MODULE(_core, m) {
           "then the group's attributes (vc_tomography::assemble_parts). Returns parts, gaps, first_shared_level, chunks_written.");
 
     nb::class_<OmeZarrWriter>(m, "OmeZarrWriter",
-                              "Streaming OME-Zarr (NGFF 0.4, Zarr v2) writer of a (z, y, x) uint8 or float32 volume: level "
+                              "Streaming OME-Zarr (NGFF 0.4 on Zarr v2, or zarr_version=3: NGFF 0.5, optionally sharded) writer of a (z, y, x) uint8 or float32 volume: level "
                               "0 is stored z-chunk by z-chunk as slices arrive (any order, each once), chunks raw, zlib or "
                               "(uint8) lossless vc-delta3d, on worker threads; chunks that are all 0 are not stored; "
                               "close() builds the further pyramid levels (2x mean pooling). A SliceReconstructor writes "
@@ -1924,7 +1938,8 @@ NB_MODULE(_core, m) {
                             std::array<std::int64_t, 3> chunks, double voxel_size_um, std::array<std::int64_t, 3> origin_zyx,
                             int levels, const std::string& compression, int zlib_level, nb::object name, nb::object attrs,
                             bool overwrite, int threads, bool skip_empty, const std::string& delta3d_preset,
-                            std::optional<std::array<std::int64_t, 2>> part) {
+                            std::optional<std::array<std::int64_t, 2>> part, int zarr_version, nb::object shards,
+                            bool origin_in_translation, bool metadata_json) {
                  OmeZarrOptions o;
                  o.shape = shape;
                  o.dtype = nb::cast<std::string>(nb::module_::import_("numpy").attr("dtype")(dtype).attr("str"));
@@ -1942,13 +1957,30 @@ NB_MODULE(_core, m) {
                  o.skip_empty = skip_empty;
                  o.delta3d_preset = delta3d_preset;
                  if (part) o.part = *part;
+                 o.zarr_version = zarr_version;
+                 o.ngff = zarr_version == 3 ? "0.5" : "0.4";
+                 if (!shards.is_none())
+                     for (nb::handle sh : shards) {
+                         if (nb::isinstance<nb::int_>(sh)) {
+                             const auto e = nb::cast<std::int64_t>(sh);
+                             o.shards.push_back({e, e, e});
+                         } else {
+                             o.shards.push_back(nb::cast<std::array<std::int64_t, 3>>(sh));
+                         }
+                     }
+                 o.origin_in_translation = origin_in_translation;
+                 o.metadata_json = metadata_json;
                  new (self) OmeZarrWriter(path, o);
              }, "path"_a, "shape"_a, "dtype"_a, "chunks"_a = std::array<std::int64_t, 3>{32, 256, 256}, "voxel_size_um"_a = 1.0,
              "origin_zyx"_a = std::array<std::int64_t, 3>{0, 0, 0}, "levels"_a = 1, "compression"_a = "none", "zlib_level"_a = 1,
              "name"_a = nb::none(), "attrs"_a = nb::none(), "overwrite"_a = false, "threads"_a = 16, "skip_empty"_a = true,
-             "delta3d_preset"_a = "fast", "part"_a = nb::none(),
+             "delta3d_preset"_a = "fast", "part"_a = nb::none(), "zarr_version"_a = 2, "shards"_a = nb::none(),
+             "origin_in_translation"_a = true, "metadata_json"_a = false,
              "part: (z0, z1), this writer one of several that write a volume's slices (each its own, starting and ending on "
-             "z-chunks): see assemble_parts")
+             "z-chunks, or on level 0's shards): see assemble_parts. zarr_version 3: NGFF 0.5 attributes (under \"ome\"). "
+             "shards: per level, a cube edge or (z, y, x) shard shape in voxels (levels past the list: the last; Zarr v3). "
+             "origin_in_translation: False leaves only the pooling offset in the translations. metadata_json: write "
+             "metadata.json (the reconstruction's record) last")
         .def_prop_ro("path", &OmeZarrWriter::path)
         .def_prop_ro("shape", [](const OmeZarrWriter& w) { return nb::make_tuple(w.shape()[0], w.shape()[1], w.shape()[2]); })
         .def_prop_ro("chunks", [](const OmeZarrWriter& w) { return nb::make_tuple(w.chunks()[0], w.chunks()[1], w.chunks()[2]); })
@@ -2054,6 +2086,10 @@ NB_MODULE(_core, m) {
              "type"_a.none(), "value"_a.none(), "traceback"_a.none())
         .def_static("format", &ProgressBar::format, "n"_a, "total"_a, "elapsed"_a, "rate"_a, "desc"_a = "", "unit"_a = "it",
                     "postfix"_a = "", "width"_a = 80, "unicode"_a = true, "the meter text");
+    m.def("angle_subset", [](const std::vector<double>& angles_deg, int n_grid, double phase, int count, int index, double view_step_deg, std::optional<double> slot_origin_deg) {
+              return vc_tomography::angle_subset(angles_deg, n_grid, phase, count, index, view_step_deg, slot_origin_deg.value_or(std::numeric_limits<double>::quiet_NaN()));
+          }, "angles_deg"_a, "n_grid"_a, "phase"_a, "count"_a, "index"_a, "view_step_deg"_a = 0.0, "slot_origin_deg"_a = nb::none(),
+          "the projections of subset `index` of `count` interleaved ones (helical.hpp angle_subset)");
     m.def("arc_deblur_taps", &arc_deblur_taps, "arc"_a, "radius"_a = 4,
           "Taps g[0..radius] of the inverse of an exposure arc of `arc` grid angles (1 / sinc(arc f), unit sum)");
     m.def("angular_fir", &angular_fir_py, "sino"_a, "taps"_a, "support"_a = nb::none(), "device"_a = "cpu", "view_bins"_a = nb::none(),

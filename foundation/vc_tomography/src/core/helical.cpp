@@ -167,7 +167,11 @@ double signed_recorded_angle_step(const std::vector<double>& a) {
 }
 
 int grid_angle_count(const std::vector<double>& a) {
-    const double count = std::nearbyint(360.0 / recorded_angle_step(a));
+    return grid_angle_count(recorded_angle_step(a));
+}
+
+int grid_angle_count(double step_deg) {
+    const double count = std::nearbyint(360.0 / step_deg);
     if (!(count >= 2 && count <= std::numeric_limits<int>::max())) throw Error("invalid number of grid angles");
     return static_cast<int>(count);
 }
@@ -178,18 +182,32 @@ double angle_grid_phase(const std::vector<double>& a, int n_grid) {
     return f0 - std::nearbyint(f0);
 }
 
-AngleBins nearest_angle_bins(const std::vector<double>& a, int n_grid, double phase, double view_step_deg) {
+double exposure_drift(const std::vector<double>& a, std::size_t end, double step_deg) {
+    if (!end || !(step_deg > 0)) return 0;
+    double drift = 0;
+    for (std::size_t i = end; i < a.size(); ++i) {
+        const double periods = (a[i] - a[i - 1]) / step_deg;
+        drift += periods - std::round(periods);
+    }
+    return drift;
+}
+
+AngleBins nearest_angle_bins(const std::vector<double>& a, int n_grid, double phase, double view_step_deg, double slot_origin_deg) {
     AngleBins out;
     const std::size_t n = a.size();
     out.bin.resize(n);
     out.residual.resize(n);
     const double per_deg = n_grid / 360.0;
-    for (std::size_t p = 0; p < n; ++p) {
+    long b = 0;
+    if (view_step_deg > 0 && n) {
+        const double origin = std::isfinite(slot_origin_deg) ? slot_origin_deg : a.front();
+        const double last = origin * per_deg + (a.back() - origin) / view_step_deg;
+        b = static_cast<long>(std::ceil(last - phase - 0.5));
+    }
+    for (std::size_t p = n; p-- > 0;) {
         const double f = a[p] * per_deg;
-        // Native views use exposure slots for redundancy weighting. An encoder that slowly drifts
-        // past half a nominal bin still contributes one independent exposure per recorded step.
-        const double slot = view_step_deg > 0 ? a.front() * per_deg + (a[p] - a.front()) / view_step_deg : f;
-        const long b = static_cast<long>(std::floor((slot - phase) + 0.5));
+        if (!(view_step_deg > 0)) b = static_cast<long>(std::floor(f - phase + 0.5));
+        else if (p + 1 < n) b += std::lround((a[p] - a[p + 1]) / view_step_deg);
         out.bin[p] = static_cast<int32_t>(b);
         out.residual[p] = static_cast<float>(f - static_cast<double>(b));
     }
@@ -211,9 +229,9 @@ AngleBins binned_angle_bins(const std::vector<double>& a, int n_grid, int angle_
     return nearest_angle_bins(a, n_grid, phase);
 }
 
-std::vector<int32_t> angle_subset(const std::vector<double>& a, int n_grid, double phase, int count, int index) {
+std::vector<int32_t> angle_subset(const std::vector<double>& a, int n_grid, double phase, int count, int index, double view_step_deg, double slot_origin_deg) {
     if (count < 1 || index < 0 || index >= count) throw Error("angle_subset: index must be in [0, count)");
-    const AngleBins bins = nearest_angle_bins(a, n_grid, phase);
+    const AngleBins bins = nearest_angle_bins(a, n_grid, phase, view_step_deg, slot_origin_deg);
     std::vector<int32_t> keep;
     for (std::size_t p = 0; p < a.size(); ++p) {
         const int r = bins.bin[p] % count;

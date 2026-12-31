@@ -613,6 +613,7 @@ jobs:
             libconcurrentqueue-dev \
             libcurl4-openssl-dev \
             libeigen3-dev \
+            liblemon-dev \
             liblz4-dev \
             libopencv-contrib-dev \
             libopencv-dev \

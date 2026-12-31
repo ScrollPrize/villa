@@ -50,6 +50,7 @@ struct Metadata {
 // in the units of the coordinates (full-resolution voxels). An axis without such a pair has none.
 struct GridSpacing {
     std::optional<double> rows, cols, both;
+    std::int64_t rowPairs = 0, colPairs = 0;  // distances measured along rows and along columns
 };
 // Which medians measureSpacing computes; the others stay empty. All pairs share one buffer, so asking for the
 // median over both axes costs no extra memory.
@@ -60,7 +61,9 @@ struct SpacingOptions {
     std::optional<float> invalidMarker;
     bool requireFinite = true;
     std::size_t rowStride = 0;            // floats from one row to the next; 0 means cols * 3
-    std::int64_t maxPairs = 0;            // > 0: each axis on a regular lattice of about this many valid pairs
+    std::int64_t maxPairs = 0;            // > 0: each axis on a lattice of about this many valid pairs (one per
+                                          // cell, start rows/columns offset by the golden ratio so periodic gaps
+                                          // are not stepped over); if it measures nothing, every q-th pair that does
     unsigned medians = kSpacingAll;       // SpacingMedian bits
 };
 [[nodiscard]] GridSpacing measureSpacing(const float* xyz, std::int64_t rows, std::int64_t cols, const SpacingOptions& options = {});
@@ -196,10 +199,36 @@ struct WriteOptions {
     bool mask = true;  // write mask.tif (255 valid, 0 invalid)
     bool overwrite = false;
     std::optional<double> pixelUm;  // the TIFFs' resolution tags (micrometres per pixel); none without
+    std::size_t workers = 0;  // threads for x, y, z and the mask (written at once, tiles made in parallel), at most
+                              // min(32, the hardware's); 0: that limit
 };
 // Writes the directory through a temporary beside it. An existing `path` raises unless
 // `overwrite`, which publishes new files with rollback while retaining sibling artifacts. Metadata carries the extent of the valid
 // vertices (zeros without any). A surface without a UUID gets one, kept on `surface`.
 void write(const std::filesystem::path& path, Surface& surface, const WriteOptions& options = {});
+// The same of a grid of rows x cols vertices at `xyz` (three floats each) without a Surface: a vertex is valid where
+// `valid` says so and it is finite; the others are written as -1. A metadata without a UUID gets one.
+void write(const std::filesystem::path& path, std::int64_t rows, std::int64_t cols, const float* xyz, const std::uint8_t* valid, Metadata& metadata, const WriteOptions& options = {});
+
+// A tifxyz written in column bands, for grids larger than memory: each band's columns, rows x width row-major (xyz
+// interleaved, one valid byte, each channel as declared), go into whole TIFF tiles, so a band starts at a multiple of
+// tile() columns and spans a multiple of it unless it ends the grid. Channels: name, dtype, components (rows / cols
+// of the Channel are the grid's, data unused). finish() writes meta.json (box of the valid vertices) and publishes as
+// write() does; a writer destroyed unfinished leaves nothing.
+class BandWriter {
+public:
+    BandWriter(const std::filesystem::path& path, std::int64_t rows, std::int64_t cols, Metadata metadata, std::vector<Channel> channels, const WriteOptions& options = {});
+    ~BandWriter();
+    BandWriter(const BandWriter&) = delete;
+    BandWriter& operator=(const BandWriter&) = delete;
+    [[nodiscard]] std::int64_t tile() const;
+    // The buffers hold rows of `pitch` vertices (0: width), the band's columns first.
+    void writeColumns(std::int64_t col, std::int64_t width, const float* xyz, const std::uint8_t* valid, const std::vector<const void*>& channels, std::int64_t pitch = 0);
+    void finish();
+
+private:
+    struct State;
+    std::unique_ptr<State> state_;
+};
 
 }  // namespace vcr::tifxyz

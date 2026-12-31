@@ -2,6 +2,7 @@
 #include <stdexcept>
 #include <utility>
 #include "vc/tracer/SheetGrowth.hpp"
+#include "GrowPatchDirectionLoss.hpp"
 #include "GrowPatchStraightLoss.hpp"
 #include <opencv2/core.hpp>
 #include <opencv2/imgproc.hpp>
@@ -13,6 +14,7 @@
 #include "vc/core/util/GrowthMask.hpp"
 #include "vc/core/util/Surface.hpp"
 #include "vc/core/util/QuadSurface.hpp"
+#include "vc/core/util/InterpolatedSurfaceIndex.hpp"
 #include "vc/tracer/SurfaceModeling.hpp"
 #include "vc/core/util/SurfaceArea.hpp"
 #include "vc/core/util/OMPThreadPointCollection.hpp"
@@ -646,6 +648,9 @@ private:
 };
 
 struct TraceData {
+    explicit TraceData(const std::vector<vc::DirectionField>& fields) : direction_fields(fields) {}
+
+    const std::vector<vc::DirectionField>& direction_fields;
     PointCorrection point_correction;
     vc::tracer::SeedAnchor seed_anchor;
     const vc::core::util::NormalGridVolume *ngv = nullptr;
@@ -654,146 +659,47 @@ struct TraceData {
     vcr::Array* raw_volume = nullptr;
 };
 
-class ReferenceClearanceCost {
+// Clearance from the reference surface: residual weight * (min_clearance - d) while
+// d < min_clearance, where d is the distance from the vertex to the nearest point of
+// the reference, looked up again at every evaluation. A target point fixed when the
+// loss is created can be escaped by sliding along the surface: the vertex keeps
+// min_clearance from that one point while it ends on the reference elsewhere.
+// The gradient of d is the unit vector from the nearest point to the vertex.
+class ReferenceClearanceCost : public ceres::SizedCostFunction<1, 3> {
 public:
-    ReferenceClearanceCost(const cv::Vec3d& target,
+    ReferenceClearanceCost(const InterpolatedSurfaceIndex* index,
                            double min_clearance,
                            double weight)
-        : target_(target),
+        : index_(index),
           min_clearance_(min_clearance),
           weight_(weight) {}
 
-    bool operator()(const double* candidate, double* residual) const {
-        if (weight_ <= 0.0 || min_clearance_ <= 0.0) {
+    bool Evaluate(double const* const* parameters, double* residual, double** jacobians) const override {
+        const double* x = parameters[0];
+        const auto hit = index_->nearest(cv::Vec3f(x[0], x[1], x[2]), static_cast<float>(min_clearance_));
+        if (!hit || hit->distance >= min_clearance_) {
             residual[0] = 0.0;
+            if (jacobians && jacobians[0])
+                jacobians[0][0] = jacobians[0][1] = jacobians[0][2] = 0.0;
             return true;
         }
-
-        const cv::Vec3d diff{candidate[0] - target_[0],
-                             candidate[1] - target_[1],
-                             candidate[2] - target_[2]};
-        const double dist = cv::norm(diff);
-        if (dist >= min_clearance_) {
-            residual[0] = 0.0;
-        } else {
-            residual[0] = weight_ * (min_clearance_ - dist);
+        const double d = hit->distance;
+        residual[0] = weight_ * (min_clearance_ - d);
+        if (jacobians && jacobians[0]) {
+            if (d > 1e-9) {
+                for (int i = 0; i < 3; ++i)
+                    jacobians[0][i] = -weight_ * (x[i] - hit->point[i]) / d;
+            } else {
+                jacobians[0][0] = jacobians[0][1] = jacobians[0][2] = 0.0;
+            }
         }
         return true;
     }
 
 private:
-    cv::Vec3d target_;
+    const InterpolatedSurfaceIndex* index_;
     double min_clearance_;
     double weight_;
-};
-
-class ReferenceRayOcclusionCost {
-public:
-    ReferenceRayOcclusionCost(vcr::Array* volume,
-                              const cv::Vec3d& target,
-                              double threshold,
-                              double weight,
-                              double step,
-                              double max_distance) :
-        volume_(volume),
-        target_(target),
-        threshold_(threshold),
-        weight_(weight),
-        step_(step > 0.0 ? step : 1.0),
-        max_distance_(max_distance)
-    {}
-
-    bool operator()(const double* candidate, double* residual) const {
-        if (!volume_ || weight_ <= 0.0) {
-            residual[0] = 0.0;
-            return true;
-        }
-
-        const cv::Vec3d start{candidate[0], candidate[1], candidate[2]};
-        const double distance = cv::norm(target_ - start);
-        if (distance <= 1e-6) {
-            residual[0] = 0.0;
-            return true;
-        }
-
-        if (max_distance_ > 0.0 && distance > max_distance_) {
-            residual[0] = 0.0;
-            return true;
-        }
-
-        const int steps = std::max(1, static_cast<int>(std::ceil(distance / step_)));
-        const cv::Vec3d delta = (target_ - start) / static_cast<double>(steps + 1);
-
-        double max_value = std::numeric_limits<double>::lowest();
-        bool hit_threshold = false;
-        cv::Vec3d current = start;
-
-        const double start_value = sample(start);
-        int begin_step = 1;
-        if (std::isfinite(start_value) && start_value >= threshold_) {
-            bool exited_material = false;
-            for (; begin_step <= steps; ++begin_step) {
-                current += delta;
-                const double value = sample(current);
-                if (!std::isfinite(value)) {
-                    continue;
-                }
-                if (value < threshold_) {
-                    exited_material = true;
-                    ++begin_step;  // start checking one step beyond the exit.
-                    break;
-                }
-            }
-            if (!exited_material) {
-                residual[0] = 0.0;
-                return true;
-            }
-        } else {
-            current = start;
-        }
-
-        for (int i = begin_step; i <= steps; ++i) {
-            current += delta;
-            const double value = sample(current);
-            if (!std::isfinite(value)) {
-                continue;
-            }
-
-            max_value = std::max(max_value, value);
-            if (value >= threshold_) {
-                hit_threshold = true;
-                break;
-            }
-        }
-
-        if (!hit_threshold) {
-            residual[0] = 0.0;
-            return true;
-        }
-
-        if (!std::isfinite(max_value) || max_value < 0.0) {
-            max_value = 0.0;
-        }
-
-        const double diff = std::max(0.0, threshold_ - max_value);
-        residual[0] = weight_ * diff;
-        return true;
-    }
-
-private:
-    double sample(const cv::Vec3d& xyz) const {
-        const double zyx[3] = {xyz[2], xyz[1], xyz[0]};
-        float value = 0.0f;
-        vc::cuda::sampleLinear(*volume_, kVolumeType, vc::cuda::toolReaderOf(*volume_), zyx, 1, &value);
-        return value;
-    }
-
-    vcr::Array* volume_;
-    cv::Vec3d target_;
-    double threshold_;
-    double weight_;
-    double step_;
-    double max_distance_;
 };
 
 struct TraceParameters {
@@ -810,6 +716,7 @@ enum LossType {
     SDIR,
     CORRECTION,
     REFERENCE_RAY,
+    DIRECTION,
     COUNT
 };
 
@@ -825,12 +732,14 @@ struct LossSettings {
         w[LossType::SDIR] = 1.0f;
         w[LossType::CORRECTION] = 1.0f;
         w[LossType::REFERENCE_RAY] = 0.0f;
+        w[LossType::DIRECTION] = 1.0f;
     }
 
     struct ReferenceRaycastSettings {
         QuadSurface* surface = nullptr;
-        double voxel_threshold = 1.0;
-        double sample_step = 1.0;
+        // Nearest-point index over `surface` as coord() samples it, built once per grow.
+        std::shared_ptr<const InterpolatedSurfaceIndex> index;
+        // Lookups farther than this get no clearance target; <= 0: no cutoff (as on main).
         double max_distance = 250.0;
         double min_clearance = 4.0;
         double clearance_weight = 1.0;
@@ -861,8 +770,12 @@ struct LossSettings {
         }
     } merger_lock;
 
+    // The reference loss is only the clearance residual: without a positive weight,
+    // min_clearance and clearance_weight there is nothing to add, so no index is built
+    // and no vertex is looked up.
     bool reference_raycast_enabled() const {
-        return reference_raycast.surface && w[LossType::REFERENCE_RAY] > 0.0f;
+        return reference_raycast.surface && w[LossType::REFERENCE_RAY] > 0.0f &&
+               reference_raycast.min_clearance > 0.0 && reference_raycast.clearance_weight > 0.0;
     }
 
     void applyJsonWeights(const nlohmann::json& params, bool is_resume = false) {
@@ -1255,45 +1168,26 @@ static int gen_reference_ray_loss(ceres::Problem &problem, const cv::Vec2i &p,
     if (candidate[0] == -1.0 && candidate[1] == -1.0 && candidate[2] == -1.0)
         return 0;
 
-    cv::Vec3f ptr(0, 0, 0);
+    if (!settings.reference_raycast.index)
+        return 0;
     const cv::Vec3f candidate_f(static_cast<float>(candidate[0]),
                                 static_cast<float>(candidate[1]),
                                 static_cast<float>(candidate[2]));
 
-    float dist = settings.reference_raycast.surface->pointTo(
-        ptr,
-        candidate_f,
-        std::numeric_limits<float>::max(),
-        1000);
-    if (dist < 0.0f)
-        return 0;
-    if (settings.reference_raycast.max_distance > 0.0 && dist > settings.reference_raycast.max_distance)
+    // The nearest point of the reference as coord() samples it (#1914). On main,
+    // pointTo() from the reference's centre returned the first local minimum it
+    // reached, often on another part of a folded or multi-wrap reference. The
+    // cutoff and the clearance residual use the same nearest-point lookup.
+    const float max_distance = static_cast<float>(settings.reference_raycast.max_distance);
+    if (!settings.reference_raycast.index->nearest(candidate_f, max_distance))
         return 0;
 
-    const cv::Vec3f nearest = settings.reference_raycast.surface->coord(ptr);
-    const cv::Vec3d target{nearest[0], nearest[1], nearest[2]};
-
-    {
-        auto* functor = new ReferenceRayOcclusionCost(trace_data.raw_volume,
-                                                      target,
-                                                      settings.reference_raycast.voxel_threshold,
-                                                      static_cast<double>(w),
-                                                      settings.reference_raycast.sample_step,
-                                                      settings.reference_raycast.max_distance);
-
-        auto* cost = new ceres::NumericDiffCostFunction<ReferenceRayOcclusionCost, ceres::CENTRAL, 1, 3>(functor);
-        problem.AddResidualBlock(cost, nullptr, &params.dpoints(p)[0]);
-    }
-
-    if (settings.reference_raycast.clearance_weight > 0.0 &&
-        settings.reference_raycast.min_clearance > 0.0) {
-        auto* clearance_functor = new ReferenceClearanceCost(target,
-                                                             settings.reference_raycast.min_clearance,
-                                                             settings.reference_raycast.clearance_weight * static_cast<double>(w));
-        auto* clearance_cost = new ceres::NumericDiffCostFunction<ReferenceClearanceCost, ceres::CENTRAL, 1, 3>(clearance_functor);
-        problem.AddResidualBlock(clearance_cost, nullptr, &params.dpoints(p)[0]);
-    }
-
+    // reference_raycast_enabled() checked min_clearance and clearance_weight: one block
+    // is added, and only then is it counted.
+    problem.AddResidualBlock(new ReferenceClearanceCost(settings.reference_raycast.index.get(),
+                                                        settings.reference_raycast.min_clearance,
+                                                        settings.reference_raycast.clearance_weight * static_cast<double>(w)),
+                             nullptr, &params.dpoints(p)[0]);
     return 1;
 }
 
@@ -1541,6 +1435,192 @@ static int gen_corr_loss(ceres::Problem &problem, const cv::Vec2i &p, cv::Mat_<u
 static int conditional_corr_loss(int bit, const cv::Vec2i &p, cv::Mat_<uint16_t> &loss_status,
                                  ceres::Problem &problem, cv::Mat_<uint8_t> &state, cv::Mat_<cv::Vec3d> &loc, TraceData& trace_data, const LossSettings &settings);
 
+using DirectionKind = vc::DirectionField::Kind;
+
+class DirectionLosses final : public ceres::IterationCallback {
+public:
+    explicit DirectionLosses(ceres::Problem& problem) : problem_(problem) {}
+
+    bool add(const vc::DirectionField& field, double weight, double* base,
+             double* first, double* second)
+    {
+        auto& loss = losses_.emplace_back(Loss{field, weight, base, first, second});
+        if (loss.supported())
+            loss.addTo(problem_);
+        return loss.block != nullptr;
+    }
+
+    template <typename FixParameters>
+    void solve(const ceres::Solver::Options& options, const vc::tracer::SeedAnchor& anchor,
+               const FixParameters& fixParameters, ceres::Solver::Summary& summary)
+    {
+        anchor.apply(problem_);
+        if (losses_.empty()) {
+            ceres::Solve(options, &problem_, &summary);
+            return;
+        }
+
+        // Ceres requires a fixed residual graph during a solve. Observe moving
+        // bases at accepted iterates and update support between solves. A
+        // dormant field never contributes a row, a cost or a parameter block.
+        auto pass = options;
+        for (;;) {
+            moving_.clear();
+            for (auto& loss : losses_)
+                if (problem_.HasParameterBlock(loss.base) && !problem_.IsParameterBlockConstant(loss.base))
+                    moving_.push_back(&loss);
+
+            pass.callbacks = options.callbacks;
+            pass.update_state_every_iteration = options.update_state_every_iteration;
+            if (!moving_.empty()) {
+                pass.callbacks.push_back(this);
+                pass.update_state_every_iteration = true;
+            }
+            supportChanged_ = false;
+            iterationLimit_ = pass.max_num_iterations;
+            ceres::Solve(pass, &problem_, &summary);
+            if (!supportChanged_ || summary.termination_type != ceres::USER_SUCCESS)
+                return;
+
+            for (auto* loss : moving_) {
+                const bool supported = loss->supported();
+                if (supported && !loss->block) {
+                    loss->addTo(problem_);
+                } else if (!supported && loss->block) {
+                    problem_.RemoveResidualBlock(loss->block);
+                    loss->block = nullptr;
+                }
+            }
+            fixParameters();
+            anchor.apply(problem_);
+
+            // Each restart follows a successful step and spends part of the
+            // original iteration budget, even if support keeps changing.
+            const auto& last = summary.iterations.back();
+            pass.max_num_iterations -= last.iteration;
+            pass.initial_trust_region_radius = std::min(options.initial_trust_region_radius,
+                                                        last.trust_region_radius);
+        }
+    }
+
+private:
+    struct Loss {
+        const vc::DirectionField& field;
+        double weight;
+        double* base;
+        double* first;
+        double* second;
+        ceres::ResidualBlockId block = nullptr;
+
+        bool supported() const
+        {
+            cv::Vec3d direction;
+            double confidence;
+            return field.sample({base[0], base[1], base[2]}, direction, confidence);
+        }
+
+        void addTo(ceres::Problem& problem)
+        {
+            using namespace vc::tracer::detail;
+            if (second) {
+                block = problem.AddResidualBlock(NormalDirectionLoss::Create(field, weight),
+                                                 nullptr, base, first, second);
+            } else {
+                block = problem.AddResidualBlock(TangentDirectionLoss::Create(field, weight),
+                                                 nullptr, base, first);
+            }
+        }
+    };
+
+    ceres::CallbackReturnType operator()(const ceres::IterationSummary& step) override
+    {
+        if (step.iteration == 0 || !step.step_is_successful || step.iteration >= iterationLimit_)
+            return ceres::SOLVER_CONTINUE;
+        for (const auto* loss : moving_) {
+            if (loss->supported() != (loss->block != nullptr)) {
+                supportChanged_ = true;
+                return ceres::SOLVER_TERMINATE_SUCCESSFULLY;
+            }
+        }
+        return ceres::SOLVER_CONTINUE;
+    }
+
+    ceres::Problem& problem_;
+    std::vector<Loss> losses_;
+    std::vector<Loss*> moving_;
+    int iterationLimit_ = 0;
+    bool supportChanged_ = false;
+};
+
+struct DirectionLossSpec {
+    DirectionKind kind;
+    cv::Vec2i first;
+    cv::Vec2i second;
+    int bit;
+};
+
+// Anchor each edge once. Sample the two opposing corner triangles of each
+// quad for normals, with separate status bits for those distinct triangles.
+static const std::array<DirectionLossSpec, 4> kDirectionLosses{{
+    {DirectionKind::Horizontal, {0, 1}, {0, 0}, 7},
+    {DirectionKind::Vertical, {1, 0}, {0, 0}, 8},
+    {DirectionKind::Normal, {0, 1}, {1, 0}, 9},
+    {DirectionKind::Normal, {0, -1}, {-1, 0}, 14},
+}};
+
+static int gen_direction_loss(DirectionLosses& directions, const cv::Vec2i& base,
+                              const DirectionLossSpec& spec, TraceParameters& params,
+                              const TraceData& trace_data, const LossSettings& settings,
+                              cv::Mat_<uint16_t>* loss_status = nullptr)
+{
+    const auto valid = [&](const cv::Vec2i& p) {
+        return point_in_bounds(params.state, p) && loc_valid(params.state(p));
+    };
+    if (!valid(base) || (loss_status && loss_mask(spec.bit, base, {0, 0}, *loss_status)))
+        return 0;
+
+    const cv::Vec2i first = base + spec.first;
+    const cv::Vec2i second = base + spec.second;
+    const bool normal = spec.kind == DirectionKind::Normal;
+    if (!valid(first) || (normal && !valid(second)))
+        return 0;
+
+    const double baseWeight = settings(LossType::DIRECTION, base);
+    int count = 0;
+    bool registered = false;
+    for (const auto& field : trace_data.direction_fields) {
+        const double weight = baseWeight * field.weight;
+        if (field.kind != spec.kind || !(weight > 0.0) || !std::isfinite(weight))
+            continue;
+
+        count += directions.add(field, weight, params.dpoints(base).val, params.dpoints(first).val,
+                                normal ? params.dpoints(second).val : nullptr);
+        registered = true;
+    }
+    if (loss_status)
+        set_loss_mask(spec.bit, base, {0, 0}, *loss_status, registered);
+    return count;
+}
+
+static int add_direction_losses(DirectionLosses& directions, const cv::Vec2i& p, TraceParameters& params,
+                               const TraceData& trace_data, const LossSettings& settings,
+                               cv::Mat_<uint16_t>* loss_status = nullptr)
+{
+    if (trace_data.direction_fields.empty() || !(settings.w[DIRECTION] > 0.0f))
+        return 0;
+
+    // Include every stencil touching p, including ones whose field is sampled
+    // at a fixed neighbour during single-vertex placement.
+    int count = 0;
+    for (const auto& spec : kDirectionLosses) {
+        count += gen_direction_loss(directions, p, spec, params, trace_data, settings, loss_status);
+        count += gen_direction_loss(directions, p - spec.first, spec, params, trace_data, settings, loss_status);
+        if (spec.kind == DirectionKind::Normal)
+            count += gen_direction_loss(directions, p - spec.second, spec, params, trace_data, settings, loss_status);
+    }
+    return count;
+}
+
 static int add_losses(ceres::Problem &problem, const cv::Vec2i &p, TraceParameters &params,
     const TraceData &trace_data, const LossSettings &settings, int flags = LOSS_STRAIGHT | LOSS_DIST)
 {
@@ -1601,7 +1681,11 @@ static int add_losses(ceres::Problem &problem, const cv::Vec2i &p, TraceParamete
         count += gen_sdirichlet_loss(problem, p + cv::Vec2i( 0,-1), params, settings, 1e-8, 1e-2);
     }
 
-    count += gen_reference_ray_loss(problem, p, params, trace_data, settings);
+    // Only together with the data terms. The placement solve of a new vertex starts
+    // it at its neighbour's position and has only distance and straightness terms,
+    // so the clearance alone would decide which way the vertex leaves the reference.
+    if (flags & LOSS_NORMALSNAP)
+        count += gen_reference_ray_loss(problem, p, params, trace_data, settings);
 
     return count;
 }
@@ -1771,7 +1855,8 @@ static void update_surface_normal(
     }
 }
 
-static int add_missing_losses(ceres::Problem &problem, cv::Mat_<uint16_t> &loss_status, const cv::Vec2i &p,
+static int add_missing_losses(ceres::Problem &problem, DirectionLosses& directions,
+    cv::Mat_<uint16_t> &loss_status, const cv::Vec2i &p,
     TraceParameters &params, TraceData& trace_data,
     const LossSettings &settings)
 {
@@ -1800,6 +1885,8 @@ static int add_missing_losses(ceres::Problem &problem, cv::Mat_<uint16_t> &loss_
     count += conditional_sdirichlet_loss(6, p,                    loss_status, problem, params, settings, /*eps_abs=*/1e-8, /*eps_rel=*/1e-2);
     count += conditional_sdirichlet_loss(6, p + cv::Vec2i(-1, 0), loss_status, problem, params, settings, 1e-8, 1e-2);
     count += conditional_sdirichlet_loss(6, p + cv::Vec2i( 0,-1), loss_status, problem, params, settings, 1e-8, 1e-2);
+
+    count += add_direction_losses(directions, p, params, trace_data, settings, &loss_status);
 
     //gridstore normals
     count += conditional_normal_loss(10, p                   , loss_status, problem, params, trace_data, settings);
@@ -1879,7 +1966,8 @@ void masked_blur(cv::Mat_<T>& img, const cv::Mat_<uchar>& mask) {
 static void local_optimization(const cv::Rect &roi, const cv::Mat_<uchar> &mask, TraceParameters &params, const TraceData &trace_data, LossSettings &settings, int flags);
 
 //optimize within a radius, setting edge points to constant
-static bool inpaint(const cv::Rect &roi, const cv::Mat_<uchar> &mask, TraceParameters &params, const TraceData &trace_data, const LossSettings::MergerLockSettings &ml)
+static bool inpaint(const cv::Rect &roi, const cv::Mat_<uchar> &mask, TraceParameters &params,
+                   const TraceData &trace_data, const LossSettings& trace_settings)
 {
     // check that a two pixel border is 1
     for (int y = 0; y < roi.height; ++y) {
@@ -1909,8 +1997,9 @@ static bool inpaint(const cv::Rect &roi, const cv::Mat_<uchar> &mask, TraceParam
     }
 
     LossSettings base;
-    base.merger_lock = ml;
+    base.merger_lock = trace_settings.merger_lock;
     base[NORMAL] = 10.0;
+    base[DIRECTION] = trace_settings.w[DIRECTION];
     LossSettings nosnap = base;
     nosnap[SNAP] = 0;
     local_optimization(roi, mask, params, trace_data, nosnap, LOSS_DIST | LOSS_STRAIGHT);
@@ -1924,7 +2013,8 @@ static bool inpaint(const cv::Rect &roi, const cv::Mat_<uchar> &mask, TraceParam
     lowsnap[SNAP] = base[SNAP];
     local_optimization(roi, mask, params, trace_data, lowsnap, LOSS_DIST | LOSS_STRAIGHT | LOSS_NORMALSNAP);
     LossSettings default_settings;
-    default_settings.merger_lock = ml;
+    default_settings[DIRECTION] = base.w[DIRECTION];
+    default_settings.merger_lock = base.merger_lock;
     local_optimization(roi, mask, params, trace_data, default_settings, LOSS_DIST | LOSS_STRAIGHT | LOSS_NORMALSNAP);
 
     return true;
@@ -1935,6 +2025,7 @@ static bool inpaint(const cv::Rect &roi, const cv::Mat_<uchar> &mask, TraceParam
 static void local_optimization(const cv::Rect &roi, const cv::Mat_<uchar> &mask, TraceParameters &params, const TraceData &trace_data, LossSettings &settings, int flags)
 {
     ceres::Problem problem;
+    DirectionLosses directions(problem);
 
     for (int y = 2; y < roi.height - 2; ++y) {
         for (int x = 2; x < roi.width - 2; ++x) {
@@ -1944,22 +2035,34 @@ static void local_optimization(const cv::Rect &roi, const cv::Mat_<uchar> &mask,
         }
     }
 
-    for (int y = 0; y < roi.height; ++y) {
-        for (int x = 0; x < roi.width; ++x) {
-            const bool fixed = mask(y, x) != 0;
-            if (fixed && problem.HasParameterBlock(&params.dpoints.at<cv::Vec3d>(roi.y + y, roi.x + x)[0])) {
-                problem.SetParameterBlockConstant(&params.dpoints.at<cv::Vec3d>(roi.y + y, roi.x + x)[0]);
+    if (!trace_data.direction_fields.empty() && settings.w[DIRECTION] > 0.0f) {
+        // The views keep stencils and status within the ROI and point to the
+        // same parameter blocks as the other losses in this solve.
+        TraceParameters local{params.state(roi), params.dpoints(roi), params.unit};
+        cv::Mat_<uint16_t> direction_status(roi.size(), uint16_t(0));
+        for (int y = 2; y < roi.height - 2; ++y)
+            for (int x = 2; x < roi.width - 2; ++x)
+                if (!mask(y, x))
+                    add_direction_losses(directions, {y, x}, local, trace_data, settings, &direction_status);
+    }
+
+    const auto fixParameters = [&] {
+        for (int y = 0; y < roi.height; ++y) {
+            for (int x = 0; x < roi.width; ++x) {
+                double* block = params.dpoints(roi.y + y, roi.x + x).val;
+                if (mask(y, x) != 0 && problem.HasParameterBlock(block))
+                    problem.SetParameterBlockConstant(block);
             }
         }
-    }
+    };
+    fixParameters();
 
     ceres::Solver::Options options;
     options.linear_solver_type = ceres::SPARSE_NORMAL_CHOLESKY;
     options.max_num_iterations = 10000;
     // options.minimizer_progress_to_stdout = true;
     ceres::Solver::Summary summary;
-    trace_data.seed_anchor.apply(problem);
-    ceres::Solve(options, &problem, &summary);
+    directions.solve(options, trace_data.seed_anchor, fixParameters, summary);
 
     // std::cout << "inpaint solve " << summary.BriefReport() << std::endl;
 
@@ -2017,6 +2120,7 @@ static float local_optimization(int radius, const cv::Vec2i &p, TraceParameters 
     auto t0 = timing ? std::chrono::high_resolution_clock::now() : std::chrono::high_resolution_clock::time_point{};
 
     ceres::Problem problem;
+    DirectionLosses directions(problem);
     static thread_local cv::Mat_<uint16_t> thread_loss_status;
     if (thread_loss_status.size() != params.state.size()) {
         thread_loss_status.create(params.state.size());
@@ -2035,22 +2139,25 @@ static float local_optimization(int radius, const cv::Vec2i &p, TraceParameters 
         for(int ox=std::max(p[1]-radius,2);ox<=std::min(p[1]+radius,params.dpoints.cols-3);ox++) {
             cv::Vec2i op = {oy, ox};
             if (cv::norm(p-op) <= radius) {
-                add_missing_losses(problem, loss_status, op, params, trace_data, settings);
+                add_missing_losses(problem, directions, loss_status, op, params, trace_data, settings);
             }
         }
 
     auto t1 = timing ? std::chrono::high_resolution_clock::now() : std::chrono::high_resolution_clock::time_point{};
 
-    for(int oy=std::max(p[0]-r_outer,0);oy<=std::min(p[0]+r_outer,params.dpoints.rows-1);oy++)
-        for(int ox=std::max(p[1]-r_outer,0);ox<=std::min(p[1]+r_outer,params.dpoints.cols-1);ox++) {
-            cv::Vec2i op = {oy, ox};
-            if (!problem.HasParameterBlock(&params.dpoints(op)[0])) {
-                continue;
+    const auto fixParameters = [&] {
+        for(int oy=std::max(p[0]-r_outer,0);oy<=std::min(p[0]+r_outer,params.dpoints.rows-1);oy++)
+            for(int ox=std::max(p[1]-r_outer,0);ox<=std::min(p[1]+r_outer,params.dpoints.cols-1);ox++) {
+                cv::Vec2i op = {oy, ox};
+                if (!problem.HasParameterBlock(&params.dpoints(op)[0])) {
+                    continue;
+                }
+                if (cv::norm(p-op) > radius) {
+                    problem.SetParameterBlockConstant(&params.dpoints(op)[0]);
+                }
             }
-            if (cv::norm(p-op) > radius) {
-                problem.SetParameterBlockConstant(&params.dpoints(op)[0]);
-            }
-        }
+    };
+    fixParameters();
 
     auto t4 = timing ? std::chrono::high_resolution_clock::now() : std::chrono::high_resolution_clock::time_point{};
 
@@ -2074,8 +2181,7 @@ static float local_optimization(int radius, const cv::Vec2i &p, TraceParameters 
 
     ceres::Solver::Summary summary;
 
-    trace_data.seed_anchor.apply(problem);
-    ceres::Solve(options, &problem, &summary);
+    directions.solve(options, trace_data.seed_anchor, fixParameters, summary);
 
     if (timing) {
         auto t5 = std::chrono::high_resolution_clock::now();
@@ -2088,7 +2194,12 @@ static float local_optimization(int radius, const cv::Vec2i &p, TraceParameters 
 
     return sqrt(summary.final_cost/summary.num_residual_blocks);
 }
-static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origin, const nlohmann::json &params, float voxelsize, QuadSurface* resume_surf, const std::filesystem::path& tgt_path, const nlohmann::json& meta_params, const PointCollections &corrections, const cv::Mat* allowed_growth_mask, uint64_t& normal_read_failures)
+
+static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origin, const nlohmann::json &params,
+                                float voxelsize, QuadSurface* resume_surf, const std::filesystem::path& tgt_path,
+                                const nlohmann::json& meta_params, const PointCollections& corrections,
+                                const cv::Mat* allowed_growth_mask, uint64_t& normal_read_failures,
+                                const vcr::zarr::LevelPlacement& ctPlacement)
 {
     if (volume.itemsize() != 1)
         throw std::runtime_error("the tracer reads uint8 volumes");
@@ -2110,9 +2221,18 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
         }
     }
     const auto growthMethod = params.value("growth_method", std::string("default"));
+    auto fields = vc::loadDirectionFields(params, ctPlacement);
+    // Field reads can run in OpenMP or Ceres workers. Report any read failure
+    // from the calling thread before the result can be saved.
+    const auto checkDirectionReads = [&fields] {
+        for (const auto& field : fields)
+            field.rethrowReadError();
+    };
     if (growthMethod != "default") {
         if (growthMethod != "projection" && growthMethod != "streamline")
             throw std::invalid_argument("growth_method must be default, projection or streamline");
+        if (!fields.empty())
+            throw std::invalid_argument("direction_fields require default Ceres GrowPatch mode");
         if (params.value("merger_lock_enable", false))
             throw std::invalid_argument(
                 "merger_lock_enable is not supported with growth_method=" + growthMethod +
@@ -2220,6 +2340,10 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
 
     LossSettings loss_settings;
     loss_settings.applyJsonWeights(params, resume_surf != nullptr);
+    if (!fields.empty())
+        loss_settings[DIRECTION] = params.value("direction_weight", 1.0f);
+    const bool guided = loss_settings.w[DIRECTION] > 0.0f &&
+        std::any_of(fields.begin(), fields.end(), [](const auto& field) { return field.weight > 0.0; });
     if (loss_settings.merger_lock.enable && params.contains("neural_socket") &&
         params["neural_socket"].is_string() && !params["neural_socket"].get<std::string>().empty()) {
         throw std::invalid_argument(
@@ -2231,6 +2355,8 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
     if (params.contains("neural_socket")) {
         std::string socket_path = params["neural_socket"].get<std::string>();
         if (!socket_path.empty()) {
+            if (guided)
+                throw std::invalid_argument("active direction_fields cannot be used with neural_socket");
             try {
                 neural_tracer = std::make_unique<NeuralTracerConnection>(socket_path);
                 std::cout << "Neural tracer connection enabled on " << socket_path << std::endl;
@@ -2245,7 +2371,7 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
             std::cout << "Neural tracer not active" << std::endl;
         }
     }
-    TraceData trace_data;
+    TraceData trace_data(fields);
     if (anchor_requested) {
         const auto xyz = params.at("seed_anchor_xyz").get<std::vector<double>>();
         if (xyz.size() != 3) throw std::runtime_error("seed_anchor_xyz needs three coordinates");
@@ -2304,19 +2430,21 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
                 std::cerr << "reference_surface." << key << " must be numeric" << std::endl;
                 return current;
             };
-            loss_settings.reference_raycast.voxel_threshold = read_double("voxel_threshold", loss_settings.reference_raycast.voxel_threshold);
             // Keep JSON key the same, but store it into the REFERENCE_RAY loss weight exclusively.
             // (This is effectively the same knob as reference_ray_weight.)
             loss_settings.w[LossType::REFERENCE_RAY] = static_cast<float>(read_double("penalty_weight", static_cast<double>(loss_settings.w[LossType::REFERENCE_RAY])));
-            loss_settings.reference_raycast.sample_step     = read_double("sample_step",     loss_settings.reference_raycast.sample_step);
+            // Retired with the ray-occlusion term (#1914); saved configurations may delete them.
+            for (const char* key : {"voxel_threshold", "sample_step"}) {
+                if (ref_cfg.contains(key))
+                    std::cout << "reference_surface." << key
+                              << " is obsolete and ignored (the ray-occlusion term was removed); "
+                                 "it can be deleted from the configuration" << std::endl;
+            }
             loss_settings.reference_raycast.max_distance    = read_double("max_distance",    loss_settings.reference_raycast.max_distance);
             loss_settings.reference_raycast.min_clearance   = read_double("min_clearance",   loss_settings.reference_raycast.min_clearance);
             loss_settings.reference_raycast.clearance_weight = read_double("clearance_weight", loss_settings.reference_raycast.clearance_weight);
-            loss_settings.reference_raycast.voxel_threshold = std::clamp(loss_settings.reference_raycast.voxel_threshold, 0.0, 255.0);
             if (loss_settings.w[LossType::REFERENCE_RAY] < 0.0f)
                 loss_settings.w[LossType::REFERENCE_RAY] = 0.0f;
-            if (loss_settings.reference_raycast.sample_step <= 0.0)
-                loss_settings.reference_raycast.sample_step = 1.0;
             if (loss_settings.reference_raycast.min_clearance < 0.0)
                 loss_settings.reference_raycast.min_clearance = 0.0;
             if (loss_settings.reference_raycast.clearance_weight < 0.0)
@@ -2324,16 +2452,21 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
         }
 
         if (loss_settings.reference_raycast_enabled()) {
-            std::cout << "Reference raycast penalty enabled (threshold="
-                      << loss_settings.reference_raycast.voxel_threshold
-                      << ", weight=" << loss_settings.w[LossType::REFERENCE_RAY]
-                      << ", step=" << loss_settings.reference_raycast.sample_step
-                      << ", min_clearance=" << loss_settings.reference_raycast.min_clearance
-                      << " (clear_w=" << loss_settings.reference_raycast.clearance_weight << ")";
-            if (loss_settings.reference_raycast.max_distance > 0.0) {
-                std::cout << ", max_distance=" << loss_settings.reference_raycast.max_distance;
-            }
-            std::cout << ")" << std::endl;
+            auto& ref = loss_settings.reference_raycast;
+            ref.index = std::make_shared<const InterpolatedSurfaceIndex>(*ref.surface);
+            std::cout << "Reference surface clearance enabled (weight=" << loss_settings.w[LossType::REFERENCE_RAY]
+                      << ", min_clearance=" << ref.min_clearance
+                      << ", clearance_weight=" << ref.clearance_weight << ", max_distance=";
+            if (ref.max_distance > 0.0)
+                std::cout << ref.max_distance;
+            else
+                std::cout << "none";
+            std::cout << ", " << ref.index->patchCount() << " patches)" << std::endl;
+        } else if (loss_settings.reference_raycast.surface) {
+            const auto& ref = loss_settings.reference_raycast;
+            std::cout << "Reference surface clearance disabled (weight=" << loss_settings.w[LossType::REFERENCE_RAY]
+                      << ", min_clearance=" << ref.min_clearance << ", clearance_weight=" << ref.clearance_weight
+                      << "): no reference loss, no index" << std::endl;
         }
     }
     TraceParameters trace_params;
@@ -2425,6 +2558,10 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
               << " REFERENCE_RAY: " << loss_settings.w[LossType::REFERENCE_RAY]
               << " SDIR: " << loss_settings.w[LossType::SDIR]
               << std::endl;
+    if (!fields.empty()) {
+        std::cout << "GrowPatch direction fields: " << fields.size()
+                  << ", direction weight: " << loss_settings.w[LossType::DIRECTION] << std::endl;
+    }
     if (loss_settings.merger_lock.enable) {
         std::cout << "Merger-Safe Sheet Lock ENABLED (max_snap=" << loss_settings.merger_lock.max_snap_dist
                   << ", max_turn_deg=" << loss_settings.merger_lock.max_seg_turn_deg
@@ -2514,7 +2651,7 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
         std::cout << "seed val " << origin << " " << int(seed_value) << std::endl;
     }
 
-    auto timer = new ALifeTime("search & optimization ...");
+    auto timer = std::make_unique<ALifeTime>("search & optimization ...");
 
     // fringe contains all 2D points around the edge of the patch where we might expand it
     // cands will contain new points adjacent to the fringe that are candidates to expand into
@@ -2663,7 +2800,7 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
                                       inpaint_mask,
                                       local_params,
                                       trace_data,
-                                      loss_settings.merger_lock);
+                                      loss_settings);
                 if (!did_inpaint) {
                     msg << "skip ROI inpaint: mask border check failed for roi " << roi;
                 }
@@ -2683,6 +2820,7 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
             }
         }
 
+        checkDirectionReads();
         for (const HoleResult& res : hole_results) {
             if (!res.message.empty()) {
                 std::cout << res.message << std::endl;
@@ -2748,7 +2886,7 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
             };
         }
 
-        delete timer;
+        timer.reset();
         const cv::Size exact_output_size = exact_growth_output_size(
             surf,
             use_growth_scale ? growth_scale_factor : 1,
@@ -3175,6 +3313,7 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
             for (const auto& opt_params : opt_centers) {
                 local_optimization(opt_params.radius, opt_params.center, trace_params, trace_data, loss_settings, false, true);
             }
+            checkDirectionReads();
 
             // if (!tgt_path.empty() && snapshot_interval > 0) {
             //     QuadSurface* surf = create_surface_from_state();
@@ -3461,7 +3600,7 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
                     // std::cout << "Inpainting hole at " << roi << " - " << inpaint_count << "+" << inpaint_skip << "/" << contours.size() << std::endl;
                     bool did_inpaint = false;
                     try {
-                        did_inpaint = inpaint(roi, inpaint_mask, trace_params, trace_data, loss_settings.merger_lock);
+                        did_inpaint = inpaint(roi, inpaint_mask, trace_params, trace_data, loss_settings);
                     } catch (const cv::Exception& ex) {
     #pragma omp atomic
                         inpaint_skip++;
@@ -3500,7 +3639,7 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
 
     #pragma omp critical
                     {
-                        if (snapshot_interval > 0 && !tgt_path.empty() && inpaint_count % snapshot_interval == 0 && snapshot_allowed()) {
+                        if (!guided && snapshot_interval > 0 && !tgt_path.empty() && inpaint_count % snapshot_interval == 0 && snapshot_allowed()) {
                             QuadSurface* surf = create_surface_from_state();
                             surf->save(tgt_path, true);
                             delete surf;
@@ -3515,11 +3654,19 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
     #pragma omp atomic
                     inpaint_skip++;
             }
-
+            checkDirectionReads();
+            // A guided inpaint snapshot waits for the worker wave and its read
+            // checks to complete.
+            if (guided && snapshot_interval > 0 && !tgt_path.empty() && inpaint_count > 0 && snapshot_allowed()) {
+                std::unique_ptr<QuadSurface> surf(create_surface_from_state());
+                surf->save(tgt_path, true);
+                std::cout << "saved snapshot in " << tgt_path << " (" << inpaint_count << "+" << inpaint_skip << "/" << contours.size() << ")" << std::endl;
+            }
         }
     }
 
     // Prepare a new set of Ceres options used later during local solves
+    checkDirectionReads();
     log_seed_anchor("after-initial-optimization");
     ceres::Solver::Options options;
     options.linear_solver_type = ceres::DENSE_QR;
@@ -3847,11 +3994,13 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
                     trace_params.dpoints(p) = init;
 
                     ceres::Problem problem;
+                    DirectionLosses directions(problem);
                     trace_params.state(p) = STATE_LOC_VALID | STATE_COORD_VALID;
 
                     int flags = LOSS_DIST | LOSS_STRAIGHT;
 
                     add_losses(problem, p, trace_params, trace_data, gen_loss, flags);
+                    add_direction_losses(directions, p, trace_params, trace_data, gen_loss);
                     if (use_ml && has_extrap && cv::norm(n_ref) > 0.5 && gen_loss.merger_lock.extrap_weight > 0.0) {
                         problem.AddResidualBlock(
                             NormalOffsetPriorLoss::Create(p_extrap, n_ref,
@@ -3860,16 +4009,18 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
                             nullptr, &trace_params.dpoints(p)[0]);
                     }
 
-                    std::vector<double*> parameter_blocks;
-                    problem.GetParameterBlocks(&parameter_blocks);
-                    for (auto& block : parameter_blocks) {
-                        problem.SetParameterBlockConstant(block);
-                    }
-                    problem.SetParameterBlockVariable(&trace_params.dpoints(p)[0]);
+                    const auto fixParameters = [&] {
+                        std::vector<double*> parameter_blocks;
+                        problem.GetParameterBlocks(&parameter_blocks);
+                        double* candidate = trace_params.dpoints(p).val;
+                        for (auto* block : parameter_blocks)
+                            if (block != candidate)
+                                problem.SetParameterBlockConstant(block);
+                    };
+                    fixParameters();
 
                     ceres::Solver::Summary summary;
-                    trace_data.seed_anchor.apply(problem);
-                    ceres::Solve(options, &problem, &summary);
+                    directions.solve(options, trace_data.seed_anchor, fixParameters, summary);
 
                     local_optimization(1, p, trace_params, trace_data, gen_loss, true, false);
                     if (local_opt_r > 1)
@@ -3979,6 +4130,7 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
                 std::rethrow_exception(ct_read_error);
         }
 
+        checkDirectionReads();
         // Update surface normals for all newly added points and their neighbors
         // This must be done after parallel section completes
         for (const auto& p : succ_gen_ps) {
@@ -4031,6 +4183,7 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
             }
         }
 
+        checkDirectionReads();
         log_seed_anchor("after-generation");
         cands.resize(0);
 
@@ -4076,9 +4229,9 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
     if (stop_reason == "running")
         stop_reason = "fringe_empty";
 
-    // create_surface_from_state reads its elapsed time from *timer, so delete timer only after it.
+    checkDirectionReads();
     QuadSurface* surf = create_surface_from_state();
-    delete timer;
+    timer.reset();
 
     const double area_est_vx2 = ([&] { const auto& points = *std::as_const(*surf).rawPointsPtr(); return vc::geometry::surfaceGridArea(points.rows, points.cols,
             [&](int64_t r, int64_t c) -> const cv::Vec3f& { return points(int(r), int(c)); },
@@ -4103,9 +4256,18 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
 
 QuadSurface *tracer(vcr::Array& volume, float scale, cv::Vec3f origin, const nlohmann::json &params, float voxelsize, QuadSurface* resume_surf, const std::filesystem::path& tgt_path, const nlohmann::json& meta_params, const PointCollections &corrections, const cv::Mat* allowed_growth_mask)
 {
+    return tracer(volume, scale, origin, params, voxelsize, resume_surf, tgt_path, meta_params,
+                  corrections, allowed_growth_mask, {});
+}
+
+QuadSurface *tracer(vcr::Array& volume, float scale, cv::Vec3f origin, const nlohmann::json &params,
+                    float voxelsize, QuadSurface* resume_surf, const std::filesystem::path& tgt_path,
+                    const nlohmann::json& meta_params, const PointCollections& corrections,
+                    const cv::Mat* allowed_growth_mask, const vcr::zarr::LevelPlacement& ctPlacement)
+{
     uint64_t normal_read_failures = 0;
     QuadSurface* surf = tracer_body(volume, scale, origin, params, voxelsize, resume_surf, tgt_path, meta_params,
-                                    corrections, allowed_growth_mask, normal_read_failures);
+                                    corrections, allowed_growth_mask, normal_read_failures, ctPlacement);
     // A slice read a part at a time that could not be read (nor read whole)
     // answered with no paths: its normals are missing, not absent. Callers
     // save what tracer returns, so such a patch is not returned at all.

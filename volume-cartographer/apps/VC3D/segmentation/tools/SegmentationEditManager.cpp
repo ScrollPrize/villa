@@ -42,7 +42,8 @@ cv::Mat_<cv::Vec3f>* SegmentationEditManager::previewPointsPtr()
 
 const cv::Mat_<cv::Vec3f>* SegmentationEditManager::previewPointsPtr() const
 {
-    return _baseSurface ? _baseSurface->rawPointsPtr() : nullptr;
+    // The const accessor: the other announces an edit, which hovering is not.
+    return _baseSurface ? std::as_const(*_baseSurface).rawPointsPtr() : nullptr;
 }
 
 bool SegmentationEditManager::beginSession(std::shared_ptr<QuadSurface> baseSurface, DraftTarget draft)
