@@ -1,0 +1,234 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; object-src 'none'; base-uri 'none'">
+<title>Surface repair · Scrollphase</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f5f3eb;color:#142e39;font:15px/1.5 system-ui,sans-serif;font-variant-numeric:tabular-nums}
+:root{--teal:#006e62;--ink:#122d39;--line:#d2dbd8;--paper:#fffefa;--muted:#50636d}
+button,select,input{font:inherit;accent-color:var(--teal);cursor:pointer}button,select{color:inherit;border:1px solid #a9b8b8;border-radius:5px;padding:.48em .85em;background:var(--paper);min-height:42px}button:hover,select:hover{background:#e9f4f0}
+button:focus-visible,select:focus-visible,input:focus-visible,canvas:focus-visible{outline:3px solid #d98715;outline-offset:2px}
+button:disabled{cursor:default;opacity:.56}button[aria-pressed=true],button.action{color:white;background:var(--teal);border-color:var(--teal)}
+button.action:hover{background:#005149}h1,h2,p{margin:0}header{background:var(--ink);color:white}
+.wrap{width:min(1160px,94%);margin:auto}.head,.row,.cluster,.heading{display:flex;align-items:center;gap:10px;flex-wrap:wrap}.head,.row,.heading{justify-content:space-between}
+.head{padding:14px 0}.brand{font-size:14px;text-transform:uppercase;letter-spacing:.14em;font-weight:720}.brand b{display:inline-block;border:5px solid #8ae1ca;width:16px;height:16px;vertical-align:-2px;margin-right:10px}
+.hint{font-size:13px;color:var(--muted)}.head .hint{color:#bfd9d8}.heading{margin:24px 0 21px}h1{font:normal clamp(26px,3vw,38px)/1.15 Georgia,serif;letter-spacing:-.022em}h2{font-size:17px;line-height:1.38}small{font-size:12px}
+.eyebrow{color:var(--teal);font-size:11px;font-weight:750;letter-spacing:.115em;text-transform:uppercase;margin-bottom:4px}
+nav{border-top:1px solid var(--line);padding:13px 0}.steps{display:flex;align-items:center;gap:7px}
+.grid{display:grid;grid-template-columns:minmax(240px,1fr) minmax(240px,1fr);gap:16px}.panel,.subpanel{border:1px solid var(--line);background:var(--paper);padding:18px;border-radius:8px;min-width:0}
+.caption{margin:3px 0 12px}.frame{display:grid;place-items:center;background:var(--ink);position:relative;overflow:hidden;border-radius:4px;height:clamp(240px,27vw,335px)}
+.frame canvas,.frame img{max-width:100%;max-height:100%;min-height:0;max-inline-size:100%;object-fit:contain}.frame canvas{display:block;touch-action:pan-y}.frame canvas#field{cursor:crosshair}.frame img{width:100%;height:100%}
+.legend{font-size:12px;display:flex;align-items:center;justify-content:space-between;gap:6px;margin-top:10px}.scale{height:10px;border-radius:2px;flex:1;background:linear-gradient(90deg,#b35219,#faedcf,#087c76)}
+input[type=range]{display:block;width:100%;height:26px;min-width:72px;margin:0}.meters{display:grid;grid-template-columns:repeat(4,1fr);margin:0 0 14px;gap:10px;padding:13px 17px;background:#e4eee9;border-radius:6px}.meters div{min-width:0}dt{font-size:12px;color:#395650}dd{margin:2px 0 0;font-size:18px;font-weight:650;overflow-wrap:anywhere}
+#profile{display:block;width:100%;height:auto;margin:8px 0}.pair{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}.pair img{display:block;width:100%;aspect-ratio:1;object-fit:contain;background:var(--ink);margin-top:5px}.subpanel{margin:15px 0}.line{display:inline-block;width:17px;height:3px;vertical-align:middle;margin-right:5px;background:#bd5a13}.teal{background:var(--teal)}.status{margin-top:8px;font-size:13px}.good{font-weight:650;color:var(--teal)}#notice{background:#f9e8cc;color:#763600;padding:9px 13px;margin-bottom:14px;border-radius:4px;font-size:14px}#verdict{font-size:14px}.controls{border-top:1px solid var(--line);padding-top:14px;margin-top:16px}
+footer{margin-top:14px;padding:18px 0 40px;border-top:1px solid var(--line);font-size:13px;color:var(--muted);overflow-wrap:anywhere}code{font:12px monospace}
+#sliceTools{margin-top:12px}#sliceTools input[type=range]{flex:1}#sliceTools label{display:flex;gap:5px;align-items:center;font-size:13px}#sliceTools input[type=checkbox]{width:17px;height:17px}.narrow{max-width:700px}
+[hidden]{display:none!important}details summary{cursor:pointer}details p{margin:8px 0}
+@media(max-width:720px){.wrap{width:93%}.grid{grid-template-columns:1fr;gap:12px}.panel,.subpanel{padding:13px}.meters{grid-template-columns:repeat(2,1fr);padding:12px 14px}.heading{margin:18px 0 12px}.frame{height:min(74vw,320px)}.brand{font-size:12px}.head{padding:11px 0}.head .hint{font-size:12px}button,select{padding:8px;font-size:14px}#export{width:100%}nav .steps{width:100%;justify-content:space-between}.heading .cluster{width:100%}#chooser{flex:1;min-width:0;max-width:185px}.controls .cluster{width:100%}.controls button{flex:1}.pair{gap:6px}}
+</style>
+</head>
+<body><header><div class="wrap head"><div class="brand"><b></b>Scrollphase</div><span class="hint">Surface repair &nbsp; / &nbsp; Offline review</span></div></header>
+<main class="wrap">
+<div class="heading"><div><p id="subtitle" class="eyebrow"></p><h1>Review the proposed repairs</h1></div>
+<div class="cluster"><span id="verdict" aria-live="polite"></span><button id="export" class="action">Save decisions</button></div></div>
+<nav class="row" aria-label="Review a region">
+<div class="steps"><button id="prev" aria-label="Previous region">←</button><select aria-label="Region" id="chooser"></select><button id="next" aria-label="Next region">→</button></div>
+<p id="where" class="hint"></p></nav>
+<dl class="meters"><div><dt>Proposed vertices</dt><dd id="points"></dd></div><div><dt>Mean change</dt><dd id="mean"></dd></div><div><dt>Largest change</dt><dd id="max"></dd></div><div><dt>Area vs. plate</dt><dd id="ratio"></dd></div></dl>
+<p id="notice" hidden></p>
+<div class="grid">
+<section class="panel"><h2>Surface displacement</h2><p class="hint caption">Select a row to inspect. The dark border is unchanged.</p>
+<div class="frame"><canvas id="field" aria-label="Signed displacement from the plate in voxels"></canvas></div>
+<div class="legend"><span id="minus"></span><div class="scale"></div><span id="plus"></span><span>voxels</span></div>
+<div class="status row"><label for="row">Selected row</label><span id="selected"></span></div>
+<input id="row" type="range" step="1" min="0" max="1">
+</section>
+<section class="panel"><h2 id="rightTitle">Profile through the repair</h2><p class="hint caption" id="rightNote">Signed change along the plate normal, in voxels.</p>
+<div id="ct" hidden><div class="frame"><canvas id="axial" aria-label="Raw CT slice with the two surface intersections"></canvas></div>
+<div id="sliceTools"><div class="row"><label for="slice" id="zlabel"></label><div class="cluster"><label><input type="checkbox" id="showPlate" checked> Plate</label><label><input type="checkbox" id="showRepair" checked> Repair</label></div></div>
+<input id="slice" type="range" min="0" max="2" value="1" aria-label="Axial section"></div></div>
+<div id="graph"><canvas aria-label="Change in voxels at each knot" width="840" height="356" id="profile"></canvas>
+<p class="hint" id="profileText"></p></div>
+<div class="cluster status"><span><i class="line"></i>Boundary plate</span><span><i class="line teal"></i>Proposed repair</span></div>
+<div id="layers" hidden><h2>CT sampled along the sheet</h2><p class="hint caption">Same intensities, averaged at ±0.5 voxels from each surface.</p><div class="pair"><label class="hint">Boundary plate<img alt="CT over the geometric plate" id="plate"></label><label class="hint">Proposed repair<img id="repair" alt="CT over the proposed surface"></label></div></div>
+</section></div>
+<div class="controls row"><span id="state" aria-live="polite"></span><div class="cluster"><button id="skip">Leave unchanged</button><button id="accept">Accept repair</button><button id="forward">Next region →</button></div></div>
+<section class="subpanel"><details><summary>What these numbers mean</summary>
+<p>The boundary plate continues the surviving geometry without the volume. The new fit also follows changes in local depth profiles from M7. The color map shows signed movement along the plate normal. The mean and maximum report the full distance moved, in scan voxels. Area compares affected triangles.</p>
+<p>These values describe the change. They do not measure accuracy. Before accepting a repair, check continuity in the original CT and look for jumps to a nearby sheet. Open the output in VC3D for a full inspection.</p>
+<p>Saving decisions downloads a JSON file bound to this proposal. Only accepted IDs enter the new tifxyz when you run the apply command. Closing or reloading the page clears unsaved decisions.</p>
+</details></section>
+<footer>Proposal digest &nbsp; <code id="hash"></code><p id="credit"></p></footer>
+</main>
+<script type="application/json" id="packet">{{PAYLOAD}}</script>
+<script>
+"use strict";
+const el = id => document.getElementById(id);
+const packet = JSON.parse(el("packet").textContent);
+const items = packet.items;
+const decided = new Map();
+const write = (id,value) => {el(id).textContent = value;};
+const nice = n => n.toLocaleString("en-US");
+const fmt = v => v.toFixed(2);
+let current = 0, row = 0, bound = 1, generation = 0;
+function actions() {
+  const r = items[current].region, state = decided.get(r.id);
+  const accept = Array.from(decided.values()).filter(v=>v).length;
+  write("verdict", accept+" accepted  ·  "+(items.length-decided.size)+" pending");
+  write("state","Region "+r.id+"  /  "+(state===undefined?"Pending":state?"Accepted":"Leave unchanged"));
+  el("accept").setAttribute("aria-pressed",state===true);
+  el("skip").setAttribute("aria-pressed",state===false);
+  el("chooser").selectedIndex=current;
+  for (const [i,{region}] of items.entries()) {
+    const val=decided.get(region.id);
+    el("chooser").options[i].textContent="Region "+region.id+(val===undefined?"":val?" · Accept":" · Skip");
+  }
+  el("prev").disabled=current===0;
+  el("next").disabled=el("forward").disabled=current===items.length-1;
+}
+function choose(yes) {
+  const id=items[current].region.id;
+  if (decided.get(id)===yes) decided.delete(id);
+  else decided.set(id,yes);
+  actions();
+}
+function field() {
+  const {shape:[h,w],mask,shift}=items[current];
+  const f=el("field"),s=Math.max(8,Math.round(740/Math.max(w,h)));
+  f.width=w*s; f.height=h*s;
+  const c=f.getContext("2d");
+  const zero=[250,237,207];
+  c.fillStyle="#233f4a";
+  c.fillRect(0,0,f.width,f.height);
+  for(let y=0;y<h;y++) for(let x=0;x<w;x++) {
+    if(!mask[y][x]) continue;
+    const z=shift[y][x],end=z<0?[179,82,25]:[8,124,118];
+    c.fillStyle="rgb("+zero.map((v,k)=>Math.round(v+(end[k]-v)*Math.abs(z)/bound)).join(",")+")";
+    c.fillRect(x*s,y*s,s,s);
+  }
+  function horizontal(color,width,pattern) {
+    c.lineWidth=width;c.strokeStyle=color;c.setLineDash(pattern);
+    c.beginPath();c.moveTo(0,s*(row+.5));c.lineTo(f.width,s*(row+.5));c.stroke();
+  }
+  horizontal("#142d39",4,[]);
+  horizontal("#fffefa",2,[10,8]);
+  write("selected",(row+1)+" of "+h+" in this view");
+  el("row").value=row;
+}
+function profile() {
+  const {mask,shift,shape:[h,w]}=items[current];
+  const c=el("profile").getContext("2d"),x=i=>74+746*i/(w-1),y=v=>157-119*v/bound;
+  c.clearRect(0,0,840,356);
+  function line(x0,y0,x1,y1,color,width) {
+    c.strokeStyle=color;c.lineWidth=width;c.beginPath();
+    c.moveTo(x0,y0);c.lineTo(x1,y1);c.stroke();
+  }
+  c.fillStyle="#e6f3ee";
+  for (let j=0;j<w;j++) if(mask[row][j]) c.fillRect(x(j-.5),30,746/(w-1)+.5,255);
+  c.fillStyle="#3b515d";c.font="22px system-ui";c.textAlign="right";
+  for(const tick of [-bound,0,bound]) {
+    const yy=y(tick);
+    line(x(0),yy,x(w-1),yy,tick===0?"#bd5a13":"#cbd7d4",tick===0?5:2);
+    c.fillText(String(tick),60,yy+7);
+  }
+  c.textAlign="center";
+  for (const j of [0,Math.floor((w-1)/2),w-1]) c.fillText(String(j+1),x(j),314);
+  c.fillText("Column in this view",450,347);
+  const z=shift[row].map((t,j)=>mask[row][j]?t:0);
+  for(let j=1;j<w;j++) if(mask[row][j-1]||mask[row][j])
+    line(x(j-1),y(z[j-1]),x(j),y(z[j]),"#006e62",4);
+  const subset=z.filter((v,i)=>mask[row][i]);
+  write("profileText",subset.length
+    ? "Row "+(row+1)+" crosses "+subset.length+" proposed vertices. Signed change ranges from "+fmt(Math.min(...subset))+" to "+fmt(Math.max(...subset))+" voxels."
+    : "The selected row is unchanged.");
+}
+function inspectRow(i) {
+  const h=items[current].shape[0];
+  row=Math.min(h-1,Math.max(0,i));
+  field();profile();
+}
+async function section() {
+  if (!packet.ct) return;
+  const serial=++generation;
+  const n=Number(el("slice").value), src=items[current].sections[n], a=el("axial");
+  const image=new Image();
+  a.dataset.ready="no";
+  a.getContext("2d").clearRect(0,0,a.width,a.height);
+  image.src=src.image;
+  await image.decode();
+  if (serial!==generation) return;
+  const mult=Math.max(2,Math.min(6,Math.ceil(975/Math.max(image.width,image.height))));
+  a.width=image.width*mult;a.height=image.height*mult;
+  const c=a.getContext("2d");
+  c.scale(mult,mult);c.imageSmoothingEnabled=false;
+  c.drawImage(image,0,0);
+  c.lineCap="round";
+  for(const [key,id,color] of [["plate","showPlate","#ffad5b"],["repair","showRepair","#36ffca"]]) {
+    if (!el(id).checked) continue;
+    c.beginPath();
+    for (const [x,y,u,v] of src.curves[key]) {
+      c.moveTo(x+.5,y+.5);c.lineTo(u+.5,v+.5);
+    }
+    c.strokeStyle="#102b34";c.lineWidth=2.15;c.stroke();
+    c.strokeStyle=color;c.lineWidth=1.25;c.stroke();
+  }
+  write("zlabel","Z = "+src.z+"  ·  Origin "+src.origin.join(", "));
+  a.dataset.ready="yes";
+}
+function view(i) {
+  current=Math.max(0,Math.min(items.length-1,i));
+  const rec=items[current], r=rec.region;
+  const [y,x,h,w]=r.box;
+  write("where","Starts at row "+y+", column "+x+"  ·  "+h+" × "+w+" knots  ·  zero-based");
+  write("points",nice(r.count));write("mean",fmt(r.qc.from_plate_mean)+" vx");
+  write("max",fmt(r.qc.from_plate_max)+" vx");write("ratio",r.qc.area_ratio.toFixed(3)+"×");
+  const flagged=r.inspect.length>0;
+  el("notice").hidden=!flagged;
+  write("notice",flagged?"Inspect closely  /  "+r.inspect.join(" · "):"");
+  bound=Math.max(1,Math.ceil(Math.max(...rec.shift.flat().map(Math.abs))));
+  write("minus","−"+bound);write("plus","+"+bound);
+  el("row").max=rec.shape[0]-1;
+  const best=rec.mask.map(xs=>xs.reduce((a,v)=>a+v,0));
+  const middle=Math.floor(rec.shape[0]/2);
+  inspectRow(best[middle]?middle:best.indexOf(Math.max(...best)));
+  if(packet.ct) {
+    el("slice").max=rec.sections.length-1;
+    el("slice").value=Math.floor(rec.sections.length/2);
+    el("slice").disabled=rec.sections.length===1;
+    for(const key of ["plate","repair"]) el(key).src=rec.layers[key];
+    section();
+  }
+  actions();
+}
+el("row").oninput=e=>inspectRow(Number(e.target.value));
+el("field").onclick=e=>{
+  const f=el("field"),b=f.getBoundingClientRect();
+  inspectRow(Math.floor((e.clientY-b.top)*items[current].shape[0]/b.height));
+};
+el("accept").onclick=()=>choose(true);el("skip").onclick=()=>choose(false);
+el("prev").onclick=()=>view(current-1);
+el("next").onclick=el("forward").onclick=()=>view(current+1);
+el("chooser").onchange=e=>view(e.target.selectedIndex);
+el("export").onclick=()=>{
+  const accept=Array.from(decided.entries()).filter(([id,v])=>v).map(([id])=>id).sort((a,b)=>a-b);
+  const blob=new Blob([JSON.stringify({schema:1,report:packet.sha,accept},null,2)+"\n"],{type:"application/json"});
+  const a=document.createElement("a");a.href=URL.createObjectURL(blob);
+  a.download="decisions-"+packet.sha.slice(0,12)+".json";
+  document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(a.href),60000);
+};
+el("slice").oninput=section;el("showPlate").onchange=el("showRepair").onchange=section;
+for(const itm of items) el("chooser").add(new Option("Region "+itm.region.id,String(itm.region.id)));
+el("ct").hidden=el("layers").hidden=!packet.ct;
+if (packet.ct) {
+  write("rightTitle","Axial CT and sheet intersections");
+  write("rightNote","Same physical Z for both surfaces. Hide the curves to inspect the original pixels.");
+  el("field").closest("section").appendChild(el("graph"));
+}
+write("subtitle",items.length+" of "+packet.total+" proposals  ·  "+packet.shape.join(" × ")+" mesh  ·  "+(packet.ct?"With CT":"Geometry only"));
+write("hash",packet.sha);write("credit",packet.credit||"");
+view(0);
+document.body.dataset.ready="yes";
+</script>
+</body></html>
