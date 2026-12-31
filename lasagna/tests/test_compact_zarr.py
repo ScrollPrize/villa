@@ -336,6 +336,7 @@ def test_compact_lasagna_full_volume_matches_legacy(tmp_path, monkeypatch, with_
     def distance(**kwargs):
         events.append("distance")
         kwargs["output_level_arr"][:] = 91
+    monkeypatch.setattr(module, "_HAS_CUPY", True)
     monkeypatch.setattr(module, "_compute_pred_dt_slab", distance)
     source = tmp_path / "input.zarr"
     ZarrWriter.create(source, shape=shape, chunks=(4,4,4), dtype="uint8")[:] = 50

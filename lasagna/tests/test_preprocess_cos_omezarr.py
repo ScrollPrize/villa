@@ -1114,7 +1114,7 @@ class PreprocessCosOmezarrTests(unittest.TestCase):
 				array = ZarrWriter.open(next(Path(store).rglob(".zarray")).parent)
 				array[tuple(slice(0, c) for c in array.chunks)] = 1
 
-			fresh = root / "predict3d_scan.zarr"  # cleanup treats sibling ".predict3d_*" names as scratch
+			fresh = root / ".predict3d_scan.zarr"
 			self.assertTrue(kernels_used(fresh))
 			write_chunk(fresh)
 			_cleanup_predict3d_temp_files(root)
@@ -1208,6 +1208,41 @@ class PreprocessCosOmezarrTests(unittest.TestCase):
 				self.assertEqual(decide(device=device, output_exists=exists, marker_exists=marked,
 					keep_native=keep_native), expected)
 
+	@mock.patch("preprocess_cos_omezarr._HAS_CUPY", False)
+	@mock.patch("gpu_pause.gpu_pause_context", lambda: None)
+	def test_predict3d_missing_cupy_leaves_outputs_untouched(self):
+		with tempfile.TemporaryDirectory() as td, mock.patch.object(
+			LasagnaCosPredict3DAdapter, "load_model", return_value=_ConstantPredict3dModel(),
+		) as load_model:
+			root = Path(td)
+			scan = str(_write_zarr_array(root / "scan.zarr", (8, 8, 8)))
+			checkpoint = str(root / "model.pt")
+			torch.save({"patch_size": 8}, checkpoint)
+			provenance = root / "inference.json"
+			provenance.write_text('{"status": "completed"}')
+
+			with self.subTest("legacy CLI"):
+				with mock.patch("preprocess_cos_omezarr.open", create=True, side_effect=PermissionError), \
+					 self.assertRaisesRegex(ImportError, "pred-dt requires CuPy"):
+					cli_main([
+						"predict3d", "--input", scan, "--base-ref", scan, "--pred-dt", scan,
+						"--unet-checkpoint", checkpoint, "--device", "cpu", "--overlap", "0", "--border", "0",
+						"--output-format", "legacy", "--output", str(root / "run.lasagna.json"),
+					])
+				self.assertEqual(provenance.read_text(), '{"status": "completed"}')
+				self.assertFalse(list(root.glob("run*")))
+
+			with self.subTest("compact Python API"):
+				output = root / "new" / "run.zarr"
+				with self.assertRaisesRegex(ImportError, "pred-dt requires CuPy"):
+					run_preprocess_3d(
+						input_path=scan, base_ref=scan, pred_dt_path=scan,
+						output_path=str(output), unet3d_checkpoint=checkpoint, device="cpu",
+						crop_xyzwhd=None, tile_size=8, overlap=0, border=0,
+					)
+				self.assertFalse(output.parent.exists())
+			load_model.assert_not_called()
+
 	def _dispatch_predict3d_fixture(self, args):
 		"""Exercise real CLI provenance I/O; mock only expensive inference/procfs."""
 		with tempfile.TemporaryDirectory() as td, chdir(td):
@@ -1238,6 +1273,7 @@ class PreprocessCosOmezarrTests(unittest.TestCase):
 			self.assertTrue(provenance["artifacts"])
 			return run
 
+	@mock.patch("preprocess_cos_omezarr._HAS_CUPY", True)
 	def test_predict3d_cli_dispatch_preserves_legacy_args(self):
 		args = [
 			"predict3d",
@@ -1610,6 +1646,51 @@ class PreprocessCosOmezarrTests(unittest.TestCase):
 			self.assertTrue(ZarrWriter.open(Path(ny_path) / "1").chunk_exists((1, 0, 0)))
 			self.assertEqual(int(np.asarray(nx1[4, 0, 0])), 128)
 			self.assertEqual(int(np.asarray(ny1[4, 0, 0])), 128)
+
+	def test_predict3d_keeps_input_inside_legacy_temp_directory(self):
+		with tempfile.TemporaryDirectory() as td:
+			root = Path(td)
+			archive = root / ".tmp.saved.ome.zarr.0.0"
+			archive.mkdir()
+			scan = _write_zarr_array(archive / "scan.zarr", (8, 8, 8))
+			link = root / "input.zarr"
+			link.symlink_to(scan, target_is_directory=True)
+			self._run_predict3d_until_model_build(input_path=link, output_path=root / "run.zarr")
+			self.assertTrue(link.is_dir())
+
+	def test_predict3d_temp_cleanup_preserves_other_hidden_paths(self):
+		with tempfile.TemporaryDirectory() as td:
+			root = Path(td)
+			store = root / ".predict3d_scan.zarr"
+			store.mkdir()
+			backup = root / ".tmp.scan.ome.zarr.backup"
+			backup.mkdir()
+			files = [
+				store / ".zattrs", backup / ".zgroup",
+				root / ".predict3d_model.pt", root / ".predict3d_notes.tmp",
+				root / ".predict3d_pid0_notes_ch0_20261224.tmp",
+				root / ".predict3d_pid9999999999999_acc_fine.tmp",
+			]
+			for path in files:
+				path.write_bytes(b"keep")
+			link = root / ".predict3d_acc_fine.tmp"
+			link.symlink_to(files[0])
+			# A stale chunk directory and a stale rolling accumulator still go.
+			chunk = root / (".tmp.scan.ome.zarr.0.0.42." + "a" * 32)
+			chunk.mkdir()
+			acc = root / ".predict3d_pid0_run_acc_cos_ch0_abcdefgh.tmp"
+			acc.touch()
+			live = root / (f".tmp.old.ome.zarr.scan.ome.zarr.0.{os.getpid()}." + "b" * 32)
+			live.mkdir()
+
+			for finishing in (False, True):
+				_cleanup_predict3d_temp_files(root, remove_current_process=finishing)
+				self.assertFalse(chunk.exists())
+				self.assertFalse(acc.exists())
+				self.assertEqual(live.exists(), not finishing)
+				self.assertTrue(link.is_symlink())
+				for path in files:
+					self.assertEqual(path.read_bytes(), b"keep")
 
 	def test_predict3d_temp_cleanup_is_output_directory_wide(self):
 		with tempfile.TemporaryDirectory() as td:
@@ -2293,6 +2374,7 @@ class PreprocessCosOmezarrTests(unittest.TestCase):
 			old_raw = json.loads(backups[0].read_text(encoding="utf-8"))
 			self.assertIn("pred_dt", old_raw["groups"])
 
+	@mock.patch("preprocess_cos_omezarr._HAS_CUPY", True)
 	def test_predict3d_later_pred_dt_run_readds_manifest_group_and_reuses_output(self):
 		with tempfile.TemporaryDirectory() as td:
 			root = Path(td)
@@ -2429,6 +2511,123 @@ class ValidateLocalOutputTests(unittest.TestCase):
 				with self.subTest(input=str(input_path)):
 					with self.assertRaisesRegex(ValueError, "would overwrite the input"):
 						_validate_local_output(str(run), str(input_path))
+
+	def test_rejects_output_containing_an_intermediate_link(self):
+		from preprocess_cos_omezarr import _validate_local_output
+
+		with tempfile.TemporaryDirectory() as tmp:
+			root = Path(tmp)
+			volume = root / "scan.zarr"
+			volume.mkdir()
+			staging = root / ".run_pred_dt.staging.zarr"
+			staging.mkdir()
+			(staging / "level").symlink_to(volume, target_is_directory=True)
+			current = root / "current"
+			current.symlink_to(staging.name + "/level", target_is_directory=True)
+			with self.assertRaisesRegex(ValueError, "would overwrite the input"):
+				_validate_local_output(str(staging), str(current))
+			_validate_local_output(str(staging), str(volume))
+
+	@mock.patch("preprocess_cos_omezarr._HAS_CUPY", True)
+	def test_predict3d_protects_inputs_in_generated_stores(self):
+		for option, store in (
+			("--input", "run_cos.ome.zarr"),
+			("--base-ref", "run_grad_mag.ome.zarr"),
+			("--unet-checkpoint", "run_ny.ome.zarr"),
+			("--pred-dt", "run_pred_dt.ome.zarr"),
+			("--pred-dt", ".run_pred_dt.staging.zarr"),
+			("--provenance-context", "run_nx.ome.zarr"),
+			("--provenance-context", ".run_pred_dt.staging.zarr"),
+		):
+			with self.subTest(option=option, store=store), tempfile.TemporaryDirectory() as td:
+				root = Path(td)
+				compact = store.startswith(".")
+				destination = root / store
+				destination.mkdir()
+				scan = _write_zarr_array(root / "scan.zarr", (8, 8, 8))
+				checkpoint = root / "model.pt"
+				torch.save({"patch_size": 8}, checkpoint)
+				provenance = root / "inference.json"
+				provenance.write_text("{}")
+				inputs = {"--input": scan, "--base-ref": scan, "--unet-checkpoint": checkpoint}
+				source = checkpoint if option == "--unet-checkpoint" else scan
+				if option == "--provenance-context":
+					source = root / "context.json"
+					source.write_text('{"run_uuid": "previous"}')
+					if compact:
+						inputs["--pred-dt"] = scan
+				link = destination / source.name
+				link.symlink_to(source, target_is_directory=source.is_dir())
+				inputs[option] = link
+				args = [
+					"predict3d", "--output", str(root / ("run.zarr" if compact else "run.lasagna.json")),
+					"--output-format", "compact" if compact else "legacy",
+					"--device", "cpu", "--overlap", "0", "--border", "0",
+				]
+				for flag, path in inputs.items():
+					args.extend((flag, str(path)))
+				with mock.patch("gpu_pause.gpu_pause_context", return_value=None), self.assertRaisesRegex(
+					ValueError, "would overwrite the input",
+				):
+					cli_main(args)
+				self.assertTrue(link.is_symlink())
+				self.assertEqual(provenance.read_text(), "{}")
+				self.assertFalse((root / "run.zarr").exists())
+				self.assertFalse((root / "run_cos.ome.zarr" / ".zgroup").exists())
+
+	def test_predict3d_protects_context_at_resolved_manifest(self):
+		for compact in (False, True):
+			with self.subTest(compact=compact), tempfile.TemporaryDirectory() as td:
+				root = Path(td)
+				output = root / "run.lasagna.json"
+				# The default selects an existing legacy sidecar, otherwise run.zarr.
+				manifest = root / "run.zarr" / ".zattrs" if compact else output
+				manifest.parent.mkdir(exist_ok=True)
+				manifest.write_text('{"run_uuid": "previous"}')
+				context = root / "context.json"
+				context.symlink_to(manifest)
+				scan = _write_zarr_array(root / "scan.zarr", (8, 8, 8))
+				checkpoint = root / "model.pt"
+				torch.save({"patch_size": 8}, checkpoint)
+				args = [
+					"predict3d", "--input", str(scan), "--base-ref", str(scan),
+					"--output", str(output), "--unet-checkpoint", str(checkpoint),
+					"--device", "cpu", "--overlap", "0", "--border", "0",
+					"--provenance-context", str(context),
+				]
+				with self.assertRaisesRegex(ValueError, "would overwrite the input"):
+					cli_main(args)
+				self.assertEqual(context.read_text(), '{"run_uuid": "previous"}')
+				self.assertFalse((root / "inference.json").exists())
+
+	def test_predict3d_failure_preserves_provenance_context(self):
+		with tempfile.TemporaryDirectory() as td:
+			root = Path(td)
+			checkpoint = root / "model.pt"
+			torch.save({"patch_size": 8}, checkpoint)
+			provenance = root / "inference.json"
+			context = root / "context.json"
+			context.symlink_to(provenance.name)
+			original = '{"run_uuid": "previous"}'
+			provenance.write_text(original)
+			args = [
+				"predict3d", "--input", str(root / "missing.zarr"),
+				"--output", str(root / "run.zarr"), "--unet-checkpoint", str(checkpoint),
+				"--provenance-context", str(context),
+			]
+			with mock.patch.object(preprocess_wrapper, "InputLevel", side_effect=OSError("unreadable scan")) as reader:
+				with self.assertRaisesRegex(ValueError, "would overwrite the input"):
+					cli_main(args)
+				reader.assert_not_called()
+				self.assertEqual(context.read_text(), original)
+
+				# A separate context still allows the failed run to be recorded.
+				context.unlink()
+				context.write_text(original)
+				with self.assertRaisesRegex(OSError, "unreadable scan"):
+					cli_main(args)
+				self.assertEqual(context.read_text(), original)
+				self.assertEqual(json.loads(provenance.read_text())["status"], "failed")
 
 	def test_allows_separate_or_missing_outputs(self):
 		from preprocess_cos_omezarr import _validate_local_output

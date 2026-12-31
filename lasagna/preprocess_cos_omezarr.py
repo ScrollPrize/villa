@@ -5,7 +5,7 @@ _os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 del _os
 
 import argparse
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
 import math
@@ -355,13 +355,33 @@ def _pyrdown2d(arr: np.ndarray, *, factor: int) -> np.ndarray:
 	return out
 
 
-def _validate_local_output(output_path: str, *input_paths: str | None) -> None:
+class _InputOverwriteError(ValueError):
+	"""Refuse an output before publishing any files, including failure provenance."""
+
+
+def _input_prefixes(source: Path) -> Iterator[Path]:
+	# Resolving current -> staging/level -> scan skips the link in staging.
+	# Removing staging would still break current, even though scan survives.
+	pending = [source]
+	seen = set()
+	while pending:
+		path = pending.pop()
+		for prefix in (path, *path.parents):
+			if prefix in seen:
+				break
+			seen.add(prefix)
+			yield prefix
+			if prefix.is_symlink():
+				pending.append(prefix.parent.resolve() / prefix.readlink())
+
+
+def _input_at_path(output_path: str | Path, *input_paths: str | None) -> str | None:
 	if is_remote(os.fspath(output_path)):
-		return
+		return None
 	try:
 		destination_stat = Path(output_path).stat()
 	except FileNotFoundError:
-		return
+		return None
 
 	for input_path in input_paths:
 		if input_path is None or is_remote(os.fspath(input_path)):
@@ -369,13 +389,20 @@ def _validate_local_output(output_path: str, *input_paths: str | None) -> None:
 		source = Path(input_path).absolute()
 		# Overwrite can remove an ancestor, a symlink on the way, or the group whose consolidated
 		# metadata states the input. Compare filesystem identity for case aliases.
-		for prefix in (source, *source.parents):
+		for prefix in _input_prefixes(source):
 			resolved = prefix.resolve()
 			if any(
 				path.exists() and os.path.samestat(path.stat(), destination_stat)
 				for path in (resolved, *resolved.parents)
 			):
-				raise ValueError(f"output {output_path} would overwrite the input {input_path}")
+				return input_path
+	return None
+
+
+def _validate_local_output(output_path: str, *input_paths: str | None) -> None:
+	input_path = _input_at_path(output_path, *input_paths)
+	if input_path is not None:
+		raise _InputOverwriteError(f"output {output_path} would overwrite the input {input_path}")
 
 
 def run_preprocess(
@@ -757,6 +784,10 @@ def _edt_writer_proc(out_path, out_level, work_list, overlap, pZ, pY, pX,
 
 
 
+def _require_pred_dt_cupy() -> None:
+	if not _HAS_CUPY:
+		raise ImportError("pred-dt requires CuPy for GPU EDT")
+
 
 def _compute_pred_dt_slab(
 	*,
@@ -785,9 +816,7 @@ def _compute_pred_dt_slab(
 	order and runs GPU EDT, keeping the GPU saturated while I/O happens
 	in the background.
 	"""
-	if not _HAS_CUPY:
-		raise ImportError("pred-dt requires CuPy for GPU EDT")
-
+	_require_pred_dt_cupy()
 
 	_MAX_DT = 48
 	pZ, pY, pX = (int(v) for v in pred_zarr.shape)
@@ -1395,6 +1424,7 @@ def run_preprocess_3d(
 	product_accumulator_dtype: str = "float16",
 	output_format: str = "compact",
 	on_output_start: Callable[[], None] | None = None,
+	provenance_context: str | None = None,
 ) -> None:
 	"""Run 3D UNet inference and write .lasagna.json with OME-Zarr pyramids.
 
@@ -1407,6 +1437,8 @@ def run_preprocess_3d(
 	pred_dt (if provided) is stored at cos_scaledown resolution with signed
 	distance encoding: outside=[80,127], inside=[128,175], no data=0.
 	"""
+	if pred_dt_path:
+		_require_pred_dt_cupy()
 	if tile_size is None:
 		_ckpt_meta = torch.load(unet3d_checkpoint, map_location="cpu", weights_only=False)
 		if not isinstance(_ckpt_meta, dict) or _ckpt_meta.get("patch_size") is None:
@@ -1435,6 +1467,32 @@ def run_preprocess_3d(
 	from lasagna.compact_zarr import CompactOutputAdapter, resolve_output
 	output_location, output_format = resolve_output(output_path, output_format)
 	output_path = str(output_location)
+
+	out_dir = os.path.dirname(os.path.abspath(output_path))
+
+	# Derive zarr name prefix from JSON filename: "s5.lasagna.json" → "s5_"
+	json_stem = os.path.basename(output_path).removesuffix(".lasagna.json").removesuffix(".zarr")
+	prefix = f"{json_stem}_" if json_stem else ""
+
+	cos_omezarr_path = os.path.join(out_dir, f"{prefix}cos.ome.zarr")
+	gm_omezarr_path = os.path.join(out_dir, f"{prefix}grad_mag.ome.zarr")
+	nx_omezarr_path = os.path.join(out_dir, f"{prefix}nx.ome.zarr")
+	ny_omezarr_path = os.path.join(out_dir, f"{prefix}ny.ome.zarr")
+	dt_omezarr_path = os.path.join(out_dir, f"{prefix}pred_dt.ome.zarr") if pred_dt_path else None
+	if dt_omezarr_path and output_format == "compact":
+		# Resumable scratch only; the authoritative pred_dt joins the packed chunk.
+		dt_omezarr_path = os.path.join(out_dir, f".{prefix}pred_dt.staging.zarr")
+
+	# Legacy channel stores can be recreated on a shape mismatch. Compact
+	# inference removes the temporary pred_dt store when it finishes.
+	inputs = (input_path, base_ref, pred_dt_path, unet3d_checkpoint, provenance_context)
+	manifest = os.path.join(output_path, ".zattrs") if output_format == "compact" else output_path
+	_validate_local_output(manifest, *inputs)
+	if output_format == "legacy":
+		for store in (cos_omezarr_path, gm_omezarr_path, nx_omezarr_path, ny_omezarr_path):
+			_validate_local_output(store, *inputs)
+	if dt_omezarr_path:
+		_validate_local_output(dt_omezarr_path, *inputs)
 
 	# The caller may hand over an already opened level (the CLI does); otherwise open one here.
 	owned_input_level = input_level is None
@@ -1495,12 +1553,7 @@ def run_preprocess_3d(
 		flush=True,
 	)
 
-	out_dir = os.path.dirname(os.path.abspath(output_path))
 	os.makedirs(out_dir, exist_ok=True)
-
-	# Derive zarr name prefix from JSON filename: "s5.lasagna.json" → "s5_"
-	json_stem = os.path.basename(output_path).removesuffix(".lasagna.json").removesuffix(".zarr")
-	prefix = f"{json_stem}_" if json_stem else ""
 
 	# Output dimensions for each resolution
 	cos_sd = max(1, int(cos_scaledown))
@@ -1607,16 +1660,6 @@ def run_preprocess_3d(
 					f"Check --base-ref or ensure the input zarr group has level 0."
 				)
 
-	# --- Create OME-Zarr outputs ---
-	cos_omezarr_path = os.path.join(out_dir, f"{prefix}cos.ome.zarr")
-	gm_omezarr_path = os.path.join(out_dir, f"{prefix}grad_mag.ome.zarr")
-	nx_omezarr_path = os.path.join(out_dir, f"{prefix}nx.ome.zarr")
-	ny_omezarr_path = os.path.join(out_dir, f"{prefix}ny.ome.zarr")
-	dt_omezarr_path = os.path.join(out_dir, f"{prefix}pred_dt.ome.zarr") if pred_dt_path else None
-	if dt_omezarr_path and output_format == "compact":
-		# Resumable scratch only; the authoritative pred_dt joins the packed chunk.
-		dt_omezarr_path = os.path.join(out_dir, f".{prefix}pred_dt.staging.zarr")
-
 	predict_adapter = LasagnaCosPredict3DAdapter(
 		checkpoint=unet3d_checkpoint,
 		tile_size=tile_size,
@@ -1719,7 +1762,12 @@ def run_preprocess_3d(
 					raise _MPSResumeRequired()
 	if on_output_start is not None:
 		on_output_start()
-	_removed_tmp = _cleanup_predict3d_temp_files(out_dir, prefix)
+
+	# An input can itself use a legacy temporary name or sit inside one.
+	def is_input(path: Path) -> bool:
+		return _input_at_path(path, *inputs) is not None
+
+	_removed_tmp = _cleanup_predict3d_temp_files(out_dir, prefix, is_input=is_input)
 	if _removed_tmp > 0:
 		print(f"[predict3d] removed {_removed_tmp} stale temp path(s) from {out_dir}", flush=True)
 	if output_format == "compact":
@@ -1919,7 +1967,7 @@ def run_preprocess_3d(
 		_gpu_ctx.__exit__(None, None, None)
 	if dt_omezarr_path and output_format == "compact":
 		_remove_path_quiet(dt_omezarr_path)
-	_cleanup_predict3d_temp_files(out_dir, prefix, remove_current_process=True)
+	_cleanup_predict3d_temp_files(out_dir, prefix, remove_current_process=True, is_input=is_input)
 	print(f"[predict3d] done. manifest: {output_path}", flush=True)
 	return
 
@@ -2669,7 +2717,7 @@ def main_predict3d(argv: list[str] | None = None) -> int:
 		help="Source volume to base (VC3D) coordinate factor.")
 	p.add_argument("--crop", "--crop-xyzwhd", dest="crop_xyzwhd", type=int, nargs=6, default=None,
 		metavar=("X", "Y", "Z", "W", "H", "D"), help="Crop region: x y z w h d.")
-	p.add_argument("--pred-dt", default=None, help="Prediction zarr for distance-to-surface channel.")
+	p.add_argument("--pred-dt", default=None, help="Prediction zarr for the distance-to-surface channel (requires CuPy).")
 	p.add_argument("--device", default=None,
 		help='Device, e.g. "cuda", "mps" or "cpu" (default: cuda if available, else mps, else cpu).')
 	p.add_argument("--devices", default=None,
@@ -2742,6 +2790,9 @@ def main_predict3d(argv: list[str] | None = None) -> int:
 		p.error("--input-cache-gib must be finite and >= 0")
 	if int(args.input_io_threads) <= 0:
 		p.error("--input-io-threads must be > 0")
+	# Reject before the failure handler can replace a completed inference.json.
+	if args.pred_dt:
+		_require_pred_dt_cupy()
 
 	try:
 		from inference_provenance import (
@@ -2765,6 +2816,11 @@ def main_predict3d(argv: list[str] | None = None) -> int:
 	output_manifest, args.output_format = resolve_output(args.output, args.output_format)
 	args.output = str(output_manifest)
 	provenance_path = output_manifest.parent / "inference.json"
+	# Even a failed input open writes inference.json beside the output.
+	_validate_local_output(
+		str(provenance_path), args.input, args.base_ref, args.pred_dt,
+		args.unet_checkpoint, args.provenance_context,
+	)
 	context = load_context(args.provenance_context)
 	provenance = base_document(artifact_kind="lasagna", context=context)
 	checkpoint_payload = torch.load(args.unet_checkpoint, map_location="cpu", weights_only=True)
@@ -2881,6 +2937,7 @@ def main_predict3d(argv: list[str] | None = None) -> int:
 		read_ahead_tiles=int(args.read_ahead_tiles),
 		input_level=input_level,
 		on_output_start=lambda: write_provenance(provenance_path, provenance),
+		provenance_context=args.provenance_context,
 		)
 		input_level.close()
 		provenance["inference"]["input"]["final_stats"] = input_level.snapshot()
@@ -2889,7 +2946,7 @@ def main_predict3d(argv: list[str] | None = None) -> int:
 			provenance, path=provenance_path, status="completed",
 			manifest_path=output_manifest,
 		)
-	except _MPSResumeRequired:
+	except (_MPSResumeRequired, _InputOverwriteError):
 		raise
 	except BaseException as error:
 		if input_level is not None:

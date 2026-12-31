@@ -14,11 +14,12 @@ import os
 from pathlib import Path
 import pickle
 import queue
+import re
 import shutil
 import sys
 import tempfile
 import time
-from typing import Any, Iterable, Iterator, Mapping, Protocol, Sequence, runtime_checkable
+from typing import Any, Callable, Iterable, Iterator, Mapping, Protocol, Sequence, runtime_checkable
 
 import numpy as np
 import torch
@@ -934,7 +935,8 @@ def _pid_is_running(pid: int) -> bool:
 		os.kill(int(pid), 0)
 	except ProcessLookupError:
 		return False
-	except PermissionError:
+	except (PermissionError, OverflowError):
+		# If the PID cannot be checked, leave the path alone.
 		return True
 	except OSError:
 		return False
@@ -945,7 +947,7 @@ def _predict3d_temp_pid(name: str) -> int | None:
 	"""Best-effort pid extraction from predict3d temp artifact names."""
 	if name.startswith(".tmp."):
 		marker = ".ome.zarr."
-		pos = name.find(marker)
+		pos = name.rfind(marker)
 		if pos >= 0:
 			tail = name[pos + len(marker):].split(".")
 			if len(tail) >= 3 and tail[1].isdigit():
@@ -963,6 +965,7 @@ def _cleanup_predict3d_temp_files(
 	prefix: str = "",
 	*,
 	remove_current_process: bool = False,
+	is_input: Callable[[Path], bool] | None = None,
 ) -> int:
 	"""Remove stale predict3d temp files/dirs in one predict3d output directory.
 
@@ -978,15 +981,26 @@ def _cleanup_predict3d_temp_files(
 	removed = 0
 	for child in root.iterdir():
 		name = child.name
-		is_tmp_chunk = name.startswith(".tmp.") and ".ome.zarr." in name
-		is_tmp_acc = name.startswith(".predict3d_")
-		if is_tmp_chunk or is_tmp_acc:
+		# A hidden input or completed store can share either prefix. Only
+		# remove legacy chunk directories and accumulator backing files.
+		is_tmp_chunk = name.startswith(".tmp.") and re.fullmatch(
+			r"\.tmp\..+\.ome\.zarr\.\d+\.\d+(?:\.(?:\d+\.)?[0-9a-f]{32})?", name,
+		)
+		is_tmp_acc = name.startswith(".predict3d_") and re.fullmatch(
+			r"\.predict3d_(?:(?:.*_)?(?:acc|wsum)_(?:fine|coarse)(?:_[a-z0-9_]{8})?"
+			r"|pid\d+_(?:.*_)?(?:acc_\w+|wsum_(?:fine|coarse)|weight_sd\d+)_ch\d+_[a-z0-9_]{8})\.tmp", name,
+		)
+		if (is_tmp_chunk and child.is_dir()) or (is_tmp_acc and child.is_file()):
+			if child.is_symlink():
+				continue
 			pid = _predict3d_temp_pid(name)
 			if (
 				pid is not None
 				and _pid_is_running(pid)
 				and not (remove_current_process and pid == os.getpid())
 			):
+				continue
+			if is_input is not None and is_input(child):
 				continue
 			removed += int(_remove_path_quiet(child))
 	return removed
