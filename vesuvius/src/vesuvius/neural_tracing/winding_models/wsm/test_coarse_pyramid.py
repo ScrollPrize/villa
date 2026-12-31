@@ -8,7 +8,8 @@ import numpy as np
 import pytest
 import torch
 
-from . import context_figures, losses_v15, model as atlas_model, train, val_overlap
+from . import context_figures, model as atlas_model, train, val_overlap
+from .losses import v15 as losses_v15
 
 
 def _tiny_coarse_pyramid(**overrides) -> atlas_model.AtlasV9Model:

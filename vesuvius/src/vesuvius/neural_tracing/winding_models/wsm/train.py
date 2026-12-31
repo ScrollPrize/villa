@@ -35,8 +35,9 @@ import torch.distributed as dist
 from torch.nn.parallel import DistributedDataParallel as DDP
 from torch.utils.data import DataLoader, Subset
 
-from vesuvius.neural_tracing.winding_models.wsm import losses_v15, neighbors, val_overlap, val_pairs
-from vesuvius.neural_tracing.winding_models.wsm.ct_augmentation import NativeCTAugment
+from vesuvius.neural_tracing.winding_models.wsm import neighbors, val_overlap, val_pairs
+from vesuvius.neural_tracing.winding_models.wsm.augmentation import NativeCTAugment
+from vesuvius.neural_tracing.winding_models.wsm.losses import v15 as losses_v15
 from vesuvius.neural_tracing.winding_models.wsm.context_figures import save_context_figure
 from vesuvius.neural_tracing.winding_models.wsm.certify_wrap_ids import (
     draw_sheet_contours_on_ax,

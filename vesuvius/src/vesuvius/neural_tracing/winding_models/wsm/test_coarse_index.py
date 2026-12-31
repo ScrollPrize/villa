@@ -4,7 +4,8 @@ import pytest
 import torch
 from vc_reader import tifxyz
 
-from . import dataset, losses_v15
+from . import dataset
+from .losses import v15 as losses_v15
 from .coarse_index import crop_origin
 
 

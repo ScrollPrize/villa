@@ -7,8 +7,8 @@ import numpy as np
 import pytest
 import torch
 
-from . import dataset, infer_v15, losses_v15, neighbors, train
-from .losses import integer_crossing_slope_loss
+from . import dataset, infer_v15, neighbors, train
+from .losses import integer_crossing_slope_loss, v15 as losses_v15
 from .model import V15
 
 BASE_V15_CFG = {

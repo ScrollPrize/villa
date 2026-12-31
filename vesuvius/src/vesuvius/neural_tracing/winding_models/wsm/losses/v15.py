@@ -8,7 +8,7 @@ import torch
 from torch.nn import functional as F
 
 from vesuvius.neural_tracing.winding_models.kernels.upsample import trilinear_upsample_3d
-from .model import (
+from ..model import (
     apply_oh_to_Q,
     apply_oh_to_vol,
     invert_oh_to_Q,
@@ -16,8 +16,8 @@ from .model import (
     normal_to_Q,
     sample_grouped_3d,
 )
-from .neighbors import sheet_position
-from .losses import (
+from ..neighbors import sheet_position
+from .base import (
     _crossing_hinge,
     _integer_targets,
     _normal_probes,
