@@ -94,6 +94,9 @@ void verify(bool gpu) {
             for(std::size_t i=0;i<out.size();++i){CHECK(!out[i] || input[i]);if(border && (!(i%w)||i%w==w-1||((i/w)%h)==0||((i/w)%h)==h-1))CHECK(out[i]==input[i]);}
             for(std::size_t z=0;z<2;++z)skeleton(input.data()+z*n,again.data()+z*n,h,w,1,method,border);
             CHECK(out==again);
+            auto shifted=input;shifted.push_back(0);
+            skeleton(shifted.data(),shifted.data()+1,h,w,2,method,border);
+            CHECK(std::equal(out.begin(),out.end(),shifted.begin()+1));
 #ifdef VC_READER_CUDA
             if(gpu){cuda::skeleton(input.data(),gpuOut.data(),h,w,2,method,border);CHECK(out==gpuOut);}
 #endif

@@ -284,12 +284,14 @@ def run_chunk(u8, ref_u8):
                ('scipy label per slice', lambda: per_slice(lambda s: ndi.label(s, structure=np.ones((3, 3)))[0], mask3))],
          note='vc called per slice from Python (no batched 2D labelling entry); cv2 numbers components in a different order')
     sk_out = None if args.skip_cuda else cuda.empty(mask3_u8.shape, np.uint8)
-    case('Skeletonize Zhang–Suen', D2, lambda: thinning.skeletonize(mask3_u8, preserve_border=False),
+    case('Skeletonize Zhang–Suen', D2,
+         lambda: per_slice(lambda s: thinning.skeletonize(s, preserve_border=False), mask3_u8),
          lambda d: (thinning.skeletonize_into(d, sk_out, backend='cuda', preserve_border=False), sk_out)[1], [mask3_u8],
          [('skimage thin per slice', lambda: per_slice(lambda s: morphology.thin(s).astype(np.uint8) * 255, mask3)),
           ('skimage skeletonize per slice', lambda: per_slice(lambda s: morphology.skeletonize(s).astype(np.uint8) * 255, mask3))],
          vc_upload=lambda: (lambda d, o: (thinning.skeletonize_into(d, o, backend='cuda', preserve_border=False), o.numpy())[1])(
-             cuda.asarray(mask3_u8), cuda.empty(mask3_u8.shape, np.uint8)))
+             cuda.asarray(mask3_u8), cuda.empty(mask3_u8.shape, np.uint8)),
+         note='vc CPU called per slice to keep execution single-threaded')
     case('Manhattan distance (uint8)', D2,
          lambda: np.stack([thinning.manhattan_distance(s) for s in mask3_u8]),
          refs=[('cv2 distanceTransform L1', lambda: per_slice(lambda s: np.minimum(cv2.distanceTransform(s, cv2.DIST_L1, 3), 255), mask3_u8))],
