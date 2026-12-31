@@ -1,7 +1,7 @@
 # Legacy Winding Models (Inference Only)
 
 This package preserves **inference-only** loaders and volume/patch runners for
-published Hugging Face checkpoints so the active `atlas_surface` v14 codebase
+published Hugging Face checkpoints so the active `wsm` v14 codebase
 stays clean and focused. Training code for these legacy architectures is not
 maintained here.
 
