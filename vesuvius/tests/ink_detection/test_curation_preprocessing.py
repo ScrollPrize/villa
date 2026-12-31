@@ -6,6 +6,7 @@ import concurrent.futures
 import json
 import multiprocessing as mp
 from pathlib import Path
+import tempfile
 from unittest.mock import patch
 
 import numpy as np
@@ -230,6 +231,54 @@ def test_merge_predictions_exports_expected_values_reruns_and_rejects_invalid_in
         merge_predictions.main(
             [str(nonfinite), "--workers", "1", "--direction", "forward"]
         )
+
+
+@pytest.mark.parametrize("write_fails", [False, True])
+def test_merge_predictions_unmaps_scratch_files_before_deleting_them(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    write_fails: bool,
+) -> None:
+    preds = tmp_path / "preds"
+    scratch = tmp_path / "scratch"
+    preds.mkdir()
+    scratch.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(scratch))
+    files = [preds / f"model_{name}_forward.tif" for name in "ab"]
+    for path in files:
+        tifffile.imwrite(path, np.zeros((8, 8), dtype=np.uint8), compression="deflate")
+
+    mappings: list[np.memmap] = []
+
+    class TrackedMemmap(np.memmap):
+        def __new__(cls, *args: object, **kwargs: object) -> np.memmap:
+            mappings.append(super().__new__(cls, *args, **kwargs))
+            return mappings[-1]
+
+    # Refuse to delete a mapped file on every platform, as Windows does.
+    unlink = Path.unlink
+
+    def unlink_like_windows(path: Path, missing_ok: bool = False) -> None:
+        if any(Path(m.filename) == path.resolve() and not m._mmap.closed for m in mappings):
+            raise PermissionError(32, "file is still mapped", str(path))
+        unlink(path, missing_ok=missing_ok)
+
+    monkeypatch.setattr(np, "memmap", TrackedMemmap)
+    monkeypatch.setattr(Path, "unlink", unlink_like_windows)
+    output = preds / "merged.tif"
+    if write_fails:
+        def fail(*_: object) -> None:
+            raise OSError("disk full")
+
+        monkeypatch.setattr(merge_predictions, "write_prediction_image", fail)
+        with pytest.raises(OSError, match="disk full"):
+            merge_predictions.merge_prediction_files(files, output, merge_method="soft_mean")
+    else:
+        merge_predictions.merge_prediction_files(files, output, merge_method="soft_mean")
+
+    assert len(mappings) == 3
+    assert list(scratch.iterdir()) == []
+    assert output.exists() is not write_fails
 
 
 @pytest.mark.parametrize(
