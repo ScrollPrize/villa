@@ -58,6 +58,30 @@ volumes. Each channel appears separately in the volume dropdown, but the source
 location, decoded cache, and annotation coordinate frame remain shared. No
 channel files are generated. Older entries without this list remain unchanged.
 
+### Reference frame
+
+All volumes of a project are shown in one frame: the full-resolution voxels of
+its highest-resolution volume (smallest full-resolution voxel size; the first
+by volume ID among equals or when none states a size). This reference frame
+is the world of every view, the target of every store query and the
+coordinates new objects are stored in. It does not depend on which volume a
+view shows: the main selection, the annotation views' own volume selector and
+a volume's working level only choose the image.
+
+Every other volume is placed in the reference frame by a registration,
+resolved through the store's transforms (its `volume_transform` records and
+route choices, the catalog's registrations and the Lasagna relations: a
+Lasagna volume is its manifest's base shape scaled down, with no offset). A
+volume no registration places is still shown, at the identity, marked with
+`!` in the volume selectors; the item's tooltip states why. Stored objects
+keep the frame they were made in (`meta.coordinates`) and are read into the
+reference frame through the same transforms.
+
+`vc::project::referenceVolume` chooses the frame, `CState::annotationVolume()`
+holds it, `CState::volumePlacement()` / `volumeBounds()` give a volume's
+placement and box in it, and `OpenedVolumes::Level::grid()` / `index()` map
+reference points to a level's indices for sampling.
+
 External resources may use absolute paths. Relative local paths resolve against
 the project-file directory. Remote URLs
 remain URLs. Resource entries and view settings belong to the project file;

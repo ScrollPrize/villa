@@ -553,8 +553,9 @@ int main(int argc, char** argv)
         4,
         5,
         6);
-    require(statusBar.currentMessage().contains(QStringLiteral("made by a Lasagna fit")),
-            "Re-optimize should reject a surface without a Lasagna model");
+    // The panel does not judge the config: the request goes out without a model and the service rejects it.
+    require(!g_lastLasagnaOptimizationRequest[QStringLiteral("job_spec")].toObject().contains(QStringLiteral("model")),
+            "Re-optimize of a surface without a Lasagna model should send no model");
 
     state.setSurface("segmentation", surface, true);
 

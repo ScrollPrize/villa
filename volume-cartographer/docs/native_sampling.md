@@ -95,6 +95,13 @@ creating directories:
 4. `$HOME/.VC3D/remote_cache`.
 
 Malformed explicit configuration fails rather than silently falling back.
+
+Tools and pipelines never set a root of their own: no config key or flag names a cache directory (the former
+`remote_cache`, `caches.remote_cache`, `remote_cache_dir`, `remote_cache_root`, `cache_root` and
+`--remote-cache-dir` settings are errors), so every run shares the one global root above and cached data is never
+duplicated or hidden in a per-run directory. Tests isolate their cache with their own `VC3D_CONFIG_DIR` and
+`cache.json`. The library parameters (`remote_cache_root`, `ProcessCacheSettings::diskRoot`) remain for that
+mechanism only.
 Remote groups with explicit keys sign `s3://` requests; otherwise public
 buckets are read anonymously and other buckets with discovered AWS
 credentials when the dataset allows it. A remote manifest is downloaded once under

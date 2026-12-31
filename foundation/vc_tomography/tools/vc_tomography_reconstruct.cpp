@@ -43,7 +43,10 @@
 // line every --fetch_report SECONDS (default 30; 0: none) says what has been fetched.
 // --scans NAME ...: the scans are taken from these folders below PROJECTIONS alone (each searched for the scans it
 // holds), so that PROJECTIONS may hold more than this acquisition: a session's RAW_DATA, each scan in a folder of
-// its own (--scans <base>_HA <base>_TA). Without it, all scans below PROJECTIONS make one acquisition.
+// its own (--scans <base>_HA <base>_TA). Without it, all scans below PROJECTIONS make one acquisition. Folders of
+// one scan each are taken in the order given, the first the main scan (HA), then TA, TA2, ..., whatever the scans are
+// named (a retake: --scans HA TA for PHerc0800's .._HA_0001 and .._TA_B_0001); they must be compatible and at
+// different lateral positions.
 // --projection_store STORE.zarr --reduce R: the frames, darks and flats are read from a projection store at its
 // level R (1, 2, 3: a half, a quarter, an eighth of the detector), PROJECTIONS then holding the scans' master files
 // alone; the slices are of those frames (pixels 2^R times the stored ones), and of each scan the frames the
@@ -109,6 +112,7 @@ const Spec& option_spec() {
                                {"config", 1, 's'},         {"n_slices", 1, 'i'},       {"range", 2, 'f'},           {"object_extent", 2, 'f'},
                                {"fractions", -1, 'f'},     {"z", 2, 'i'},              {"heights", 2, 'i'},         {"roi", 4, 'i'},
                                {"format", 1, 's'},         {"uint8", 0, 'b'},          {"uint8_only", 0, 'b'},      {"u8_window", 2, 'f'},
+                               {"u8_kept_min", 1, 'i'},
                                {"bbox", 4, 'i'},           {"reference_volume", 1, 's'}, {"reference_scale", 1, 'i'}, {"reference_cache", 1, 's'},
                                {"chunk", 1, 'i'},          {"zarr_chunks", 3, 'i'},    {"levels", 1, 'i'},          {"compression", 1, 's'},
                                {"u8_compression", 1, 's'}, {"u8_delta3d_preset", 1, 's'}, {"tag", 1, 's'},          {"out_root", 1, 's'},
@@ -130,7 +134,7 @@ int usage() {
     std::fprintf(stderr,
                  "usage: vc_tomography_reconstruct [PROJECTIONS] [--config FILE] [-n N] [--range R0 R1] [--object_extent A B] [--fractions F ...]\n"
                  "                           [--z Z0 Z1 | --heights H0 H1] [--roi X0 X1 Y0 Y1] [--bbox X0 X1 Y0 Y1] [--format zarr|tiff]\n"
-                 "                           [--uint8] [--uint8_only] [--u8_window LO HI] [--reference_volume ZARR] [--reference_scale LEVEL]\n"
+                 "                           [--uint8] [--uint8_only] [--u8_window LO HI] [--reference_volume ZARR] [--reference_scale LEVEL] [--u8_kept_min V]\n"
                  "                           [--reference_cache DIR] [--chunk N] [--zarr_chunks CZ CY CX] [--levels N] [--compression none|zlib]\n"
                  "                           [--u8_compression vc-delta3d|none|zlib] [--u8_delta3d_preset fast|medium|slow|slower|delta]\n"
                  "                           [--tag TAG] [--out_root DIR] [--previews] [--overwrite] [--set KEY=VALUE ...] [--device cuda|cpu]\n"
@@ -282,6 +286,7 @@ struct Run {
     std::string out;
     Json manifest;
     std::array<double, 2> window{};
+    std::uint8_t u8_kept_min = 0;                  // least value of what the reference volume keeps
     std::unique_ptr<ReferenceMask> reference;
     std::optional<SliceRoi> roi, bbox;
     int N = 0, lo = 0, hi = 0;
@@ -320,6 +325,7 @@ struct Run {
             o.f32 = img.data();
             o.u8 = u8.data();
             o.u8_lo = window[0], o.u8_hi = window[1];
+            o.u8_kept_min = u8_kept_min;
             o.u8_zero_outside = false;  // (single slices keep their values outside the reconstruction disk)
             if (reference) o.u8_mask = reference->read(z, z + 1, area);
             o.region = bbox;
@@ -408,6 +414,7 @@ struct Run {
         Json u8_attrs = provenance;
         u8_attrs.set("vc_tomography_uint8_window", Json::list().add(Json::of(window[0])).add(Json::of(window[1])));
         if (reference) u8_attrs.set("vc_tomography_reference_volume", reference_description(*reference));
+        if (u8_kept_min) u8_attrs.set("vc_tomography_uint8_kept_min", Json::whole_number(u8_kept_min));
         const auto t_all = std::chrono::steady_clock::now();
         // (before the outputs are opened: --overwrite clears an existing store, and a refused run must leave it whole)
         auto rec = r->reconstructor();
@@ -507,6 +514,7 @@ struct Run {
                     if (u8_to) o.u8_sink = u8_to;
                     else vol8.resize(px), o.u8 = vol8.data();
                     o.u8_lo = window[0], o.u8_hi = window[1];
+                    o.u8_kept_min = u8_kept_min;
                     o.u8_zero_outside = rec->config().clip_outer_circle;
                 }
                 o.sink_z = c0 - h0 + (z0 - vol0);
@@ -903,6 +911,11 @@ int run(int argc, char** argv) {
     if (a.flag("uint8_only")) merge(Json::dict().set("uint8", Json::of_bool(true)));
     a.all = all;
     if (a.get("reference_volume") && !a.flag("uint8")) fail("--reference_volume masks the uint8 output: add --uint8 or --uint8_only");
+    if (a.get("u8_kept_min")) {
+        if (a.number("u8_kept_min") < 0 || a.number("u8_kept_min") > 255) fail("--u8_kept_min must be 0..255");
+        if (!a.get("reference_volume")) fail("--u8_kept_min is the least value of what --reference_volume keeps: give that too");
+        if (a.get("bbox")) fail("--u8_kept_min takes no --bbox: what lies outside it is 0 without being masked out");
+    }
     const std::string device = a.text("device");
     const Device dev = parse_device(device);
 
@@ -954,6 +967,7 @@ int run(int argc, char** argv) {
     std::tie(run.lo, run.hi) = r.doable();
     run.N = r.reconstructor()->grid_size();
     run.window = a.get("u8_window") ? std::array<double, 2>{a.numbers("u8_window")[0], a.numbers("u8_window")[1]} : display_window(r.mode());
+    if (a.get("u8_kept_min")) run.u8_kept_min = static_cast<std::uint8_t>(a.number("u8_kept_min"));
     const Json info = Json::parse(r.info());
     say("setup " + fmt("%.1f", since(t0)) + "s: doable view heights [" + std::to_string(run.lo) + ", " + std::to_string(run.hi) + ") (z 0.." +
         std::to_string(run.hi - run.lo - 1) + "), rotation axis " + fmt("%.3f", r.rot_center()) + ", grid " + std::to_string(run.N) + ", margin " +
@@ -999,6 +1013,7 @@ int run(int argc, char** argv) {
                        .set("doable_view_heights", Json::list().add(Json::whole_number(run.lo)).add(Json::whole_number(run.hi)))
                        .set("doable_z", Json::list().add(Json::whole_number(0)).add(Json::whole_number(run.hi - run.lo)))
                        .set("slices", Json::list());
+    if (run.u8_kept_min) run.manifest.put("uint8_kept_min", Json::whole_number(run.u8_kept_min));
     if (range_mode) run.range_mode();
     else run.fractions_mode();
     say("done in " + fmt("%.0f", since(t0)) + "s -> " + outdir);

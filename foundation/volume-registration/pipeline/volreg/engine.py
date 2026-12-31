@@ -11,7 +11,7 @@ stage is
     failed    its last job failed; the stamp keeps the error and the log
     ready     everything it needs is done, and it is automatic
     waiting   everything it needs is done, and a person is next
-    blocked   something it needs is not done
+    blocked   something it needs, or runs after, is not done
 
 A human stage is done when its answers say so (see `Stage.complete`); its digest is the
 digest of its `identity` -- what the person decided, and nothing else: the answers, not the
@@ -29,6 +29,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 import traceback
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -45,6 +46,9 @@ class Stage:
     name: str
     title: str
     needs: tuple = ()
+    # Stages that must be done before this one runs, though it does not rest on their output:
+    # a change to them never makes it stale.
+    after: tuple = ()
     # Automatic: `run(pair, params)` does the work and returns the paths it wrote, relative
     # to the pair. Human: None, and `complete(pair, params)` says whether the answers suffice.
     run: Optional[Callable] = None
@@ -90,7 +94,7 @@ def code_version():
 class Pipeline:
     """The stages of one pair, over its folder."""
 
-    def __init__(self, directory, stages, params=None):
+    def __init__(self, directory, stages, params=None, *, params_file=None):
         self.directory = Path(directory)
         self.record = rec.Record(self.directory)
         self.stages = {stage.name: stage for stage in stages}
@@ -100,6 +104,8 @@ class Pipeline:
                 if self.order.index(need) >= self.order.index(stage.name):
                     raise ValueError(f"{stage.name} needs {need}, which must come before it")
         self.params = params or {}
+        self.params_file = params_file
+        self._reload_params()
 
     # ---------------------------------------------------------------------- the files
 
@@ -125,6 +131,11 @@ class Pipeline:
 
     def log_path(self, name):
         return self.work("stages", f"{name}.log")
+
+    def _reload_params(self):
+        if self.params_file is not None:
+            self.params = self.record.read(self.params_file) if self.record.exists(self.params_file) else {}
+            self.params.pop("schema", None)
 
     def stage_params(self, name):
         return self.stages[name].params | self.params.get(name, {})
@@ -175,6 +186,8 @@ class Pipeline:
                           DONE if stamp.get("inputs") == self.inputs(name) else STALE)
             else:
                 result = READY if needs_done else BLOCKED
+            if result in (READY, STALE) and any(self.state(other, memo) != DONE for other in stage.after):
+                result = BLOCKED
         memo[name] = result
         return result
 
@@ -240,6 +253,26 @@ class Pipeline:
         for name in started:
             launch(name)
         return states, started
+
+    def run_through(self, launch, poll_s=1.0):
+        """Run stages until a person is next, everything is done or a stage failed, and return
+        the states then. `launch(name)` starts one and returns its process; the process must
+        not start the stages after it, which is done here. A stage that failed on what it needs
+        now is not tried again, and the ones beside it run to their end."""
+        jobs = {}
+        while True:
+            finished = [name for name, job in jobs.items() if job.poll() is not None]
+            self._reload_params()
+            for name in finished:
+                if jobs.pop(name).returncode and self.state(name) != FAILED:
+                    raise RuntimeError(f"the job of {name} ended without a result; see {self.log_path(name)}")
+            states = self.states()
+            for name in self.order:
+                if name not in jobs and not self.stages[name].human and states[name] in (READY, STALE):
+                    jobs[name] = launch(name)
+            if not jobs and RUNNING not in states.values():
+                return states
+            time.sleep(poll_s)
 
     def adopt_needs(self, name, reason):
         """After a change to what a stage needs (not to what it does), take its finished

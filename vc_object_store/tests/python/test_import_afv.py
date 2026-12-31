@@ -321,7 +321,8 @@ def test_native_uuid_dispatch_combined_and_store_reference(tmp_path, packed):
                                                 length_units='base_voxels', winding_units='turns', endpoint_order='canonical',
                                                 arc_encoding='float32-le', direction_encoding='lasagna-xy-u8-hemisphere-i8',
                                                 connector_direction='a_to_b', winding_scale=16,
-                                                winding_code_offset=1, winding_invalid_code=0)
+                                                winding_code_offset=1, winding_invalid_code=0,
+                                                angle_units='degrees', angle_scale=2, angle_code_offset=1, angle_invalid_code=0)
                         else:
                             assert info == dict(source_uuid=metadata['uuid'], fiber_count=2, point_count=262)
                     for (uuid,) in db.execute('SELECT uuid FROM objects'):

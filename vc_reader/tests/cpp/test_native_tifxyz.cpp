@@ -291,6 +291,15 @@ int main()
                 CHECK(tagged.storageFromArray() && std::abs(tagged.storageFromArray()->forward(0, 0) - 12.7) < 1e-6);
                 sources::ImageFile untagged(path.string() + "/x.tif", std::nullopt, {}, std::nullopt, files);
                 CHECK(!untagged.storageFromArray().has_value());
+                // The in-place writer of the large uncompressed files tags the pixel size the same.
+                const auto zeros = [](std::int64_t, std::int64_t, std::uint8_t* out) { std::memset(out, 0, 16 * 16 * 4); };
+                if (sources::writeTiledTiff(path.string() + "_fast.tif", "<f4", 40, 50, {16, 16}, zeros, 2, 12.7)) {
+                    sources::ImageFile fast(path.string() + "_fast.tif", std::nullopt, {}, std::nullopt, files);
+                    CHECK(fast.storageUnits() == std::optional<std::string>("micrometer"));
+                    CHECK(fast.storageFromArray() && std::abs(fast.storageFromArray()->forward(0, 0) - tagged.storageFromArray()->forward(0, 0)) < 1e-6);
+                    sources::writeTiledTiff(path.string() + "_plain.tif", "<f4", 40, 50, {16, 16}, zeros, 2);
+                    CHECK(!sources::ImageFile(path.string() + "_plain.tif", std::nullopt, {}, std::nullopt, files).storageFromArray().has_value());
+                }
             }
         }
     // Existing directories need overwrite, which replaces them.

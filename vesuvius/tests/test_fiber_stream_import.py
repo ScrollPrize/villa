@@ -50,10 +50,14 @@ def test_stream_import_stable_uuid_and_attributes_without_paths(tmp_path,monkeyp
     expected=str(uuid.uuid5(uuid.uuid5(uuid.NAMESPACE_URL,'test-stream'),'fiber:'+str(fid)))
     for index,slab in enumerate(([10,20],None)):
         root=tmp_path/f'output_{index}'
-        result=workflow.run(dict(tiles=str(source),output_root=str(root),volume=uid(999),z_range=slab,workers=2))
+        result=workflow.run(dict(tiles=str(source),output=str(root/'fibers.vcobj'),volume=uid(999),z_range=slab,workers=2))
         assert result['fibers']==1 and result['source_fibers']==1 and result['whole_fibers']
         rows=read_polylines(root/'fibers.vcobj')
         assert rows[0][0]['id']==expected and rows[0][0]['family']=='unknown'
         assert rows[0][0]['meta']['fiber_attributes']==attributes
         assert str(tmp_path) not in json.dumps(rows[0][0]['meta'])
         np.testing.assert_array_equal(rows[0][1],xyz)
+    from vesuvius import wgraph
+    store=tmp_path/'command'/'fibers.vcobj'
+    assert wgraph.run_stage('import',dict(source=str(source),output=str(store),volume=uid(999),workers=2,shards=32))['fibers']==1
+    assert read_polylines(store)[0][0]['id']==expected and (store.parent/'fibers.import.json').is_file()

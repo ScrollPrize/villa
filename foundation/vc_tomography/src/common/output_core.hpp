@@ -28,4 +28,10 @@ HR_HD bool outside_disk(int X, int Y, int n) {
 // elements, shifted by o: (v + o) / f, clamped to the mask.
 HR_HD int mask_index(int v, int o, int f, int n) { return hd::imin(hd::imax(v + o, 0) / f, n - 1); }
 
+// a pixel that is kept (inside the disk and the mask): its uint8 value, at least kept_min
+HR_HD std::uint8_t kept_u8(float v, float lo, float range, std::uint8_t kept_min) {
+    const std::uint8_t u = window_u8(v, lo, range);
+    return u < kept_min ? kept_min : u;
+}
+
 }  // namespace vc_tomography::output_core
