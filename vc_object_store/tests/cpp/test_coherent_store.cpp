@@ -802,6 +802,25 @@ void followupAtomicityAndPolicy()
     }
 }
 
+void regionsOfOneObject(){
+    // Linking asks for the bounds of every new object by name, with a box around everything.
+    TemporaryDirectory dir;auto opt=options(HistoryMode::Off);opt.spatialIndex=true;opt.spatialCacheBytes=0;
+    auto store=ObjectStore::create(dir.path/"named",opt);const auto named=util::newUuid();
+    {auto w=store.write();store.upsertObject(w,track(named));store.putGeometry(w,named,shape());
+        for(int i=0;i<500;++i){const auto id=util::newUuid();store.upsertObject(w,track(id));store.putGeometry(w,id,shape());}w.commit();}
+    auto r=store.read();auto* db=ObjectStoreImplAccess::conn(r);size_t steps=0;
+    ObjectSelection selection;selection.kind="track";selection.bbox=std::array<double,6>{-1e30,-1e30,-1e30,1e30,1e30,1e30};
+    const auto ask=[&]{steps=0;
+        sqlite3_progress_handler(db,1,[](void* count){++*static_cast<size_t*>(count);return 0;},&steps);
+        auto regions=store.spatialRegions(r,selection);sqlite3_progress_handler(db,0,nullptr,nullptr);return regions;};
+    require(ask().size()==501,"a box around everything finds every object");const auto everything=steps;
+    selection.uuids={named};const auto regions=ask();
+    require(regions.size()==1&&regions.front().objectUuid==named,"a named object keeps its own regions");
+    require(steps*20<everything,"the regions of one object are looked up, not searched for among all");
+    selection.bbox=std::array<double,6>{100,100,100,200,200,200};
+    require(ask().empty(),"the box still counts for a named object");
+}
+
 void firstInheritedDeletion(HistoryMode baseMode,HistoryMode overlayMode){
     Fixture f(baseMode,overlayMode);auto store=ObjectStore::open(f.overlay,options(overlayMode));
     StoreStatus before;ObjectVersion original;
@@ -1362,6 +1381,7 @@ int main()try{
     trackDatasetGroups();
     selectedRelationshipSubset(HistoryMode::On); selectedRelationshipSubset(HistoryMode::Off);
     selectedTrackDatasetsOfPartitions();
+    regionsOfOneObject();
     selectedGraphCapture(HistoryMode::On); selectedGraphCapture(HistoryMode::Off);
     fittingRelationshipPolicy();
     for (const auto mode : {HistoryMode::Off, HistoryMode::On}) unifiedExpectations(mode);
