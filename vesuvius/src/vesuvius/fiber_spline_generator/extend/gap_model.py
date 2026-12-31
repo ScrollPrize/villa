@@ -1,8 +1,9 @@
-"""CPU-only learned scorer for synthetic, within-source fibre continuation.
+"""CPU-only learned scorer for joins between fibres found by this tool.
 
 Coordinates are global native XYZ. Both arrays are TIP FIRST: index zero is
 the endpoint facing the proposed gap. Scores are ranking scores learned from
-silver labels, not calibrated probabilities of physical fibre identity.
+human tracings and, where those are missing, from a model fitted to them; they
+are not calibrated probabilities of physical fibre identity.
 """
 from __future__ import annotations
 

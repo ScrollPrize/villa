@@ -16,11 +16,9 @@ from scipy.spatial import cKDTree
 
 from .candidates import bridge, collect
 from .catalog import Catalog, point_count
-from .expander import Expander
+from .expander import MIN_MARGIN, MIN_SCORE, Expander
 
 RADIUS = 40
-MIN_SCORE = .9
-MIN_MARGIN = .15
 MIN_LENGTH = 8.
 FAMILIES = {"V": 0, "H": 1}
 

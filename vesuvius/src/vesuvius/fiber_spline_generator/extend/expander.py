@@ -12,7 +12,11 @@ from scipy.spatial import cKDTree
 from .continuation import COST_MARGIN, clipped, covered
 from .overlap import _at, _curve, _has_loop, _project
 
+MIN_SCORE = .99
 MIN_MARGIN = .15
+# Joins the gap model is trusted with, in voxels: gap length, and length of the shorter piece.
+MIN_GAP, MAX_GAP = 2, 45
+MIN_SUPPORT = 8
 MAX_LINKS = 1000
 MAX_SECONDS = 300.
 MAX_POINTS = 2_000_000
@@ -121,7 +125,7 @@ def assemble(seed,steps):
 
 class Expander:
     """Small graph walk with injected reads/scoring for deterministic tests."""
-    def __init__(self,seed,fetch,score,check,bridge,minimum=.9,margin=MIN_MARGIN,
+    def __init__(self,seed,fetch,score,check,bridge,minimum=MIN_SCORE,margin=MIN_MARGIN,
                  endpoint='both',measure=None,blocked=obstruction,progress=None,
                  max_links=MAX_LINKS,max_seconds=MAX_SECONDS,max_points=MAX_POINTS):
         self.seed=seed
@@ -159,7 +163,7 @@ class Expander:
                 scored=[dict(p,score=None,inTrainingDomain=False) for p in proposals if p.get('kind')=='overlap']
                 for p,score in zip(gaps,scores):
                     support=min(arc(p['a']),arc(p['b']))
-                    scored.append(dict(p,score=float(score),inTrainingDomain=(2<=p['distanceVoxels']<=45 and support>=39.5)))
+                    scored.append(dict(p,score=float(score),inTrainingDomain=(MIN_GAP<=p['distanceVoxels']<=MAX_GAP and support>=MIN_SUPPORT)))
                 self.cache[key]=scored
         return self.cache[key],None
 
