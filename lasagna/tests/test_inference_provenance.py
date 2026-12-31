@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import shutil
 import sys
@@ -49,6 +50,7 @@ def test_portable_provenance_is_redacted_and_structural(tmp_path: Path) -> None:
             "dtype": "|u1",
             "compressor": {"id": "blosc", "cname": "zstd", "clevel": 3},
         }), encoding="utf-8")
+    (root / "5").mkdir()  # A numeric entry without array metadata is not a level.
     manifest = tmp_path / "fiber.lasagna.json"
     manifest.write_text(json.dumps({
         "version": 2,
@@ -81,6 +83,63 @@ def test_portable_provenance_is_redacted_and_structural(tmp_path: Path) -> None:
     assert zarr_entry["path"] == "presence.ome.zarr"
     assert [level["level"] for level in zarr_entry["levels"]] == [3, 4]
     assert zarr_entry["levels"][0]["compressor"]["cname"] == "zstd"
+
+
+@pytest.mark.parametrize("target", ["manifest", "level"])
+def test_stat_error_prevents_completed_inventory(tmp_path, monkeypatch, target):
+    manifest = tmp_path / "prediction.zarr"
+    group = manifest / "sd0"
+    for level in ("0", "1"):
+        (group / level).mkdir(parents=True)
+        (group / level / ".zarray").write_text(json.dumps({
+            "shape": [1, 2, 2, 2], "chunks": [1, 2, 2, 2], "dtype": "|u1",
+        }))
+    (manifest / ".zattrs").write_text(json.dumps({
+        "lasagna": {"groups": {"sd0": {"zarr": "sd0/0"}}},
+    }))
+    path = tmp_path / "inference.json"
+    document = base_document(artifact_kind="lasagna")
+    finalize_document(document, path=path, status="completed", manifest_path=manifest)
+    previous = path.read_bytes()
+    blocked = manifest if target == "manifest" else group / "1" / ".zarray"
+    stat = os.stat
+
+    def deny_stat(path, *args, **kwargs):
+        if path == blocked:
+            raise PermissionError("metadata unavailable")
+        return stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "stat", deny_stat)
+    with pytest.raises(PermissionError, match="metadata unavailable"):
+        finalize_document(document, path=path, status="completed", manifest_path=manifest)
+    assert path.read_bytes() == previous
+
+
+def test_missing_declared_level_prevents_completion(tmp_path):
+    manifest = tmp_path / "result.lasagna.json"
+    manifest.write_text(json.dumps({"groups": {"cos": {"zarr": "cos.ome.zarr/1"}}}))
+    (tmp_path / "cos.ome.zarr" / "1").mkdir(parents=True)
+    path = tmp_path / "inference.json"
+    with pytest.raises(ValueError, match="missing array metadata"):
+        finalize_document(
+            base_document(artifact_kind="lasagna"), path=path, status="completed", manifest_path=manifest,
+        )
+    assert not path.exists()
+
+
+@pytest.mark.parametrize("status,error", [("failed", "RuntimeError"), ("interrupted", "KeyboardInterrupt")])
+def test_unfinished_manifest_preserves_inference_error(tmp_path, status, error):
+    manifest = tmp_path / "result.lasagna.json"
+    manifest.write_text("{")
+    path = tmp_path / "inference.json"
+    finalize_document(
+        base_document(artifact_kind="lasagna"), path=path, status=status,
+        manifest_path=manifest, error=error,
+    )
+    written = json.loads(path.read_text())
+    assert written["status"] == status
+    assert written["error"] == error
+    assert "artifacts" not in written
 
 
 @pytest.mark.parametrize("artifact_kind", ["fiber3d-prediction", "lasagna"])

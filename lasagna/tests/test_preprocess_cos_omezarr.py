@@ -2323,6 +2323,18 @@ class PreprocessCosOmezarrTests(unittest.TestCase):
 			self.assertEqual(raw["groups"]["pred_dt"]["zarr"], "vol_pred_dt.ome.zarr/0")
 			self.assertEqual(int(np.asarray(dt_arr[0, 0, 0])), 13)
 
+	def test_product_provenance_checks_manifest_type_once(self):
+		with tempfile.TemporaryDirectory() as td:
+			store = Path(td) / "result.zarr"
+			store.mkdir()
+			(store / ".zattrs").write_text(json.dumps({"lasagna": {"version": 3}}))
+			with mock.patch.object(os, "stat", side_effect=[store.stat(), PermissionError()]):
+				product = preprocess_wrapper._lasagna_product_provenance(store)
+			self.assertEqual(product["manifest_version"], 3)
+			with mock.patch.object(os, "stat", side_effect=PermissionError()):
+				with self.assertRaises(PermissionError):
+					preprocess_wrapper._lasagna_product_provenance(store)
+
 	def test_direct_predict3d_writes_portable_lasagna_provenance(self):
 		with tempfile.TemporaryDirectory() as td:
 			root = Path(td)

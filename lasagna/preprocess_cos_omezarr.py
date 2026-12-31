@@ -12,6 +12,7 @@ import math
 import os
 from pathlib import Path
 import platform
+import stat
 import subprocess
 import sys
 import threading
@@ -2621,8 +2622,10 @@ def _predict3d_repository_state() -> dict[str, object]:
 
 
 def _lasagna_product_provenance(manifest_path: Path) -> dict[str, object]:
-	manifest = json.loads(((manifest_path / ".zattrs") if manifest_path.is_dir() else manifest_path).read_text(encoding="utf-8"))
-	if manifest_path.is_dir():
+	embedded = stat.S_ISDIR(manifest_path.stat().st_mode)
+	metadata_file = manifest_path / ".zattrs" if embedded else manifest_path
+	manifest = json.loads(metadata_file.read_text(encoding="utf-8"))
+	if embedded:
 		manifest = manifest["lasagna"]
 	groups = manifest.get("groups", {})
 	return {

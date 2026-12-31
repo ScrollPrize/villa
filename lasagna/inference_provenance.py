@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import stat
 import subprocess
 import tempfile
 from typing import Any, Mapping
@@ -104,7 +105,7 @@ def structural_inventory(manifest_path: str | Path) -> list[dict[str, Any]]:
     """Describe manifest and Zarr metadata without walking data chunks."""
     manifest = Path(manifest_path)
     bundle = manifest.parent
-    embedded = manifest.is_dir()
+    embedded = stat.S_ISDIR(manifest.stat().st_mode)
     metadata_file = manifest / ".zattrs" if embedded else manifest
     value = json.loads(metadata_file.read_text(encoding="utf-8"))
     if embedded:
@@ -119,10 +120,20 @@ def structural_inventory(manifest_path: str | Path) -> list[dict[str, Any]]:
         level_path = (manifest if embedded else bundle) / str(group["zarr"])
         root = level_path.parent
         levels = []
+        found_declared_level = False
         for candidate in sorted(root.iterdir(), key=lambda item: int(item.name) if item.name.isdigit() else 1 << 30):
-            metadata_path = candidate / ".zarray"
-            if not candidate.name.isdigit() or not metadata_path.is_file():
+            if not candidate.name.isdigit():
                 continue
+            metadata_path = candidate / ".zarray"
+            # Path.is_file() can hide permission and I/O errors as missing levels.
+            try:
+                mode = metadata_path.stat().st_mode
+            except (FileNotFoundError, NotADirectoryError):
+                continue
+            if not stat.S_ISREG(mode):
+                continue
+            if candidate == level_path:
+                found_declared_level = True
             metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
             levels.append({
                 "level": int(candidate.name),
@@ -133,6 +144,8 @@ def structural_inventory(manifest_path: str | Path) -> list[dict[str, Any]]:
                 "compressor": metadata.get("compressor"),
                 "metadata_sha256": sha256_file(metadata_path),
             })
+        if level_path.name.isdigit() and not found_declared_level:
+            raise ValueError(f"missing array metadata for declared level: {level_path}")
         inventory.append({
             "kind": "ome-zarr-resolution-group" if embedded else "ome-zarr-channel",
             "name": str(name),
@@ -197,11 +210,18 @@ def finalize_document(
     manifest_path: str | Path | None = None,
     error: str | None = None,
 ) -> dict[str, Any]:
+    """Only failed or interrupted runs may omit an unreadable inventory."""
     updated = dict(document)
     updated["status"] = str(status)
     updated["updated_at"] = utc_now()
-    if manifest_path is not None and Path(manifest_path).exists():
-        updated["artifacts"] = structural_inventory(manifest_path)
+    if manifest_path is not None:
+        try:
+            updated["artifacts"] = structural_inventory(manifest_path)
+        except Exception:
+            if status not in ("failed", "interrupted"):
+                raise
+            # A partial output must not mask the original inference error.
+            updated.pop("artifacts", None)
     if error:
         updated["error"] = str(error)
     atomic_write(path, updated)
