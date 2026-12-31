@@ -295,8 +295,10 @@ void AgentBridgeServer::startManifestFetch(
     watcher->setFuture(QtConcurrent::run([]() {
         FetchResult fr;
         try {
+            // The request is answered within 30 seconds; do not hold up other catalog loads much longer.
             auto loaded = vcr::catalog::loadCatalog(std::string(vcr::catalog::kDefaultManifestUrl),
-                {vcr::catalog::catalogCacheFile(std::string(vcr::catalog::kDefaultManifestUrl)), true});
+                {.cacheFile = vcr::catalog::catalogCacheFile(std::string(vcr::catalog::kDefaultManifestUrl)),
+                 .refresh = true, .totalTimeoutSeconds = 60});
             // catalog.open_sample resolves what this returns against the cache file.
             if (loaded.onDisk)
                 fr.manifest = std::move(loaded.manifest);

@@ -1,6 +1,7 @@
 // loadCatalog reports whether the catalog it returns is the one in its cache file,
 // which is what readers of the cache file (cachedManifest) see.
 #include "vc_reader/catalog.hpp"
+#include "../../src/cpp/reader_types.hpp"
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
@@ -22,7 +23,8 @@ std::string manifestNaming(const std::string& sample)
     return R"({"samples": {")" + sample + R"(": {"sample": {"id": ")" + sample + R"(", "properties": {}}}}})";
 }
 
-// Serves one body to every GET, one connection per request.
+// Serves one body to every GET, one connection per request. When setMidway is given,
+// that flag is set before the last byte of the body is sent.
 class Server {
 public:
     explicit Server(std::string body) : body_(std::move(body))
@@ -51,7 +53,9 @@ public:
                 const auto response = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " +
                                       std::to_string(body_.size()) + "\r\nConnection: close\r\n\r\n" + body_;
                 for (std::size_t sent = 0; sent < response.size();) {
-                    const auto n = send(client, response.data() + sent, response.size() - sent, 0);
+                    auto* flag = setMidway.load();
+                    if (flag && sent + 1 == response.size()) *flag = true;
+                    const auto n = send(client, response.data() + sent, response.size() - sent - (flag && sent + 1 < response.size()), 0);
                     if (n <= 0) break;
                     sent += n;
                 }
@@ -75,6 +79,7 @@ public:
     }
     std::string url() const { return "http://127.0.0.1:" + std::to_string(port_) + "/catalog.json"; }
     std::atomic<int> requests{0};
+    std::atomic<std::atomic<bool>*> setMidway{nullptr};
 
 private:
     std::string body_;
@@ -108,6 +113,22 @@ int main()
         const int asked = server->requests;
         loaded = loadCatalog(url, {written});
         require(loaded.onDisk && loaded.fromCache && server->requests == asked, "a fresh cache is on disk");
+
+        // A cancelled refresh throws instead of falling back to the cache, which it leaves alone.
+        const auto cancelled = [&](const std::atomic<bool>& flag) {
+            try {
+                (void)loadCatalog(url, {.cacheFile = written, .refresh = true, .cancel = &flag});
+            } catch (const vcr::Cancelled&) {
+                return true;
+            }
+            return false;
+        };
+        std::atomic<bool> cancel{false};
+        server->setMidway = &cancel;
+        require(cancelled(cancel) && server->requests == asked + 1, "a download under way is cancelled");
+        server->setMidway = nullptr;
+        require(cancelled(cancel) && server->requests == asked + 1, "no download starts once cancelled");
+        require(names(cachedManifest(written).get(), "Live"), "a cancelled download leaves the cache file");
 
         // A cache that cannot be written: the download is returned, but it is not on disk.
         const auto notADirectory = root / "file";

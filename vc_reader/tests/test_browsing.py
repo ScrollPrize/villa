@@ -1,8 +1,11 @@
 """Relationship and resolution contracts, independent of optional readers."""
 import json
 import pickle
+import time
 import unittest
 from unittest.mock import patch
+
+import pytest
 
 from vc_reader import (Affine, AmbiguousMatchError, Catalog, NotFoundError, ScrollSource,
                        Source, Storage, VolumeRegistration)
@@ -266,7 +269,6 @@ def test_native_artifact_parameter_parity():
 def test_a_downloaded_catalog_loads_when_its_cache_cannot_be_written(tmp_path):
     import http.server, threading
     from pathlib import Path
-    import pytest
 
     fixtures = Path(__file__).resolve().parent / 'fixtures/training'
 
@@ -288,3 +290,61 @@ def test_a_downloaded_catalog_loads_when_its_cache_cannot_be_written(tmp_path):
     finally:
         server.shutdown()
         server.server_close()
+
+
+@pytest.fixture
+def slow_catalog():
+    """A catalog URL whose body arrives over two seconds, or with ?stall never."""
+    import http.server, threading
+    from pathlib import Path
+
+    body = (Path(__file__).resolve().parent / 'fixtures/training/catalog.json').read_bytes()
+    pieces = 20
+    size = -(-len(body) // pieces)
+    stop = threading.Event()
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(body)))
+            self.end_headers()
+            if self.path.endswith('?stall'):
+                stop.wait()
+                return
+            try:
+                for start in range(0, len(body), size):
+                    if stop.wait(2 / pieces):
+                        return
+                    self.wfile.write(body[start:start + size])
+            except OSError:  # the client gave up
+                pass
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    yield f'http://127.0.0.1:{server.server_port}/catalog.json'
+    stop.set()
+    server.shutdown()
+    server.server_close()
+
+
+def test_a_slow_catalog_download_that_keeps_arriving_is_not_cut_off(slow_catalog):
+    started = time.monotonic()
+    c = Catalog.load(slow_catalog, use_cache=False, timeout=1)
+    assert time.monotonic() - started > 1.5
+    assert c.samples['PHerc0009B'].id == 'PHerc0009B'
+
+
+def test_a_stalled_catalog_download_fails(slow_catalog):
+    started = time.monotonic()
+    with pytest.raises(RuntimeError, match='failed after 1 attempts'):
+        Catalog.load(slow_catalog + '?stall', use_cache=False, timeout=1)
+    assert time.monotonic() - started < 10
+
+
+def test_a_catalog_download_has_a_total_limit(slow_catalog):
+    with pytest.raises(RuntimeError, match='failed after 1 attempts'):
+        Catalog.load(slow_catalog, use_cache=False, total_timeout=1)

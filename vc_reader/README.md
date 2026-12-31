@@ -1806,7 +1806,9 @@ when one is available.
 resolver used by Python. Include `<vc_reader/catalog.hpp>` to load a catalog,
 browse its samples, scans, volumes, segments and artifacts, or build a
 `RegistrationGraph`. `loadCatalog` accepts a cache file and refresh policy;
-its result reports cached fallback and a warning when refresh fails.
+its result reports cached fallback and a warning when refresh fails. A download
+fails after `timeoutSeconds` without data, or `totalTimeoutSeconds` in all.
+Setting the flag `cancel` points at stops it when more data arrives.
 
 Native builds require Boost headers (Ubuntu: `libboost-dev`; Homebrew: `boost`) and the header-only concurrentqueue CMake package for shared scheduling (Ubuntu: `libconcurrentqueue-dev`; Homebrew: `concurrentqueue`). Neither dependency needs a queue runtime library. On other platforms, install upstream concurrentqueue with its CMake package available through `CMAKE_PREFIX_PATH`.
 

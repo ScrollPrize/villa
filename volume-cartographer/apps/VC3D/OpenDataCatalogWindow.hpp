@@ -9,6 +9,7 @@
 #include <QImage>
 #include <QString>
 
+#include <atomic>
 #include <filesystem>
 #include <functional>
 #include <optional>
@@ -146,6 +147,7 @@ private:
     std::optional<vcr::catalog::OpenDataManifest> _manifest;
     std::vector<std::size_t> _visibleSampleIndexes;
     QFutureWatcher<ManifestLoadResult>* _fetchWatcher{nullptr};
+    std::atomic<bool> _cancelFetch{false};
     bool _manifestRefreshPending{false};
     bool _browseOnly{false};
     std::vector<QFutureWatcher<PhotoLoadResult>*> _photoWatchers;
