@@ -67,8 +67,11 @@ struct LasagnaRegistrationVolume {
 
 using PreparedLasagnaProjectVolume = VolumePkg::PreparedVolumeAttachment;
 
+// Group volumes in the Open Data bucket are named by `catalog` and throw
+// vc::project::CatalogLookupError when it is missing or does not list them.
 [[nodiscard]] std::vector<PreparedLasagnaProjectVolume> prepareLasagnaProjectVolumes(
     const LasagnaDataset& dataset,
-    std::string manifestLocation = {});
+    std::string manifestLocation = {},
+    const vcr::catalog::OpenDataManifest* catalog = nullptr);
 
 }  // namespace vc::lasagna

@@ -422,7 +422,8 @@ struct OpenDataManifest {
     // The catalog volume a remote zarr shows when opened at pyramid
     // `baseLevel`: a volume's preferred zarr, or a derived dataset (its
     // parameters.level added to the base level). URLs compare without trailing
-    // slashes, as resolved or as published.
+    // slashes, as resolved or as published; a public location matches in any of
+    // its spellings (s3://, s3+REGION://, either https:// endpoint).
     [[nodiscard]] std::optional<OpenDataVolumeView> volumeAt(std::string_view url, int baseLevel = 0) const;
     // The volume at any spelling of a public location (s3:// or https://).
     [[nodiscard]] std::optional<OpenDataVolumeMetadata> volumeMetadataAt(const std::string& url) const;
@@ -440,6 +441,9 @@ struct OpenDataManifest {
 // The manifest in a cache file (loadCatalog's cacheFile), parsed once per file
 // version and shared; nullptr when the file is missing or invalid.
 [[nodiscard]] std::shared_ptr<const OpenDataManifest> cachedManifest(const std::filesystem::path& cacheFile);
+// The manifest cachedManifest already parsed for this version of the file; nullptr
+// when it has not, or while another thread is parsing. Never parses or waits.
+[[nodiscard]] std::shared_ptr<const OpenDataManifest> loadedManifest(const std::filesystem::path& cacheFile);
 
 [[nodiscard]] OpenDataManifest parseOpenDataManifest(
     std::string_view jsonText,

@@ -30,10 +30,12 @@
 #include "SessionDrafts.hpp"
 #include "Keybinds.hpp"
 #include "CommandCatalog.hpp"
+#include "OpenDataCatalogGate.hpp"
 #include "OpenDataNormalGrids.hpp"
 #include "viewer_controls/panels/ViewerCompositePanel.hpp"
 #include "viewer_controls/panels/ViewerInkDetectionPanel.hpp"
 #include <QLoggingCategory>
+#include <QScopeGuard>
 #include <QAction>
 #include <QVBoxLayout>
 #include <QEvent>
@@ -4270,7 +4272,8 @@ bool CWindow::OpenVolume(const QString& path,
                          bool interactive,
                          QString* errorMessage,
                          const QString& preferredVolumeId,
-                         VolumeOpenError* openError)
+                         VolumeOpenError* openError,
+                         const ProjectCatalog& catalog)
 {
     if (errorMessage) {
         errorMessage->clear();
@@ -4307,12 +4310,45 @@ bool CWindow::OpenVolume(const QString& path,
     if (author.isEmpty()) {
         return false;
     }
+    // An interactive open loads the catalog in a worker while events run, so a second
+    // open could start here (an agent request, a timer); it is refused.
+    if (_openingProject) {
+        if (errorMessage) *errorMessage = tr("Another project is still opening.");
+        if (openError) *openError = VolumeOpenError::PackageLoadFailed;
+        return false;
+    }
+    _openingProject = true;
+    const auto openingDone = qScopeGuard([this] { _openingProject = false; });
+
     std::shared_ptr<VolumePkg> package;
     QString loadError;
     try {
         vc::project::LoadOptions options;
-        options.catalog = vcr::catalog::cachedManifest(vcr::catalog::catalogCacheFile(std::string(vcr::catalog::kDefaultManifestUrl)));
-        package = VolumePkg::open(aVpkgPath.toStdString(), options);
+        if (catalog)
+            options.catalog = *catalog;
+        else if (interactive)
+            options.catalog = vc3d::opendata::cachedCatalogInWorker();
+        else
+            options.catalog = vc3d::opendata::catalogForProject(aVpkgPath.toStdString());
+        // Read the entries first: Open Data volumes open only once the catalog
+        // names them, so it is loaded (cached, else downloaded) before they resolve.
+        options.deferResolution = true;
+        auto loading = VolumePkg::open(aVpkgPath.toStdString(), options);
+        // A cancelled or failed load leaves those volumes unopened, listed below.
+        if (interactive && !catalog)
+            if (const auto named = vc3d::opendata::catalogForOpenDataLocations(
+                    this, tr("Open Project"), loading->openDataVolumeLocations(), loading->catalog(), true))
+                loading->adoptCatalog(*named);
+        loading->resolveDeferredEntries();
+        // Only a project whose entries resolved may replace the open one.
+        package = std::move(loading);
+        if (const auto unopened = vc3d::opendata::unopenedOpenDataVolumesMessage(*package); !unopened.isEmpty()) {
+            Logger()->warn("Open Data volumes not opened: {}", unopened.toStdString());
+            if (interactive)
+                QMessageBox::warning(this, tr("Open Data volumes not opened"),
+                                     tr("These volumes were left unopened; their project entries are unchanged.\n\n%1")
+                                         .arg(unopened));
+        }
     } catch (const std::exception& e) {
         Logger()->error("Failed to open project: {}", e.what());
         loadError = QString::fromUtf8(e.what());
@@ -4407,10 +4443,11 @@ bool CWindow::openVolumePackage(const QString& path,
                                 bool interactive,
                                 QString* errorMessage,
                                 const QString& preferredVolumeId,
-                                VolumeOpenError* openError)
+                                VolumeOpenError* openError,
+                                const ProjectCatalog& catalog)
 {
     const bool opened = OpenVolume(
-        path, interactive, errorMessage, preferredVolumeId, openError);
+        path, interactive, errorMessage, preferredVolumeId, openError, catalog);
     UpdateView();
     return opened;
 }

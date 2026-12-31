@@ -5,6 +5,7 @@
 
 #include <filesystem>
 #include <functional>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -25,10 +26,17 @@ enum class VolumeAttachmentPreparationFailure {
     RemoteConfiguration,
 };
 
+namespace vcr::catalog { struct OpenDataManifest; }
+
 struct VolumeAttachmentRequest {
     QString location;
     std::vector<std::string> tags;
     VolumeAttachmentSelection selection{VolumeAttachmentSelection::PreserveCurrent};
+    // Names a location in the Open Data bucket; prepare() sets the project's
+    // catalog, or the cached one when only that names it. When neither does, the
+    // worker tries a refreshed cache, else a download when there is no catalog;
+    // without one that names it such a location is not attached.
+    std::shared_ptr<const vcr::catalog::OpenDataManifest> catalog;
 };
 
 struct VolumeAttachmentOutcome {

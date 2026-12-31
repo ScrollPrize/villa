@@ -18,7 +18,9 @@
 #include <QStringList>
 
 #include <deque>
+#include <filesystem>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <vector>
 
@@ -100,6 +102,10 @@ private:
     void writeRegistryFile();
     void removeRegistryFile();
 
+    // Queues the socket's complete lines, then runs the queue.
+    void readRequests(QLocalSocket* socket);
+    // Dispatches the queued requests in order, until one holds the rest.
+    void runRequests();
     void processLine(QLocalSocket* socket, const QByteArray& line);
     void dispatch(QLocalSocket* socket, const QJsonObject& request);
     void sendResponse(QLocalSocket* socket, const QJsonValue& id, const QJsonObject& result);
@@ -305,6 +311,18 @@ private:
         int token,
         const std::function<QJsonObject(const vcr::catalog::OpenDataManifest&)>& build);
 
+    // Opening a project: runs `load` in a worker, then `open` with its catalog in one
+    // GUI-thread turn, and replies with its result (a deferred response). Every later
+    // request, from any client, waits until then, so none sees the project change
+    // under it and handlers stay serial. The window keeps running; when its user
+    // switched projects meanwhile, `open` is not run and the request fails.
+    // Always throws AgentBridgeDeferred.
+    using CatalogPtr = std::shared_ptr<const vcr::catalog::OpenDataManifest>;
+    [[noreturn]] void openWithCatalog(std::function<CatalogPtr()> load,
+                                      std::function<QJsonObject(const CatalogPtr&)> open);
+    QJsonObject openProject(const QString& path, const QString& volumeId, const CatalogPtr& catalog);
+    QJsonObject saveProjectAs(const std::filesystem::path& path, const CatalogPtr& catalog);
+
     // Job tracking permits one active job per lifecycle source. Independent
     // sources may run concurrently; job ids share one monotonic counter.
     struct JobRecord {
@@ -389,8 +407,8 @@ private:
     // A handler calls beginDeferred() to stash the current (socket, id), arm a
     // timeout timer, and get a token; it then throws AgentBridgeDeferred{}. When
     // the awaited signal fires it calls completeDeferredResult/Error with the
-    // token. Timeout fires -32005 automatically. At most one deferred call per
-    // (connection, method) may be in flight.
+    // token. Timeout fires -32005 automatically; 0 sets none, for work that always
+    // finishes. At most one deferred call per (connection, method) may be in flight.
     struct PendingDeferred {
         QPointer<QLocalSocket> socket;
         QJsonValue id;
@@ -432,6 +450,16 @@ private:
     // before invoking a handler (so a handler can stash the caller).
     QHash<int, PendingDeferred> _pendingDeferred;
     int _nextDeferredToken = 1;
+    // Requests of all clients in the order they arrived; a disconnected client's are
+    // removed. An oversized one is answered with an error and its client dropped.
+    struct Request {
+        QLocalSocket* socket;
+        QByteArray line;
+        bool oversized = false;
+    };
+    std::deque<Request> _requests;
+    // openWithCatalog is loading: the queue waits.
+    bool _requestsHeld = false;
     QLocalSocket* _currentSocket = nullptr;
     QJsonValue _currentRequestId;
     QString _currentMethod;

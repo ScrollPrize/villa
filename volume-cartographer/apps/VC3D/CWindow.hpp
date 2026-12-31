@@ -137,11 +137,16 @@ public:
     explicit CWindow(size_t cacheSizeGB);
     ~CWindow(void);
 
+    // `catalog` is one the caller already loaded for the project (null when it could
+    // not be). Without it, an interactive open loads the catalog with events running;
+    // any other open blocks on it and runs no events.
+    using ProjectCatalog = std::optional<std::shared_ptr<const vcr::catalog::OpenDataManifest>>;
     bool openVolumePackage(const QString& path,
                            bool interactive = true,
                            QString* errorMessage = nullptr,
                            const QString& preferredVolumeId = {},
-                           VolumeOpenError* openError = nullptr);
+                           VolumeOpenError* openError = nullptr,
+                           const ProjectCatalog& catalog = std::nullopt);
 
     // Helper method to get the current volume path
     QString getCurrentVolumePath() const;
@@ -195,11 +200,14 @@ private:
 
     void setWidgetsEnabled(bool state);
 
+    // Loads the project before it switches: a failed load leaves the open one active.
+    // False while another call is still loading (an interactive load runs an event loop).
     bool OpenVolume(const QString& path,
                     bool interactive = true,
                     QString* errorMessage = nullptr,
                     const QString& preferredVolumeId = {},
-                    VolumeOpenError* openError = nullptr);
+                    VolumeOpenError* openError = nullptr,
+                    const ProjectCatalog& catalog = std::nullopt);
     bool CloseVolume();
 
 
@@ -392,6 +400,8 @@ private:
 
     QAction* fFocusedViewShortcut;
     bool _focusedViewActive{false};
+    // OpenVolume is loading a project.
+    bool _openingProject{false};
     struct SavedDockState {
         bool visible;
         bool floating;

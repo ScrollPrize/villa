@@ -194,7 +194,7 @@ std::shared_ptr<VolumePkg> createOpenDataSampleProject(
                                       std::to_string(result.attachedNormalGrids) +
                                       " streaming normal grid store(s).");
         }
-        auto lasagna = prepareOpenDataLasagna(sample, remoteCacheRoot, selection);
+        auto lasagna = prepareOpenDataLasagna(sample, remoteCacheRoot, selection, pkg->catalog().get());
         result.messages.insert(result.messages.end(), lasagna.messages.begin(), lasagna.messages.end());
         result.attachedLasagnaDatasets = attachOpenDataLasagna(*pkg, lasagna, &result.messages);
         if (result.attachedLasagnaDatasets > 0) {

@@ -106,6 +106,8 @@ set(srcs
     LineAnnotationDialog.hpp
     LineAnnotationGeneratedViews.cpp
     LineAnnotationGeneratedViews.hpp
+    OpenDataCatalogGate.cpp
+    OpenDataCatalogGate.hpp
     OpenDataCatalogWindow.cpp
     OpenDataCatalogWindow.hpp
     OpenDataResourceSelection.cpp
