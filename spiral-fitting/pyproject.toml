@@ -8,6 +8,7 @@ dependencies = [
     "connected-components-3d>=4.0.0",
     "crackle-codec>=0.42.0",
     "einops>=0.8.2",
+    "google-crc32c>=1.5",
     "imageio>=2.37.3",
     "kimimaro[all]>=5.8.1; sys_platform != 'linux' or platform_machine != 'x86_64'",
     "kornia>=0.8.3",
@@ -40,7 +41,7 @@ dependencies = [
     # PyTorch ships no triton wheel for Windows; this community build stands in
     # for the triton 3.6 that torch 2.11 pins elsewhere.
     "triton-windows>=3.6,<3.7; sys_platform == 'win32'",
-    "vc-delta3d>=0.2.0,<0.3",
+    "vc-delta3d>=0.3.2,<0.4",
     "wandb>=0.28.0",
     "zarr>=3.2.1",
 ]
