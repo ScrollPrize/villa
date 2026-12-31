@@ -96,19 +96,23 @@ def _parse_z_roi(value):
 
 
 def _cell_argmax(presence, global_begin, cell_size, threshold, valid_begin, valid_end):
-    local = np.indices(presence.shape, dtype=np.int64).reshape(3, -1).T
-    global_zyx = local + global_begin
     values = presence.reshape(-1)
-    valid = ((values >= threshold)
-             & (global_zyx >= valid_begin).all(axis=1)
-             & (global_zyx < valid_end).all(axis=1))
-    if not valid.any():
-        return np.empty(0, dtype=np.int64), global_zyx[:0]
-    flat_indices = np.flatnonzero(valid)
-    coords = global_zyx[valid]
+    # Most prediction voxels are below threshold. Build coordinates only
+    # for candidates, rather than allocating two dense ZYX coordinate grids.
+    flat_indices = np.flatnonzero(values >= threshold)
+    if not flat_indices.size:
+        return np.empty(0, dtype=np.int64), np.empty((0, 3), dtype=np.int64)
+    coords = np.column_stack(np.unravel_index(flat_indices, presence.shape))
+    coords = coords.astype(np.int64, copy=False) + global_begin
+    valid = ((coords >= valid_begin).all(axis=1)
+             & (coords < valid_end).all(axis=1))
+    flat_indices = flat_indices[valid]
+    coords = coords[valid]
+    if not flat_indices.size:
+        return flat_indices, coords
     cells = coords // cell_size
     # Presence descending, then flat index ascending gives deterministic ties.
-    order = np.lexsort((flat_indices, -values[valid].astype(np.int64),
+    order = np.lexsort((flat_indices, -values[flat_indices].astype(np.int64),
                         cells[:, 2], cells[:, 1], cells[:, 0]))
     ordered_cells = cells[order]
     first = np.ones(len(order), dtype=bool)
