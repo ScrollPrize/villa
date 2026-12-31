@@ -1,0 +1,20 @@
+core 70 passed
+span 29 passed
+order 29 passed
+focus 16 passed
+study 28 passed
+{
+  "tests": {
+    "core": 70,
+    "focus": 16,
+    "order": 29,
+    "span": 29,
+    "study": 28
+  },
+  "total": 172,
+  "wheels": {
+    "growpatch_retrace": "0a2439381286602e33f08618983f0c795c3afbd3b3eeeb6c62ae9d09c9045de6",
+    "growpatch_retrace_order": "b07afccaa373d307a44cec1d21550600815646d62f27026456c359fcb8038f3c",
+    "growpatch_retrace_span": "8003461205ef01d9f41bbf948feaa03fd7531cc56292712c3d0c938aa7ce1af8"
+  }
+}

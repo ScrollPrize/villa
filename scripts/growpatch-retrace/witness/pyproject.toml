@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "growpatch-retrace-witness"
+version = "0.1.0"
+description = "Local CT return paths for reviewing GrowPatch Retrace pairs"
+requires-python = ">=3.10"
+dependencies = ["growpatch-retrace==0.1.0", "growpatch-retrace-order==0.1.0"]
+
+[project.scripts]
+growpatch-retrace-witness = "growpatch_witness.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["growpatch_witness*"]
+
+[tool.setuptools.package-data]
+growpatch_witness = ["weights.json"]

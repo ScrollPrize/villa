@@ -1,0 +1,10 @@
+# CPython 3.12.14 on x86-64 Linux. PyTorch is only for the rejected contact experiment.
+numpy==2.5.5
+scipy==1.17.0
+tifffile==2026.12.12
+numcodecs==0.17.1
+Pillow==13.0.0
+setuptools==78.1.0
+wheel==0.48.0
+packaging==26.4
+pip==26.2.2

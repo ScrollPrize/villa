@@ -1,0 +1,1 @@
+"""Reproducible geometry fixtures."""

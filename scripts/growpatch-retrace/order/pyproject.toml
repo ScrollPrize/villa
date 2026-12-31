@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "growpatch-retrace-order"
+version = "0.1.0"
+description = "Review local CT growth against independently traced neighboring layers"
+requires-python = ">=3.10"
+dependencies = ["growpatch-retrace==0.1.0"]
+
+[project.scripts]
+growpatch-retrace-order = "growpatch_retrace_order.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["growpatch_retrace_order*"]

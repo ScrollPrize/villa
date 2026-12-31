@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "growpatch-retrace-span"
+version = "0.2.0"
+description = "Sparse-survey extension for GrowPatch Retrace"
+requires-python = ">=3.10"
+dependencies = ["growpatch-retrace==0.1.0"]
+
+[project.optional-dependencies]
+zarr = ["numcodecs>=0.12"]
+[project.scripts]
+growpatch-span = "growpatch_retrace_span.__main__:main"
+
+[tool.setuptools]
+packages = ["growpatch_retrace_span"]
