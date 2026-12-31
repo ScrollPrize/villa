@@ -1,0 +1,28 @@
+SheetKeeper measurement audit
+schema: sheetkeeper-audit/0.1
+run_id: june-window-demo-2026-12-29
+data_provenance: PARTIAL/DEMO run (PROTOCOL §1): one window (rows 1560-1660 x cols 5800-8150) of the public June PHercParis4 tifxyz mesh; leave-out labels = the window's own carved-out traced vertices; Baseline A is a labelled manual-proxy; no human operator ran — presentations counted mechanically, presented regions left unresolved
+scope: v0.1 decision logging only; bias_applied=false (bias is v0.2)
+protocol: intervention-protocol/0.1 agreement_threshold=0.9 headline=area_weighted
+
+Per-cube records
+arm | cube_id | interventions | verified_cm2 | interventions_per_cm2 | frozen | reconnected | still_human | rate_status
+baseline_a_manual | june-window-leaveout | 68 | 0 | undefined | 0 | 0 | 68 | undefined_zero_verified_area_with_interventions
+baseline_a_manual | june-window-main | 62 | 0 | undefined | 0 | 0 | 62 | undefined_zero_verified_area_with_interventions
+baseline_b_tools_sequential | june-window-leaveout | 91 | 0.000736821 | 123504 | 0 | 0 | 5 | defined
+baseline_b_tools_sequential | june-window-main | 85 | 0 | undefined | 0 | 0 | 67 | undefined_zero_verified_area_with_interventions
+sheetkeeper | june-window-leaveout | 16 | 0.000736821 | 21714.9 | 0 | 0 | 11 | defined
+sheetkeeper | june-window-main | 16 | 0 | undefined | 0 | 0 | 11 | undefined_zero_verified_area_with_interventions
+
+Aggregates by arm (headline = area-weighted)
+Baseline A (manual / tools-independent) [baseline_a_manual]: cubes=2 total_interventions=130 total_verified_cm2=0 area_weighted_per_cm2=undefined mean_per_cube_per_cm2=undefined median_per_cube_per_cm2=undefined undefined_rate_cubes=['june-window-leaveout', 'june-window-main'] frozen=0 reconnected=0 still_human=130
+Baseline B (tools sequential, inspect-all) [baseline_b_tools_sequential]: cubes=2 total_interventions=176 total_verified_cm2=0.000736821 area_weighted_per_cm2=238864 mean_per_cube_per_cm2=123504 median_per_cube_per_cm2=123504 undefined_rate_cubes=['june-window-main'] frozen=0 reconnected=0 still_human=72
+SheetKeeper [sheetkeeper]: cubes=2 total_interventions=32 total_verified_cm2=0.000736821 area_weighted_per_cm2=43429.8 mean_per_cube_per_cm2=21714.9 median_per_cube_per_cm2=21714.9 undefined_rate_cubes=['june-window-main'] frozen=0 reconnected=0 still_human=22
+
+Comparisons (area-weighted rates)
+sheetkeeper_vs_baseline_a_manual: treatment=43429.8 baseline=undefined reduction_percent=undefined status=undefined_rate
+sheetkeeper_vs_baseline_b_tools_sequential: treatment=43429.8 baseline=238864 reduction_percent=81.8182 status=defined
+baseline_b_tools_sequential_vs_baseline_a_manual: treatment=238864 baseline=undefined reduction_percent=undefined status=undefined_rate
+
+cube_sets_identical_across_canonical_arms: True
+Warnings: none
