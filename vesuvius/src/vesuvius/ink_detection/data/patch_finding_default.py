@@ -8,6 +8,9 @@ import numpy as np
 
 from vesuvius.ink_detection.types import Patch, Segment
 
+# Mask rows read at a time. The surfaces of the largest segments have 4 gigapixels per mask.
+SEARCH_ROWS = 1024
+
 
 def surface_patch_bbox(
     surface: int, y0: int, x0: int, patch_size: tuple[int, int, int]
@@ -62,6 +65,30 @@ def _scan_geometry(segment: Segment, open_volume: Callable):
     return scan_scale, scan_volume, int(scan_volume.shape[0] // 2), surface, scale_y, scale_x
 
 
+def _candidate_windows(supervision, validation, inklabels, *, stride: int, height: int, width: int):
+    """Yield ``(y, x, supervision, validation, inklabels)`` for each stride cell with a label.
+
+    Cells come in row-major order. ``validation`` may be None, and stays None.
+    """
+    band = max(1, SEARCH_ROWS // stride) * stride
+    for y_start in range(0, int(supervision.shape[1]), band):
+        # Each band is read once; per-candidate slices decompress the same chunks again.
+        # The windows of its last cells end up to ``height`` rows below it.
+        rows = slice(y_start, y_start + band + height)
+        masks = [
+            # Each label store is read at its own mid-plane.
+            None if mask is None else np.asarray(mask[int(mask.shape[0]) // 2, rows])
+            for mask in (supervision, validation, inklabels)
+        ]
+        occupied = combined_patch_discovery_support(*masks[:2])[:band]
+        for axis in (0, 1):
+            cells = np.arange(0, occupied.shape[axis], stride)
+            occupied = np.logical_or.reduceat(occupied, cells, axis=axis)
+        for y, x in (np.argwhere(occupied) * stride).tolist():
+            window = slice(y, y + height), slice(x, x + width)
+            yield y_start + y, x, *(None if mask is None else mask[window] for mask in masks)
+
+
 def find_segment_patches(
     segment: Segment, open_volume: Callable[[str, int], object]
 ) -> tuple[list[Patch], list[Patch]]:
@@ -79,20 +106,6 @@ def find_segment_patches(
         if segment.validation_mask is None
         else open_volume(segment.validation_mask, scan_scale)
     )
-    mask_surface = int(supervision.shape[0] // 2)
-    ink_surface = int(inklabels.shape[0] // 2)  # each label store is read at its own mid-plane
-    validation_surface = (
-        None if validation is None else int(validation.shape[0] // 2)
-    )
-    # Read each mask surface once; per-candidate slices decompress the same chunks again.
-    supervision = np.asarray(supervision[mask_surface])
-    inklabels = np.asarray(inklabels[ink_surface])
-    if validation is not None:
-        validation = np.asarray(validation[validation_surface])
-    support = combined_patch_discovery_support(supervision, validation)
-    ys, xs = np.nonzero(support)
-    if len(ys) == 0:
-        raise ValueError(f"{segment.supervision_mask} contains no nonzero voxels at scan scale")
     stride = max(
         1,
         int(
@@ -102,26 +115,18 @@ def find_segment_patches(
             )
         ),
     )
-    # Mark occupied stride cells; np.argwhere keeps np.unique's row-major order.
-    occupied = np.zeros((support.shape[0] // stride + 1, support.shape[1] // stride + 1), bool)
-    occupied[ys // stride, xs // stride] = True
-    corners = np.argwhere(occupied) * stride
     scan_h = max(1, int(round(patch_size[1] / scale_y)))
     scan_w = max(1, int(round(patch_size[2] / scale_x)))
     training: list[Patch] = []
     held_out: list[Patch] = []
-    for y_scan, x_scan in corners.tolist():
-        y_scan, x_scan = int(y_scan), int(x_scan)
-        supervision_patch = supervision[
-            y_scan : y_scan + scan_h, x_scan : x_scan + scan_w
-        ]
+    found = False
+    for y_scan, x_scan, supervision_patch, validation_patch, label_patch in _candidate_windows(
+        supervision, validation, inklabels, stride=stride, height=scan_h, width=scan_w
+    ):
+        found = True
         has_training = bool(supervision_patch.size and np.any(supervision_patch))
         has_validation = False
-        if validation is not None:
-            validation_patch = validation[
-                y_scan : y_scan + scan_h,
-                x_scan : x_scan + scan_w,
-            ]
+        if validation_patch is not None:
             has_validation = bool(validation_patch.size and np.any(validation_patch))
             if has_training and has_validation:
                 has_training = bool(
@@ -139,13 +144,12 @@ def find_segment_patches(
                     supervision_mask_override=segment.validation_mask,
                 )
             )
-        label_patch = inklabels[
-            y_scan : y_scan + scan_h, x_scan : x_scan + scan_w
-        ]
         if has_training and labeled_patch_coverage(label_patch) >= (
             segment.data_config.patch_finding.min_labeled_coverage
         ):
             training.append(Patch(segment=segment, bbox=bbox))
+    if not found:
+        raise ValueError(f"{segment.supervision_mask} contains no nonzero voxels at scan scale")
     if not training and not held_out:
         raise ValueError(f"{segment.inklabels} produced no valid patches")
     return training, held_out

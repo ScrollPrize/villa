@@ -36,6 +36,7 @@ from vesuvius.ink_detection.data.patch_cache import (
     patch_finding_cache_token,
     save_patch_cache,
 )
+from vesuvius.ink_detection.data import patch_finding_default
 from vesuvius.ink_detection.data.patch_finding_default import (
     combined_patch_discovery_support,
     find_segment_patches,
@@ -439,6 +440,30 @@ def test_default_patch_origins_are_every_supported_stride_cell(tmp_path):
 
 def test_default_patch_finding_reads_each_mask_surface_once(tmp_path):
     assert len(_patch_search_counting_mask_reads(tmp_path)[2]) == 2
+
+
+@pytest.mark.parametrize("search_rows", [1, 7, 16, 60])
+def test_default_patch_finding_in_bands_matches_whole_surfaces(tmp_path, monkeypatch, search_rows):
+    config = _config(tmp_path, patch_size=[3, 8, 8], patch_overlap=0.25, patch_min_labeled_coverage=0.1)
+    segment = replace(
+        _segment(config, tmp_path, image_volume="supervision"),
+        inklabels=Path("labels"),
+        supervision_mask=Path("supervision"),
+        validation_mask=Path("validation"),
+    )
+    rng = np.random.default_rng(0)
+    masks = {
+        name: (rng.random((3, 61, 47)) < share).astype(np.uint8) * 255
+        for name, share in (("supervision", 0.02), ("validation", 0.01), ("labels", 0.05))
+    }
+
+    def find():
+        return find_segment_patches(segment, lambda path, _: masks[str(path)])
+
+    whole = find()
+    assert whole[0] and whole[1]
+    monkeypatch.setattr(patch_finding_default, "SEARCH_ROWS", search_rows)
+    assert find() == whole
 
 
 def test_patch_cache_round_trip_and_stale_rejection(tmp_path):
