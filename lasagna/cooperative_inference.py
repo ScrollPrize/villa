@@ -113,7 +113,7 @@ class IncrementalWorkers:
                        min_vram_bytes_per_gpu=budget, max_vram_bytes_per_gpu=budget,
                        allowed_gpu_uuids=uuids, priority=int(os.environ.get("LASAGNA_GPU_PRIORITY", "0")),
                        exclusive=False)
-        client = Client(path, timeout=0.5, reconfigure_mode="incremental_release")
+        client = Client(path, timeout=5, reconfigure_mode="incremental_release")
         # Fail clearly on an old server; never silently run unmanaged.
         client.connect()
         client.close()
@@ -152,7 +152,6 @@ class IncrementalWorkers:
             self._drain({}, outstanding)
         if now < self.next_poll:
             return self.active
-        self.next_poll = now + 1.0
         try:
             if not self.connected:
                 self.client.connect()
@@ -163,6 +162,8 @@ class IncrementalWorkers:
                 self.connected = True
             else:
                 self.task = self.client.poll()
+            # Poll interval counts from the reply, not from the request.
+            self.next_poll = self.clock() + 1.0
             task = self.task
             status = (task["phase"], task["generation"], task["reason"], task["granted"])
             if status != self.last_status:
@@ -209,7 +210,7 @@ class IncrementalWorkers:
             self.connected = False
             self.recover_drain = True
             self.active.clear()
-            self.next_poll = now + 5
+            self.next_poll = self.clock() + 5
             logging.getLogger(__name__).warning("inference manager communication: %s: %s; draining, retry in 5s", type(exc).__name__, exc)
             return self.active
 
