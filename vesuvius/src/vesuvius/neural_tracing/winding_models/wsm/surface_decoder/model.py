@@ -890,12 +890,25 @@ class PromptedMeshCoarse3Head(nn.Module):
         use_prev = (pm * is_cont)[..., None]
 
         if (is_cont > 0.5).any():
+            # Pure-GPU Neumann-BC harmonic extrapolation of `pp - pts0` across the `prev_mask` boundary.
+            # Replaces zero-init + zero-padded `avg_pool2d`, which decayed offsets exponentially to 0
+            # over ~4 pixels and injected 30-75 vx boundary cliffs on curved/crumpled multi-tile growth.
             off_raw = ((pp - pts0) * use_prev).reshape(B * 3, G, G, 3).permute(0, 3, 1, 2)
-            off_ch = off_raw.clone()
-            m_ch = (pm * is_cont).reshape(B * 3, 1, G, G)
-            for _ in range(10):
-                avg = F.avg_pool2d(off_ch, kernel_size=3, stride=1, padding=1)
-                off_ch = torch.where(m_ch > 0.5, off_raw, avg)
+            m_raw = (pm * is_cont).reshape(B * 3, 1, G, G)
+            off_ch = off_raw
+            w_ch = m_raw
+            for _ in range(18):
+                w_pad = F.pad(w_ch, (1, 1, 1, 1), mode="replicate")
+                o_pad = F.pad(off_ch * w_ch, (1, 1, 1, 1), mode="replicate")
+                w_sum = F.avg_pool2d(w_pad, kernel_size=3, stride=1)
+                o_sum = F.avg_pool2d(o_pad, kernel_size=3, stride=1)
+                has_w = w_sum > 1e-5
+                off_new = o_sum / w_sum.clamp_min(1e-6)
+                off_ch = torch.where(m_raw > 0.5, off_raw, torch.where(has_w, off_new, off_ch))
+                w_ch = torch.where(m_raw > 0.5, m_raw, torch.where(has_w, torch.ones_like(w_ch), w_ch))
+            for _ in range(12):
+                avg = F.avg_pool2d(F.pad(off_ch, (1, 1, 1, 1), mode="replicate"), kernel_size=3, stride=1)
+                off_ch = torch.where(m_raw > 0.5, off_raw, avg)
             pts0 = pts0 + off_ch.permute(0, 2, 3, 1).view(B, 3, G, G, 3) * is_cont[..., None]
         pts0 = pts0 * (1.0 - use_prev) + pp * use_prev
         return pts0, pp, pm

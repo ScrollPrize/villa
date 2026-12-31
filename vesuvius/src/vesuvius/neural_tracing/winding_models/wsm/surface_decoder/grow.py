@@ -434,7 +434,11 @@ def grow_coarse3_sheet_mesh(
                 r_sl = slice(rc - GRID_HALF, rc + GRID_HALF + 1)
                 c_sl = slice(cc - GRID_HALF, cc + GRID_HALF + 1)
                 ov_val_3 = g_val[:, r_sl, c_sl].copy()
-                ov_pts_3_local = g_pts[:, r_sl, c_sl] - o_arr[None, None, None, :]
+                ov_pts_3_local = np.where(
+                    ov_val_3[..., None],
+                    g_pts[:, r_sl, c_sl] - o_arr[None, None, None, :],
+                    p_c_local[None, None, None, :],
+                )
                 prev_mask_3 = ov_val_3.copy()
                 prev_mask_3[1, GRID_HALF, GRID_HALF] = True
                 prev_pts_3_local = ov_pts_3_local.copy()

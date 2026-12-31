@@ -553,7 +553,7 @@ def _clean_single_component_spur_free(
     step_vx: float,
 ) -> tuple[np.ndarray, np.ndarray, int]:
     """Keep strictly one 4-connected quad component with ZERO spurs, ZERO isolated points, and tight bbox."""
-    max_edge = 2.5 * step_vx
+    max_edge = 5.0 * step_vx
     du_ok = np.linalg.norm(xyz[1:, :] - xyz[:-1, :], axis=-1) < max_edge
     dv_ok = np.linalg.norm(xyz[:, 1:] - xyz[:, :-1], axis=-1) < max_edge
     quad = (
