@@ -71,8 +71,10 @@ from vesuvius.neural_tracing.winding_models._robust_graph_solver import (
 )
 from vesuvius.neural_tracing.winding_models.wsm.model import (
     CT_NORM_MODES,
+    V15,
     AtlasV9Model,
     align_phase_circular_3d,
+    build_v9_model,
 )
 from vesuvius.neural_tracing.winding_models.wsm.tiled_stitch import (
     _raised_cosine_taper_3d,
@@ -119,7 +121,7 @@ def load_atlas_checkpoint(
     vit_attention_mode_override: str | None = None,
     ct_norm_override: str | None = None,
 ) -> tuple[AtlasV9Model, dict[str, Any]]:
-    """Load any Atlas v9–v14 checkpoint (full or plane_axial_g2/g3) onto `device`."""
+    """Load any Atlas v9–v15 checkpoint (full or plane_axial_g2/g3) onto `device`."""
     ck = torch.load(str(ckpt_path), map_location="cpu", weights_only=False)
     cfg = dict(ck.get("cfg", {}))
     attn_mode = (
@@ -133,15 +135,20 @@ def load_atlas_checkpoint(
         if ct_norm_override is not None
         else str(cfg.get("ct_norm", "zscore"))
     )
-    model = AtlasV9Model(
-        init_backbone="none",
-        pooled_phasor_grid=int(cfg.get("pooled_phasor_grid", 0)),
-        pooled_phasor_max_turns=float(cfg.get("pooled_phasor_max_turns", 0.55)),
-        ct_norm=ct_norm,
-        phase_snap_width=int(cfg.get("phase_snap_width", 0)),
-        phase_snap_max_turns=float(cfg.get("phase_snap_max_turns", 0.3)),
-        phase_snap_extra_dilations=tuple(cfg.get("phase_snap_extra_dilations", ())),
-    ).to(device)
+    if cfg.get("architecture") == V15:
+        model = build_v9_model(
+            dict(cfg, ct_norm=ct_norm, phase_snap_triton=False), init_backbone="none", grad_checkpointing=False
+        ).to(device)
+    else:
+        model = AtlasV9Model(
+            init_backbone="none",
+            pooled_phasor_grid=int(cfg.get("pooled_phasor_grid", 0)),
+            pooled_phasor_max_turns=float(cfg.get("pooled_phasor_max_turns", 0.55)),
+            ct_norm=ct_norm,
+            phase_snap_width=int(cfg.get("phase_snap_width", 0)),
+            phase_snap_max_turns=float(cfg.get("phase_snap_max_turns", 0.3)),
+            phase_snap_extra_dilations=tuple(cfg.get("phase_snap_extra_dilations", ())),
+        ).to(device)
 
     raw_sd = ck.get("ema_model") if (use_ema and ck.get("ema_model")) else ck.get("model", ck)
     sd = {k.replace("_orig_mod.", "").replace("module.", ""): v for k, v in raw_sd.items()}
@@ -157,6 +164,7 @@ def load_atlas_checkpoint(
         "pooled_phasor_grid": int(cfg.get("pooled_phasor_grid", 0)),
         "side": int(cfg.get("side", 192)),
         "ct_norm": ct_norm,
+        "coarse_pyramid_2x": bool(cfg.get("coarse_pyramid_2x", False)),
     }
     return model, meta
 
@@ -368,6 +376,7 @@ def predict_tile_batch(
     q_half_res: bool = False,
     emit_tifxyz: bool = True,
     tta: str = "none",
+    context_batch: np.ndarray | None = None,
 ) -> dict[str, np.ndarray | None]:
     """Run Atlas model on `(B, S, S, S)` raw CT batch (`uint8`/`uint16`/`float32`) with GPU-side downsampling.
 
@@ -381,6 +390,9 @@ def predict_tile_batch(
         consensus.
       - ``"axis_up_3"``: all 3 cyclic axis-up views (`Z`, `Y`, `X`), fused with medoid-inlier consensus.
       - ``"axis_up_3_median"``: same three aligned views with voxelwise median phase (full-volume default).
+
+    `context_batch` is the coarse input of a `coarse_pyramid_2x` model (wsm v4): `(B, S, S, S)` raw CT at twice the
+    voxel size, centered on the tile (see `read_coarse_context`). It turns with the tile in every view.
     """
     if str(tta) not in TTA_MODES:
         raise ValueError(f"Unsupported tta={tta!r}; expected one of {TTA_MODES}")
@@ -391,26 +403,42 @@ def predict_tile_batch(
         x_raw = x_raw.float()
     fg = (x_raw > 0).float()  # (B, S, S, S)
     x = x_raw.unsqueeze(1)
+    ctx: torch.Tensor | None = None
+    if context_batch is not None:
+        if context_batch.shape != ct_batch.shape:
+            raise ValueError(f"context_batch {context_batch.shape} must have the shape of ct_batch {ct_batch.shape}")
+        ctx = torch.from_numpy(np.ascontiguousarray(context_batch)).to(device=device, non_blocking=True)
+        ctx = (ctx if ctx.dtype in (torch.uint8, torch.float32) else ctx.float()).unsqueeze(1)
 
     amp_enabled = bool(use_bf16 and device.type == "cuda")
-    if tta == "none":
+
+    def _run(perms: tuple[int, int, int] | list[tuple[int, int, int]] | None = None) -> dict[str, torch.Tensor]:
+        """One forward pass, the tile and its coarse context turned by one permutation or by one for each sample."""
+        def turned(v: torch.Tensor) -> torch.Tensor:
+            if perms is None:
+                return v
+            if isinstance(perms, list):
+                return torch.stack([_apply_perm_3d(v[i], pm) for i, pm in enumerate(perms)], dim=0)
+            return _apply_perm_3d(v, perms)
+
+        kwargs = {} if ctx is None else {"context_ct": turned(ctx)}
         with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=amp_enabled):
-            out = model(x)
+            return model(turned(x), **kwargs)
+
+    if tta == "none":
+        out = _run()
         band_p, Q, phi_192, phi_96_ref = _extract_view_fields(
             out, side, need_phi_192=emit_tifxyz, align_phi_192=False
         )
     else:
         bsz = int(x.shape[0])
-        with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=amp_enabled):
-            out0 = model(x)
+        out0 = _run()
         bp0, q0, p192_0, _ = _extract_view_fields(out0, side, need_phi_192=True, align_phi_192=True)
         assert p192_0 is not None
 
         if tta == "z_plus_side_2":
             perms = [_select_side_perm(q0[bi], bp0[bi]) for bi in range(bsz)]
-            x_side = torch.stack([_apply_perm_3d(x[bi], perms[bi]) for bi in range(bsz)], dim=0)
-            with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=amp_enabled):
-                out1 = model(x_side)
+            out1 = _run(perms)
             bp1, q1, p192_1, _ = _extract_view_fields(out1, side, need_phi_192=True, align_phi_192=True)
             assert p192_1 is not None
 
@@ -426,11 +454,8 @@ def predict_tile_batch(
                 q_fused_list.append(q_f)
                 p192_fused_list.append(p_f)
         else:  # Both three-view modes share the same predictions and alignment.
-            x_y = _apply_perm_3d(x, _PERM_Y_UP)
-            x_x = _apply_perm_3d(x, _PERM_X_UP)
-            with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=amp_enabled):
-                out_y = model(x_y)
-                out_x = model(x_x)
+            out_y = _run(_PERM_Y_UP)
+            out_x = _run(_PERM_X_UP)
             bp_y, q_y, p192_y, _ = _extract_view_fields(out_y, side, need_phi_192=True, align_phi_192=True)
             bp_x, q_x, p192_x, _ = _extract_view_fields(out_x, side, need_phi_192=True, align_phi_192=True)
             assert p192_y is not None and p192_x is not None
@@ -478,6 +503,22 @@ def predict_tile_batch(
         "phi_96": phi_96_ref.cpu().numpy().astype(np.float32, copy=False),
         "phi_192_f16": phi_192.to(torch.float16).cpu().numpy() if (emit_tifxyz and phi_192 is not None) else None,
     }
+
+
+def read_coarse_context(reader: Any, origin_zyx: tuple[int, int, int], side: int) -> np.ndarray:
+    """Read the `side^3` coarse input of a tile from the next pyramid level: twice its field of view, same middle.
+
+    Same box as `AtlasSurfaceDataset._read_context` in training. What lies outside the volume stays zero.
+    """
+    lo = [(int(o) - side // 2) // 2 for o in origin_zyx]
+    a = [max(0, l) for l in lo]
+    b = [max(s, min(int(n), l + side)) for s, l, n in zip(a, lo, reader.shape)]
+    raw = np.asarray(reader[tuple(slice(s, e) for s, e in zip(a, b))])
+    if raw.dtype not in (np.uint8, np.uint16, np.float32):
+        raw = raw.astype(np.float32)
+    out = np.zeros((side, side, side), dtype=raw.dtype)
+    out[tuple(slice(s - l, e - l) for s, e, l in zip(a, b, lo))] = raw
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -1176,6 +1217,25 @@ def _stage1_worker(
             ct_norm_override=cfg.get("ct_norm"),
         )
 
+    # wsm v4 also sees every tile from twice as far, that is the next level of the pyramid
+    ctx_reader = None
+    if bool(getattr(model, "coarse_pyramid_2x", False)):
+        ctx_level = int(cfg["volume_scale"]) + 1
+        ctx_reader = open_zarr(
+            cfg["volume"],
+            level=ctx_level,
+            cache_dir=cfg["cache_dir"],
+            cache_writes=bool(cfg["cache_writes"]),
+            memory_cache=mem_cache,
+            threads=int(cfg["reader_threads"]),
+            connections=int(cfg["reader_connections"]),
+        )
+        if any(abs(2 * int(c) - int(n)) > 2 for c, n in zip(ctx_reader.shape, reader.shape)):
+            raise ValueError(
+                f"level {ctx_level} {tuple(ctx_reader.shape)} isn't level {ctx_level - 1} "
+                f"{tuple(reader.shape)} at twice the voxel size"
+            )
+
     z_band = ZarrWriter.open(cfg["band_zarr"], skip_empty=True)
     z_q = ZarrWriter.open(cfg["q_zarr"], skip_empty=True)
     phase_tile_dir = Path(cfg["phase_tile_dir"])
@@ -1262,7 +1322,7 @@ def _stage1_worker(
             n_surfaces += int(tif_futures.pop(0).result())
 
     # Async C++ Zarr/S3 tile reader overlapping I/O with GPU inference
-    def _read_one_tile(sp: TileSpec) -> tuple[TileSpec, np.ndarray | None]:
+    def _read_one_tile(sp: TileSpec) -> tuple[TileSpec, np.ndarray | None, np.ndarray | None]:
         oz, oy, ox = sp.origin_zyx
         vd, vh, vw = sp.valid_shape_zyx
         raw_in = np.asarray(reader[oz : oz + vd, oy : oy + vh, ox : ox + vw])
@@ -1271,12 +1331,13 @@ def _stage1_worker(
         else:
             raw = np.ascontiguousarray(raw_in, dtype=np.float32)
         if not (raw > 0).any():
-            return sp, None
+            return sp, None, None
+        context = read_coarse_context(ctx_reader, sp.origin_zyx, side) if ctx_reader is not None else None
         if (vd, vh, vw) != (side, side, side):
             ct_pad = np.zeros((side, side, side), dtype=raw.dtype)
             ct_pad[:vd, :vh, :vw] = raw
-            return sp, ct_pad
-        return sp, raw
+            return sp, ct_pad, context
+        return sp, raw, context
 
     read_pool = concurrent.futures.ThreadPoolExecutor(max_workers=max(2, batch_size))
     prefetch_q: list[concurrent.futures.Future] = []
@@ -1295,9 +1356,10 @@ def _stage1_worker(
         batch_specs: list[TileSpec] = []
         batch_ct: list[np.ndarray] = []
         batch_fg: list[np.ndarray] = []
+        batch_ctx: list[np.ndarray] = []
 
         while prefetch_q and len(batch_specs) < batch_size:
-            sp, ct_pad = prefetch_q.pop(0).result()
+            sp, ct_pad, context = prefetch_q.pop(0).result()
             _refill_prefetch()
             if ct_pad is None:
                 band_acc.skip_tile(sp.origin_zyx, sp.valid_shape_zyx)
@@ -1308,6 +1370,8 @@ def _stage1_worker(
             batch_specs.append(sp)
             batch_ct.append(ct_pad)
             batch_fg.append(ct_pad > 0)
+            if context is not None:
+                batch_ctx.append(context)
 
         if not batch_specs:
             continue
@@ -1321,6 +1385,7 @@ def _stage1_worker(
             q_half_res=q_half_res,
             emit_tifxyz=emit_tifxyz,
             tta=str(cfg.get("tta", DEFAULT_TTA_MODE)),
+            context_batch=np.stack(batch_ctx, axis=0) if batch_ctx else None,
         )
         band_u8_b = preds["band_u8"]
         band_96_u8_b = preds["band_96_u8"]

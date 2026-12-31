@@ -75,7 +75,7 @@ automatically in deterministic mode or when unavailable):
 
 ## Inference
 
-### Full-volume inference (`wsm_v2`, `wsm_v3`, and plain `AtlasV9Model`)
+### Full-volume inference (`wsm_v2` to `wsm_v4`, and plain `AtlasV9Model`)
 
 `infer_volume` defaults to `--tta axis_up_3_median` (Z-up, Y-up, X-up views with
 voxelwise median phase and 3-view average band/Q). Use `--tta z_plus_side_2`,
@@ -87,6 +87,9 @@ python -m vesuvius.neural_tracing.winding_models.wsm.infer_volume \
   --volume /path/to/volume.zarr --volume-scale 2 \
   --out /path/to/out_dir
 ```
+
+`wsm_v4` also reads the next pyramid level (`--volume-scale` + 1). Every tile gets its coarse
+input from there, with the same middle and twice the field of view.
 
 ### Region inference (`v15`)
 
