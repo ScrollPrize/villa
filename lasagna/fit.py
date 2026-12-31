@@ -2354,7 +2354,7 @@ def main(argv: list[str] | None = None, *, lifecycle_fn=None,
 
 	# --- Streaming data loader ---
 	def _streaming_skip_channels(needed_channels: set[str]) -> set[str]:
-		optional = {"cos", "pred_dt"}
+		optional = {"cos", "pred_dt"} | (set() if opt_cfg.normal_mask_zero else {"normal_valid"})
 		return optional - set(needed_channels)
 
 	def _streaming_loaded_channels(d: fit_data.FitData3D) -> set[str]:

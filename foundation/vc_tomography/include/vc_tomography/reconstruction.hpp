@@ -165,7 +165,10 @@ class Reconstruction {
         int bin = 1;
         // The folders below `projections` to take the scans from (each searched as `projections` is, for the scans
         // it holds), when `projections` holds more than this acquisition: a beamline's RAW_DATA of one session,
-        // say, with each scan in a folder of its own. Empty: all scans below `projections`.
+        // say, with each scan in a folder of its own. Empty: all scans below `projections`. Folders of one scan each
+        // give the scans' roles by their order, whatever the scans are named: the first the main scan (HA), then the
+        // companions (TA, TA2, ..; calibration::given_companions). A folder of several: the family is found among all
+        // the folders' scans by name and geometry, as without.
         std::vector<std::string> scans;
     };
     // projections: the folder holding the scans' folders (one scan, two, or more: the scan with the rotation axis in
@@ -261,11 +264,15 @@ struct TileOptions {
     // Optional fixed phases passed into ReconConfig so MosaicReconstruction keeps every tile's subsetted angles and bins aligned.
     std::optional<double> angle_subset_phase;
     std::optional<double> angle_grid_phase;
+    std::optional<double> angle_slot_origin;
+    std::optional<double> angle_slot_step;
+    std::optional<double> anchor_helix_start_deg;
 };
 struct TileReconstruction {
     std::shared_ptr<SliceReconstructor> reconstructor;
     double rot_center = 0;            // detector column of the rotation axis, in pixels of the frames read
     std::int64_t first_frame = 0, end_frame = 0;
+    double helix_start_deg = 0;
     geometry::Terms terms;            // as given to the reconstructor (reduced)
     double row_origin = 0;            // stored rows
     calibration::DarksFlats reduced;  // the darks and flats at full resolution (to pass on to another call)

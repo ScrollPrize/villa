@@ -144,6 +144,13 @@ std::pair<Block, DecodedCache::Lease> DecodedCache::use(const std::string& key, 
     return {std::move(block), std::move(lease)};
 }
 
+void DecodedCache::decoded(std::size_t blocks)
+{
+    const auto s = state();
+    std::lock_guard lock(s->mutex);
+    s->misses += blocks;
+}
+
 DecodedCache::Lease DecodedCache::working(std::size_t nbytes)
 {
     const auto s = state();

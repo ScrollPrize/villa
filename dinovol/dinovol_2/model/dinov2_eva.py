@@ -853,8 +853,9 @@ class Eva(nn.Module):
         keeps the convolution outputs and recomputes the norms and activations between them."""
         if (self.embedding_type == "deeper" and self.grad_checkpointing and torch.is_grad_enabled()
                 and not torch.jit.is_scripting()):
-            return checkpoint(self.down_projection, x, use_reentrant=False, context_fn=_save_convolutions_context,
-                              **kwargs)
+            # A caller using custom convolutions can extend the retention policy per backbone.
+            context_fn = getattr(self, "_down_projection_context", _save_convolutions_context)
+            return checkpoint(self.down_projection, x, use_reentrant=False, context_fn=context_fn, **kwargs)
         return self.down_projection(x, **kwargs)
 
     def _down_project_with_skips(self, x, skips):

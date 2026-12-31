@@ -28,18 +28,17 @@ def apply_rotary_embedding(x: Tensor, rope: RopeEmbedding, *, prefix_tokens: int
             f"x.shape[-2]={x.shape[-2]}, prefix_tokens={prefix_tokens}, rope_tokens={sin.shape[-2]}"
         )
 
-    # Equal to concatenating the prefix with rope_apply of the suffix, without
-    # concatenating activations: the prefix gets the identity rotation (cos 1, sin 0)
-    # and rotate_half is a gather with the sign folded into sin. Gathers and
-    # pointwise ops can be recomputed in backward by compiled graphs instead of saved.
+    # Rotate the suffix directly and re-attach the unrotated prefix tokens. Avoids
+    # F.pad(sin/cos) + index-gather rotation, whose backward under PyTorch 2.11
+    # torch.compile + torch.utils.checkpoint(use_reentrant=False) corrupts the
+    # sin/cos (rope_embed.radii/angles) gradients by ~1000x.
     if prefix_tokens:
-        sin = torch.nn.functional.pad(sin, (0, 0, prefix_tokens, 0))
-        cos = torch.nn.functional.pad(cos, (0, 0, prefix_tokens, 0), value=1.0)
-    half = x.shape[-1] // 2
-    rotation = torch.arange(x.shape[-1], device=x.device).roll(half)
-    signed_sin = torch.cat((-sin[..., :half], sin[..., half:]), dim=-1)
+        prefix = x[..., :prefix_tokens, :]
+        suffix = x[..., prefix_tokens:, :].to(dtype=sin.dtype)
+        rotated = rope_apply(suffix, sin, cos).to(dtype=x.dtype)
+        return torch.cat((prefix, rotated), dim=-2)
     x_rope = x.to(dtype=sin.dtype)
-    return ((x_rope * cos) + (x_rope[..., rotation] * signed_sin)).to(dtype=x.dtype)
+    return rope_apply(x_rope, sin, cos).to(dtype=x.dtype)
 
 
 class _BaseRopePositionEmbedding(nn.Module):

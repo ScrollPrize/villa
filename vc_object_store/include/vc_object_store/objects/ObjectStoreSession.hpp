@@ -294,6 +294,10 @@ public:
     // The attachment's volume transforms: recorded registrations and choices
     // (and, locally, the client catalog's unrecorded registrations).
     VolumeTransforms volumeTransforms(const AttachmentIdentity&);
+    // Replace the client registrations of every attached local store
+    // (ObjectStore::setCatalogTransforms). Hosted attachments resolve on
+    // their service and take none.
+    void setCatalogTransforms(const std::shared_ptr<const vcr::catalog::RegistrationGraph>& graph);
     // Artifacts (objects/Artifacts.hpp) on any attachment: the manifest of an
     // object's current version, a numbered version of its current owner, or a
     // complete reference (exclusive with version/generation). Complete refs

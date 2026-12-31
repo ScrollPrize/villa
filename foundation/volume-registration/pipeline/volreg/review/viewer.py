@@ -18,7 +18,9 @@ import numpy as np
 
 from ..cores import dense_correlation as dense
 
-VIEWER = "https://neuroglancer-demo.appspot.com"
+VIEWER = "https://neuroglancer-demo.appspot.com/"
+# The project's build of Neuroglancer, which decodes the atlas's vc-delta3d volumes.
+VCD3D_VIEWER = "https://vesuvius-challenge-open-data.s3.amazonaws.com/_apps/ng/index.html"
 # The open-data bucket is also served by the chunk rewriter, in the 32^3 chunks a viewer
 # likes; the bucket's own URL is what the pipeline reads from.
 REWRITES = {"https://vesuvius-challenge-open-data.s3.amazonaws.com/":
@@ -30,7 +32,13 @@ MAGENTA = ("void main() {\n  emitRGB(vec3(toNormalized(getDataValue()), 0,"
            " toNormalized(getDataValue())));\n}\n")
 
 
+def compressed(url):
+    return url.rstrip("/").endswith(".vcd3d.zarr")
+
+
 def viewable(url):
+    if compressed(url):
+        return url
     for prefix, served in REWRITES.items():
         if url.startswith(prefix):
             return served + url[len(prefix):]
@@ -38,7 +46,8 @@ def viewable(url):
 
 
 def layer(name, url, shader, matrix=None, visible=True):
-    transform = {"outputDimensions": UNITLESS}
+    # Some stores name micrometres as their unit, some none; the matrices here are in voxels.
+    transform = {"outputDimensions": UNITLESS, "inputDimensions": UNITLESS}
     if matrix is not None:
         transform["matrix"] = np.asarray(matrix, float)[:3].round(9).tolist()
     return {"type": "image", "source": [{"url": f"zarr://{viewable(url)}", "transform": transform}],
@@ -77,4 +86,5 @@ def unit_link(session, held, unit_id):
              "selectedLayer": {"layer": layers[1]["name"]}, "layout": "4panel",
              "concurrentDownloads": CONCURRENT_DOWNLOADS}
     fragment = quote(json.dumps(state, separators=(",", ":")), safe="~@#$&()*!+=:;,.?/'")
-    return f"{VIEWER}/#!{fragment}"
+    viewer = VCD3D_VIEWER if compressed(coarse["url"]) or compressed(fine["url"]) else VIEWER
+    return f"{viewer}#!{fragment}"

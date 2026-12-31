@@ -64,7 +64,7 @@ size_t configureEvaluationCache(const Json& settings)
     vcr::cache::ProcessCacheSettings caches;
     caches.memoryBytes = bytes;
     if (settings.contains("remote_cache_dir"))
-        caches.diskRoot = settings.at("remote_cache_dir").get<std::string>();
+        vc::settings::rejectCacheRootSetting("remote_cache_dir");
     vcr::cache::configureProcessCaches(caches);
     return bytes;
 }

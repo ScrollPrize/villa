@@ -122,6 +122,15 @@ def advance(pair):
     return pipeline, started
 
 
+def run_and_wait(args):
+    """Run a pair's stages here until a person is next, as a batch job does; 1 if one failed."""
+    pipeline = pipeline_stages.pipeline(args.pair)
+    command = python() + ["-m", "volreg.cli", "job", "--only", str(Path(args.pair).resolve())]
+    states = pipeline.run_through(lambda name: pipeline.start(name, command + [name]))
+    show(pipeline)
+    return int(engine.FAILED in states.values())
+
+
 def run(args):
     pipeline, started = advance(args.pair)
     print(f"{args.pair}: started {', '.join(started) if started else 'nothing'}")
@@ -190,15 +199,20 @@ def main(argv=None):
     for name, text in (("status", "where each record stands"),
                        ("check", "recompute published scores from the record alone")):
         commands.add_parser(name, help=text).add_argument("records", nargs="+")
-    commands.add_parser("run", help="start what can run, show the stages").add_argument("pair")
+    running = commands.add_parser("run", help="start what can run, show the stages")
+    running.add_argument("pair")
+    running.add_argument("--wait", action="store_true",
+                         help="run the stages one after the other until a person is next, then return")
     new = commands.add_parser("new", help="a new pair from a start transform")
     new.add_argument("pair")
     new.add_argument("--start", required=True, help="transform JSON, moving -> fixed")
     new.add_argument("--manifest", required=True, help="pairs' volumes, by pair name")
+    new.add_argument("--no-run", action="store_true", help="only create the pair")
     new.add_argument("--name", help="the pair's key in the manifest (default: the start's file name)")
     job = commands.add_parser("job", help="run one stage here (what `run` starts)")
     job.add_argument("pair")
     job.add_argument("stage")
+    job.add_argument("--only", action="store_true", help="do not start what the result makes ready")
     redo = commands.add_parser("redo", help="run a stage and what depends on it again")
     redo.add_argument("pair")
     redo.add_argument("stage")
@@ -238,19 +252,22 @@ def main(argv=None):
     elif args.command == "check":
         return check(args)
     elif args.command == "run":
+        if args.wait:
+            return run_and_wait(args)
         run(args)
     elif args.command == "new":
         key = args.name or Path(args.start).name
         with open(args.manifest) as handle:
             volumes = json.load(handle)[key if key.endswith(".json") else key + ".json"]
         new_pair(args.pair, args.start, volumes, key.removesuffix(".json"), reviewer(args))
-        run(args)
+        if not args.no_run:
+            run(args)
     elif args.command == "job":
         # A job that finished starts what its result made ready, so a pair moves on by
         # itself until a person is next. Two jobs finishing at once may both try to start
         # the same stage; its lock lets only one run.
         code = engine.main_job(pipeline_stages.pipeline(args.pair), args.stage)
-        if code == 0:
+        if code == 0 and not args.only:
             advance(args.pair)
         return code
     elif args.command == "import":

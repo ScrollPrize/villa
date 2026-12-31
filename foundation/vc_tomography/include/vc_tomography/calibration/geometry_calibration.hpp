@@ -187,10 +187,7 @@ struct ScanLayout {
     std::string name;
     std::vector<StretchLayout> stretches;  // the projection stretches that are on disk, in the order of acquisition
     double mid_height = 0;  // H_mid: the height [rows] the axis column is counted from (the middle of the helix' frames on disk)
-    // The axis column, coarsely: from profiles of frames half a turn apart where the axis lies in the field;
-    // otherwise from where the scan's content lies against that of a scan with the same place on the rotation
-    // stage (profiles at equal frames), and then it may lie outside the detector. NaN: not known.
-    double axis = std::nan("");
+    double axis = std::nan("");  // Coarse column from opposite views, a neighbouring scan or the motors.
     // What the record's motors say [px], at the start of the scan's first projection stretch: where the sample sits
     // on the rotation stage (the two stages on top of the rotation) and the rotation stage's place across the
     // beam. NaN: the record does not name them.
@@ -201,6 +198,7 @@ struct ScanLayout {
     // scan's place d is an unknown of the solve either way: PHerc0343P's second scan, with the stages on the
     // rotation where they were, holds the sample 0.13 px from where the first does.
     bool moved_on_stage = false;
+    bool axis_from_opposite_profiles = false;
     // Override the nominal step for exposure interpolation in a shared detector fit.
     int frames_per_turn = 0;
 };

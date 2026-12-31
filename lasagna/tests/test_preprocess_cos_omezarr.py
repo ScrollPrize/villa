@@ -1850,7 +1850,7 @@ class PreprocessCosOmezarrTests(unittest.TestCase):
 			run_tiled_inference_3d(
 				adapter.load_model(device=torch.device("cpu")), np.ones((4, 8, 8), dtype=np.uint8),
 				crop_slices=(0, 4, 0, 8, 0, 8), device=torch.device("cpu"),
-				model_adapter=adapter, output_adapter=SpawnFileOutputAdapter(td, delay_s=0.1),
+				model_adapter=adapter, output_adapter=SpawnFileOutputAdapter(td, rendezvous_workers=2),
 				products=(product,), output_regions_zyx={"identity": (0, 0, 0, 4, 8, 8)},
 				full_output_shapes_zyx={"identity": (4, 8, 8)}, tile_size=4,
 				overlap=0, border=0, tmp_dir=td, flush_workers=2,
@@ -2407,6 +2407,41 @@ class PreprocessCosOmezarrTests(unittest.TestCase):
 				server.shutdown()
 				thread.join()
 				server.server_close()
+
+
+class ValidateLocalOutputTests(unittest.TestCase):
+	def test_rejects_output_that_would_replace_an_input(self):
+		from preprocess_cos_omezarr import _validate_local_output
+
+		with tempfile.TemporaryDirectory() as tmp:
+			root = Path(tmp)
+			volume = root / "scan" / "volume.zarr"
+			volume.mkdir(parents=True)
+			(root / "link.zarr").symlink_to(volume, target_is_directory=True)
+			for output in (volume, root / "link.zarr", root / "scan", root):
+				with self.subTest(output=str(output)):
+					with self.assertRaisesRegex(ValueError, "would overwrite the input"):
+						_validate_local_output(str(output), str(volume))
+			run = root / "run.zarr"
+			run.mkdir()
+			(run / "scan.zarr").symlink_to(volume, target_is_directory=True)
+			for input_path in (run / "scan.zarr", run / "sparse_level"):
+				with self.subTest(input=str(input_path)):
+					with self.assertRaisesRegex(ValueError, "would overwrite the input"):
+						_validate_local_output(str(run), str(input_path))
+
+	def test_allows_separate_or_missing_outputs(self):
+		from preprocess_cos_omezarr import _validate_local_output
+
+		with tempfile.TemporaryDirectory() as tmp:
+			root = Path(tmp)
+			volume = root / "scan" / "volume.zarr"
+			volume.mkdir(parents=True)
+			other = root / "out" / "cos.zarr"
+			other.mkdir(parents=True)
+			_validate_local_output(str(other), str(volume))
+			_validate_local_output(str(root / "missing.zarr"), str(volume), None)
+			_validate_local_output(str(other), "s3://bucket/volume.zarr")
 
 
 if __name__ == "__main__":
