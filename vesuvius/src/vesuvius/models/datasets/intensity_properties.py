@@ -44,10 +44,120 @@ def sample_volume_task(task):
     return vol_idx, sampled_values
 
 
+def _compute_intensity_stats(all_values: np.ndarray) -> Dict[str, float]:
+    """Compute mean, std, min, max, median, 0.5th and 99.5th percentiles.
+
+    Uses an exact 256-bin histogram when all values are integers in [0, 255]
+    (common for uint8 CT scans); otherwise performs a single multi-quantile pass.
+    """
+    arr = np.asarray(all_values, dtype=np.float32)
+    if arr.size > 0 and arr.dtype == np.float32:
+        # Fast exact histogram path for integer values in [0, 255] (e.g. uint8 scans)
+        lo_raw = float(np.min(arr))
+        hi_raw = float(np.max(arr))
+        if np.isfinite(lo_raw) and np.isfinite(hi_raw) and lo_raw >= 0.0 and hi_raw <= 255.0:
+            u8 = arr.astype(np.uint8)
+            if np.array_equal(u8.astype(np.float32), arr):
+                counts = np.bincount(u8.reshape(-1), minlength=256)
+                total = int(counts.sum())
+                cdf = np.cumsum(counts, dtype=np.int64)
+                bins_f32 = np.arange(256, dtype=np.float32)
+                bins_f64 = bins_f32.astype(np.float64)
+                weights = counts.astype(np.float64)
+                mean_f64 = (weights * bins_f64).sum() / total
+                var_f64 = (weights * (bins_f64 - mean_f64) ** 2).sum() / total
+                nz = np.flatnonzero(counts)
+
+                def _pct(p: float) -> float:
+                    pos = (p / 100.0) * (total - 1)
+                    i_lo = int(np.floor(pos))
+                    i_hi = int(np.ceil(pos))
+                    v0 = float(bins_f64[int(np.searchsorted(cdf, i_lo, side="right"))])
+                    if i_lo == i_hi:
+                        return v0
+                    v1 = float(bins_f64[int(np.searchsorted(cdf, i_hi, side="right"))])
+                    t = pos - i_lo
+                    diff = v1 - v0
+                    return float(v1 - diff * (1.0 - t) if t >= 0.5 else v0 + diff * t)
+
+                return {
+                    'mean': float(np.float32(mean_f64)),
+                    'std': float(np.float32(np.sqrt(var_f64))),
+                    'percentile_00_5': _pct(0.5),
+                    'percentile_99_5': _pct(99.5),
+                    'min': float(bins_f32[nz[0]]),
+                    'max': float(bins_f32[nz[-1]]),
+                    'median': float(np.float32(_pct(50.0))),
+                }
+
+    p005, med, p995 = np.percentile(arr, [0.5, 50.0, 99.5])
+    return {
+        'mean': float(np.mean(arr)),
+        'std': float(np.std(arr)),
+        'percentile_00_5': float(p005),
+        'percentile_99_5': float(p995),
+        'min': float(np.min(arr)),
+        'max': float(np.max(arr)),
+        'median': float(med),
+    }
+
+
+def _chunk_shape(arr) -> Tuple[int, ...]:
+    chunks = getattr(arr, 'chunks', None)
+    if chunks is None or len(chunks) != len(arr.shape):
+        return tuple(arr.shape)
+    return tuple(max(1, int(c)) for c in chunks)
+
+
+def _sample_coords_grouped(zarr_array, coords: Tuple[np.ndarray, ...], vol_idx: int) -> Tuple[List[float], int]:
+    """Read each touched Zarr chunk at most once and gather sampled values."""
+    shape = zarr_array.shape
+    ndim = len(shape)
+    chunks = _chunk_shape(zarr_array)
+    n = len(coords[0])
+    if n == 0:
+        return [], 0
+
+    grid = tuple((s + c - 1) // c for s, c in zip(shape, chunks))
+    keys = tuple(coord // c for coord, c in zip(coords, chunks))
+    if ndim == 2:
+        cid = keys[0] * grid[1] + keys[1]
+    else:
+        cid = (keys[0] * grid[1] + keys[1]) * grid[2] + keys[2]
+
+    order = np.argsort(cid, kind='stable')
+    scid = cid[order]
+    splits = np.flatnonzero(np.diff(scid)) + 1
+    starts = np.concatenate(([0], splits))
+    ends = np.concatenate((splits, [n]))
+
+    out = np.empty(n, dtype=np.float64)
+    valid = np.ones(n, dtype=bool)
+    for s, e in zip(starts, ends):
+        idxs = order[s:e]
+        i0 = int(idxs[0])
+        slices = tuple(
+            slice(int(k[i0] * c), min(int((k[i0] + 1) * c), dim))
+            for k, c, dim in zip(keys, chunks, shape)
+        )
+        try:
+            block = np.asarray(zarr_array[slices])
+        except (ValueError, IndexError) as exc:
+            print(f"Warning: Skipping {len(idxs)} sample(s) in volume {vol_idx} chunk {slices} due to error: {exc}")
+            valid[idxs] = False
+            continue
+        local = tuple(coord[idxs] - sl.start for coord, sl in zip(coords, slices))
+        out[idxs] = block[local]
+
+    if valid.all():
+        return out.tolist(), n
+    return out[valid].tolist(), int(valid.sum())
+
+
 def sample_from_zarr_with_progress(zarr_array, num_samples, vol_idx):
     """
-    Sample from zarr array with progress tracking for large arrays.
-    
+    Sample from zarr array with chunk-grouped reads and progress tracking.
+
     Parameters
     ----------
     zarr_array : ZarrReader
@@ -56,7 +166,7 @@ def sample_from_zarr_with_progress(zarr_array, num_samples, vol_idx):
         Number of samples to collect
     vol_idx : int
         Volume index for progress display
-        
+
     Returns
     -------
     list
@@ -64,50 +174,25 @@ def sample_from_zarr_with_progress(zarr_array, num_samples, vol_idx):
     """
     shape = zarr_array.shape
     ndim = len(shape)
-    sampled_values = []
+    if ndim not in (2, 3):
+        raise ValueError(f"Unsupported array dimensionality: {ndim}")
 
     use_progress = num_samples > 10000
-    if use_progress:
-        pbar = tqdm(total=num_samples, desc=f"Sampling zarr volume {vol_idx}", leave=False)
+    pbar = tqdm(total=num_samples, desc=f"Sampling zarr volume {vol_idx}", leave=False) if use_progress else None
 
     batch_size = min(1000, num_samples)
-    
-    if ndim == 2:
-        h, w = shape
-        for i in range(0, num_samples, batch_size):
-            batch_count = min(batch_size, num_samples - i)
-            ys = np.random.randint(0, h, size=batch_count)
-            xs = np.random.randint(0, w, size=batch_count)
-            
-            for y, x in zip(ys, xs):
-                value = zarr_array[int(y), int(x)]
-                sampled_values.append(float(value))
-            
-            if use_progress:
-                pbar.update(batch_count)
-                
-    elif ndim == 3:
-        d, h, w = shape
-        for i in range(0, num_samples, batch_size):
-            batch_count = min(batch_size, num_samples - i)
-            zs = np.random.randint(0, d, size=batch_count)
-            ys = np.random.randint(0, h, size=batch_count)
-            xs = np.random.randint(0, w, size=batch_count)
-            
-            for z, y, x in zip(zs, ys, xs):
-                try:
-                    value = zarr_array[int(z), int(y), int(x)]
-                    sampled_values.append(float(value))
-                except (ValueError, IndexError) as e:
-                    print(f"Warning: Skipping sample at ({z}, {y}, {x}) due to error: {e}")
-                    continue
-            
-            if use_progress:
-                pbar.update(batch_count)
-    else:
-        raise ValueError(f"Unsupported array dimensionality: {ndim}")
-    
-    if use_progress:
+    coord_batches: List[List[np.ndarray]] = [[] for _ in range(ndim)]
+    for i in range(0, num_samples, batch_size):
+        batch_count = min(batch_size, num_samples - i)
+        for axis, dim in enumerate(shape):
+            coord_batches[axis].append(np.random.randint(0, dim, size=batch_count))
+
+    coords = tuple(np.concatenate(b) for b in coord_batches) if num_samples > 0 else tuple(
+        np.empty(0, dtype=np.int64) for _ in range(ndim)
+    )
+    sampled_values, _ = _sample_coords_grouped(zarr_array, coords, vol_idx)
+    if pbar:
+        pbar.update(num_samples)
         pbar.close()
 
     if len(sampled_values) == 0:
@@ -116,7 +201,7 @@ def sample_from_zarr_with_progress(zarr_array, num_samples, vol_idx):
             f"This may indicate corrupted data, missing chunks, or incorrect array boundaries. "
             f"Attempted to sample {num_samples} values from volume {vol_idx}."
         )
-    
+
     return sampled_values
 
 
@@ -174,7 +259,7 @@ def compute_intensity_properties_parallel(target_volumes, sample_ratio=0.01, max
             sampling_tasks.append((vol_idx, img_data, shape, vol_samples))
     
     # Use multiprocessing to sample from volumes in parallel
-    num_workers = os.cpu_count() // 2
+    num_workers = max(1, (os.cpu_count() or 2) // 2)
     print(f"\nSampling from {len(sampling_tasks)} volumes using {num_workers} workers...")
     
     with Pool(num_workers) as pool:
@@ -195,49 +280,18 @@ def compute_intensity_properties_parallel(target_volumes, sample_ratio=0.01, max
     all_values = np.array(all_values, dtype=np.float32)
     print(f"\nTotal samples collected: {len(all_values):,}")
     
-    # Compute statistics with progress
+    # Compute statistics
     print("\nComputing statistics...")
-    with tqdm(total=7, desc="Computing properties") as pbar:
-        mean_val = float(np.mean(all_values))
-        pbar.update(1)
-        
-        std_val = float(np.std(all_values))
-        pbar.update(1)
-        
-        min_val = float(np.min(all_values))
-        pbar.update(1)
-        
-        max_val = float(np.max(all_values))
-        pbar.update(1)
-        
-        median_val = float(np.median(all_values))
-        pbar.update(1)
-        
-        percentile_00_5 = float(np.percentile(all_values, 0.5))
-        pbar.update(1)
-        
-        percentile_99_5 = float(np.percentile(all_values, 99.5))
-        pbar.update(1)
-    
-    # Store intensity properties
-    intensity_properties = {
-        'mean': mean_val,
-        'std': std_val,
-        'percentile_00_5': percentile_00_5,
-        'percentile_99_5': percentile_99_5,
-        'min': min_val,
-        'max': max_val,
-        'median': median_val
-    }
+    intensity_properties = _compute_intensity_stats(all_values)
     
     print(f"\nComputed intensity properties:")
-    print(f"  Mean: {mean_val:.4f}")
-    print(f"  Std: {std_val:.4f}")
-    print(f"  Min: {min_val:.4f}")
-    print(f"  Max: {max_val:.4f}")
-    print(f"  Median: {median_val:.4f}")
-    print(f"  0.5 percentile: {percentile_00_5:.4f}")
-    print(f"  99.5 percentile: {percentile_99_5:.4f}")
+    print(f"  Mean: {intensity_properties['mean']:.4f}")
+    print(f"  Std: {intensity_properties['std']:.4f}")
+    print(f"  Min: {intensity_properties['min']:.4f}")
+    print(f"  Max: {intensity_properties['max']:.4f}")
+    print(f"  Median: {intensity_properties['median']:.4f}")
+    print(f"  0.5 percentile: {intensity_properties['percentile_00_5']:.4f}")
+    print(f"  99.5 percentile: {intensity_properties['percentile_99_5']:.4f}")
     print()
     
     return intensity_properties
@@ -271,58 +325,109 @@ def _sample_foreground_from_numpy(img_data: np.ndarray, lbl_data: np.ndarray, nu
     return vals
 
 
+def _iter_chunk_slices(shape: Tuple[int, ...], chunks: Tuple[int, ...]):
+    """Yield per-chunk slice tuples covering `shape` in C order."""
+    ranges = [range(0, dim, c) for dim, c in zip(shape, chunks)]
+    if len(shape) == 2:
+        for y0 in ranges[0]:
+            y1 = min(y0 + chunks[0], shape[0])
+            for x0 in ranges[1]:
+                x1 = min(x0 + chunks[1], shape[1])
+                yield (slice(y0, y1), slice(x0, x1))
+    else:
+        for z0 in ranges[0]:
+            z1 = min(z0 + chunks[0], shape[0])
+            for y0 in ranges[1]:
+                y1 = min(y0 + chunks[1], shape[1])
+                for x0 in ranges[2]:
+                    x1 = min(x0 + chunks[2], shape[2])
+                    yield (slice(z0, z1), slice(y0, y1), slice(x0, x1))
+
+
 def _sample_foreground_from_zarr(img_zarr, lbl_zarr, num_samples: int, vol_idx: int) -> list:
     """
     Sample foreground intensities (label > 0) from zarr arrays without loading entire arrays.
 
-    Strategy: random coordinate proposals with acceptance if lbl>0, up to a capped number of trials.
-    Falls back to loading the full label if acceptance is too low.
+    Strategy: chunk-grouped random coordinate proposals with acceptance where lbl > 0,
+    followed by a bounded-memory chunk-by-chunk scan if acceptance is too low.
     """
     shape = lbl_zarr.shape
     ndim = len(shape)
     if ndim not in (2, 3):
         raise ValueError(f"Unsupported label dimensionality: {ndim}")
 
+    chunks = _chunk_shape(lbl_zarr)
     rs = np.random.RandomState(1234)
-    sampled = []
+    sampled: List[float] = []
     max_trials = max(num_samples * 20, 20000)
+    batch_size = min(4096, max_trials)
     trials = 0
     use_progress = num_samples > 10000
     pbar = tqdm(total=num_samples, desc=f"Sampling fg zarr vol {vol_idx}", leave=False) if use_progress else None
 
+    grid = tuple((s + c - 1) // c for s, c in zip(shape, chunks))
     while len(sampled) < num_samples and trials < max_trials:
-        trials += 1
+        bc = min(batch_size, max_trials - trials)
+        trials += bc
+        coords = tuple(rs.randint(0, dim, size=bc) for dim in shape)
+        keys = tuple(coord // c for coord, c in zip(coords, chunks))
         if ndim == 2:
-            y = int(rs.randint(0, shape[0]))
-            x = int(rs.randint(0, shape[1]))
-            try:
-                if float(lbl_zarr[y, x]) > 0:
-                    sampled.append(float(img_zarr[y, x]))
-                    if pbar: pbar.update(1)
-            except Exception:
-                continue
+            cid = keys[0] * grid[1] + keys[1]
         else:
-            z = int(rs.randint(0, shape[0]))
-            y = int(rs.randint(0, shape[1]))
-            x = int(rs.randint(0, shape[2]))
+            cid = (keys[0] * grid[1] + keys[1]) * grid[2] + keys[2]
+        order = np.argsort(cid, kind='stable')
+        scid = cid[order]
+        splits = np.flatnonzero(np.diff(scid)) + 1
+        starts = np.concatenate(([0], splits))
+        ends = np.concatenate((splits, [bc]))
+
+        for s, e in zip(starts, ends):
+            if len(sampled) >= num_samples:
+                break
+            idxs = order[s:e]
+            i0 = int(idxs[0])
+            slices = tuple(
+                slice(int(k[i0] * c), min(int((k[i0] + 1) * c), dim))
+                for k, c, dim in zip(keys, chunks, shape)
+            )
             try:
-                if float(lbl_zarr[z, y, x]) > 0:
-                    sampled.append(float(img_zarr[z, y, x]))
-                    if pbar: pbar.update(1)
+                lbl_blk = np.asarray(lbl_zarr[slices])
+                local = tuple(coord[idxs] - sl.start for coord, sl in zip(coords, slices))
+                hit_mask = lbl_blk[local] > 0
+                if not hit_mask.any():
+                    continue
+                img_blk = np.asarray(img_zarr[slices])
+                vals = img_blk[tuple(ax[hit_mask] for ax in local)].astype(np.float64)
             except Exception:
                 continue
+            need = num_samples - len(sampled)
+            take = vals[:need].tolist()
+            sampled.extend(take)
+            if pbar:
+                pbar.update(len(take))
 
     if pbar:
         pbar.close()
 
-    # If acceptance was too low, fall back to loading label fully (best effort)
+    # Bounded-memory chunk-by-chunk fallback when acceptance is too low.
     if len(sampled) < max(100, int(0.1 * num_samples)):
         try:
-            lbl = lbl_zarr[:]
-            img = img_zarr[:]
-            sampled = _sample_foreground_from_numpy(img, lbl, num_samples)
+            fg_chunks = []
+            for slices in _iter_chunk_slices(shape, chunks):
+                lbl_blk = np.asarray(lbl_zarr[slices])
+                rel = np.argwhere(lbl_blk > 0)
+                if rel.size == 0:
+                    continue
+                origins = np.array([sl.start for sl in slices], dtype=np.int64)
+                fg_chunks.append(rel + origins)
+            if fg_chunks:
+                fg_idx = np.concatenate(fg_chunks, axis=0)
+                replace = len(fg_idx) < num_samples
+                sel = rs.choice(len(fg_idx), size=num_samples, replace=replace)
+                picked = fg_idx[sel]
+                picked_coords = tuple(picked[:, axis] for axis in range(ndim))
+                sampled, _ = _sample_coords_grouped(img_zarr, picked_coords, vol_idx)
         except Exception:
-            # Return whatever we have
             pass
     return sampled
 
@@ -405,16 +510,7 @@ def compute_foreground_intensity_properties_parallel(target_volumes: Dict[str, L
         raise ValueError("Failed to collect any foreground intensity samples. Check your labels (must be >0 for foreground).")
 
     all_values = np.asarray(all_values, dtype=np.float32)
-    percentiles = np.percentile(all_values, [0.5, 99.5])
-    intensity_properties = {
-        'mean': float(np.mean(all_values)),
-        'std': float(np.std(all_values)),
-        'percentile_00_5': float(percentiles[0]),
-        'percentile_99_5': float(percentiles[1]),
-        'min': float(np.min(all_values)),
-        'max': float(np.max(all_values)),
-        'median': float(np.median(all_values)),
-    }
+    intensity_properties = _compute_intensity_stats(all_values)
     print("Computed foreground intensity properties (nnU-Net style):")
     for k, v in intensity_properties.items():
         print(f"  {k}: {v:.6f}")
