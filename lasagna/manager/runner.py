@@ -161,6 +161,15 @@ def main(argv: list[str] | None = None) -> int:
     try:
         from lasagna.cooperative_inference import runner_environment
         environment = runner_environment(metadata)
+        if metadata.get("job_kind") == "fiberlet":
+            from .fiberlets import validate_fiberlet_processor
+
+            # The binary can be replaced between tmux reservation and launch.
+            try:
+                validate_fiberlet_processor(run_dir, metadata, command)
+            except ValueError as error:
+                print(error, file=log)
+                raise
         child = subprocess.Popen(
             command, cwd=run_dir, stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT, start_new_session=True,

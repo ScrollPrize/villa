@@ -294,6 +294,11 @@ catalogue and manifests use differing extent conventions). Fiber direction
 `nx`/`ny` are never accepted as surface normals. A missing published normal is
 reported before a run directory is created.
 
+For each Zarr level listed in a local input's `inference.json`, the manager
+checks that the `.zarray` file exists inside the bundle and matches its SHA-256
+when recorded. This check reads no chunks and does not require older inventories
+to list levels or hashes.
+
 For a published normal, the manager uses VC3D's existing open-data cache layout:
 `<cache_dir>/open_data/lasagna/<sample>/<volume>/<identity>/`. The identity is
 VC3D's deterministic identity of the canonical remote artifact URL, model,
@@ -327,9 +332,29 @@ PID reconciliation, and durable status machinery as inference. Its layout is:
     <run-name>.fiberlets.zarr/  # final self-contained format-3 dataset
 ```
 
-`fiberlet resume` revalidates both upstream manifests and their hashes, then
-reuses the recorded native command, final Zarr, and both local caches. The
-manager owns the input, output, normal-manifest, remote-cache, anchor-cache,
+`fiberlet resume` revalidates both upstream manifests and their hashes.
+New jobs also record a private hash of the declared local `.zarray` paths and
+JSON contents. If the levels change, start a new job. Regenerating the input
+inventory does not reset this check. JSON formatting and inventory
+order do not affect this additional check. Jobs created before this check
+still use the original manifest checks.
+
+The recorded command must still open the same manifests in the same directories.
+A link to a manifest alone can change where the native reader looks for its
+Zarr groups. If you moved an input or the Atlas cache, restore the original
+location or start a new job.
+
+The recorded command must still point to the run's `source_context.json`.
+Resume checks the source volume and both prediction identities in that file
+before starting the native process. If the file changed, restore the original
+or start a new job. Whitespace and JSON key order do not matter.
+
+Resume reuses the recorded native command, final Zarr, and both local caches.
+Changing manager defaults does not update an interrupted job. If you replaced
+the executable, restore the original build or start a new job so the published
+processor hash and arguments match the run.
+
+The manager owns the input, output, normal-manifest, remote-cache, anchor-cache,
 fiberlet-cache, and source-context
 arguments; configured or passthrough arguments cannot replace them.
 
