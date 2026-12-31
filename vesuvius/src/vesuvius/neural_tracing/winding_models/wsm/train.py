@@ -37,6 +37,7 @@ from torch.utils.data import DataLoader, Subset
 
 from vesuvius.neural_tracing.winding_models.wsm import neighbors, val_overlap, val_pairs
 from vesuvius.neural_tracing.winding_models.wsm.augmentation.ct import NativeCTAugment
+from vesuvius.neural_tracing.winding_models.wsm.checkpoint_io import load_torch_checkpoint
 from vesuvius.neural_tracing.winding_models.wsm.losses import (
     coarse as coarse_losses,
     consistency as consistency_losses,
@@ -1776,7 +1777,7 @@ def main() -> None:
             print(f"Warm-started from {warm_start} EMA at step {source['step']} with fresh optimizer and schedule")
         del source
     if has_resume:
-        ck = torch.load(cfg["resume"], map_location="cpu", weights_only=False)
+        ck = load_torch_checkpoint(cfg["resume"], map_location="cpu")
         start_step = int(ck.get("step", 0))
         sd = {k.replace("_orig_mod.", "").replace("module.", ""): v for k, v in ck["model"].items()}
         model.load_state_dict(sd, strict=True)

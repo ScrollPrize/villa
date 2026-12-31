@@ -69,6 +69,7 @@ from vc_reader.reader import (
 from vesuvius.neural_tracing.winding_models._robust_graph_solver import (
     solve_robust_graph_offsets,
 )
+from vesuvius.neural_tracing.winding_models.wsm.checkpoint_io import load_torch_checkpoint
 from vesuvius.neural_tracing.winding_models.wsm.model import (
     CT_NORM_MODES,
     AtlasV9Model,
@@ -120,7 +121,7 @@ def load_atlas_checkpoint(
     ct_norm_override: str | None = None,
 ) -> tuple[AtlasV9Model, dict[str, Any]]:
     """Load any Atlas v9–v14 checkpoint (full or plane_axial_g2/g3) onto `device`."""
-    ck = torch.load(str(ckpt_path), map_location="cpu", weights_only=False)
+    ck = load_torch_checkpoint(ckpt_path, map_location="cpu")
     cfg = dict(ck.get("cfg", {}))
     attn_mode = (
         str(vit_attention_mode_override)

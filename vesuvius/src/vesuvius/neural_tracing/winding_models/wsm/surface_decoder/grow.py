@@ -25,6 +25,7 @@ import torch
 
 from vc_reader.reader import MemoryCache, open_group
 
+from vesuvius.neural_tracing.winding_models.wsm.checkpoint_io import load_torch_checkpoint
 from vesuvius.neural_tracing.winding_models.wsm.surface_decoder.build_coarse_cache import _load_winding_model
 from vesuvius.neural_tracing.winding_models.wsm.surface_decoder.common import (
     CUBE_SIDE_VX,
@@ -46,7 +47,7 @@ from vesuvius.neural_tracing.winding_models.wsm.surface_decoder.model import Pro
 
 
 def _load_coarse3_head(ckpt_path: Path, device: torch.device) -> PromptedMeshCoarse3Head:
-    ck = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+    ck = load_torch_checkpoint(ckpt_path, map_location="cpu")
     model = PromptedMeshCoarse3Head(**ck["cfg"]).to(device)
     model.load_state_dict(ck.get("ema_model", ck["model"]), strict=True)
     model.eval()

@@ -22,6 +22,7 @@ from vesuvius.neural_tracing.winding_models.kernels.group_norm import (
     ConvGNSiLUConv3d,
     group_norm_3d,
 )
+from vesuvius.neural_tracing.winding_models.wsm.checkpoint_io import load_torch_checkpoint
 
 BASE_REPO = "scrollprize/g256_compassrope_qknorm_step_781000"
 BASE_REVISION = "b84d07080a77ae12a76df6bd3e5a46a6e302b0ae"
@@ -152,7 +153,7 @@ def base_backbone_weights():
     from huggingface_hub import hf_hub_download
 
     path = hf_hub_download(BASE_REPO, BASE_FILE, revision=BASE_REVISION)
-    weights, _ = backbone_state(torch.load(path, map_location="cpu", weights_only=False))
+    weights, _ = backbone_state(load_torch_checkpoint(path, map_location="cpu"))
     return weights
 
 
