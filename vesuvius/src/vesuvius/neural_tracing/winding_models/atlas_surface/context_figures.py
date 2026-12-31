@@ -29,8 +29,37 @@ def _aligned_context(phi_context, phi_fine, ct, *, fine_origin_cells=None):
     return sign * coarse + offset, f"Display alignment   sign {sign:+d}   offset {offset:+.2f} turns"
 
 
-def save_context_figure(path, ct, phi_fine, context_ct, phi_context, title, z_slice, y_slice, *, fine_origin_cells=None):
-    """One row per orthogonal slice. The fourth panel magnifies the boxed region."""
+def _q_to_abs_normal_rgb(q_5d: np.ndarray, out_shape: tuple[int, int, int]) -> np.ndarray:
+    """Convert 5-ch traceless `Q` `(5, gd, gh, gw)` to `|n_z, n_y, n_x|` RGB `(D, H, W, 3)` in `[0, 1]`."""
+    from .model import eigendecomp_Q_3x3
+
+    qt = torch.as_tensor(q_5d, dtype=torch.float32)  # (5, gd, gh, gw)
+    n_zyx, _, _, _ = eigendecomp_Q_3x3(qt, channel_dim=0)  # (3, gd, gh, gw)
+    n_abs = n_zyx.abs().clamp(0.0, 1.0)
+    up = F.interpolate(n_abs[None], size=out_shape, mode="trilinear", align_corners=False)[0]
+    return up.permute(1, 2, 3, 0).clamp(0.0, 1.0).numpy()
+
+
+def save_context_figure(
+    path,
+    ct,
+    phi_fine,
+    context_ct,
+    phi_context,
+    title,
+    z_slice,
+    y_slice,
+    *,
+    fine_origin_cells=None,
+    band_context=None,
+    Q_context=None,
+    coarse_metrics_text: str = "",
+):
+    """One row per orthogonal slice (`XY`, `XZ`, `YZ`).
+
+    Shows 4 columns by default (`Context CT | Coarse phi | Coarse contours | Fine contours 2×`),
+    plus 2 extra columns (`Coarse band | Coarse Q |n| RGB`) whenever `band_context` and `Q_context` are supplied.
+    """
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
@@ -39,6 +68,17 @@ def save_context_figure(path, ct, phi_fine, context_ct, phi_context, title, z_sl
 
     side = ct.shape[0]
     coarse, alignment = _aligned_context(phi_context, phi_fine, ct, fine_origin_cells=fine_origin_cells)
+    has_band = band_context is not None
+    has_q = Q_context is not None
+    b_up = (
+        F.interpolate(
+            torch.as_tensor(band_context, dtype=torch.float32)[None, None],
+            size=ct.shape, mode="trilinear", align_corners=False,
+        )[0, 0].clamp(0.0, 1.0).numpy()
+        if has_band else None
+    )
+    q_rgb = _q_to_abs_normal_rgb(Q_context, ct.shape) if has_q else None
+
     if fine_origin_cells is None:
         mids = (side // 4, side // 4, side // 4)
     else:
@@ -54,13 +94,27 @@ def save_context_figure(path, ct, phi_fine, context_ct, phi_context, title, z_sl
     norm = Normalize(low, high)
     cmap = plt.get_cmap("turbo")
     levels = np.arange(low, high + 1, max(1, int(np.ceil((high - low) / 64))))
-    fig, axes = plt.subplots(3, 4, figsize=(16, 13.4), facecolor="#101923")
-    fig.subplots_adjust(left=.05, right=.96, top=.89, bottom=.073, hspace=.045, wspace=.035)
+    extra_cols: list[str] = []
+    if has_band:
+        extra_cols.append("band")
+    if has_q:
+        extra_cols.append("Q")
+    n_cols = 4 + len(extra_cols)
+    fig, axes = plt.subplots(3, n_cols, figsize=(4.0 * n_cols, 13.4), facecolor="#101923")
+    fig.subplots_adjust(left=.04, right=.97, top=.89, bottom=.073, hspace=.045, wspace=.035)
     fig.suptitle(title, y=.981, color="white", fontsize=17, fontweight="bold")
+    sub_extra = f"   |   {coarse_metrics_text}" if coarse_metrics_text else ""
     fig.text(.5, .943, f"Context {2*side}³  ·  {phi_context.shape[0]}³ grid   |   "
-             f"Box {side}³   |   {alignment}", ha="center", color="#b9cbdc", fontsize=11)
-    for ax, label in zip(axes[0], ("Context CT", "Coarse field  ·  turns", "Coarse contours", "Fine contours  ·  2× zoom")):
-        ax.set_title(label, fontsize=13, color="white", pad=9)
+             f"Box {side}³   |   {alignment}{sub_extra}", ha="center", color="#b9cbdc", fontsize=11)
+    col_titles = [
+        "Context CT", "Coarse field  ·  turns", "Coarse contours", "Fine contours  ·  2× zoom",
+    ]
+    if has_band:
+        col_titles.append(f"Coarse band  ·  {band_context.shape[0]}³")
+    if has_q:
+        col_titles.append(f"Coarse Q |n| RGB  ·  {Q_context.shape[-1]}³")
+    for ax, label in zip(axes[0], col_titles):
+        ax.set_title(label, fontsize=12.5, color="white", pad=9)
     for axis, (plane, index) in enumerate(zip(("XY", "XZ", "YZ"), (z_slice, y_slice, side // 2))):
         ci = mids[axis] + index // 2
         other = [a for a in range(3) if a != axis]
@@ -70,16 +124,27 @@ def save_context_figure(path, ct, phi_fine, context_ct, phi_context, title, z_sl
         for col, ax in enumerate(axes[axis]):
             zoom = col == 3
             img = (ct if zoom else context_ct).take(index if zoom else ci, axis=axis)
-            phi = (phi_fine if zoom else coarse).take(index if zoom else ci, axis=axis)
-            values = np.ma.masked_where((img == 0) | ~np.isfinite(phi), phi)
             vmin, vmax = windows[int(zoom)]
-            ax.imshow(img, cmap="gray", vmin=vmin, vmax=max(vmin + 1, vmax), interpolation="nearest")
-            if col == 1:
-                ax.imshow(values, cmap=cmap, norm=norm, interpolation="nearest")
-            elif col >= 2 and values.count():
-                visible = levels[(levels > values.min()) & (levels < values.max())]
-                if len(visible):
-                    ax.contour(values, levels=visible, colors=cmap(norm(visible)), linewidths=1.35)
+            if col < 4:
+                phi = (phi_fine if zoom else coarse).take(index if zoom else ci, axis=axis)
+                values = np.ma.masked_where((img == 0) | ~np.isfinite(phi), phi)
+                ax.imshow(img, cmap="gray", vmin=vmin, vmax=max(vmin + 1, vmax), interpolation="nearest")
+                if col == 1:
+                    ax.imshow(values, cmap=cmap, norm=norm, interpolation="nearest")
+                elif col >= 2 and values.count():
+                    visible = levels[(levels > values.min()) & (levels < values.max())]
+                    if len(visible):
+                        ax.contour(values, levels=visible, colors=cmap(norm(visible)), linewidths=1.35)
+            else:
+                kind = extra_cols[col - 4]
+                if kind == "band" and b_up is not None:
+                    bsl = np.ma.masked_where(img == 0, b_up.take(ci, axis=axis))
+                    ax.imshow(img, cmap="gray", vmin=vmin, vmax=max(vmin + 1, vmax), interpolation="nearest")
+                    ax.imshow(bsl, cmap="inferno", vmin=0.0, vmax=1.0, alpha=0.72, interpolation="nearest")
+                elif kind == "Q" and q_rgb is not None:
+                    qsl = q_rgb.take(ci, axis=axis).copy()
+                    qsl[img == 0] = 0.0
+                    ax.imshow(qsl, interpolation="nearest")
             if not zoom:
                 for color, width in (("black", 2.8), ("white", 1.4)):
                     ax.add_patch(Rectangle((rect_x - .5, rect_y - .5), side // 2, side // 2, fill=False,

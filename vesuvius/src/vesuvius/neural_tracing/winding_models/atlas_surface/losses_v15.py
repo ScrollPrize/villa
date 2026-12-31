@@ -42,6 +42,11 @@ DEFAULTS = {
     "context_signed_loss": False,
     "coarse_deep_sup_weight": 0.,
     "coarse_band_q_weight": 0.,
+    "coarse_q_weight": 0.,
+    "coarse_context_q_weight": 0.,
+    "coarse_int_lock_weight": 0.,
+    "coarse_context_int_lock_weight": 0.,
+    "coarse_siamese_weight": 0.,
     "siamese_overlap_weight": 0.,
     "siamese_band_weight": 0.25,
     "distill_weight": 0.,
@@ -79,10 +84,10 @@ def validate_config(cfg):
             raise ValueError(f"Invalid {name}={value!r}")
     if cfg["placement_slope_min"] > cfg["placement_slope_max"]:
         raise ValueError("placement_slope_min exceeds placement_slope_max")
-    if cfg["phase_snap_width"] <= 0 or cfg["decoder_96_only"] or (
+    if cfg["phase_snap_width"] <= 0 or (
         not cfg.get("coarse_unet_2x", False) and not cfg["pooled_phasor_grid"]
     ):
-        raise ValueError("Atlas v15 requires a full decoder with sheet snap (and pooled phasor unless coarse_unet_2x)")
+        raise ValueError("Atlas v15 requires sheet snap (and pooled phasor unless coarse_unet_2x)")
 
 
 def uses_face_teacher(cfg):
@@ -512,12 +517,17 @@ def siamese_overlap_loss(
     *,
     beta: float = 0.10,
     band_weight: float = 0.25,
+    coarse_cell_vx: int | None = None,
 ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
     """Exact unwrapped overlap consistency between Student Crop A and shifted, independently O_h-rotated
     & CT-augmented EMA Crop B sharing the same `phi_global` and `c_region` (`sign=+1`, `offset=0`)."""
     zero_g = out_a["phi_96"].float().sum() * 0.0 + out_a["phi_192"].float().sum() * 0.0 + out_a["band"].float().sum() * 0.0
     side = int(ct_a.shape[-1])
     half = side // 2
+    if coarse_cell_vx is None:
+        coarse_cell_vx = (2 * side) // int(out_a["phi_global"].shape[-1]) if "phi_global" in out_a else 16
+    else:
+        coarse_cell_vx = int(coarse_cell_vx)
     valid_list = batch["pair_valid"].tolist()
     o_a_list = batch["pair_o_a_world"].tolist()
     o_b_list = batch["pair_o_b_world"].tolist()
@@ -531,7 +541,7 @@ def siamese_overlap_loss(
     for i in range(int(ct_a.shape[0])):
         if not bool(valid_list[i]):
             continue
-        d_vox = [16 * (int(o_b_list[i][ax]) - int(o_a_list[i][ax])) for ax in range(3)]
+        d_vox = [coarse_cell_vx * (int(o_b_list[i][ax]) - int(o_a_list[i][ax])) for ax in range(3)]
         sl_a_192 = tuple(slice(max(0, dv), min(side, side + dv)) for dv in d_vox)
         sl_b_192 = tuple(slice(max(0, -dv), min(side, side - dv)) for dv in d_vox)
         if any(s.stop <= s.start for s in sl_a_192):
@@ -585,6 +595,88 @@ def siamese_overlap_loss(
         "siamese_phi192_loss": l192_m.detach(),
         "siamese_band_loss": lband_m.detach(),
         "siamese_paired": ct_a.new_tensor(n_paired / float(ct_a.shape[0]), dtype=torch.float32),
+    }
+
+
+@torch.no_grad()
+def coarse_siamese_target(ema_coarse_fn, batch: dict, device: torch.device) -> torch.Tensor:
+    """Run EMA `predict_coarse` on shifted, independently O_h-rotated & CT-augmented `coarse_pair_ct`."""
+    ctx_b = batch["coarse_pair_ct"].to(device, non_blocking=True)
+    with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=(device.type == "cuda")):
+        phi_b = ema_coarse_fn(ctx_b)
+    return phi_b.detach()
+
+
+def coarse_siamese_loss(
+    phi_global_a: torch.Tensor,
+    phi_global_b: torch.Tensor,
+    ctx_a: torch.Tensor,
+    ctx_b: torch.Tensor,
+    batch: dict,
+    *,
+    beta: float = 0.15,
+    coarse_cell_vx: int | None = None,
+) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+    """Signed `(s in {+1,-1}, c)` Huber consistency between Student `phi_global_a` and shifted,
+    independently O_h-rotated & CT-augmented EMA `phi_global_b` on their overlapping coarse cells.
+
+    Excludes EMA B's outermost 1 token-cell border (when `grid >= 6 * shift_scale`) so Student A's
+    outer edges are supervised by EMA B's well-supported interior without pulling A's interior toward B's border.
+    """
+    zero_g = phi_global_a.float().sum() * 0.0
+    n_pairs = int(phi_global_b.shape[0])
+    gd = int(phi_global_a.shape[-1])
+    k_pool = int(ctx_a.shape[-1]) // gd
+    phi_cell_vx = (2 * int(ctx_a.shape[-1])) // gd
+    shift_cell_vx = phi_cell_vx if coarse_cell_vx is None else int(coarse_cell_vx)
+    shift_scale = max(1, shift_cell_vx // phi_cell_vx)
+    valid_list = batch["coarse_pair_valid"].tolist()
+    shift_list = batch["coarse_pair_shift_cells"].tolist()
+    flips_a = batch["coarse_pair_flips_a"].tolist()
+    perm_a = batch["coarse_pair_perm_a"].tolist()
+    flips_b = batch["coarse_pair_flips_b"].tolist()
+    perm_b = batch["coarse_pair_perm_b"].tolist()
+
+    # Precompute interior mask in EMA B's coarse grid (avoids B's one-sided boundary cells).
+    b_int = torch.ones((gd, gd, gd), device=phi_global_a.device, dtype=torch.float32)
+    if gd >= 6 * shift_scale:
+        b_int[:shift_scale, :, :] = 0.0; b_int[-shift_scale:, :, :] = 0.0
+        b_int[:, :shift_scale, :] = 0.0; b_int[:, -shift_scale:, :] = 0.0
+        b_int[:, :, :shift_scale] = 0.0; b_int[:, :, -shift_scale:] = 0.0
+
+    losses = []
+    n_paired = 0
+    for i in range(n_pairs):
+        if not bool(valid_list[i]):
+            continue
+        dc = [int(v) * shift_scale for v in shift_list[i]]
+        sl_a = tuple(slice(max(0, d), min(gd, gd + d)) for d in dc)
+        sl_b = tuple(slice(max(0, -d), min(gd, gd - d)) for d in dc)
+        if any(s.stop <= s.start for s in sl_a):
+            continue
+        oa = (tuple(bool(v) for v in flips_a[i]), tuple(int(v) for v in perm_a[i]))
+        ob = (tuple(bool(v) for v in flips_b[i]), tuple(int(v) for v in perm_b[i]))
+        va_24 = F.avg_pool3d((ctx_a[i : i + 1, None] != 0).float(), k_pool)[0, 0]
+        vb_24 = F.avg_pool3d((ctx_b[i : i + 1, None] != 0).float(), k_pool)[0, 0]
+        w_a = (invert_oh_to_vol(va_24, *oa)[sl_a] > 0.5).float()
+        w_b = (invert_oh_to_vol(vb_24 * b_int, *ob)[sl_b] > 0.5).float()
+        w = w_a * w_b
+        if float(w.sum().detach()) < 8.0:
+            continue
+        pa = invert_oh_to_vol(phi_global_a[i, 0], *oa)[sl_a].float()
+        pb = invert_oh_to_vol(phi_global_b[i, 0], *ob)[sl_b].float().detach()
+        losses.append(signed_phase_fit_loss(pa, pb, w, beta=beta, integer_offset=False))
+        n_paired += 1
+
+    if n_paired == 0:
+        return zero_g, {
+            "coarse_siamese_loss": zero_g.detach(),
+            "coarse_siamese_paired": phi_global_a.new_zeros((), dtype=torch.float32),
+        }
+    loss_m = torch.stack(losses).mean()
+    return loss_m, {
+        "coarse_siamese_loss": loss_m.detach(),
+        "coarse_siamese_paired": phi_global_a.new_tensor(n_paired / float(n_pairs), dtype=torch.float32),
     }
 
 
@@ -730,6 +822,110 @@ def coarse_band_q_loss(
     }
 
 
+def coarse_q_loss(
+    Q_coarse: torch.Tensor,
+    pts: torch.Tensor,
+    normals: torch.Tensor,
+    valid: torch.Tensor,
+    cube_idx: torch.Tensor,
+    *,
+    coord_shape: tuple[int, int, int],
+) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+    """Unpooled direct surface-normal supervision for `Q_coarse` at exact continuous GT sheet points.
+
+    Trilinearly samples `Q_coarse` (`24³` inner subblock of `48³` `Q_global`) directly at the exact
+    unpooled GT sheet coordinates `(pts, normals)` without any `avg_pool3d` fold smearing.
+    """
+    pred_q = sample_grouped_3d(Q_coarse.float(), cube_idx, pts, coord_shape=coord_shape)
+    q_gt = normal_to_Q(normals.float(), channel_dim=-1)
+    w = valid.float()
+    err = q_frobenius_sq(pred_q - q_gt, channel_dim=-1)
+    loss = (err * w).sum() / w.sum().clamp_min(1.0) + Q_coarse.float().sum() * 0.0
+    return loss, {"coarse_q_loss": loss.detach()}
+
+
+def coarse_int_lock_loss(
+    phi_coarse: torch.Tensor,
+    pts: torch.Tensor,
+    valid: torch.Tensor,
+    cube_idx: torch.Tensor,
+    wrap_ids: torch.Tensor,
+    *,
+    coord_shape: tuple[int, int, int],
+    sheet_meta=None,
+    beta: float = 0.10,
+) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+    """Lock 48³ coarse `phi_coarse` (inner subblock) onto exact integer sheet levels `k ∈ ℤ`.
+
+    Uses the exact same `_integer_targets` + `_stable_levels` assignment as fine `surface_localization_loss`
+    so certified adjacent wraps receive distinct consecutive integers while unstable patches train constancy.
+    """
+    center = sample_grouped_3d(phi_coarse.float(), cube_idx, pts, coord_shape=coord_shape)[..., 0]
+    target, mask = _integer_targets(
+        center, valid, cube_idx, wrap_ids, int(phi_coarse.shape[0]), sheet_meta=sheet_meta
+    )
+    membership = cube_idx[None] == torch.arange(int(phi_coarse.shape[0]), device=phi_coarse.device)[:, None]
+    stable = _stable_levels(center, target, mask, membership, cube_idx, wrap_ids)
+    mean = (center * mask).sum(1, keepdim=True) / mask.sum(1, keepdim=True).clamp_min(1)
+    err = center - torch.where(stable[:, None], target, mean)
+    per_pt = F.smooth_l1_loss(err, torch.zeros_like(err), beta=float(beta), reduction="none")
+    sums, counts = _sheet_balanced_sums(per_pt, mask, membership)
+    loss = ddp_weighted_means(sums[None], counts[None])[0] + phi_coarse[0, 0, 0, 0, 0].float() * 0.0
+    with torch.no_grad():
+        frac = (center - torch.round(center)).abs()
+        f_sums, f_counts = _sheet_balanced_sums(frac, mask, membership)
+        frac_mae = ddp_weighted_means(f_sums[None], f_counts[None])[0]
+    return loss, {
+        "coarse_int_lock_loss": loss.detach(),
+        "coarse_int_frac_mae": frac_mae.detach(),
+    }
+
+
+def coarse_context_int_lock_loss(
+    phi_global: torch.Tensor,
+    points: torch.Tensor,
+    side: int,
+    *,
+    beta: float = 0.10,
+) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+    """Smooth periodic integer locking of `phi_global` (48³) across the full 384³ context box.
+
+    Evaluates `sin(pi * phi) / pi` (exact `phi - round(phi)` near integers, smooth C^inf everywhere)
+    at all `context_q_points` GT sheet centroids across the full 2x regional volume.
+    """
+    b = int(phi_global.shape[0])
+    coords = points[..., :3].contiguous()
+    ph = sample_grouped_3d(
+        phi_global.float(), torch.arange(b, device=phi_global.device), coords, coord_shape=(2 * side,) * 3
+    )[..., 0]
+    w = points[..., 6].float().clamp_min(0.0)
+    per_err = torch.sin(math.pi * ph) / math.pi
+    per_pt = F.smooth_l1_loss(per_err, torch.zeros_like(per_err), beta=float(beta), reduction="none")
+    loss = (per_pt * w).sum() / w.sum().clamp_min(1.0) + phi_global.float().sum() * 0.0
+    return loss, {"coarse_context_int_lock_loss": loss.detach()}
+
+
+def coarse_context_q_loss(
+    Q_global: torch.Tensor,
+    points: torch.Tensor,
+    side: int,
+) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+    """Supervise `Q_global` (48³ or 24³) across the full 2× regional box at `points: (B, P, 7)`
+    (`z, y, x, nz, ny, nx, valid` in `[0, 2*side)` O_h-transformed coordinates)."""
+    b = int(Q_global.shape[0])
+    coords = points[..., :3].contiguous()
+    pred_q = sample_grouped_3d(
+        Q_global.float(), torch.arange(b, device=Q_global.device), coords, coord_shape=(2 * side,) * 3
+    )
+    nrm = points[..., 3:6].float()
+    w = points[..., 6].float().clamp_min(0.0)
+    q_gt = normal_to_Q(nrm, channel_dim=-1)
+    err = q_frobenius_sq(pred_q - q_gt, channel_dim=-1)
+    denom = w.sum()
+    loss = (err * w).sum() / denom.clamp_min(1.0) + Q_global.float().sum() * 0.0
+    return loss, {"coarse_context_q_loss": loss.detach()}
+
+
 def geometry_loss(out, ct, code, sheets, sheet_meta, pair_bounds, cfg, *,
                   slope_fn=integer_crossing_slope_loss, snap_fn=snap_slope_loss):
     """Train the global pyramid and its detached local refinements separately."""
@@ -764,6 +960,10 @@ def geometry_loss(out, ct, code, sheets, sheet_meta, pair_bounds, cfg, *,
             m24 = float(cfg.get("coarse_delta_24_max_turns", 0.0))
             if m24 > 0.0:
                 metrics["delta_24_sat"] = (d24.abs() > 0.9 * m24).float().mean()
+        if "phi_global" in out and int(out["phi_global"].shape[-1]) == 2 * (int(ct.shape[-1]) // int(cfg.get("token_patch_size", 8))):
+            pg = out["phi_global"].detach().float()
+            pg_lo = trilinear_upsample_3d(F.avg_pool3d(pg, 2), tuple(pg.shape[2:]))
+            metrics["coarse_d48_rms"] = (pg - pg_lo).square().mean().sqrt()
     return (
         cfg["winding_weight"] * winding + cfg["placement_weight"] * place + cfg["crossing_weight"] * cross
         + cfg["integer_slope_weight"] * slope + cfg["snap_slope_weight"] * snap

@@ -744,3 +744,150 @@ def test_full_box_phi_global_supervision_same_sheet_tifxyz_and_shifted_origin(mo
     assert float(metrics["context_label_loss"]) > 0.0
     total.backward()
     assert m.heads["phi_coarse"].linear.weight.grad.abs().sum() > 0
+
+
+def test_coarse_siamese_dataset_loss_and_end_to_end_step(monkeypatch, tmp_path):
+    # 1) Dataset sampling + NativeCTAugment: verify 1-per-batch collation and exact world-space overlap identity!
+    coarse = np.random.default_rng(77).integers(1, 255, size=(128,) * 3, dtype=np.uint8)
+    path = tmp_path / "ct_cs.zarr"
+    create_group(path, version=2)
+    writer = ZarrWriter.create(path / "0", shape=(256,) * 3, chunks=(32,) * 3, dtype="uint8", version=2)
+    writer[:] = coarse.repeat(2, 0).repeat(2, 1).repeat(2, 2)
+    write_pyramid(path, levels=1, reduction="mean", threads=1)
+
+    g = np.linspace(4.0, 250.0, 64, dtype=np.float32)
+    yy, xx = np.meshgrid(g, g, indexing="ij")
+    planes = {}
+    patches = []
+    for i, zval in enumerate((110.0, 140.0)):
+        xyz = np.stack([xx, yy, np.full_like(xx, zval)], axis=-1)
+        planes[f"p{i}"] = (xyz, np.ones(xx.shape, dtype=bool))
+        patches.append(dict(path=f"p{i}", bbox_min=[0, 0, int(zval) - 1], bbox_max=[255, 255, int(zval) + 1]))
+    index = dict(
+        scrolls=[dict(scroll="test", volume=str(path), patches=patches, holdout_boxes=[], z_cut=256)],
+        train_windows=[dict(scroll_idx=0, low_xyz=[96, 96, 96], n_patches=2, wrap_ids={"0": 0, "1": 1})],
+    )
+    ds = dataset.AtlasV9Dataset(
+        index, "train", side=64, batch_size=2, jitter_vx=4, context_2x=True,
+        coarse_random_origin=True, coarse_origin_margin_cells=1,
+        coarse_siamese_pair=True, coarse_siamese_max_shift_cells=2,
+        defer_ct_aug=True, multiview_every_n_batches=0, enable_intensity_aug=True,
+    )
+    monkeypatch.setattr(ds, "_get_surface", lambda p: planes[p])
+    batch = dataset.collate_v9_batch([ds[0], ds[1]])
+    train.NativeCTAugment({"Gamma": {"gamma": 1.0, "p": 0.0}})(batch, "cpu")
+    assert "coarse_pair_ct_aug_plan" not in batch
+    # Only item 0 per batch gets a coarse Siamese pair -> batch-1 tensor!
+    assert tuple(batch["coarse_pair_ct"].shape) == (1, 64, 64, 64)
+    assert bool(batch["coarse_pair_valid"][0])
+    dc = [int(v) for v in batch["coarse_pair_shift_cells"][0].tolist()]
+    assert any(d != 0 for d in dc), "Coarse Siamese pair must be shifted"
+    fa = tuple(bool(v) for v in batch["coarse_pair_flips_a"][0].tolist())
+    pa = tuple(int(v) for v in batch["coarse_pair_perm_a"][0].tolist())
+    fb = tuple(bool(v) for v in batch["coarse_pair_flips_b"][0].tolist())
+    pb = tuple(int(v) for v in batch["coarse_pair_perm_b"][0].tolist())
+    dv2 = [8 * d for d in dc]  # 16 native vx = 8 2x-context voxels per coarse cell
+    sl_a = tuple(slice(max(0, d), min(64, 64 + d)) for d in dv2)
+    sl_b = tuple(slice(max(0, -d), min(64, 64 - d)) for d in dv2)
+    ca_w = atlas_model.invert_oh_to_vol(batch["context_ct"][0], fa, pa)[sl_a]
+    cb_w = atlas_model.invert_oh_to_vol(batch["coarse_pair_ct"][0], fb, pb)[sl_b]
+    assert torch.equal(ca_w, cb_w), "Coarse Siamese overlap context CT mismatch!"
+
+    # 2) Signed gauge invariance (s=-1, c=+3.7) & border-masking behavior on coarse_siamese_loss!
+    gd = 8
+    c = torch.arange(16, dtype=torch.float32)
+    zz, yy, xx = torch.meshgrid(c, c, c, indexing="ij")
+    world = 0.25 * zz - 0.15 * yy + 0.10 * xx
+    dc_t = (2, -1, 1)
+    # Box A starts at (2, 2, 2) in world grid; Box B starts at (4, 1, 3)
+    fa2, pa2 = (True, False, True), (2, 0, 1)
+    fb2, pb2 = (False, True, False), (1, 2, 0)
+    wa = world[2:10, 2:10, 2:10]
+    wb = -world[4:12, 1:9, 3:11] + 3.7  # opposite sign + arbitrary offset!
+    phi_a = atlas_model.apply_oh_to_vol(wa, fa2, pa2)[None, None].requires_grad_(True)
+    phi_b = atlas_model.apply_oh_to_vol(wb, fb2, pb2)[None, None]
+    ctx_a = torch.ones((1, 64, 64, 64), dtype=torch.uint8)
+    ctx_b = torch.ones((1, 64, 64, 64), dtype=torch.uint8)
+    cbatch = dict(
+        coarse_pair_valid=torch.tensor([True]),
+        coarse_pair_shift_cells=torch.tensor([dc_t]),
+        coarse_pair_flips_a=torch.tensor([fa2]),
+        coarse_pair_perm_a=torch.tensor([pa2]),
+        coarse_pair_flips_b=torch.tensor([fb2]),
+        coarse_pair_perm_b=torch.tensor([pb2]),
+    )
+    l_zero, m_zero = losses_v15.coarse_siamese_loss(phi_a, phi_b, ctx_a, ctx_b, cbatch)
+    assert float(l_zero.detach()) < 1e-5 and float(m_zero["coarse_siamese_paired"]) == 1.0
+
+    # Corrupt EMA B's outermost 1-cell border ONLY -> loss MUST stay ~0 because B's outer border is excluded!
+    phi_b_edge = phi_b.clone()
+    phi_b_edge[:, :, 0, :, :] += 50.0
+    phi_b_edge[:, :, -1, :, :] -= 50.0
+    l_edge, _ = losses_v15.coarse_siamese_loss(phi_a, phi_b_edge, ctx_a, ctx_b, cbatch)
+    assert float(l_edge.detach()) < 1e-5, f"EMA B outer border leaked into loss: {float(l_edge.detach())}"
+
+    # Corrupt Student A's outer border cell (z=7 in A, which sits inside B's interior at z=5!) -> sharp loss + grad!
+    wa_bad = wa.clone()
+    wa_bad[7, 3:6, 3:6] += 1.5
+    phi_a_bad = atlas_model.apply_oh_to_vol(wa_bad, fa2, pa2)[None, None].detach().requires_grad_(True)
+    l_bad, _ = losses_v15.coarse_siamese_loss(phi_a_bad, phi_b, ctx_a, ctx_b, cbatch)
+    assert float(l_bad.detach()) > 0.01
+    l_bad.backward()
+    g_unrot = atlas_model.invert_oh_to_vol(phi_a_bad.grad[0, 0], fa2, pa2)
+    assert g_unrot[7, 3:6, 3:6].abs().sum() > 0, "Expected gradient supervising Student A's outer border!"
+
+    # 3) End-to-end _V9TrainStepModule + 5k decay config resolution (0 fine decoder calls on EMA coarse target!)
+    base_cfg = json.loads((Path(__file__).parent / "configs/atlas30k_coarse_pyramid_5k_coarse_siam.json").read_text())
+    base_cfg["warm_start"] = ""
+    cfg_path = tmp_path / "cp5k.json"
+    cfg_path.write_text(json.dumps(base_cfg))
+    resolved = train.load_v9_config(cfg_path)
+    assert resolved["steps"] == 5000 and resolved["lr_decay_steps"] == 5000
+    assert resolved["coarse_siamese_weight"] == 0.25 and resolved["coarse_siamese_max_shift_cells"] == 8
+    assert resolved["context_label_weight"] == 0.5 and resolved["context_signed_loss"] is True
+
+    torch.manual_seed(88)
+    m = atlas_model.AtlasV9Model(
+        init_backbone="none", geometry_v15=True, coarse_pyramid_2x=True,
+        phase_head_res=True, pooled_phasor_grid=4, phase_snap_width=8, widths=(32, 24, 16, 16),
+    )
+    ema = atlas_model.AtlasV9Model(
+        init_backbone="none", geometry_v15=True, coarse_pyramid_2x=True,
+        phase_head_res=True, pooled_phasor_grid=4, phase_snap_width=8, widths=(32, 24, 16, 16),
+    ).eval()
+    ema.load_state_dict(m.state_dict())
+    dec_calls = [0]
+    h = ema.decoder.block_48.register_forward_pre_hook(lambda *_: dec_calls.__setitem__(0, dec_calls[0] + 1))
+    step_mod = train._V9TrainStepModule(m, compile_loss=False)
+    cfg_step = dict(losses_v15.DEFAULTS, architecture=atlas_model.V15, coarse_pyramid_2x=True,
+                    coarse_deep_sup_weight=0.25, coarse_delta_24_max_turns=2.0, coarse_delta_48_max_turns=1.0,
+                    coarse_siamese_weight=0.25)
+    t_batch = dict(
+        ct=torch.randint(20, 220, (2, 32, 32, 32), dtype=torch.uint8),
+        context_ct=torch.randint(20, 220, (2, 32, 32, 32), dtype=torch.uint8),
+        fine_origin_cells=torch.tensor([[1, 1, 1], [1, 1, 1]]),
+        coarse_pair_ct=torch.randint(20, 220, (1, 32, 32, 32), dtype=torch.uint8),
+        coarse_pair_valid=torch.tensor([True]),
+        coarse_pair_shift_cells=torch.tensor([[1, 0, -1]]),
+        coarse_pair_flips_a=torch.tensor([fa2]),
+        coarse_pair_perm_a=torch.tensor([pa2]),
+        coarse_pair_flips_b=torch.tensor([fb2]),
+        coarse_pair_perm_b=torch.tensor([pb2]),
+        target_band=torch.zeros((2, 32, 32, 32), dtype=torch.uint8),
+        code=torch.ones((2, 32, 32, 32), dtype=torch.uint8),
+        target_normal=torch.zeros((2, 3, 32, 32, 32), dtype=torch.int8),
+        sheet_pts_zyx=torch.tensor([[[8.0, 16.0, 16.0]] * 8, [[20.0, 16.0, 16.0]] * 8]),
+        sheet_normals=torch.tensor([[[1.0, 0.0, 0.0]] * 8, [[1.0, 0.0, 0.0]] * 8]),
+        sheet_valid=torch.ones((2, 8), dtype=torch.bool),
+        sheet_cube_idx=torch.tensor([0, 0], dtype=torch.long),
+        sheet_wrap_id=torch.tensor([0, 2], dtype=torch.long),
+    )
+    total, metrics = step_mod(t_batch, torch.device("cpu"), cfg_step, ema_model=ema, mv_scale=1.0)
+    assert dec_calls[0] == 0, f"EMA coarse target must NOT run fine decoder, got {dec_calls[0]}"
+    h.remove()
+    assert torch.isfinite(total)
+    assert float(metrics["coarse_siamese_paired"]) == 1.0
+    assert float(metrics["coarse_siamese_weight"]) == 0.25
+    assert float(metrics["coarse_siamese_loss"]) >= 0.0
+    total.backward()
+    assert m.heads["phi_coarse"].linear.weight.grad.abs().sum() > 0

@@ -17,6 +17,7 @@ import contextlib
 import copy
 import datetime
 import gc
+import hashlib
 import json
 import math
 import os
@@ -34,7 +35,7 @@ import torch.distributed as dist
 from torch.nn.parallel import DistributedDataParallel as DDP
 from torch.utils.data import DataLoader, Subset
 
-from vesuvius.neural_tracing.winding_models.atlas_surface import context_metrics, losses_v15, neighbors, val_pairs
+from vesuvius.neural_tracing.winding_models.atlas_surface import context_metrics, losses_v15, neighbors, val_overlap, val_pairs
 from vesuvius.neural_tracing.winding_models.atlas_surface.air_labels import air_background_loss, air_mask
 from vesuvius.neural_tracing.winding_models.atlas_surface.ct_augmentation import NativeCTAugment
 from vesuvius.neural_tracing.winding_models.atlas_surface.context_figures import save_context_figure
@@ -85,6 +86,7 @@ from vesuvius.neural_tracing.winding_models.atlas_surface.model import (
     align_phase_circular_3d,
     eigendecomp_Q_3x3,
     invert_oh_to_vol,
+    normal_to_Q,
 )
 from vesuvius.neural_tracing.winding_models.atlas_surface.tiled_stitch import (
     save_v9_flattened_sheets_figure,
@@ -102,6 +104,7 @@ def compute_lr_scales(
     total_steps: int,
     *,
     warmup: int = 200,
+    warmup_start: int = 0,
     backbone_delay: int = 300,
     backbone_ramp: int = 500,
     min_scale: float = 0.05,
@@ -118,10 +121,12 @@ def compute_lr_scales(
     """
     s = max(1, int(step))
     tot = max(1, int(total_steps))
-    w = max(1, min(int(warmup), tot))
+    w_start = max(0, int(warmup_start))
+    w = max(1, int(warmup))
+    w_end = min(w_start + w, tot)
     sched = str(schedule)
     d_steps = max(0, int(decay_steps))
-    decay_start = max(w, tot - d_steps)
+    decay_start = max(w_end, tot - d_steps)
 
     def _post_warmup(cur: int, start: int) -> float:
         if sched in ("wsd", "wsd_poly"):
@@ -134,10 +139,12 @@ def compute_lr_scales(
             return float(min_scale) + (1.0 - float(min_scale)) * (1.0 - min(1.0, prog)) ** float(decay_power)
         return float(min_scale) + (1.0 - float(min_scale)) * 0.5 * (1.0 + math.cos(math.pi * min(1.0, prog)))
 
-    if s <= w:
-        dh_scale = float(s) / float(w)
+    if s <= w_start:
+        dh_scale = 0.0
+    elif s <= w_end:
+        dh_scale = float(s - w_start) / float(max(1, w_end - w_start))
     else:
-        dh_scale = _post_warmup(s, w)
+        dh_scale = _post_warmup(s, w_end)
 
     delay = max(0, int(backbone_delay))
     ramp = max(1, int(backbone_ramp))
@@ -326,7 +333,16 @@ def compute_best_selection_score(vm: dict[str, float], version: int = SELECTION_
 
 
 def _orientation_metric(metrics: dict[str, float]) -> str:
-    return f" deg={metrics['orient_deg_err']:.1f}" if "orient_deg_err" in metrics else ""
+    parts = []
+    if "orient_deg_err" in metrics:
+        parts.append(f" deg={metrics['orient_deg_err']:.1f}")
+    if "coarse_band_dice" in metrics:
+        parts.append(f" c_dice={metrics['coarse_band_dice']:.3f}")
+    if "coarse_q_deg" in metrics:
+        parts.append(f" c_deg={metrics['coarse_q_deg']:.1f}")
+    if "coarse_int_err" in metrics:
+        parts.append(f" c_int={metrics['coarse_int_err']:.3f}")
+    return "".join(parts)
 
 
 def _validation_line(label: str, vm: dict[str, float], score: float, version: int = SELECTION_VERSION) -> str:
@@ -878,9 +894,13 @@ def _log_train_batch_audit(
             save_targets_path=vis_dir / f"train_{step:06d}_{scr}_z{lz}_targets.png",
             targets_title=f"TRAIN Step {step} Augmented Target Audit (O_h + CT aug) | {scr} ({lx},{ly},{lz}) | k={cert_ks}",
         )
-        if "phi_context" in out:
+        if "phi_context" in out or "phi_global" in out:
+            phi_ctx_t = out["phi_context"] if "phi_context" in out else out["phi_global"]
             foc = batch["fine_origin_cells"][best_ci].tolist() if "fine_origin_cells" in batch else None
-            ctx_kw = {"fine_origin_cells": foc} if foc is not None else {}
+            ctx_kw: dict = {"fine_origin_cells": foc} if foc is not None else {}
+            if "band_global" in out and "Q_global" in out:
+                ctx_kw["band_context"] = out["band_global"][0, 0].detach().float().sigmoid().cpu().numpy()
+                ctx_kw["Q_context"] = out["Q_global"][0].detach().float().cpu().numpy()
             res_txt = ""
             if "phi_coarse_24" in out:
                 d48_r = float(out["delta_phi_48"][0].detach().float().square().mean().sqrt())
@@ -894,7 +914,7 @@ def _log_train_batch_audit(
             save_context_figure(
                 vis_dir / f"train_{step:06d}_{scr}_z{lz}_context.png",
                 batch["ct"][best_ci].cpu().numpy(), phi_al[0, 0].detach().float().cpu().numpy(),
-                batch["context_ct"][best_ci].cpu().numpy(), out["phi_context"][0, 0].detach().float().cpu().numpy(),
+                batch["context_ct"][best_ci].cpu().numpy(), phi_ctx_t[0, 0].detach().float().cpu().numpy(),
                 f"TRAIN   /   Step {step:,}   /   {scr}   ({lx}, {ly}, {lz}){res_txt}", z_sl, y_sl,
                 **ctx_kw)
         if "fiber" in out and "fiber_code" in batch:
@@ -1007,8 +1027,10 @@ class _V9TrainStepModule(nn.Module):
         context_supervision_scale: float = 1.0,
         fine_scale: float = 1.0,
         ema_model: AtlasV9Model | None = None,
+        ema_coarse_fn=None,
         distill_teacher: AtlasV9Model | None = None,
         distill_scale: float = 0.0,
+        run_siamese: bool = True,
     ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
         if "ct_aug_plan" in batch:
             raise RuntimeError("Apply the deferred CT augmentation before passing the batch to the student")
@@ -1089,12 +1111,17 @@ class _V9TrainStepModule(nn.Module):
         # Run the no-grad teachers before the dense losses allocate their
         # saved tensors. Only small detached target dicts survive.
         out_b = None
-        if (cfg.get("architecture") == V15 and float(cfg.get("siamese_overlap_weight", 0.)) > 0.
+        if (run_siamese and cfg.get("architecture") == V15 and float(cfg.get("siamese_overlap_weight", 0.)) > 0.
                 and "pair_ct" in batch):
             out_b = losses_v15.siamese_pair_target(
                 ema_model, out["phi_global"], out["c_cube"], batch, device,
                 band_global_a=out.get("band_global"), Q_global_a=out.get("Q_global"),
             )
+        phi_global_b = None
+        if (run_siamese and cfg.get("architecture") == V15 and float(cfg.get("coarse_siamese_weight", 0.)) > 0.
+                and "coarse_pair_ct" in batch):
+            c_fn = ema_coarse_fn if ema_coarse_fn is not None else ema_model.predict_coarse
+            phi_global_b = losses_v15.coarse_siamese_target(c_fn, batch, device)
         t_distill = None
         if use_distill:
             t_distill = losses_v15.distill_teacher_target(
@@ -1196,10 +1223,21 @@ class _V9TrainStepModule(nn.Module):
                 siam_loss, sm = losses_v15.siamese_overlap_loss(
                     out, out_b, ct, batch["pair_ct"].to(device, non_blocking=True), batch,
                     band_weight=float(cfg.get("siamese_band_weight", 0.25)),
+                    coarse_cell_vx=2 * int(cfg.get("token_patch_size", 8)),
                 )
                 total = total + siam_w * siam_loss
                 metrics.update(sm)
                 metrics["siamese_overlap_weight"] = total.new_tensor(siam_w)
+            if phi_global_b is not None:
+                csiam_w = float(cfg["coarse_siamese_weight"]) * mv_scale
+                csiam_loss, csm = losses_v15.coarse_siamese_loss(
+                    out["phi_global"], phi_global_b, context["context_ct"],
+                    batch["coarse_pair_ct"].to(device, non_blocking=True), batch,
+                    coarse_cell_vx=2 * int(cfg.get("token_patch_size", 8)),
+                )
+                total = total + csiam_w * csiam_loss
+                metrics.update(csm)
+                metrics["coarse_siamese_weight"] = total.new_tensor(csiam_w)
             if t_distill is not None:
                 dist_w = float(cfg["distill_weight"]) * float(distill_scale)
                 dist_loss, dm = losses_v15.distill_2vit_loss(
@@ -1212,7 +1250,7 @@ class _V9TrainStepModule(nn.Module):
                 total = total + dist_w * dist_loss
                 metrics.update(dm)
                 metrics["distill_weight"] = total.new_tensor(dist_w)
-            if bool(cfg.get("coarse_band_q", False)) and float(cfg.get("coarse_band_q_weight", 0.0)) > 0.0:
+            if (bool(cfg.get("coarse_band_q", False)) or bool(cfg.get("coarse_48_heads", False))) and float(cfg.get("coarse_band_q_weight", 0.0)) > 0.0:
                 cbq_loss, cbqm = losses_v15.coarse_band_q_loss(
                     out, ct, t_band, code, t_norm,
                     t_distill=t_distill,
@@ -1220,6 +1258,31 @@ class _V9TrainStepModule(nn.Module):
                 )
                 total = total + float(cfg["coarse_band_q_weight"]) * cbq_loss
                 metrics.update(cbqm)
+            if (bool(cfg.get("coarse_48_heads", False)) or bool(cfg.get("coarse_band_q", False))) and float(cfg.get("coarse_q_weight", 0.0)) > 0.0 and "Q_coarse_24" in out:
+                cq_loss, cqm = losses_v15.coarse_q_loss(
+                    out["Q_coarse_24"], *sheets[:4], coord_shape=tuple(int(v) for v in ct.shape[-3:]),
+                )
+                total = total + float(cfg["coarse_q_weight"]) * cq_loss
+                metrics.update(cqm)
+            if bool(cfg.get("coarse_48_heads", False)) and float(cfg.get("coarse_int_lock_weight", 0.0)) > 0.0 and "phi_coarse_24" in out:
+                cil_loss, cilm = losses_v15.coarse_int_lock_loss(
+                    out["phi_coarse_24"], sheets[0], sheets[2], sheets[3], sheets[4],
+                    coord_shape=tuple(int(v) for v in ct.shape[-3:]), sheet_meta=sheet_meta_in,
+                )
+                total = total + float(cfg["coarse_int_lock_weight"]) * cil_loss
+                metrics.update(cilm)
+            if (bool(cfg.get("coarse_band_q", False)) or bool(cfg.get("coarse_48_heads", False))) and float(cfg.get("coarse_context_q_weight", 0.0)) > 0.0 and "context_q_points" in batch:
+                ccq_loss, ccqm = losses_v15.coarse_context_q_loss(
+                    out["Q_global"], batch["context_q_points"].to(device, non_blocking=True), ct.shape[-1],
+                )
+                total = total + float(cfg["coarse_context_q_weight"]) * ccq_loss
+                metrics.update(ccqm)
+            if bool(cfg.get("coarse_48_heads", False)) and float(cfg.get("coarse_context_int_lock_weight", 0.0)) > 0.0 and "context_q_points" in batch and "phi_global" in out:
+                ccil_loss, ccilm = losses_v15.coarse_context_int_lock_loss(
+                    out["phi_global"], batch["context_q_points"].to(device, non_blocking=True), ct.shape[-1],
+                )
+                total = total + float(cfg["coarse_context_int_lock_weight"]) * ccil_loss
+                metrics.update(ccilm)
             if t_distill is not None:
                 del t_distill
             seam = neighbors.overlap_loss(out["phi_192"], condition)
@@ -1508,7 +1571,7 @@ def render_val_figures(job: dict) -> None:
                                  save_targets_path=None if tgt_path.exists() else tgt_path,
                                  targets_title=job["targets_title"])
     if job.get("context") is not None:
-        save_context_figure(vis_dir / f"{stem}_context.png", *job["context"], z_sl, y_sl)
+        save_context_figure(vis_dir / f"{stem}_context.png", *job["context"], z_sl, y_sl, **job.get("context_kw", {}))
     save_v9_flattened_sheets_figure(vis_dir / f"{stem}_sheets.png", *job["sheets_args"],
                                     band_p_np=job["band_p"], z_slice=z_sl)
     if job["fiber"] is not None:
@@ -1545,6 +1608,22 @@ def _val_figure_job(vis_dir: Path, step: int, batch: dict, ci: int, sel, out: di
                                     batch["fiber_flips"][ci].tolist(), batch["fiber_perm"][ci].tolist(), fiber_thin)
         fiber = (ct, slices, f"VAL Step {step} Fibres | {where}{_fiber_metric_text(cube_m)}", fz, fy)
     certified = sorted({int(v) for v in s_wid.tolist() if int(v) >= 0})
+    phi_ctx_val = out.get("phi_context", out.get("phi_global"))
+    ctx_val_kw: dict = {}
+    if phi_ctx_val is not None and ("Q_global" in out or "band_global" in out):
+        if "band_global" in out:
+            ctx_val_kw["band_context"] = out["band_global"][out_i, 0].detach().float().sigmoid().cpu().numpy()
+        if "Q_global" in out:
+            ctx_val_kw["Q_context"] = out["Q_global"][out_i].detach().float().cpu().numpy()
+        c_parts = []
+        if "coarse_band_dice" in cube_m:
+            c_parts.append(f"c_dice={cube_m['coarse_band_dice']:.3f}")
+        if "coarse_q_deg" in cube_m:
+            c_parts.append(f"c_deg={cube_m['coarse_q_deg']:.1f}°")
+        if "coarse_int_err" in cube_m:
+            c_parts.append(f"c_int={cube_m['coarse_int_err']:.3f}")
+        if c_parts:
+            ctx_val_kw["coarse_metrics_text"] = "  ".join(c_parts)
     return {
         "vis_dir": vis_dir, "step": step, "place": f"{scr}_z{lz}",
         "preds_args": (
@@ -1559,12 +1638,13 @@ def _val_figure_job(vis_dir: Path, step: int, batch: dict, ci: int, sel, out: di
         "targets_title": f"VAL Target Audit | {where} | certified k={certified}",
         "sheets_args": (ct, phi_al, f"VAL Step {step} Flattened Sheets | {where}"),
         "context": (ct, phi_al, batch["context_ct"][ci].numpy(),
-                    out["phi_context"][out_i, 0].detach().float().cpu().numpy(),
+                    phi_ctx_val[out_i, 0].detach().float().cpu().numpy(),
                     f"VAL   /   Step {step:,}   /   {where}"
                     + (f"   /   d24={cube_m['delta_24_rms']:.3f} d48={cube_m['delta_48_rms']:.3f}"
                        if "delta_24_rms" in cube_m
                        else (f"   /   d48={cube_m['delta_48_rms']:.3f}" if "delta_48_rms" in cube_m else "")))
-                   if "phi_context" in out else None,
+                   if phi_ctx_val is not None else None,
+        "context_kw": ctx_val_kw,
         "band_p": band_p,
         "fiber": fiber,
     }
@@ -1709,9 +1789,18 @@ def run_validation(
                             inputs["predict_context"] = True
                         out = context_metrics.paired_forward(ema_model, ct_all, **inputs)
                     else:
-                        # Use a single compiled graph across validation batches.
-                        if context_figures and (infer_mod is ema_compiled or figure_labels is None
-                                                or any(k in figure_labels for k in keep_keys)):
+                        # Coarse pyramid / coarse unet already return phi_global/band_global/Q_global in out,
+                        # so skip predict_context=True to avoid triggering a second torch.compile graph on Val 1.
+                        has_native_coarse = bool(
+                            getattr(ema_model, "coarse_pyramid_2x", False)
+                            or getattr(ema_model, "coarse_unet_2x", False)
+                        )
+                        if (
+                            context_figures
+                            and not has_native_coarse
+                            and (infer_mod is ema_compiled or figure_labels is None
+                                 or any(k in figure_labels for k in keep_keys))
+                        ):
                             inputs["predict_context"] = True
                         out = infer_mod(ct_all, **inputs)
                 started = (batch, keep_ci, keep_keys, ct_all, out, model_stream.record_event() if cuda else None)
@@ -1801,6 +1890,40 @@ def run_validation(
                     m24_v = float(getattr(ema_model, "coarse_delta_24_max_turns", 0.0))
                     if m24_v > 0.0:
                         cube_m["delta_24_sat"] = float((d24_i.abs() > 0.9 * m24_v).float().mean())
+            if "band_coarse_24" in out:
+                bc_i = out["band_coarse_24"][out_i, 0].detach().float().sigmoid()
+                k_cb = int(ct_i.shape[-1]) // int(bc_i.shape[-1])
+                lab_c = torch.nn.functional.avg_pool3d((code != 0).float()[None, None], k_cb)[0, 0]
+                tb_c = torch.nn.functional.avg_pool3d(((t_band.float() / 255.0) * (code != 0).float())[None, None], k_cb)[0, 0] / lab_c.clamp_min(1e-6)
+                sup_c = lab_c > 0.1
+                if bool(sup_c.any()):
+                    p_pos = (bc_i > 0.5) & sup_c
+                    g_pos = (tb_c > 0.5) & sup_c
+                    den_c = float((p_pos.sum() + g_pos.sum()).item())
+                    if den_c > 0.0:
+                        cube_m["coarse_band_dice"] = float((2.0 * (p_pos & g_pos).sum()).item()) / den_c
+            if "Q_coarse_24" in out and t_norm is not None:
+                qc_i = out["Q_coarse_24"][out_i].detach().float()
+                tn_f = t_norm.float() / 127.0
+                nv_192 = tn_f.square().sum(dim=0) > 0.25
+                if bool(nv_192.any()):
+                    # Unpooled direct comparison at exact fine GT normal voxels (apples-to-apples with fine `deg`).
+                    qc_192 = torch.nn.functional.interpolate(
+                        qc_i[None], size=tuple(int(v) for v in ct_i.shape), mode="trilinear", align_corners=False
+                    )[0].permute(1, 2, 3, 0)[nv_192]
+                    n_pr_c, _, _, _ = eigendecomp_Q_3x3(qc_192, channel_dim=-1)
+                    n_gt_c = torch.nn.functional.normalize(tn_f.permute(1, 2, 3, 0)[nv_192], dim=-1, eps=1e-6)
+                    cos_c = (n_pr_c * n_gt_c).sum(dim=-1).abs().clamp(0.0, 1.0)
+                    cube_m["coarse_q_deg"] = float((torch.acos(cos_c) * (180.0 / math.pi)).mean().item())
+            if "phi_coarse_24" in out and bool(sel.any()):
+                s_pts_c = batch["sheet_pts_zyx"][sel].to(device, non_blocking=True)
+                s_val_c = batch["sheet_valid"][sel].to(device, non_blocking=True)
+                if bool(s_val_c.any()):
+                    pc_i = out["phi_coarse_24"][out_i : out_i + 1].detach().float()
+                    cidx_0 = torch.zeros(int(s_pts_c.shape[0]), dtype=torch.long, device=device)
+                    ph_s = losses_v15.sample_grouped_3d(pc_i, cidx_0, s_pts_c, coord_shape=tuple(int(v) for v in ct_i.shape))[..., 0]
+                    frac_c = (ph_s - torch.round(ph_s)).abs()[s_val_c]
+                    cube_m["coarse_int_err"] = float(frac_c.median().item())
             if "fiber" in out and "fiber_code" in batch:
                 cube_m.update(fiber_label_metrics(
                     out["fiber"][out_i], batch["fiber_code"][ci].to(device, non_blocking=True),
@@ -1945,6 +2068,8 @@ def load_v9_config(cfg_path: Path | None, *, resume: str = "", extra_defaults: d
         "init_backbone": "dinovol",
         "vit_attention_mode": "full",
         "freeze_down_projection": False,
+        "down_projection_arch": "dinovol",
+        "token_patch_size": 8,
         "extra_vit_blocks": 0,
         "extra_backbone_lr": None,
         "decoder_96_only": False,
@@ -2031,6 +2156,7 @@ def load_v9_config(cfg_path: Path | None, *, resume: str = "", extra_defaults: d
         "n_vis_rotating": 0,
         "n_val_pairs": 0,
         "n_vis_pairs": 3,
+        "val_overlap_pairs": 0,
         "val_async_figures": True,
         "multiview_every_n_batches": 1,
         "grad_checkpointing": False,
@@ -2047,6 +2173,7 @@ def load_v9_config(cfg_path: Path | None, *, resume: str = "", extra_defaults: d
         "lr_decay_steps": 0,
         "lr_decay_power": 0.9,
         "warmup": 200,
+        "lr_warmup_start_step": 0,
         "trunk_warmup_delay_steps": 0,
         "trunk_warmup_ramp_steps": 500,
         "backbone_warmup_delay_steps": 300,
@@ -2109,9 +2236,12 @@ def load_v9_config(cfg_path: Path | None, *, resume: str = "", extra_defaults: d
                         quad_backend="cpu", context_2x=False, context_phase_head=False,
                         context_lr=1.e-4, context_head_lr=None, native_ct_aug=None, context_val_cubes=0,
                         coarse_pyramid_2x=False, coarse_unet_2x=False, coarse_band_q=False,
+                        coarse_48_heads=False, coarse_48_channels=96, coarse_48_delta_max_turns=1.0,
+                        val_side_groups_every=0, val_skip_groups=[],
                         coarse_delta_24_max_turns=2.0, coarse_delta_48_max_turns=1.0,
                         coarse_random_origin=True, coarse_origin_margin_cells=1, coarse_lr=1.e-4,
-                        coarse_grad_checkpointing=False, siamese_max_shift_cells=6, checkpoint_save_attention=False,
+                        coarse_grad_checkpointing=False, siamese_max_shift_cells=6,
+                        coarse_siamese_max_shift_cells=8, siamese_every=1, checkpoint_save_attention=False,
                         checkpoint_save_projections="none", triton_attention_48=False, triton_stem_grad=False,
                         triton_encoder_grad=False, triton_decoder_grad=False, cuda_winograd=False,
                         triton_head_projection=False, compile_phasor=False,
@@ -2287,9 +2417,22 @@ def load_v9_config(cfg_path: Path | None, *, resume: str = "", extra_defaults: d
                 raise ValueError("coarse_random_origin must be a boolean")
             if type(defaults["coarse_grad_checkpointing"]) is not bool:
                 raise ValueError("coarse_grad_checkpointing must be a boolean")
+            p_sz = int(defaults.get("token_patch_size", 8))
+            if p_sz not in (8, 12):
+                raise ValueError(f"Unsupported token_patch_size={p_sz!r}; expected 8 or 12")
+            max_margin = (defaults["side"] // p_sz) // 4
             m_cells = defaults["coarse_origin_margin_cells"]
-            if type(m_cells) is not int or not (1 <= m_cells <= defaults["side"] // 32):
-                raise ValueError(f"coarse_origin_margin_cells must be an int in [1, {defaults['side'] // 32}]")
+            if type(m_cells) is not int or not (1 <= m_cells <= max_margin):
+                raise ValueError(f"coarse_origin_margin_cells must be an int in [1, {max_margin}]")
+        n_ov = defaults.get("val_overlap_pairs", 0)
+        if type(n_ov) is not int or n_ov < 0:
+            raise ValueError(f"val_overlap_pairs must be a non-negative integer, got {n_ov!r}")
+        if n_ov > 0:
+            if not (defaults["coarse_pyramid_2x"] or defaults["coarse_unet_2x"]):
+                raise ValueError("val_overlap_pairs requires coarse_pyramid_2x=True or coarse_unet_2x=True")
+            p_sz = int(defaults.get("token_patch_size", 8))
+            if defaults["side"] % (8 * p_sz) != 0:
+                raise ValueError(f"val_overlap_pairs requires side divisible by {8 * p_sz}")
         if defaults["coarse_unet_2x"] and defaults["pooled_phasor_grid"] and defaults["pooled_phasor_grid"] < 4:
             raise ValueError("coarse_unet_2x requires pooled_phasor_grid == 0 or an even integer >= 4")
         if defaults["siamese_overlap_weight"]:
@@ -2297,8 +2440,23 @@ def load_v9_config(cfg_path: Path | None, *, resume: str = "", extra_defaults: d
                 raise ValueError("siamese_overlap_weight requires coarse_pyramid_2x or coarse_unet_2x and side >= 64")
             if type(defaults["siamese_max_shift_cells"]) is not int or defaults["siamese_max_shift_cells"] < 1:
                 raise ValueError("siamese_max_shift_cells must be a positive integer")
-        if defaults["coarse_band_q"] and not defaults["coarse_unet_2x"]:
-            raise ValueError("coarse_band_q requires coarse_unet_2x=True")
+        if defaults["coarse_siamese_weight"]:
+            if not (defaults["coarse_pyramid_2x"] or defaults["coarse_unet_2x"]) or defaults["side"] < 32:
+                raise ValueError("coarse_siamese_weight requires coarse_pyramid_2x or coarse_unet_2x and side >= 32")
+            if type(defaults["coarse_siamese_max_shift_cells"]) is not int or defaults["coarse_siamese_max_shift_cells"] < 1:
+                raise ValueError("coarse_siamese_max_shift_cells must be a positive integer")
+        if type(defaults["siamese_every"]) is not int or defaults["siamese_every"] < 1:
+            raise ValueError("siamese_every must be a positive integer")
+        if defaults["coarse_48_heads"] and not defaults["coarse_pyramid_2x"]:
+            raise ValueError("coarse_48_heads requires coarse_pyramid_2x=True")
+        if defaults["coarse_band_q"] and not (defaults["coarse_unet_2x"] or defaults["coarse_48_heads"]):
+            raise ValueError("coarse_band_q requires coarse_unet_2x=True or coarse_48_heads=True")
+        if defaults["coarse_q_weight"] and not (defaults["coarse_48_heads"] or defaults["coarse_band_q"]):
+            raise ValueError("coarse_q_weight requires coarse_48_heads=True or coarse_band_q=True")
+        if defaults["coarse_context_q_weight"] and not (defaults["coarse_48_heads"] or defaults["coarse_band_q"]):
+            raise ValueError("coarse_context_q_weight requires coarse_48_heads=True or coarse_band_q=True")
+        if (defaults["coarse_int_lock_weight"] or defaults["coarse_context_int_lock_weight"]) and not defaults["coarse_48_heads"]:
+            raise ValueError("coarse_int_lock_weight / coarse_context_int_lock_weight require coarse_48_heads=True")
         if defaults["distill_weight"]:
             if not defaults["coarse_unet_2x"]:
                 raise ValueError("distill_weight requires coarse_unet_2x=True")
@@ -2349,15 +2507,23 @@ def build_train_dataset(cfg: dict, index_data: dict, *, start_step: int = 0, ran
             and cfg.get("coarse_random_origin", True)
         ),
         coarse_origin_margin_cells=int(cfg.get("coarse_origin_margin_cells", 1)),
+        token_patch_size=int(cfg.get("token_patch_size", 8)),
         siamese_fine_pair=bool(float(cfg.get("siamese_overlap_weight", 0.0)) > 0.0),
         siamese_max_shift_cells=int(cfg.get("siamese_max_shift_cells", 6)),
+        coarse_siamese_pair=bool(float(cfg.get("coarse_siamese_weight", 0.0)) > 0.0),
+        coarse_siamese_max_shift_cells=int(cfg.get("coarse_siamese_max_shift_cells", 8)),
         defer_ct_aug=cfg.get("native_ct_aug") is not None,
         face_teacher=losses_v15.uses_face_teacher(cfg),
         face_diagonal_prob=cfg.get("face_diagonal_prob", 0.),
         context_labels=bool(cfg.get("context_label_weight")),
         context_signed_labels=bool(cfg.get("context_signed_loss", False)),
-        context_border_margin=7.5 if (cfg.get("coarse_pyramid_2x", False) or cfg.get("coarse_unet_2x", False)) else 15.5,
+        context_border_margin=(
+            (2 * int(cfg.get("token_patch_size", 8)) - 1) / 2.0
+            if (cfg.get("coarse_pyramid_2x", False) or cfg.get("coarse_unet_2x", False))
+            else 15.5
+        ),
         context_max_points=512 if (cfg.get("coarse_pyramid_2x", False) or cfg.get("coarse_unet_2x", False)) else 256,
+        context_q_points=bool(float(cfg.get("coarse_context_q_weight", 0.0)) > 0.0 or float(cfg.get("coarse_context_int_lock_weight", 0.0)) > 0.0),
         neighbor_stride=cfg.get("neighbor_stride", 0),
         defer_quads=cfg.get("quad_backend") == "cuda",
         base_seed=int(cfg["seed"]),
@@ -2389,6 +2555,7 @@ def build_val_dataset(cfg: dict, index_data: dict) -> AtlasV9Dataset:
         index_data,
         "val",
         context_2x=bool(cfg.get("context_2x", False) or cfg.get("coarse_pyramid_2x", False) or cfg.get("coarse_unet_2x", False)),
+        token_patch_size=int(cfg.get("token_patch_size", 8)),
         cache_dir=str(cfg["cache_dir"]),
         cache_writes=bool(cfg.get("cache_writes", False)),
         worker_cache_mb=min(int(cfg["worker_cache_mb"]), 512),
@@ -2698,6 +2865,20 @@ def _warm_start_from_ema(model: AtlasV9Model, ck: dict) -> None:
                     sd["heads.phi_coarse." + k[len("heads.phi_24."):]] = sd.pop(k).clone()
             if not any(k.startswith("heads.delta_phi_24.") for k in sd):
                 sd.update(model.heads["delta_phi_24"].state_dict(prefix="heads.delta_phi_24."))
+        if getattr(model, "coarse_48_heads", False) and not ck.get("cfg", {}).get("coarse_48_heads"):
+            # Warm-start 48³ coarse phi/band/Q heads from a 24³ coarse_pyramid_2x checkpoint:
+            # keep all existing weights and initialize coarse_48_decoder + zero-init 48³ readout heads fresh.
+            added_c48: list[str] = []
+            if model.coarse_48_decoder is not None and not any(k.startswith("coarse_48_decoder.") for k in sd):
+                sd.update(model.coarse_48_decoder.state_dict(prefix="coarse_48_decoder."))
+                added_c48.append("coarse_48_decoder")
+            for h_name in ("delta_phi_coarse_48", "band_coarse", "Q_coarse"):
+                pref = f"heads.{h_name}."
+                if h_name in model.heads and not any(k.startswith(pref) for k in sd):
+                    sd.update(model.heads[h_name].state_dict(prefix=pref))
+                    added_c48.append(f"heads.{h_name}")
+            if added_c48:
+                print(f"Warm start (coarse_48_heads): initialized fresh {added_c48} (zero-init parity)", flush=True)
         # Only a single-scale source may omit the entire context branch.
         # A partially saved branch must still fail strict loading.
         if (model.context_encoder is not None and not ck.get("cfg", {}).get("context_2x")
@@ -2820,6 +3001,11 @@ def _v15_train_metrics(avg):
             f"siam_b={avg['siamese_band_loss']:.4f} siam_w={avg.get('siamese_overlap_weight', 0.0):.3f} "
             f"siam_p={avg.get('siamese_paired', 0.0):.0%} "
         )
+    if "coarse_siamese_loss" in avg:
+        face += (
+            f"csiam={avg['coarse_siamese_loss']:.4f} csiam_w={avg.get('coarse_siamese_weight', 0.0):.3f} "
+            f"csiam_p={avg.get('coarse_siamese_paired', 0.0):.0%} "
+        )
     if "distill_feat_loss" in avg:
         face += (
             f"dist_f={avg['distill_feat_loss']:.4f} dist_p={avg['distill_phase_loss']:.4f} "
@@ -2827,7 +3013,17 @@ def _v15_train_metrics(avg):
             f"dist_w={avg.get('distill_weight', 0.0):.3f} "
         )
     if "coarse_band_loss" in avg:
-        face += f"cb={avg['coarse_band_loss']:.4f} cq={avg['coarse_q_loss']:.4f} "
+        face += f"cb={avg['coarse_band_loss']:.4f} "
+    if "coarse_q_loss" in avg:
+        face += f"cq={avg['coarse_q_loss']:.4f} "
+    if "coarse_context_q_loss" in avg:
+        face += f"cctx_q={avg['coarse_context_q_loss']:.4f} "
+    if "coarse_int_lock_loss" in avg:
+        face += f"cint={avg['coarse_int_lock_loss']:.4f}(f={avg.get('coarse_int_frac_mae', 0.0):.3f}) "
+    if "coarse_context_int_lock_loss" in avg:
+        face += f"cctx_int={avg['coarse_context_int_lock_loss']:.4f} "
+    if "coarse_d48_rms" in avg:
+        face += f"cd48_rms={avg['coarse_d48_rms']:.3f} "
     pgrad = (
         f"phase_grad(c/24/48)={avg.get('gn_phi_coarse', 0):.4g}/{avg.get('gn_delta_phi_24', 0):.4g}/{avg.get('gn_delta_phi_48', 0):.4g} "
         if "delta_24_rms" in avg
@@ -3006,6 +3202,7 @@ def main() -> None:
 
     start_step = 0
     best_score = 999.0
+    best_stitch_score = 999.0
     resumed_opt_sd = None
     resumed_ema_sd = None
     if warm_start:
@@ -3026,9 +3223,11 @@ def main() -> None:
         sd.update(cloned_ctx_head)
         model.load_state_dict(sd, strict=True)
         best_score, rebaseline = _resume_selection(ck, selection_version)
+        best_stitch_score = float(ck.get("best_stitch_score", 999.0))
         if bool(cfg.get("resume_reset_best", False)):
             # A resume into a new run directory otherwise inherits the source run's best score.
             best_score = 999.0
+            best_stitch_score = 999.0
         if rebaseline and any((out_dir / name).exists() for name in ("best.pt", "last.pt")):
             raise FileExistsError(f"Selection changed. Use a new output directory or resume its last.pt: {out_dir}")
         reset_opt = bool(cfg.get("resume_reset_opt", False))
@@ -3108,6 +3307,11 @@ def main() -> None:
 
     base_model = model._orig_mod if hasattr(model, "_orig_mod") else model
     ema_base = ema_model._orig_mod if hasattr(ema_model, "_orig_mod") else ema_model
+    ema_coarse_fn = (
+        torch.compile(ema_base.predict_coarse, **compile_kw)
+        if (use_compile and v15 and float(cfg.get("coarse_siamese_weight", 0.0)) > 0.0)
+        else (ema_base.predict_coarse if (v15 and float(cfg.get("coarse_siamese_weight", 0.0)) > 0.0) else None)
+    )
     groups = base_model.parameter_groups(
         down_projection_lr=float(cfg["down_projection_lr"]),
         backbone_lr=float(cfg["backbone_lr"]),
@@ -3211,31 +3415,113 @@ def main() -> None:
 
     val_ds_full = build_val_dataset(cfg, index_data)
     max_val_cubes = min(len(val_ds_full), int(cfg["val_batches"]) * batch_size)
-    if is_ddp:
-        # Every world_size-th window, so slow (densely labelled) cubes are shared evenly
-        val_ds_local: torch.utils.data.Dataset = Subset(val_ds_full, list(range(rank, max_val_cubes, world_size)))
-    else:
-        val_ds_local = Subset(val_ds_full, list(range(max_val_cubes)))
     val_nw = int(cfg["val_workers"])
-    val_loader = DataLoader(
-        val_ds_local,
-        batch_size=batch_size,
-        shuffle=False,
-        num_workers=val_nw,
-        pin_memory=False,
-        collate_fn=collate_v9_batch,
-        persistent_workers=False,
-        prefetch_factor=2 if val_nw > 0 else None,
-        worker_init_fn=_v9_worker_init_fn if val_nw > 0 else None,
-    )
-    # Materialize deterministic val shard into CPU RAM on first val (~1.8 GB/rank) so subsequent vals have 0ms data load!
-    val_cached_batches: list[dict] | None = None
+    val_groups = {
+        (index_data["scrolls"][w["scroll_idx"]]["scroll"], tuple(int(v) for v in w["low_xyz"])): tuple(w["val_groups"])
+        for w in index_data["val_windows"] if w.get("val_groups")
+    }
+    side_groups = frozenset(index_data.get("side_val_groups", ()))
+    val_side_every = int(cfg.get("val_side_groups_every", 0))
+    val_skip_groups = frozenset(str(g) for g in (cfg.get("val_skip_groups") or ()))
 
-    def _get_val_batches() -> list[dict]:
-        nonlocal val_cached_batches
-        if val_cached_batches is None:
-            val_cached_batches = list(val_loader)
-        return val_cached_batches
+    # Split val indices into core (sel_v4 + all primary groups) vs auxiliary side_groups (unnumbered, etc.),
+    # dropping any explicitly skipped groups (e.g. legacy old_labels).
+    all_val_indices = [
+        i_w for i_w in range(max_val_cubes)
+        if not val_skip_groups.intersection(index_data["val_windows"][i_w].get("val_groups") or ())
+    ]
+    if val_side_every > 0 and side_groups:
+        core_val_indices: list[int] = []
+        side_val_indices: list[int] = []
+        for i_w in all_val_indices:
+            w_i = index_data["val_windows"][i_w]
+            gs_i = w_i.get("val_groups") or ()
+            if side_groups.intersection(gs_i):
+                side_val_indices.append(i_w)
+            else:
+                core_val_indices.append(i_w)
+    else:
+        core_val_indices = all_val_indices
+        side_val_indices = []
+
+    def _load_or_cache_val_shard(indices: list[int], tag: str) -> list[dict]:
+        if not indices:
+            return []
+        local_idx = indices[rank::world_size] if is_ddp else indices
+        if not local_idx:
+            return []
+        cache_file: Path | None = None
+        cdir_s = str(cfg.get("cache_dir", "")).strip()
+        if cdir_s:
+            idx_p = Path(str(cfg["index_path"]))
+            st_m = idx_p.stat() if idx_p.is_file() else None
+            key_str = json.dumps([
+                str(idx_p.resolve()),
+                int(st_m.st_mtime) if st_m else 0,
+                int(st_m.st_size) if st_m else 0,
+                int(cfg["side"]),
+                bool(val_ds_full.context_2x),
+                int(cfg["points_per_sheet"]),
+                int(cfg.get("token_patch_size", 8)),
+                int(max_val_cubes),
+                int(batch_size),
+                int(rank),
+                int(world_size),
+                tag,
+                len(local_idx),
+                sorted(val_skip_groups),
+            ])
+            h = hashlib.sha1(key_str.encode()).hexdigest()[:16]
+            c_dir = Path(cdir_s) / "val_shard_cache"
+            c_dir.mkdir(parents=True, exist_ok=True)
+            cache_file = c_dir / f"val_{tag}_r{rank}of{world_size}_{h}.pt"
+            if cache_file.is_file():
+                try:
+                    t_c0 = time.monotonic()
+                    loaded = torch.load(cache_file, map_location="cpu", weights_only=False)
+                    if is_main:
+                        print(f"[VAL CACHE] Loaded {tag} shard ({len(loaded)} batches/rank) from NVMe in {time.monotonic()-t_c0:.1f}s", flush=True)
+                    return loaded
+                except Exception as e:
+                    if is_main:
+                        print(f"[VAL CACHE] Ignoring corrupt cache {cache_file.name}: {e}", flush=True)
+        t_l0 = time.monotonic()
+        loader = DataLoader(
+            Subset(val_ds_full, local_idx),
+            batch_size=batch_size,
+            shuffle=False,
+            num_workers=val_nw,
+            pin_memory=False,
+            collate_fn=collate_v9_batch,
+            persistent_workers=False,
+            prefetch_factor=2 if val_nw > 0 else None,
+            worker_init_fn=_v9_worker_init_fn if val_nw > 0 else None,
+        )
+        batches = list(loader)
+        if is_main:
+            print(f"[VAL CACHE] Materialized {tag} shard ({len(batches)} batches/rank) in {time.monotonic()-t_l0:.1f}s", flush=True)
+        if cache_file is not None:
+            try:
+                tmp_c = cache_file.with_suffix(f".tmp.{os.getpid()}.pt")
+                torch.save(batches, tmp_c)
+                tmp_c.replace(cache_file)
+            except Exception as e:
+                if is_main:
+                    print(f"[VAL CACHE] Failed to persist {cache_file.name}: {e}", flush=True)
+        return batches
+
+    val_core_cache: list[dict] | None = None
+    val_side_cache: list[dict] | None = None
+
+    def _get_val_batches(include_side: bool = True) -> list[dict]:
+        nonlocal val_core_cache, val_side_cache
+        if val_core_cache is None:
+            val_core_cache = _load_or_cache_val_shard(core_val_indices, "core" if side_val_indices else "all")
+        if not include_side or not side_val_indices:
+            return val_core_cache
+        if val_side_cache is None:
+            val_side_cache = _load_or_cache_val_shard(side_val_indices, "side")
+        return val_core_cache + val_side_cache
 
     val_compiled_bs = (1, batch_size) if use_compile else ()
     figure_procs: list | None = [] if cfg["val_async_figures"] else None
@@ -3264,13 +3550,27 @@ def main() -> None:
     def _figure_labels(at_step: int) -> dict | None:
         if int(cfg["n_vis_rotating"]) <= 0:
             return None
-        return pick_val_figures(index_data["val_windows"][:max_val_cubes], [s["scroll"] for s in index_data["scrolls"]],
+        vis_wins = [index_data["val_windows"][i] for i in core_val_indices]
+        return pick_val_figures(vis_wins, [s["scroll"] for s in index_data["scrolls"]],
                                 int(cfg["n_vis_cubes"]), int(cfg["n_vis_rotating"]), at_step // int(cfg["val_every"]))
-    val_groups = {
-        (index_data["scrolls"][w["scroll_idx"]]["scroll"], tuple(int(v) for v in w["low_xyz"])): tuple(w["val_groups"])
-        for w in index_data["val_windows"] if w.get("val_groups")
-    }
-    side_groups = frozenset(index_data.get("side_val_groups", ()))
+    n_val_ov = int(cfg.get("val_overlap_pairs", 0))
+    val_ov_windows = (
+        val_overlap.select_overlap_windows(index_data["val_windows"][:max_val_cubes], n_val_ov, side_groups=side_groups)
+        if n_val_ov > 0
+        else []
+    )
+    val_ov_cache: list[dict] | None = None
+
+    def _run_val_overlap() -> tuple[dict[str, float], float]:
+        nonlocal val_ov_cache
+        if not val_ov_windows:
+            return {}, 0.0
+        if val_ov_cache is None:
+            shard = val_ov_windows[rank::world_size] if is_ddp else val_ov_windows
+            val_ov_cache = val_overlap.read_overlap_pairs(
+                val_ds_full, shard, token_patch_size=int(cfg.get("token_patch_size", 8)),
+            )
+        return val_overlap.run_overlap_validation(ema_base, val_ov_cache, device, is_ddp=is_ddp)
     context_figures = bool(
         cfg.get("coarse_pyramid_2x") or cfg.get("coarse_unet_2x")
         or cfg.get("context_winding_weight") or cfg.get("context_label_weight")
@@ -3338,29 +3638,43 @@ def main() -> None:
             report_half_tolerance=cfg.get("geometry_scale") == .5,
             **_pair_options(start_step),
         )
+        ov_m, ov_dt = _run_val_overlap()
+        if ov_m:
+            vm.update(ov_m)
         if is_main:
             sel_s = compute_best_selection_score(vm, selection_version)
             if warm_start:
                 # Save the new head and fresh optimizer before the first update.
                 best_score = sel_s
+                if "ov_stitch_score" in vm:
+                    best_stitch_score = float(vm["ov_stitch_score"])
                 baseline = dict(step=0, model=base_model.state_dict(), ema_model=ema_base.state_dict(),
                                 opt=opt.state_dict(), cfg=cfg, selection_version=selection_version,
-                                best_score=sel_s, val=vm)
+                                best_score=sel_s, best_stitch_score=best_stitch_score, val=vm)
                 _save_checkpoint(out_dir / "best.pt", baseline)
                 _save_checkpoint(out_dir / "last.pt", baseline)
+                if "ov_stitch_score" in vm:
+                    _link_checkpoint(out_dir / "last.pt", out_dir / "best_stitch.pt")
             if rebaseline:
                 # This continuation starts a new comparison series at the resumed
                 # EMA. Preserve the original checkpoint in its source directory.
                 best_score = sel_s
-                baseline = dict(ck, selection_version=selection_version, best_score=sel_s, val=vm, cfg=cfg)
+                if "ov_stitch_score" in vm:
+                    best_stitch_score = float(vm["ov_stitch_score"])
+                baseline = dict(ck, selection_version=selection_version, best_score=sel_s,
+                                best_stitch_score=best_stitch_score, val=vm, cfg=cfg)
                 _save_checkpoint(out_dir / "best.pt", baseline)
                 _save_checkpoint(out_dir / "last.pt", baseline)
+                if "ov_stitch_score" in vm:
+                    _link_checkpoint(out_dir / "last.pt", out_dir / "best_stitch.pt")
                 print(f"Rebased selection v{selection_version} at {start_step}: {sel_s:.3f}", flush=True)
             print(_validation_line(f"{start_step:06d} start", vm, sel_s, selection_version), flush=True)
             if val_groups:
                 print(_group_line(f"{start_step:06d}", vm, val_groups), flush=True)
             if val_pair_windows:
                 print(val_pairs.pair_line(start_step, vm), flush=True)
+            if ov_m:
+                print(val_overlap.overlap_line(f"{start_step:06d} start", vm, ov_dt), flush=True)
             with open(log_path, "a") as lf:
                 lf.write(json.dumps({"kind": "val", "selection_version": selection_version, "step": start_step, "sel_score": sel_s, **vm}) + "\n")
     if is_ddp:
@@ -3410,6 +3724,7 @@ def main() -> None:
             step,
             total_steps,
             warmup=int(cfg["warmup"]),
+            warmup_start=int(cfg.get("lr_warmup_start_step", 0)),
             backbone_delay=int(cfg["backbone_warmup_delay_steps"]),
             backbone_ramp=int(cfg["backbone_warmup_ramp_steps"]),
             schedule=lr_sched,
@@ -3422,6 +3737,7 @@ def main() -> None:
                 step,
                 total_steps,
                 warmup=int(cfg["warmup"]),
+                warmup_start=int(cfg.get("lr_warmup_start_step", 0)),
                 backbone_delay=trunk_delay,
                 backbone_ramp=int(cfg["trunk_warmup_ramp_steps"]),
                 schedule=lr_sched,
@@ -3453,8 +3769,10 @@ def main() -> None:
                     torch.cuda.empty_cache()
                 if is_main:
                     print(f"[DISTILL] Annealing complete at step {step}; freed 2-ViT teacher from GPU", flush=True)
+            siam_every = int(cfg.get("siamese_every", 1))
             loss_options = dict(
                 ema_model=ema_model if cfg["siamese_overlap_weight"] else ema_base,
+                ema_coarse_fn=ema_coarse_fn,
                 mv_scale=compute_ramp_scale(step, cfg["face_start_step"], cfg["face_ramp_steps"]),
                 winding_aux_scale=compute_ramp_scale(
                     step, cfg["winding_aux_start_step"], cfg["winding_aux_ramp_steps"]),
@@ -3462,6 +3780,7 @@ def main() -> None:
                     step, cfg["context_supervision_start_step"], cfg["context_supervision_ramp_steps"]),
                 distill_teacher=distill_teacher,
                 distill_scale=d_scale,
+                run_siamese=((step - 1) % siam_every == 0),
             )
         else:
             loss_options = dict(
@@ -3587,10 +3906,26 @@ def main() -> None:
                                  "face_diagonal")
                     if cfg["context_label_weight"]:
                         keys += ("context_label_loss", "context_label_weight", "context_labeled")
-                    stats = torch.stack([torch.stack(acc_m_t[k]).mean() for k in keys])
-                    dist.all_reduce(stats)
-                    for key, value in zip(keys, stats / world_size):
-                        acc_m_t[key] = [value]
+                    if cfg["coarse_siamese_weight"]:
+                        keys += ("coarse_siamese_loss", "coarse_siamese_weight", "coarse_siamese_paired")
+                    if cfg.get("coarse_band_q_weight", 0.0):
+                        keys += ("coarse_band_loss", "coarse_q_loss")
+                    if cfg.get("coarse_q_weight", 0.0):
+                        keys += ("coarse_q_loss",)
+                    if cfg.get("coarse_context_q_weight", 0.0):
+                        keys += ("coarse_context_q_loss",)
+                    if cfg.get("coarse_int_lock_weight", 0.0):
+                        keys += ("coarse_int_lock_loss", "coarse_int_frac_mae")
+                    if cfg.get("coarse_context_int_lock_weight", 0.0):
+                        keys += ("coarse_context_int_lock_loss",)
+                    if cfg.get("coarse_48_heads", False):
+                        keys += ("coarse_d48_rms",)
+                    keys = tuple(k for k in keys if k in acc_m_t)
+                    if keys:
+                        stats = torch.stack([torch.stack(acc_m_t[k]).mean() for k in keys])
+                        dist.all_reduce(stats)
+                        for key, value in zip(keys, stats / world_size):
+                            acc_m_t[key] = [value]
             if is_main:
                 dt = max(time.time() - t_log, 1e-3)
                 crops_s = (acc_n * batch_size * accum * world_size) / dt
@@ -3626,8 +3961,10 @@ def main() -> None:
             acc_n = 0
 
         if step % int(cfg["val_every"]) == 0 or step == total_steps:
+            t_val0 = time.monotonic()
+            inc_side = (val_side_every <= 0) or (step % val_side_every == 0) or (step == total_steps)
             vm = run_validation(
-                ema_base, _get_val_batches(), device, out_dir, step,
+                ema_base, _get_val_batches(include_side=inc_side), device, out_dir, step,
                 max_batches=int(cfg["val_batches"]),
                 n_vis_cubes=int(cfg.get("n_vis_cubes", 4)),
                 ema_compiled=(ema_model if use_compile else None),
@@ -3643,16 +3980,23 @@ def main() -> None:
                 report_half_tolerance=cfg.get("geometry_scale") == .5,
                 **_pair_options(step),
             )
+            val_dt = time.monotonic() - t_val0
+            ov_m, ov_dt = _run_val_overlap()
+            if ov_m:
+                vm.update(ov_m)
             if is_main:
                 sel_s = compute_best_selection_score(vm, selection_version)
-                print(_validation_line(f"{step:06d}", vm, sel_s, selection_version), flush=True)
+                print(f"{_validation_line(f'{step:06d}', vm, sel_s, selection_version)} ({val_dt:.1f}s)", flush=True)
                 if val_groups:
                     print(_group_line(f"{step:06d}", vm, val_groups), flush=True)
                 if val_pair_windows:
                     print(val_pairs.pair_line(step, vm), flush=True)
+                if ov_m:
+                    print(val_overlap.overlap_line(step, vm, ov_dt), flush=True)
                 with open(log_path, "a") as lf:
                     lf.write(json.dumps({"kind": "val", "selection_version": selection_version, "step": step, "sel_score": sel_s, **vm}) + "\n")
                 ema_base = ema_model._orig_mod if hasattr(ema_model, "_orig_mod") else ema_model
+                stitch_s = float(vm["ov_stitch_score"]) if "ov_stitch_score" in vm else None
                 payload = {
                     "step": step,
                     "model": base_model.state_dict(),
@@ -3660,6 +4004,7 @@ def main() -> None:
                     "opt": opt.state_dict(),
                     "selection_version": selection_version,
                     "best_score": min(best_score, sel_s),
+                    "best_stitch_score": min(best_stitch_score, stitch_s) if stitch_s is not None else best_stitch_score,
                     "val": vm,
                     "cfg": cfg,
                 }
@@ -3667,6 +4012,9 @@ def main() -> None:
                 if sel_s < best_score:
                     best_score = sel_s
                     _link_checkpoint(out_dir / "last.pt", out_dir / "best.pt")
+                if stitch_s is not None and stitch_s < best_stitch_score:
+                    best_stitch_score = stitch_s
+                    _link_checkpoint(out_dir / "last.pt", out_dir / "best_stitch.pt")
                 if step % int(cfg["ckpt_every"]) == 0:
                     _link_checkpoint(out_dir / "last.pt", out_dir / f"ckpt_{step:06d}.pt")
             if is_ddp:

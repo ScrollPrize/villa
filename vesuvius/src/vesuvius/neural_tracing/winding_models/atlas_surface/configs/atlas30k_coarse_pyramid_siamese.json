@@ -51,6 +51,8 @@
   "coarse_deep_sup_weight": 0.25,
   "context_label_weight": 0.5,
   "context_signed_loss": true,
+  "context_supervision_start_step": 17000,
+  "context_supervision_ramp_steps": 200,
   "coarse_random_origin": true,
   "coarse_origin_margin_cells": 1,
   "coarse_lr": 0.0001,

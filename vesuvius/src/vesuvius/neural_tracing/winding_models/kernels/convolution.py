@@ -282,7 +282,7 @@ def _conv333_launch(x: torch.Tensor, w_packed: torch.Tensor, bias: torch.Tensor 
     # Only the feature channels need an input gradient. Wider snap inputs
     # benefit from a narrower x tile, while dX needs fewer rows per tile.
     sm = torch.cuda.get_device_capability(x.device) if not torch.version.hip else None
-    widths = (32, 64) if sm == (12, 0) else (32,)
+    widths = (32, 64) if sm in ((8, 0), (12, 0)) else (32,)
     snap_input = cin in widths and cout == 16 and aux is not None and aux.shape[1] == 3 and dilation == 1
     snap_dx = cin == 16 and cout in widths and aux is None and dilation == 1
     if (snap_input and cin == 32) or (snap_dx and cout == 32):
@@ -472,14 +472,17 @@ def _stem_wgrad_fake(x, g):
 
 if HAS_TRITON:
     @triton.jit
-    def _stem_fwd_kernel(X, Weight, Bias, Y, D: tl.constexpr, H: tl.constexpr, W: tl.constexpr, BLOCK: tl.constexpr):
+    def _stem_fwd_kernel(
+        X, Weight, Bias, Y, D: tl.constexpr, H: tl.constexpr, W: tl.constexpr,
+        BLOCK: tl.constexpr, CO: tl.constexpr,
+    ):
         # One CT channel. Pack the 27 neighbors into a single, zero-padded
         # tensor-core product, avoiding a full im2col buffer.
         pid = tl.program_id(0)
         row = pid // (W // BLOCK)
         x = pid % (W // BLOCK) * BLOCK + tl.arange(0, BLOCK)
         tap = tl.arange(0, 32)
-        c = tl.arange(0, 32)
+        c = tl.arange(0, CO)
         dz = tap // 9 - 1
         dy = tap // 3 % 3 - 1
         dx = tap % 3 - 1
@@ -493,22 +496,23 @@ if HAS_TRITON:
         y = tl.dot(a, w)
         if Bias is not None:
             y = y.to(tl.bfloat16) + tl.load(Bias + c)[None, :]
-        tl.store(Y + (row * W + x[:, None]) * 32 + c[None, :], y)
+        tl.store(Y + (row * W + x[:, None]) * CO + c[None, :], y)
 
 
 @torch.library.custom_op("winding_atlas::stem_fwd", mutates_args=())
 def _stem_fwd(x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None) -> torch.Tensor:
     y = _stem_fwd_fake(x, weight, bias)
+    co = int(weight.shape[0])
     with torch.cuda.device(x.device):
         _stem_fwd_kernel[(x.numel() // 64,)](
-            x, weight.contiguous(), bias, y, *x.shape[2:], 64, num_warps=1,
+            x, weight.contiguous(), bias, y, *x.shape[2:], 64, co, num_warps=1,
         )
     return y
 
 
 @_stem_fwd.register_fake
 def _stem_fwd_fake(x, weight, bias):
-    return torch.empty((x.shape[0], 32, *x.shape[2:]), dtype=x.dtype, device=x.device,
+    return torch.empty((x.shape[0], int(weight.shape[0]), *x.shape[2:]), dtype=x.dtype, device=x.device,
                        memory_format=torch.channels_last_3d)
 
 
@@ -544,14 +548,19 @@ def _stem_forward(self, x):
 
 
 def patch_stem_grad(stem: nn.Module) -> None:
-    """Specialize the DINOvol or fine U-Net CT stem without changing state dict keys."""
+    """Specialize the DINOvol, SlimPatchEmbed3d, or fine U-Net CT stem without changing state dict keys."""
     from types import MethodType
 
-    conv = stem if isinstance(stem, nn.Conv3d) else stem.convs[0].conv
-    if (type(conv) is not nn.Conv3d or conv.weight.shape != (32, 1, 3, 3, 3)
+    if isinstance(stem, nn.Conv3d):
+        conv = stem
+    elif hasattr(stem, "conv") and isinstance(stem.conv, nn.Conv3d):
+        conv = stem.conv
+    else:
+        conv = stem.convs[0].conv
+    if (type(conv) is not nn.Conv3d or conv.weight.shape not in ((16, 1, 3, 3, 3), (32, 1, 3, 3, 3))
             or conv.padding != (1, 1, 1) or conv.stride != (1, 1, 1) or conv.dilation != (1, 1, 1)
             or conv.groups != 1 or conv.padding_mode != "zeros"):
-        raise ValueError("triton_stem_grad requires a 1-to-32 channel CT stem")
+        raise ValueError("triton_stem_grad requires a 1-to-16 or 1-to-32 channel CT stem")
     conv.forward = MethodType(_stem_forward, conv)
 
 

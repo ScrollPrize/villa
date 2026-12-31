@@ -1351,8 +1351,11 @@ class AtlasV9Dataset(Dataset):
         context_2x: bool = False,
         coarse_random_origin: bool = False,
         coarse_origin_margin_cells: int = 1,
+        token_patch_size: int = 8,
         siamese_fine_pair: bool = False,
         siamese_max_shift_cells: int = 6,
+        coarse_siamese_pair: bool = False,
+        coarse_siamese_max_shift_cells: int = 8,
         defer_ct_aug: bool = False,
         face_teacher: bool = False,
         face_diagonal_prob: float = 0.,
@@ -1360,6 +1363,8 @@ class AtlasV9Dataset(Dataset):
         context_signed_labels: bool = False,
         context_border_margin: float = 15.5,
         context_max_points: int = 256,
+        context_q_points: bool = False,
+        context_q_max_points: int = 2048,
         defer_quads: bool = False,
         base_seed: int = 202609,
         rank: int = 0,
@@ -1457,6 +1462,8 @@ class AtlasV9Dataset(Dataset):
         self.context_signed_labels = bool(context_signed_labels)
         self.context_border_margin = float(context_border_margin)
         self.context_max_points = int(context_max_points)
+        self.context_q_points = bool(context_q_points) and (split == "train")
+        self.context_q_max_points = int(context_q_max_points)
         if split == "train" and certified_window_prob is not None:
             self.primary_prob = certified_window_prob
             self.primary_windows, self.other_windows = [], []
@@ -1579,27 +1586,40 @@ class AtlasV9Dataset(Dataset):
         self._mem_cache = None
         self._volumes: dict[int, object] = {}
         self.context_2x = context_2x
+        self.token_patch_size = int(token_patch_size)
+        if self.token_patch_size not in (8, 12):
+            raise ValueError(f"Unsupported token_patch_size={token_patch_size!r}; expected 8 or 12")
+        self.coarse_cell_vx = 2 * self.token_patch_size
+        self.coarse_grid = self.side // self.token_patch_size
         self.coarse_random_origin = bool(coarse_random_origin)
         self.coarse_origin_margin_cells = int(coarse_origin_margin_cells)
         self.siamese_fine_pair = bool(siamese_fine_pair) and (split == "train")
         self.siamese_max_shift_cells = int(siamese_max_shift_cells)
+        self.coarse_siamese_pair = bool(coarse_siamese_pair) and (split == "train")
+        self.coarse_siamese_max_shift_cells = int(coarse_siamese_max_shift_cells)
         self._context_volumes = {}
         if context_2x:
             if self.side % 16 or self.surface_downsample != 1 or any(b is None for b in self.holdout_boxes):
                 raise ValueError("2× context requires fine surfaces, explicit holdout_boxes and side divisible by 16")
             if pseudo_manifests or densified_manifest or neighbor_batch_prob or self.multiview_every_n_batches:
                 raise ValueError("2× context supports single-view human crops only")
-        if self.coarse_random_origin or self.siamese_fine_pair:
+        if self.coarse_random_origin or self.siamese_fine_pair or self.coarse_siamese_pair:
             if not context_2x:
-                raise ValueError("coarse_random_origin / siamese_fine_pair require context_2x=True")
-            if self.side < 32 or self.side % 32:
-                raise ValueError(f"coarse_random_origin / siamese_fine_pair require side >= 32 divisible by 32, got {self.side}")
-            if not (1 <= self.coarse_origin_margin_cells <= self.side // 32):
+                raise ValueError("coarse_random_origin / siamese_fine_pair / coarse_siamese_pair require context_2x=True")
+            req_div = 4 * self.token_patch_size
+            if self.side < req_div or self.side % req_div:
                 raise ValueError(
-                    f"coarse_origin_margin_cells={self.coarse_origin_margin_cells} must be in [1, {self.side // 32}]"
+                    f"coarse_random_origin / siamese pairs require side >= {req_div} divisible by {req_div}, got {self.side}"
+                )
+            max_margin = self.coarse_grid // 4
+            if not (1 <= self.coarse_origin_margin_cells <= max_margin):
+                raise ValueError(
+                    f"coarse_origin_margin_cells={self.coarse_origin_margin_cells} must be in [1, {max_margin}]"
                 )
         if self.siamese_fine_pair and (self.side < 64 or self.siamese_max_shift_cells < 1):
             raise ValueError("siamese_fine_pair requires side >= 64 and siamese_max_shift_cells >= 1")
+        if self.coarse_siamese_pair and (self.side < 32 or self.coarse_siamese_max_shift_cells < 1):
+            raise ValueError("coarse_siamese_pair requires side >= 32 and coarse_siamese_max_shift_cells >= 1")
         # Each persistent worker owns a separate LRU. Patch sizes vary widely.
         self._surf_cache_limit = max(0, int(surface_cache_mb)) << 20
         self._surf_cache_bytes = 0
@@ -1780,13 +1800,14 @@ class AtlasV9Dataset(Dataset):
     def _sample_coarse_origin(self, scroll_idx: int, low_zyx: np.ndarray, rng: np.random.Generator) -> np.ndarray | None:
         """Sample a halo-safe coarse-cell origin `o_coarse` so the 384³ coarse box stays out of holdout and high-Z."""
         lo_c = self.coarse_origin_margin_cells
-        hi_c = self.side // 16 - lo_c
+        hi_c = self.coarse_grid // 2 - lo_c
+        cvx = self.coarse_cell_vx
         for _ in range(8):
             cand = rng.integers(lo_c, hi_c + 1, size=3, dtype=np.int64)
-            if self._coarse_box_allowed(scroll_idx, low_zyx - 16 * cand):
+            if self._coarse_box_allowed(scroll_idx, low_zyx - cvx * cand):
                 return cand
-        center = np.full(3, self.side // 32, dtype=np.int64)
-        return center if self._coarse_box_allowed(scroll_idx, low_zyx - 16 * center) else None
+        center = np.full(3, self.coarse_grid // 4, dtype=np.int64)
+        return center if self._coarse_box_allowed(scroll_idx, low_zyx - cvx * center) else None
 
     def _sample_siamese_pair(
         self,
@@ -1800,16 +1821,18 @@ class AtlasV9Dataset(Dataset):
         """Sample a shifted, independently O_h-rotated & CT-augmented overlapping fine crop inside the same 384³ box."""
         rng = np.random.default_rng([self.base_seed, self.rank, self.sample_offset + idx, 38401])
         lo_c = self.coarse_origin_margin_cells
-        hi_c = self.side // 16 - lo_c
-        max_sh = min(self.siamese_max_shift_cells, self.side // 32)
-        coarse_lo = low_zyx - 16 * o_a
+        n_diff = self.coarse_grid // 2
+        hi_c = n_diff - lo_c
+        max_sh = min(self.siamese_max_shift_cells, self.coarse_grid // 4)
+        cvx = self.coarse_cell_vx
+        coarse_lo = low_zyx - cvx * o_a
         flips_a, perm_a = orient_a
 
         ct_b = None
         o_b = o_a.copy()
         for _ in range(16):
             # Shift 1, 2, or 3 axes so Crop A's outer faces regularly sit inside Crop B's interior
-            # while maintaining >= 50% overlap on every axis (|o_b - o_a| <= side // 32).
+            # while maintaining >= 50% overlap on every axis (|o_b - o_a| <= coarse_grid // 4).
             cand = o_a.copy()
             n_axes = int(rng.integers(1, 4))
             axes = rng.permutation(3)[:n_axes]
@@ -1821,7 +1844,7 @@ class AtlasV9Dataset(Dataset):
                     cand[a] = int(choices[int(rng.integers(len(choices)))])
             if np.array_equal(cand, o_a):
                 continue
-            low_b = coarse_lo + 16 * cand
+            low_b = coarse_lo + cvx * cand
             if not self._coarse_box_allowed(scroll_idx, coarse_lo):
                 continue
             read_b = self._read_ct(vol, scroll_idx, low_b)
@@ -1832,7 +1855,6 @@ class AtlasV9Dataset(Dataset):
 
         flips_b = tuple(bool(v) for v in rng.integers(0, 2, size=3))
         perm_b = tuple(int(v) for v in rng.permutation(3))
-        n_diff = self.side // 16
         o_b_aug = tuple(n_diff - int(o_b[a]) if flips_b[a] else int(o_b[a]) for a in range(3))
         o_b_aug = tuple(o_b_aug[p] for p in perm_b)
         valid = ct_b is not None
@@ -1859,13 +1881,69 @@ class AtlasV9Dataset(Dataset):
             out["pair_ct"] = torch.from_numpy(ct_b_aug)
         return out
 
+    def _sample_coarse_siamese_pair(
+        self,
+        idx: int,
+        scroll_idx: int,
+        coarse_lo_a: np.ndarray,
+        orient_a: tuple[tuple[bool, bool, bool], tuple[int, int, int]],
+    ) -> dict:
+        """Sample a shifted, independently O_h-rotated & CT-augmented overlapping 2× coarse box for Coarse Siamese."""
+        rng = np.random.default_rng([self.base_seed, self.rank, self.sample_offset + idx, 76801])
+        # Keep >= 50% overlap on every axis (max_sh <= gd // 2).
+        max_sh = max(1, min(self.coarse_siamese_max_shift_cells, self.coarse_grid // 2))
+        cvx = self.coarse_cell_vx
+        flips_a, perm_a = orient_a
+
+        ctx_b = None
+        shift_cells = np.zeros(3, dtype=np.int64)
+        for _ in range(16):
+            cand = np.zeros(3, dtype=np.int64)
+            n_axes = int(rng.integers(1, 4))
+            axes = rng.permutation(3)[:n_axes]
+            for a in axes:
+                mag = int(rng.integers(1, max_sh + 1))
+                cand[a] = mag if bool(rng.integers(0, 2)) else -mag
+            coarse_lo_b = coarse_lo_a + cvx * cand
+            if not self._coarse_box_allowed(scroll_idx, coarse_lo_b):
+                continue
+            raw_b = _coerce_raw_ct(self._context_volumes[scroll_idx].read_region(coarse_lo_b // 2, (self.side,) * 3))
+            if int((raw_b > 0).sum()) >= 64:
+                ctx_b = raw_b
+                shift_cells = cand
+                break
+
+        flips_b = tuple(bool(v) for v in rng.integers(0, 2, size=3))
+        perm_b = tuple(int(v) for v in rng.permutation(3))
+        valid = ctx_b is not None
+        if not valid:
+            ctx_b = np.zeros((self.side,) * 3, dtype=np.uint8)
+        out = {
+            "coarse_pair_valid": torch.tensor(valid, dtype=torch.bool),
+            "coarse_pair_shift_cells": torch.tensor(shift_cells, dtype=torch.long),
+            "coarse_pair_flips_a": torch.tensor(flips_a, dtype=torch.bool),
+            "coarse_pair_perm_a": torch.tensor(perm_a, dtype=torch.long),
+            "coarse_pair_flips_b": torch.tensor(flips_b, dtype=torch.bool),
+            "coarse_pair_perm_b": torch.tensor(perm_b, dtype=torch.long),
+        }
+        if self.defer_ct_aug:
+            seed_b = int(rng.integers(0, 2**63, dtype=np.uint64))
+            out["coarse_pair_ct"] = torch.from_numpy(ctx_b)
+            out["coarse_pair_ct_aug_plan"] = (flips_b, perm_b, [seed_b])
+        else:
+            ctx_b_aug = apply_oh_np_vol(ctx_b, flips_b, perm_b)
+            if self.split == "train" and self.enable_intensity_aug and valid:
+                ctx_b_aug = apply_nonlinear_ct_aug(ctx_b_aug, rng)
+            out["coarse_pair_ct"] = torch.from_numpy(ctx_b_aug)
+        return out
+
     def _read_context(self, scroll_idx, low, fine_origin_cells=None):
         """Read a 2× field of view (centered by default, or offset by `fine_origin_cells` coarse cells)."""
         if fine_origin_cells is None:
             coarse_lo = low - self.side // 2
         else:
             o_c = np.asarray(fine_origin_cells, dtype=np.int64)
-            coarse_lo = low - 16 * o_c
+            coarse_lo = low - self.coarse_cell_vx * o_c
         if np.any(low % 2) or not self._coarse_box_allowed(scroll_idx, coarse_lo):
             raise RuntimeError(f"Misaligned or held-out context at {low} (coarse_lo={coarse_lo}) for scroll {scroll_idx}")
         start = coarse_lo // 2
@@ -1880,7 +1958,7 @@ class AtlasV9Dataset(Dataset):
         rng = np.random.default_rng([self.base_seed, self.rank, self.sample_offset + idx, 384])
         width = 2 * self.side
         origin = (
-            low - 16 * np.asarray(fine_origin_cells, dtype=np.int64)
+            low - self.coarse_cell_vx * np.asarray(fine_origin_cells, dtype=np.int64)
             if fine_origin_cells is not None
             else low - self.side // 2
         )
@@ -1934,7 +2012,7 @@ class AtlasV9Dataset(Dataset):
         width = 2 * self.side
         p_cap = self.context_max_points if max_points is None else int(max_points)
         origin = (
-            low - 16 * np.asarray(fine_origin_cells, dtype=np.int64)
+            low - self.coarse_cell_vx * np.asarray(fine_origin_cells, dtype=np.int64)
             if fine_origin_cells is not None
             else low - self.side // 2
         )
@@ -1985,6 +2063,78 @@ class AtlasV9Dataset(Dataset):
             result[ci, :n, :3] = pts_all
             result[ci, :n, 3] = k_all
             result[ci, :n, 4] = w_all
+        return torch.from_numpy(result)
+
+    def _context_q_points(
+        self, idx, s, low, context, orientation, ignored, *,
+        fine_origin_cells=None, max_points: int | None = None, border_margin: float | None = None,
+    ) -> torch.Tensor:
+        """Sample patch-balanced `(z, y, x, nz, ny, nx, valid)` surface normals across the full 2× box."""
+        rng = np.random.default_rng([self.base_seed, self.rank, self.sample_offset + idx, 38409])
+        width = 2 * self.side
+        p_cap = self.context_q_max_points if max_points is None else int(max_points)
+        origin = (
+            low - self.coarse_cell_vx * np.asarray(fine_origin_cells, dtype=np.int64)
+            if fine_origin_cells is not None
+            else low - self.side // 2
+        )
+        margin = self.context_border_margin if border_margin is None else float(border_margin)
+        lo, hi = self.scroll_boxes_zyx[s]
+        near = np.flatnonzero(((lo < origin + width) & (hi >= origin)).all(axis=1))
+        per_patch: list[tuple[np.ndarray, np.ndarray]] = []
+        for j in near:
+            if j in ignored:
+                continue
+            xyz, valid = self._get_surface(self.scrolls[s]["patches"][j]["path"])
+            if xyz.shape[0] < 2 or xyz.shape[1] < 2:
+                continue
+            qv = valid[:-1, :-1] & valid[:-1, 1:] & valid[1:, :-1] & valid[1:, 1:]
+            if not qv.any():
+                continue
+            qa = xyz[:-1, :-1][qv]
+            qb = xyz[:-1, 1:][qv]
+            qd = xyz[1:, :-1][qv]
+            qc = xyz[1:, 1:][qv]
+            cen = (0.25 * (qa + qb + qc + qd))[:, ::-1] - origin.astype(np.float32)
+            keep = ((cen >= margin) & (cen <= width - 1.0 - margin)).all(axis=1)
+            if not keep.any():
+                continue
+            cen = cen[keep]
+            c_idx = tuple(((cen + 0.5) / 2.0).astype(np.intp).T)
+            nz_ct = context[c_idx] != 0
+            if not nz_ct.any():
+                continue
+            qa_k, qb_k, qd_k = qa[keep][nz_ct], qb[keep][nz_ct], qd[keep][nz_ct]
+            nrm = np.cross(qb_k - qa_k, qd_k - qa_k)[:, ::-1]
+            nlen = np.linalg.norm(nrm, axis=-1, keepdims=True)
+            ok = (nlen[:, 0] > 1e-4)
+            if not ok.any():
+                continue
+            per_patch.append((cen[nz_ct][ok].astype(np.float32), (nrm[ok] / nlen[ok]).astype(np.float32)))
+
+        result = np.zeros((p_cap, 7), np.float32)
+        if not per_patch:
+            return torch.from_numpy(result)
+        per_k = max(4, (p_cap + len(per_patch) - 1) // len(per_patch))
+        pts_l, nrm_l = [], []
+        for p_arr, n_arr in per_patch:
+            if len(p_arr) > per_k:
+                sel = rng.choice(len(p_arr), per_k, replace=False)
+                pts_l.append(p_arr[sel]); nrm_l.append(n_arr[sel])
+            else:
+                pts_l.append(p_arr); nrm_l.append(n_arr)
+        pts_all = np.concatenate(pts_l, axis=0)
+        nrm_all = np.concatenate(nrm_l, axis=0)
+        n = min(p_cap, len(pts_all))
+        if len(pts_all) > p_cap:
+            sel = rng.choice(len(pts_all), n, replace=False)
+            pts_all, nrm_all = pts_all[sel], nrm_all[sel]
+        pts_t, nrm_t = _transform_sheet_points(
+            pts_all, nrm_all, True, width, *orientation
+        )
+        result[:n, :3] = pts_t
+        result[:n, 3:6] = nrm_t
+        result[:n, 6] = 1.0
         return torch.from_numpy(result)
 
     def _face_teacher(self, idx, scroll_idx, low, student_orientation):
@@ -2460,7 +2610,7 @@ class AtlasV9Dataset(Dataset):
                     else self._read_context(s_idx, low_zyx)
                 )
                 if coarse_origin is not None:
-                    n_diff = self.side // 16
+                    n_diff = self.coarse_grid // 2
                     o_aug = tuple(n_diff - int(coarse_origin[a]) if flips1[a] else int(coarse_origin[a]) for a in range(3))
                     o_aug = tuple(o_aug[p] for p in perm1)
                     dense["fine_origin_cells"] = torch.tensor(o_aug, dtype=torch.long)
@@ -2473,6 +2623,10 @@ class AtlasV9Dataset(Dataset):
                         dense["context_pairs"] = self._context_pairs(
                             idx, s_idx, low_zyx, context, (flips1, perm1), ignored_patches,
                             fine_origin_cells=coarse_origin)
+                if self.context_q_points:
+                    dense["context_q_points"] = self._context_q_points(
+                        idx, s_idx, low_zyx, context, (flips1, perm1), ignored_patches,
+                        fine_origin_cells=coarse_origin)
                 if self.defer_ct_aug:
                     # After all label sampling, use independent view seeds from the rank/resume-safe stream.
                     seeds = rng.integers(0, 2**63, size=2, dtype=np.uint64).tolist()
@@ -2485,8 +2639,11 @@ class AtlasV9Dataset(Dataset):
                     context = apply_nonlinear_ct_aug(context, rng)
                 dense["context_ct"] = torch.from_numpy(context)
                 if self.siamese_fine_pair:
-                    o_a_w = coarse_origin if coarse_origin is not None else np.full(3, self.side // 32, dtype=np.int64)
+                    o_a_w = coarse_origin if coarse_origin is not None else np.full(3, self.coarse_grid // 4, dtype=np.int64)
                     dense.update(self._sample_siamese_pair(idx, vol, s_idx, low_zyx, o_a_w, (flips1, perm1)))
+                if self.coarse_siamese_pair and idx % self.batch_size == 0:
+                    o_a_w = coarse_origin if coarse_origin is not None else np.full(3, self.coarse_grid // 4, dtype=np.int64)
+                    dense.update(self._sample_coarse_siamese_pair(idx, s_idx, low_zyx - self.coarse_cell_vx * o_a_w, (flips1, perm1)))
             return {
                 **fiber, **dense,
                 "ct": torch.from_numpy(ct),
@@ -2541,10 +2698,23 @@ def collate_v9_batch(items: list[dict]) -> dict:
             dense[k] = torch.stack([it[k] for it in items], dim=0)
     if "pair_ct_aug_plan" in items[0]:
         dense["pair_ct_aug_plan"] = [it["pair_ct_aug_plan"] for it in items]
+    if "coarse_pair_ct" in items[0]:
+        cp_items = [it for it in items if "coarse_pair_ct" in it]
+        cp_tensors = [it["coarse_pair_ct"] for it in cp_items]
+        if cp_tensors[0].dtype == torch.uint16 or len({t.dtype for t in cp_tensors}) > 1:
+            cp_tensors = [t.float() for t in cp_tensors]
+        dense["coarse_pair_ct"] = torch.stack(cp_tensors)
+        for k in ("coarse_pair_valid", "coarse_pair_shift_cells",
+                  "coarse_pair_flips_a", "coarse_pair_perm_a", "coarse_pair_flips_b", "coarse_pair_perm_b"):
+            dense[k] = torch.stack([it[k] for it in cp_items], dim=0)
+        if "coarse_pair_ct_aug_plan" in cp_items[0]:
+            dense["coarse_pair_ct_aug_plan"] = [it["coarse_pair_ct_aug_plan"] for it in cp_items]
     if "context_pairs" in items[0]:
         dense["context_pairs"] = torch.stack([it["context_pairs"] for it in items])
     if "context_points" in items[0]:
         dense["context_points"] = torch.stack([it["context_points"] for it in items])
+    if "context_q_points" in items[0]:
+        dense["context_q_points"] = torch.stack([it["context_q_points"] for it in items])
     if "ct_aug_plan" in items[0]:
         dense["ct_aug_plan"] = [it["ct_aug_plan"] for it in items]
     if "face_teacher" in items[0]:

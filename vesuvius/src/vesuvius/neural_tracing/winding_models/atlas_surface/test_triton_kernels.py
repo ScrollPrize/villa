@@ -454,6 +454,29 @@ def test_attention48_matches_sdpa(tokens):
         assert (a.float() - b.float()).norm() < 0.01 * b.float().norm()
 
 
+@pytest.mark.skipif(not (torch.cuda.is_available() and HAS_TRITON
+                         and torch.cuda.get_device_capability() == (12, 0)), reason="needs SM120 + Triton")
+def test_attention48_pyramid_grid():
+    """Check the long-sequence tile and its partial softmax sums without a full score matrix."""
+    from vesuvius.neural_tracing.winding_models.kernels.attention48 import _attn48
+
+    torch.manual_seed(202632)
+    q, k, v = [torch.randn(1, 24**3 + 5, 2, 48, device="cuda", dtype=torch.bfloat16,
+                           requires_grad=True) for _ in range(3)]
+    out, lse = _attn48(q, k, v)
+    # Include both sides of a tile boundary and all five rows of the tail.
+    rows = [0, 127, 128, -6, -5, -4, -3, -2, -1]
+    qh, kh, vh = (x.transpose(1, 2) for x in (q, k, v))
+    logits = qh[:, :, rows].float() @ kh.transpose(-1, -2).float() / 48**0.5
+    torch.testing.assert_close(lse[:, :, rows], logits.logsumexp(-1), atol=2.e-4, rtol=1.e-4)
+    expected = F.scaled_dot_product_attention(qh, kh, vh).transpose(1, 2)
+    grad = torch.randn_like(out)
+    got = torch.autograd.grad(out, (q, k, v), grad)
+    ref = torch.autograd.grad(expected, (q, k, v), grad)
+    for a, b in zip((out, *got), (expected, *ref)):
+        assert (a.float() - b.float()).norm() < 0.01 * b.float().norm()
+
+
 @pytest.mark.skipif(not (torch.cuda.is_available() and HAS_TRITON), reason="needs CUDA + Triton")
 @pytest.mark.parametrize("fine", [False, True])
 def test_stem_weight_gradient(fine):

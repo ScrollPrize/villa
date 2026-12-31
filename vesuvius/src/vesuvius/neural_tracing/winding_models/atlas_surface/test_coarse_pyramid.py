@@ -404,3 +404,419 @@ def test_decoder_selective_checkpoint_gradients(mode):
 
     for actual, expected in zip(run(mode), run(False)):
         torch.testing.assert_close(actual, expected)
+
+
+def test_slim_down_projection_v2_and_transplant(tmp_path):
+    from .distill_down_projection import _feature_distill_loss, transplant_slim_checkpoint
+
+    slim = atlas_model.SlimPatchEmbed3d(input_channels=1, embed_dim=480, channels_last=False, norm_backend="torch")
+    x = torch.randn(1, 1, 32, 32, 32)
+    tok_c = slim(x, return_skips=False)
+    assert tok_c.shape == (1, 480, 4, 4, 4)
+    tok_f, skips = slim(x, return_skips=True)
+    assert tok_f.shape == (1, 480, 4, 4, 4)
+    assert [tuple(s.shape) for s in skips] == [(1, 32, 32, 32, 32), (1, 64, 16, 16, 16), (1, 128, 8, 8, 8)]
+    loss, rel_l2, cos = _feature_distill_loss(tok_f, tok_c.detach(), cos_weight=0.5)
+    assert rel_l2 < 1e-6 and cos > 0.99999 and float(loss.item()) < 1e-6
+
+    cfg = {
+        "architecture": atlas_model.V15,
+        "coarse_pyramid_2x": True,
+        "pooled_phasor_grid": 4,
+        "phase_snap_width": 8,
+        "phase_snap_triton": False,
+        "decoder_width_96": 32,
+        "decoder_width_192": 16,
+        "down_projection_arch": "dinovol",
+    }
+    teacher = atlas_model.build_v9_model(cfg, init_backbone="none", grad_checkpointing=False)
+    teacher_ckpt = tmp_path / "teacher.pt"
+    torch.save({"step": 1, "cfg": cfg, "ema_model": teacher.state_dict()}, teacher_ckpt)
+
+    out_init = tmp_path / "distilled_init.pt"
+    transplant_slim_checkpoint(teacher_ckpt, slim.state_dict(), out_init)
+    ck = torch.load(out_init, map_location="cpu", weights_only=False)
+    assert ck["cfg"]["down_projection_arch"] == "slim_v2"
+    student = atlas_model.build_v9_model(ck["cfg"], init_backbone="none", grad_checkpointing=False)
+    student.load_state_dict(ck["ema_model"], strict=True)
+    assert isinstance(student.backbone.down_projection, atlas_model.SlimPatchEmbed3d)
+    assert len(student.parameter_groups()) >= 5
+
+
+def test_slim_dec96_pixel_shuffle_with_snap_and_distill_save(tmp_path):
+    from .distill_dec96_heads import _TrainableDec96Heads, build_student_from_trunk, save_distilled_dec96_checkpoint
+
+    trunk_cfg = {
+        "architecture": atlas_model.V15,
+        "coarse_pyramid_2x": True,
+        "pooled_phasor_grid": 4,
+        "phase_snap_width": 8,
+        "phase_snap_extra_dilations": [2],
+        "phase_snap_triton": False,
+        "decoder_width_96": 32,
+        "decoder_width_192": 16,
+        "down_projection_arch": "slim_v2",
+        "decoder_96_only": False,
+    }
+    trunk = atlas_model.build_v9_model(trunk_cfg, init_backbone="none", grad_checkpointing=False)
+    trunk_ckpt = tmp_path / "trunk.pt"
+    torch.save({"step": 500, "cfg": trunk_cfg, "ema_model": trunk.state_dict()}, trunk_ckpt)
+
+    dec96_cfg = dict(trunk_cfg, decoder_96_only=True)
+    student, info = build_student_from_trunk(trunk_ckpt, dec96_cfg)
+    assert info["copied_tensors"] > 0 and info["reinit_tensors"] > 0
+    assert student.decoder_96_only is True
+    assert not hasattr(student.decoder, "block_192")
+    assert isinstance(student.heads["band"], atlas_model.PixelShuffle3dBandHead)
+    assert student.heads["snap"].from_96 is True
+
+    ct = torch.randint(0, 255, (1, 1, 32, 32, 32), dtype=torch.uint8)
+    ctx = torch.randint(0, 255, (1, 1, 32, 32, 32), dtype=torch.uint8)
+    out = student(ct, context_ct=ctx)
+    assert out["band"].shape == (1, 1, 32, 32, 32)
+    assert out["Q"].shape == (1, 5, 32, 32, 32)
+    assert out["phi_192"].shape == (1, 1, 32, 32, 32)
+    assert out["snap_192"].shape == (1, 1, 32, 32, 32)
+    loss = out["band"].mean() + out["Q"].mean() + out["phi_192"].mean() + out["phi_96"].mean()
+    loss.backward()
+    assert student.heads["snap"].up96_proj.weight.grad is not None
+    assert student.heads["band"].skip_refine[3].weight.grad is not None
+
+    out_init = tmp_path / "distilled_dec96_init.pt"
+    heads_mod = _TrainableDec96Heads(student.heads)
+    save_distilled_dec96_checkpoint(
+        student, heads_mod, info["cfg"], out_init, teacher_ckpt="t.pt", trunk_ckpt=str(trunk_ckpt)
+    )
+    ck = torch.load(out_init, map_location="cpu", weights_only=False)
+    reloaded = atlas_model.build_v9_model(ck["cfg"], init_backbone="none", grad_checkpointing=False)
+    reloaded.load_state_dict(ck["ema_model"], strict=True)
+
+
+def test_slim_stem_grad_and_pixel_shuffle_fuse_cpu():
+    from ..kernels.convolution import patch_stem_grad
+    from ..kernels.pixel_shuffle_fuse import fuse_band_ps_skip_ct_silu, fuse_ps_skip_ct_silu
+
+    slim = atlas_model.SlimPatchEmbed3d(input_channels=1, embed_dim=480, channels_last=False, norm_backend="torch")
+    patch_stem_grad(slim.stem)
+    x = torch.randn(1, 1, 16, 16, 16)
+    y = slim(x, return_skips=False)
+    assert y.shape == (1, 480, 2, 2, 2)
+
+    p = torch.randn(1, 16 * 8, 8, 8, 8)
+    skip0 = torch.randn(1, 32, 16, 16, 16)
+    ct = torch.randn(1, 1, 16, 16, 16)
+    sp = torch.nn.Conv3d(32, 16, 1, bias=True)
+    cp = torch.nn.Conv3d(1, 16, 1, bias=False)
+    out = fuse_ps_skip_ct_silu(p, skip0, sp, ct, cp)
+    assert out.shape == (1, 16, 16, 16, 16)
+
+    y8 = torch.randn(1, 8, 8, 8, 8)
+    bp = torch.nn.Conv3d(1, 16, 1, bias=False)
+    base, h = fuse_band_ps_skip_ct_silu(y8, skip0, sp, bp, ct, cp)
+    assert base.shape == (1, 1, 16, 16, 16) and h.shape == (1, 16, 16, 16, 16)
+
+
+def test_token_patch_size_12_forward_backward_and_distill(tmp_path):
+    from .distill_patch12 import build_p12_student_from_trunk, save_distilled_p12_checkpoint
+
+    trunk_cfg = {
+        "architecture": atlas_model.V15,
+        "coarse_pyramid_2x": True,
+        "pooled_phasor_grid": 4,
+        "phase_snap_width": 8,
+        "phase_snap_extra_dilations": [2],
+        "phase_snap_triton": False,
+        "decoder_width_96": 32,
+        "decoder_width_192": 16,
+        "down_projection_arch": "slim_v2",
+        "token_patch_size": 8,
+        "decoder_96_only": True,
+    }
+    trunk = atlas_model.build_v9_model(trunk_cfg, init_backbone="none", grad_checkpointing=False)
+    trunk_ckpt = tmp_path / "trunk.pt"
+    torch.save({"step": 5000, "cfg": trunk_cfg, "ema_model": trunk.state_dict()}, trunk_ckpt)
+
+    p12_cfg = dict(trunk_cfg, token_patch_size=12, pooled_phasor_grid=6)
+    student, info = build_p12_student_from_trunk(trunk_ckpt, p12_cfg)
+    assert info["copied_tensors"] > 0 and info["reinit_tensors"] > 0
+    assert student.token_patch_size == 12
+    assert student.backbone.patch_size == (12, 12, 12)
+
+    # 48³ input -> 4³ tokens (48 / 12 = 4), coarse grid 4³, skips (48³, 24³, 12³)
+    ct = torch.randint(0, 255, (1, 1, 48, 48, 48), dtype=torch.uint8)
+    ctx = torch.randint(0, 255, (1, 1, 48, 48, 48), dtype=torch.uint8)
+    out = student(ct, context_ct=ctx)
+    assert out["phi_global"].shape == (1, 1, 4, 4, 4)
+    assert out["phi_24_c"].shape == (1, 1, 4, 4, 4)
+    assert out["phi_96"].shape == (1, 1, 24, 24, 24)
+    assert out["phi_192"].shape == (1, 1, 48, 48, 48)
+    assert out["band"].shape == (1, 1, 48, 48, 48)
+    loss = out["phi_global"].mean() + out["phi_96"].mean() + out["phi_192"].mean() + out["band"].mean() + out["Q"].mean()
+    loss.backward()
+    assert student.backbone.down_projection.stage3[0].conv1.weight.grad is not None
+
+    out_init = tmp_path / "distilled_p12_init.pt"
+    save_distilled_p12_checkpoint(student, info["cfg"], out_init, teacher_ckpt="t.pt", trunk_ckpt=str(trunk_ckpt))
+    ck = torch.load(out_init, map_location="cpu", weights_only=False)
+    reloaded = atlas_model.build_v9_model(ck["cfg"], init_backbone="none", grad_checkpointing=False)
+    reloaded.load_state_dict(ck["ema_model"], strict=True)
+    # Verify exact LR schedule: warmup 1000 -> poly decay 1000..15000
+    s_1000, b_1000 = train.compute_lr_scales(1000, 15000, warmup=1000, backbone_delay=0, backbone_ramp=1000,
+                                             schedule="wsd_poly", decay_steps=15000, decay_power=0.9)
+    s_8000, b_8000 = train.compute_lr_scales(8000, 15000, warmup=1000, backbone_delay=0, backbone_ramp=1000,
+                                             schedule="wsd_poly", decay_steps=15000, decay_power=0.9)
+    s_15000, b_15000 = train.compute_lr_scales(15000, 15000, warmup=1000, backbone_delay=0, backbone_ramp=1000,
+                                               schedule="wsd_poly", decay_steps=15000, decay_power=0.9)
+    assert abs(s_1000 - 1.0) < 1e-6 and abs(b_1000 - 1.0) < 1e-6
+    assert 0.4 < s_8000 < 0.6 and abs(s_8000 - b_8000) < 1e-6
+    assert abs(s_15000 - 0.05) < 1e-6 and abs(b_15000 - 0.05) < 1e-6
+
+
+def test_val_overlap_probe_p8_and_p12(tmp_path):
+    """Cached 50%-overlap validation probe handles p=8 and p=12 origins, scoring, and config validation."""
+    from vesuvius.neural_tracing.winding_models.atlas_surface import val_overlap
+
+    # Exact symmetric origins for 50%-overlapping 192³ tiles inside a 384³ pair-centered coarse box
+    assert val_overlap.shared_pair_origins(192, 8, axis=2, side_sign=1) == ((6, 6, 3), (6, 6, 9))
+    assert val_overlap.shared_pair_origins(192, 8, axis=1, side_sign=-1) == ((6, 9, 6), (6, 3, 6))
+    assert val_overlap.shared_pair_origins(192, 12, axis=2, side_sign=1) == ((4, 4, 2), (4, 4, 6))
+    assert val_overlap.shared_pair_origins(192, 12, axis=0, side_sign=-1) == ((6, 4, 4), (2, 4, 4))
+
+    # Scoring sanity: exact sign-flip + integer shift k=+3 gives 0 MAE under gauge-fit, nonzero under z0
+    side = 32
+    ct = torch.full((side, side, side), 120, dtype=torch.uint8)
+    band = torch.full((side, side, side), 0.9, dtype=torch.float32)
+    z = torch.linspace(-2.0, 2.0, side).view(side, 1, 1).expand(side, side, side)
+    phi_a = z.clone()
+    phi_b = -z + 3.0
+    # Tile B shifted by +16 along axis=2, so overlap has same z values!
+    in_g, sl_g, mae_g, _ = val_overlap.score_overlap_pair_tensors(
+        phi_a, band, ct, phi_b, band, axis=2, side_sign=1, fit_gauge=True,
+    )
+    assert in_g == 1.0 and sl_g == 0.0 and mae_g < 1e-5
+    _, sl_z0, mae_z0, _ = val_overlap.score_overlap_pair_tensors(
+        phi_a, band, ct, phi_b, band, axis=2, side_sign=1, fit_gauge=False,
+    )
+    assert sl_z0 > 0.5 and mae_z0 > 1.0
+
+    # End-to-end forward for p=8 (side=64 -> 8³ coarse) and p=12 (side=96 -> 8³ coarse)
+    for p, side_m in ((8, 64), (12, 96)):
+        model = atlas_model.AtlasV9Model(
+            init_backbone="none",
+            geometry_v15=True,
+            coarse_pyramid_2x=True,
+            down_projection_arch="slim_v2",
+            token_patch_size=p,
+            decoder_96_only=True,
+            phase_snap_width=16,
+            pooled_phasor_grid=4,
+        ).eval()
+        ori_a, ori_b = val_overlap.shared_pair_origins(side_m, p, axis=2, side_sign=1)
+        pair = {
+            "ct_a": torch.randint(10, 200, (side_m, side_m, side_m), dtype=torch.uint8),
+            "ctx_a": torch.randint(10, 200, (side_m, side_m, side_m), dtype=torch.uint8),
+            "ct_b": torch.randint(10, 200, (side_m, side_m, side_m), dtype=torch.uint8),
+            "ctx_b": torch.randint(10, 200, (side_m, side_m, side_m), dtype=torch.uint8),
+            "pair_ctx": torch.randint(10, 200, (side_m, side_m, side_m), dtype=torch.uint8),
+            "axis": 2,
+            "side_sign": 1,
+            "ori_a": ori_a,
+            "ori_b": ori_b,
+        }
+        ov_m, _ = val_overlap.run_overlap_validation(model, [pair], torch.device("cpu"), is_ddp=False)
+        assert ov_m.get("ov_pairs") == 1.0
+        for k in ("ov_shared_slip", "ov_z0_slip", "ov_indep_slip", "ov_stitch_score", "ov_band_dice"):
+            assert k in ov_m and 0.0 <= ov_m[k] <= 2.0
+        line = val_overlap.overlap_line(500, ov_m, 1.2)
+        assert "[OVLP 000500]" in line
+
+    # Config validation accepts val_overlap_pairs=96 on coarse_pyramid_2x and rejects on non-coarse
+    base = {
+        "architecture": "atlas_surface_v15",
+        "side": 192,
+        "phase_snap_width": 16,
+        "pooled_phasor_grid": 16,
+        "neighbor_batch_prob": 0.0,
+        "overlap_weight": 0.0,
+    }
+    ok_cfg = tmp_path / "ok_ov.json"
+    ok_cfg.write_text(json.dumps({**base, "coarse_pyramid_2x": True, "val_overlap_pairs": 96}))
+    assert train.load_v9_config(ok_cfg)["val_overlap_pairs"] == 96
+    bad_cfg = tmp_path / "bad_ov.json"
+    bad_cfg.write_text(json.dumps({**base, "coarse_pyramid_2x": False, "val_overlap_pairs": 16}))
+    with pytest.raises(ValueError, match="val_overlap_pairs"):
+        train.load_v9_config(bad_cfg)
+
+
+def test_coarse_48_heads_parity_losses_and_warmstart(tmp_path):
+    """48³ coarse phi/band/Q: exact step-0 parity from 24³ checkpoint, backward (with & without ckpt),
+    48³ Siamese/overlap/context-Q losses, and val_overlap compatibility."""
+    from vesuvius.neural_tracing.winding_models.atlas_surface import val_overlap
+
+    torch.manual_seed(7)
+    base_cfg = {
+        "architecture": atlas_model.V15,
+        "coarse_pyramid_2x": True,
+        "coarse_48_heads": False,
+        "pooled_phasor_grid": 4,
+        "phase_snap_width": 8,
+        "phase_snap_extra_dilations": [2],
+        "phase_snap_triton": False,
+        "decoder_width_96": 32,
+        "decoder_width_192": 16,
+        "down_projection_arch": "dinovol",
+        "token_patch_size": 8,
+        "phase_head_res": True,
+    }
+    m24 = atlas_model.build_v9_model(base_cfg, init_backbone="none", grad_checkpointing=False).eval()
+    c48_cfg = dict(
+        base_cfg,
+        coarse_48_heads=True,
+        coarse_48_channels=32,
+        coarse_48_delta_max_turns=1.0,
+        coarse_grad_checkpointing=True,
+    )
+    m48 = atlas_model.build_v9_model(c48_cfg, init_backbone="none", grad_checkpointing=False).eval()
+
+    # 1) Exact step-0 warm-start parity from 24³ checkpoint -> 48³ model via _warm_start_from_ema
+    train._warm_start_from_ema(m48, {"cfg": base_cfg, "ema_model": m24.state_dict()})
+
+    # side=64, p=8 -> base token grid 8³, 48³-equivalent coarse grid is 16³ (2x)!
+    ct = torch.randint(10, 220, (2, 1, 64, 64, 64), dtype=torch.uint8)
+    ctx = torch.randint(10, 220, (2, 1, 64, 64, 64), dtype=torch.uint8)
+    ori = torch.tensor([[1, 2, 3], [3, 1, 2]], dtype=torch.long)
+
+    with torch.no_grad():
+        o24 = m24(ct, context_ct=ctx, fine_origin_cells=ori)
+        o48 = m48(ct, context_ct=ctx, fine_origin_cells=ori)
+
+    assert o24["phi_global"].shape == (2, 1, 8, 8, 8)
+    assert o48["phi_global"].shape == (2, 1, 16, 16, 16)
+    assert "band_global" not in o48 and "band_coarse_24" not in o48
+    assert o48["Q_global"].shape == (2, 5, 16, 16, 16)
+    assert o48["Q_coarse_24"].shape == (2, 5, 8, 8, 8)
+    assert o48["Q_global"].abs().max().item() == 0.0
+    # Zero-init delta_phi_coarse_48 guarantees bit-identical fine outputs at step 0!
+    assert torch.allclose(o48["phi_coarse_24"], o24["phi_coarse_24"], atol=1e-5)
+    assert torch.allclose(o48["phi_96"], o24["phi_96"], atol=1e-5)
+    assert torch.allclose(o48["phi_192"], o24["phi_192"], atol=1e-5)
+    assert torch.allclose(o48["band"], o24["band"], atol=1e-5)
+    assert torch.allclose(o48["Q"], o24["Q"], atol=1e-5)
+
+    # 2) Parameter groups contain coarse_48_decoder & delta_phi_coarse_48 + 3x3 Q_coarse under coarse_pyramid
+    pgs = {g["name"]: g["params"] for g in m48.parameter_groups(coarse_lr=2e-4)}
+    assert "coarse_pyramid" in pgs
+    c_ids = {id(p) for p in pgs["coarse_pyramid"]}
+    for p in m48.coarse_48_decoder.parameters():
+        assert id(p) in c_ids
+    assert "band_coarse" not in m48.heads
+    for h_name in ("delta_phi_coarse_48", "Q_coarse"):
+        for p in m48.heads[h_name].parameters():
+            assert id(p) in c_ids
+
+    # 3) Full backward (with coarse_grad_checkpointing=True) through unpooled coarse_q_loss + coarse_context_q_loss
+    m48.train()
+    o_tr = m48(ct, context_ct=ctx, fine_origin_cells=ori)
+    s_pts = torch.rand((4, 32, 3), dtype=torch.float32) * 56.0 + 4.0
+    s_nrm = torch.zeros((4, 32, 3), dtype=torch.float32)
+    s_nrm[..., 0] = 1.0
+    s_val = torch.ones((4, 32), dtype=torch.bool)
+    s_cidx = torch.tensor([0, 0, 1, 1], dtype=torch.long)
+    s_wid = torch.tensor([0, 1, 0, 1], dtype=torch.long)
+    cq_loss, cq_m = losses_v15.coarse_q_loss(o_tr["Q_coarse_24"], s_pts, s_nrm, s_val, s_cidx, coord_shape=(64, 64, 64))
+    assert "coarse_q_loss" in cq_m and torch.isfinite(cq_loss)
+    cil_loss, cil_m = losses_v15.coarse_int_lock_loss(
+        o_tr["phi_coarse_24"], s_pts, s_val, s_cidx, s_wid, coord_shape=(64, 64, 64)
+    )
+    assert "coarse_int_lock_loss" in cil_m and "coarse_int_frac_mae" in cil_m and torch.isfinite(cil_loss)
+
+    ctx_q_pts = torch.zeros((2, 32, 7), dtype=torch.float32)
+    ctx_q_pts[..., :3] = torch.rand((2, 32, 3)) * 100.0 + 14.0
+    ctx_q_pts[..., 3] = 1.0
+    ctx_q_pts[..., 6] = 1.0
+    ccq_loss, ccq_m = losses_v15.coarse_context_q_loss(o_tr["Q_global"], ctx_q_pts, side=64)
+    assert "coarse_context_q_loss" in ccq_m and torch.isfinite(ccq_loss)
+    ccil_loss, ccil_m = losses_v15.coarse_context_int_lock_loss(o_tr["phi_global"], ctx_q_pts, side=64)
+    assert "coarse_context_int_lock_loss" in ccil_m and torch.isfinite(ccil_loss)
+
+    # Exact shift parity test on 16³ (2x denser) coarse_siamese_loss with coarse_cell_vx=16!
+    g = 16
+    zz = torch.linspace(-2.0, 2.0, g).view(1, 1, g, 1, 1).expand(1, 1, g, g, g)
+    yy = torch.linspace(-1.0, 1.0, g).view(1, 1, 1, g, 1).expand(1, 1, g, g, g)
+    phi_a = (zz + 0.5 * yy).clone().requires_grad_(True)
+    # Shift by +2 base token cells (= +4 grid cells on 16³!), flip sign & add offset +2.7
+    phi_b = torch.zeros_like(phi_a)
+    phi_b[:, :, :-4, :, :] = -phi_a[:, :, 4:, :, :].detach() + 2.7
+    ctx_ones = torch.full((1, 64, 64, 64), 100, dtype=torch.uint8)
+    siam_batch = {
+        "coarse_pair_valid": torch.tensor([True]),
+        "coarse_pair_shift_cells": torch.tensor([[2, 0, 0]]),
+        "coarse_pair_flips_a": torch.tensor([[False, False, False]]),
+        "coarse_pair_perm_a": torch.tensor([[0, 1, 2]]),
+        "coarse_pair_flips_b": torch.tensor([[False, False, False]]),
+        "coarse_pair_perm_b": torch.tensor([[0, 1, 2]]),
+    }
+    cs_loss, cs_m = losses_v15.coarse_siamese_loss(phi_a, phi_b, ctx_ones, ctx_ones, siam_batch, coarse_cell_vx=16)
+    assert cs_m["coarse_siamese_paired"].item() == 1.0
+    assert cs_loss.item() < 1e-5, f"Expected exact 0 loss on shifted 48³-style pair, got {cs_loss.item()}"
+
+    # Backward reaches coarse_48_decoder & delta_phi_coarse_48 + 3x3 Q_coarse
+    tot = o_tr["phi_global"].square().mean() + o_tr["phi_96"].square().mean() + cq_loss + ccq_loss + cil_loss + ccil_loss
+    tot.backward()
+    assert m48.heads["delta_phi_coarse_48"].weight.grad is not None
+    assert m48.heads["Q_coarse"][0].weight.grad is not None
+    assert m48.heads["Q_coarse"][3].weight.grad is not None
+    assert m48.coarse_48_decoder.block_48.first.weight.grad is not None
+    assert m48.coarse_48_decoder.skip2_proj[0].weight.grad is not None
+
+    # 4) val_overlap works seamlessly with coarse_48_heads=True
+    m48.eval()
+    ori_a, ori_b = val_overlap.shared_pair_origins(64, 8, axis=2, side_sign=1)
+    pair = {
+        "ct_a": torch.randint(10, 200, (64, 64, 64), dtype=torch.uint8),
+        "ctx_a": torch.randint(10, 200, (64, 64, 64), dtype=torch.uint8),
+        "ct_b": torch.randint(10, 200, (64, 64, 64), dtype=torch.uint8),
+        "ctx_b": torch.randint(10, 200, (64, 64, 64), dtype=torch.uint8),
+        "pair_ctx": torch.randint(10, 200, (64, 64, 64), dtype=torch.uint8),
+        "axis": 2,
+        "side_sign": 1,
+        "ori_a": ori_a,
+        "ori_b": ori_b,
+    }
+    ov_m, _ = val_overlap.run_overlap_validation(m48, [pair], torch.device("cpu"), is_ddp=False)
+    assert ov_m.get("ov_pairs") == 1.0
+
+    # 5) Config resolution & 5-column Q-only context figure smoke test
+    cfg_p = tmp_path / "c48.json"
+    cfg_p.write_text(json.dumps({
+        "architecture": "atlas_surface_v15",
+        "side": 192,
+        "phase_snap_width": 16,
+        "pooled_phasor_grid": 16,
+        "neighbor_batch_prob": 0.0,
+        "overlap_weight": 0.0,
+        "coarse_pyramid_2x": True,
+        "coarse_48_heads": True,
+        "coarse_48_channels": 96,
+        "coarse_48_delta_max_turns": 1.0,
+        "coarse_band_q": False,
+        "coarse_q_weight": 1.5,
+        "coarse_context_q_weight": 1.5,
+    }))
+    resolved = train.load_v9_config(cfg_p)
+    assert resolved["coarse_48_heads"] is True and resolved["coarse_q_weight"] == 1.5
+    from vesuvius.neural_tracing.winding_models.atlas_surface import context_figures
+    fig_p = tmp_path / "ctx5.png"
+    context_figures.save_context_figure(
+        fig_p,
+        np.full((64, 64, 64), 100, dtype=np.uint8),
+        np.zeros((64, 64, 64), dtype=np.float32),
+        np.full((64, 64, 64), 100, dtype=np.uint8),
+        np.zeros((16, 16, 16), dtype=np.float32),
+        "test 5-col Q-only",
+        32,
+        32,
+        Q_context=np.zeros((5, 16, 16, 16), dtype=np.float32),
+        coarse_metrics_text="c_deg=3.0°",
+    )
+    assert fig_p.exists() and fig_p.stat().st_size > 10_000
