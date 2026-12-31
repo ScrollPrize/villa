@@ -1,1 +1,1 @@
-"""Large Mask3D / DETR multi-sheet 3D surface decoder on frozen Atlas phase-model features."""
+"""3-sheet coarse-only direct-mesh surface decoder on frozen Atlas winding-model features."""

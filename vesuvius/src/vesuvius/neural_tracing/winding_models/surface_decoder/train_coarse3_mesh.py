@@ -22,9 +22,12 @@ from vesuvius.neural_tracing.winding_models.surface_decoder.coarse3_mesh_model i
     PromptedMeshCoarse3Head,
     compute_coarse3_mesh_loss,
 )
-from vesuvius.neural_tracing.winding_models.surface_decoder.coarse_mesh_dataset import collate_coarse_mesh_batch
-from vesuvius.neural_tracing.winding_models.surface_decoder.mesh_dataset import CUBE_SIDE_VX
-from vesuvius.neural_tracing.winding_models.surface_decoder.train_mesh import _lr_scale, _update_ema
+from vesuvius.neural_tracing.winding_models.surface_decoder.common import (
+    CUBE_SIDE_VX,
+    _lr_scale,
+    _update_ema,
+    collate_coarse_mesh_batch,
+)
 
 
 def _render_textured_patch_from_ct192(

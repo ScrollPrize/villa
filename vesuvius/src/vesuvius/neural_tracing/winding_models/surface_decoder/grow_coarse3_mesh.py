@@ -27,23 +27,19 @@ from vc_reader.reader import MemoryCache, open_group
 from vesuvius.neural_tracing.winding_models.surface_decoder.build_coarse_cache import _load_winding_model
 from vesuvius.neural_tracing.winding_models.surface_decoder.coarse3_mesh_dataset import MAX_FIBER_PTS
 from vesuvius.neural_tracing.winding_models.surface_decoder.coarse3_mesh_model import PromptedMeshCoarse3Head
-from vesuvius.neural_tracing.winding_models.surface_decoder.coarse_mesh_dataset import normal_from_coarse_grad
-from vesuvius.neural_tracing.winding_models.surface_decoder.grow_coarse_mesh import (
-    CoarseCubeCache,
-    _cube_origin_coarse,
-    _get_coarse_cube,
-    _snap_seed_ct_ridge,
-)
-from vesuvius.neural_tracing.winding_models.surface_decoder.grow_mesh import (
-    _local_grid_frame,
-    flatten_and_render_mesh,
-)
-from vesuvius.neural_tracing.winding_models.surface_decoder.mesh_dataset import (
+from vesuvius.neural_tracing.winding_models.surface_decoder.common import (
     CUBE_SIDE_VX,
     GRID_HALF,
     GRID_SIZE,
     GRID_STEP_VX,
+    CoarseCubeCache,
+    _cube_origin_coarse,
+    _get_coarse_cube,
+    _local_grid_frame,
+    _snap_seed_ct_ridge,
     canonical_frame_from_normal,
+    flatten_and_render_mesh,
+    normal_from_coarse_grad,
 )
 
 

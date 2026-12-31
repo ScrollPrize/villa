@@ -290,11 +290,10 @@ def run_overlap_validation(
 
         with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=cuda):
             # 1) Shared-coarse arm: 1 coarse pass + 1 batched B=2 fine pass
-            phi_g, band_g, Q_g = ema_model.predict_coarse_fields(pair_ctx[None])
+            phi_g, _, Q_g = ema_model.predict_coarse_fields(pair_ctx[None])
             out_sh = ema_model(
                 ct_pair,
                 phi_global=phi_g,
-                band_global=band_g,
                 Q_global=Q_g,
                 fine_origin_cells=ori,
             )

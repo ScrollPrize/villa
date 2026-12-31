@@ -21,7 +21,7 @@ import torch
 
 from vc_reader import tifxyz as vc_tifxyz
 
-from vesuvius.neural_tracing.winding_models.surface_decoder.build_cache import _is_large_atlas_patch
+from vesuvius.neural_tracing.winding_models.surface_decoder.common import _is_large_atlas_patch
 
 
 def _extract_local_mesh(

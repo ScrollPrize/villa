@@ -1161,39 +1161,6 @@ def _postprocess_cube_worker(payload: dict) -> dict:
             pair_hit_cnt[(min(pa, pb), max(pa, pb))] += 1
     stacked_pairs = [[a, b] for (a, b), c in pair_hit_cnt.items() if c >= 8]
 
-    vf = payload["vf_pack"]
-    if vf is not None:
-        out_p = Path(vf["out_path"])
-        if not out_p.is_file():
-            peaks = vf["peaks"]
-            if peaks is None:
-                tracks = []
-            else:
-                from vesuvius.neural_tracing.winding_models.atlas_surface.fiber_labels import track_clean_vfibers_cube
-                tracks = track_clean_vfibers_cube(vf["pv_u8"], None, vf["normal_i8"], precomputed_peaks=peaks)
-            out_p.parent.mkdir(parents=True, exist_ok=True)
-            offs = [0]
-            pts_l, nrm_l, obs_l, hw_l = [], [], [], []
-            for tr in tracks:
-                p_a = np.asarray(tr["pts_zyx"], dtype=np.float32)
-                pts_l.append(p_a)
-                nrm_l.append(np.asarray(tr["nrms_zyx"], dtype=np.float32))
-                obs_l.append(np.asarray(tr["obs"], dtype=np.uint8))
-                hw_l.append(float(tr["hw_b"]))
-                offs.append(offs[-1] + len(p_a))
-            tmp_p = out_p.with_suffix(".tmp.npz")
-            lx_v, ly_v, lz_v = vf["low_xyz"]
-            np.savez(
-                tmp_p,
-                origin_zyx=np.array([lz_v, ly_v, lx_v], dtype=np.int32),
-                track_off=np.asarray(offs, dtype=np.int32),
-                pts_zyx=np.concatenate(pts_l, axis=0) if pts_l else np.zeros((0, 3), np.float32),
-                nrms_zyx=np.concatenate(nrm_l, axis=0) if nrm_l else np.zeros((0, 3), np.float32),
-                obs=np.concatenate(obs_l, axis=0) if obs_l else np.zeros((0,), np.uint8),
-                hw_b=np.asarray(hw_l, dtype=np.float32),
-            )
-            os.replace(tmp_p, out_p)
-
     return {
         "gkey": f"{payload['split_key']}:{payload['scroll_idx']}",
         "obs": obs,
@@ -2103,14 +2070,8 @@ def run_certification(args: argparse.Namespace) -> None:
         _merge_certification_shards(base_index, shard_dir, args)
         return
 
-    want_vfibers = bool(args.vfiber_out and args.afv_dir)
-    vfiber_out_dir = Path(args.vfiber_out) if want_vfibers else None
-    if vfiber_out_dir is not None:
-        vfiber_out_dir.mkdir(parents=True, exist_ok=True)
-
     # Build task list across split pools:
     # When --train-only is set, certify train_windows only and keep ref val_windows untouched!
-    # When --vfiber-out is set, include single-patch train_windows too so 100% get clean thin-oval V-fibers!
     split_keys = ("train_windows",) if args.train_only else ("train_windows", "val_highz_pool", "val_tile_pool")
     all_tasks: list[tuple[str, int]] = []
     for sk in split_keys:
@@ -2120,7 +2081,7 @@ def run_certification(args: argparse.Namespace) -> None:
         elif sk in ("val_highz_pool", "val_tile_pool") and args.max_val_pool_windows > 0:
             wlist = wlist[: args.max_val_pool_windows]
         for wi, w in enumerate(wlist):
-            if int(w.get("n_patches", 0)) >= 2 or (want_vfibers and sk == "train_windows"):
+            if int(w.get("n_patches", 0)) >= 2:
                 all_tasks.append((sk, wi))
 
     # Sort by (scroll_idx, low_xyz) for Zarr disk-cache locality
@@ -2140,11 +2101,8 @@ def run_certification(args: argparse.Namespace) -> None:
             self.side = int(idx_data["side"])
             self.scrolls = idx_data["scrolls"]
             self.cache_dir = cache_dir
-            self.afv_dir = str(args.afv_dir) if want_vfibers else ""
-            self.vfiber_out_dir = str(vfiber_out_dir) if vfiber_out_dir is not None else ""
             self._mem_cache = None
             self._vols: dict[int, object] = {}
-            self._afv_store = None
             self._surfs: OrderedDict[str, tuple[np.ndarray, np.ndarray]] = OrderedDict()
             self.boxes_zyx: list[tuple[np.ndarray, np.ndarray]] = []
             for s in self.scrolls:
@@ -2156,12 +2114,6 @@ def run_certification(args: argparse.Namespace) -> None:
                     lo = np.zeros((0, 3), dtype=np.float32)
                     hi = np.zeros((0, 3), dtype=np.float32)
                 self.boxes_zyx.append((lo, hi))
-
-        def _get_afv_store(self):
-            if self._afv_store is None and self.afv_dir:
-                from vesuvius.neural_tracing.winding_models.atlas_surface.fiber_labels import FiberLabelStore
-                self._afv_store = FiberLabelStore(self.afv_dir, cache_mb=128)
-            return self._afv_store
 
         def _get_vol(self, s_idx: int):
             if s_idx not in self._vols:
@@ -2217,18 +2169,8 @@ def run_certification(args: argparse.Namespace) -> None:
                 rng,
                 seeds_per_patch=args.seeds_per_patch,
             )
-            if len(pdata) < 2 and not (want_vfibers and sk == "train_windows"):
+            if len(pdata) < 2:
                 return None
-            afv_code_t = None
-            vf_out_path = ""
-            if want_vfibers and sk == "train_windows":
-                sname = self.scrolls[s_idx]["scroll"]
-                out_p = Path(self.vfiber_out_dir) / sname / f"win_{lz:05d}_{ly:05d}_{lx:05d}.npz"
-                if not out_p.is_file():
-                    vf_out_path = str(out_p)
-                    afv_code_t = torch.from_numpy(
-                        np.ascontiguousarray(self._get_afv_store().read_window(sname, (lz, ly, lx), s))
-                    )
             return {
                 "split_key": sk,
                 "win_idx": wi,
@@ -2237,8 +2179,6 @@ def run_certification(args: argparse.Namespace) -> None:
                 "low_xyz": [lx, ly, lz],
                 "ct": torch.from_numpy(np.ascontiguousarray(ct)),
                 "patches_data": pdata,
-                "afv_code": afv_code_t,
-                "vf_out_path": vf_out_path,
             }
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -2306,12 +2246,11 @@ def run_certification(args: argparse.Namespace) -> None:
     vis_done = 0
     vis_dir = Path(args.vis_dir) if args.vis_dir else None
 
-    # Background ProcessPoolExecutor (spawn, zero GIL contention!) for CPU streamline arrival + V-fiber tracking
+    # Background ProcessPoolExecutor (spawn, zero GIL contention!) for CPU streamline arrival
     import multiprocessing as mp
     from concurrent.futures import ProcessPoolExecutor
-    from vesuvius.neural_tracing.winding_models.atlas_surface.fiber_labels import extract_vfiber_peaks_gpu
 
-    n_post_workers = max(4, int(args.vfiber_workers))
+    n_post_workers = 8
     post_pool = ProcessPoolExecutor(max_workers=n_post_workers, mp_context=mp.get_context("spawn")) if device.type == "cuda" else None
     post_futs: list = []
     max_inflight = max(16, n_post_workers * 3)
@@ -2424,23 +2363,6 @@ def run_certification(args: argparse.Namespace) -> None:
                         rng=rng_tr,
                     )
 
-                vf_pack = None
-                if want_vfibers and sk == "train_windows" and it.get("vf_out_path") and it.get("afv_code") is not None:
-                    afv_code_cpu = it["afv_code"]
-                    peaks = extract_vfiber_peaks_gpu(afv_code_cpu.to(device, non_blocking=True))
-                    normal_i8 = (
-                        (eigvec_zyx[bi] * 127.0).round().clamp(-127, 127).to(torch.int8).cpu().numpy()
-                        if peaks is not None
-                        else None
-                    )
-                    vf_pack = {
-                        "out_path": it["vf_out_path"],
-                        "low_xyz": it["low_xyz"],
-                        "peaks": peaks,
-                        "pv_u8": afv_code_cpu[1].numpy() if peaks is not None else None,
-                        "normal_i8": normal_i8,
-                    }
-
                 post_futs.append(post_pool.submit(_postprocess_cube_worker, {
                     "split_key": sk,
                     "win_idx": wi,
@@ -2450,7 +2372,6 @@ def run_certification(args: argparse.Namespace) -> None:
                     "step_vx": float(args.step_vx),
                     "min_arrive_dot": float(args.min_arrive_dot),
                     "trace_pack": trace_pack,
-                    "vf_pack": vf_pack,
                 }))
                 # Non-blocking drain of already-completed futures + backpressure cap
                 while post_futs and post_futs[0].done():
@@ -2551,19 +2472,6 @@ def run_certification(args: argparse.Namespace) -> None:
                         oracle_name=oracle_label,
                     )
                     vis_done += 1
-            if want_vfibers and sk == "train_windows" and it.get("vf_out_path") and it.get("afv_code") is not None:
-                afv_code_cpu = it["afv_code"]
-                peaks = extract_vfiber_peaks_gpu(afv_code_cpu.to(device, non_blocking=True)) if device.type == "cuda" else None
-                normal_i8 = (eigvec_zyx[bi] * 127.0).round().clamp(-127, 127).to(torch.int8).cpu().numpy()
-                _postprocess_cube_worker({
-                    "split_key": sk, "win_idx": wi, "scroll_idx": s_idx,
-                    "patches": [], "ignored_patches": [], "step_vx": float(args.step_vx),
-                    "min_arrive_dot": float(args.min_arrive_dot), "trace_pack": None,
-                    "vf_pack": {
-                        "out_path": it["vf_out_path"], "low_xyz": it["low_xyz"],
-                        "peaks": peaks, "pv_u8": afv_code_cpu[1].numpy(), "normal_i8": normal_i8,
-                    },
-                })
             n_done += 1
 
         if n_done % 50 < real_b:
@@ -2744,9 +2652,6 @@ def main() -> None:
     ap.add_argument("--repartition-only", action="store_true")
     ap.add_argument("--skip-repartition", action="store_true", help="Use --index-path directly without repartitioning")
     ap.add_argument("--train-only", action="store_true", help="Certify train_windows only and keep existing val_windows intact")
-    ap.add_argument("--afv-dir", type=str, default="", help="AFV fiber label root for Stage-3 V-fiber extraction")
-    ap.add_argument("--vfiber-out", type=str, default="", help="Output dir for per-window Atlas-Q thin-oval V-fiber tracks")
-    ap.add_argument("--vfiber-workers", type=int, default=8, help="CPU threads for V-fiber peak tracking per GPU rank")
     ap.add_argument("--merge-only", action="store_true")
     ap.add_argument("--max-train-windows", type=int, default=0, help="0 = all train windows")
     ap.add_argument("--max-val-pool-windows", type=int, default=0, help="0 = all val pool windows")

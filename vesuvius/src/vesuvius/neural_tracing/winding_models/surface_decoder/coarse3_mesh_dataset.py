@@ -18,19 +18,17 @@ import torch
 import torch.nn.functional as F
 from torch.utils.data import Dataset
 
-from vesuvius.neural_tracing.winding_models.surface_decoder.coarse_mesh_dataset import (
-    _apply_flip_3d_coarse,
-    _augment_coarse_fields,
-    apply_flip_3d_q,
-    build_continuation_prompt,
-    normal_from_coarse_grad,
-)
-from vesuvius.neural_tracing.winding_models.surface_decoder.mesh_dataset import (
+from vesuvius.neural_tracing.winding_models.surface_decoder.common import (
     CUBE_SIDE_VX,
     GRID_HALF,
     GRID_SIZE,
     GRID_STEP_VX,
+    _apply_flip_3d_coarse,
+    _augment_coarse_fields,
+    apply_flip_3d_q,
+    build_continuation_prompt,
     canonical_frame_from_normal,
+    normal_from_coarse_grad,
     resample_gt_sheet_canonical,
 )
 

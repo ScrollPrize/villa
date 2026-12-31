@@ -21,19 +21,15 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint
 
-from vesuvius.neural_tracing.winding_models.surface_decoder.mesh_dataset import (
+from vesuvius.neural_tracing.winding_models.surface_decoder.common import (
     CUBE_SIDE_VX,
     GRID_SIZE,
     GRID_STEP_VX,
-)
-from vesuvius.neural_tracing.winding_models.surface_decoder.mesh_losses import (
-    _single_iter_loss,
-    symmetric_dirichlet_and_dihedral_reg,
-)
-from vesuvius.neural_tracing.winding_models.surface_decoder.mesh_model import (
     _ResBlock3D,
     _gn,
+    _single_iter_loss,
     compute_mesh_frame,
+    symmetric_dirichlet_and_dihedral_reg,
 )
 
 

@@ -41,7 +41,6 @@ DEFAULTS = {
     "context_direction_weight": 0.,
     "context_signed_loss": False,
     "coarse_deep_sup_weight": 0.,
-    "coarse_band_q_weight": 0.,
     "coarse_q_weight": 0.,
     "coarse_context_q_weight": 0.,
     "coarse_int_lock_weight": 0.,
@@ -49,11 +48,6 @@ DEFAULTS = {
     "coarse_siamese_weight": 0.,
     "siamese_overlap_weight": 0.,
     "siamese_band_weight": 0.25,
-    "distill_weight": 0.,
-    "distill_feat_weight": 1.0,
-    "distill_phase_weight": 1.0,
-    "distill_band_weight": 1.0,
-    "distill_q_weight": 0.5,
     "band_weight": 1.5,
     "orientation_weight": 2.0,
     "winding_weight": 2.0,
@@ -84,10 +78,8 @@ def validate_config(cfg):
             raise ValueError(f"Invalid {name}={value!r}")
     if cfg["placement_slope_min"] > cfg["placement_slope_max"]:
         raise ValueError("placement_slope_min exceeds placement_slope_max")
-    if cfg["phase_snap_width"] <= 0 or (
-        not cfg.get("coarse_unet_2x", False) and not cfg["pooled_phasor_grid"]
-    ):
-        raise ValueError("Atlas v15 requires sheet snap (and pooled phasor unless coarse_unet_2x)")
+    if cfg["phase_snap_width"] <= 0 or not cfg["pooled_phasor_grid"]:
+        raise ValueError("Atlas v15 requires sheet snap and pooled phasor")
 
 
 def uses_face_teacher(cfg):
@@ -677,148 +669,6 @@ def coarse_siamese_loss(
     return loss_m, {
         "coarse_siamese_loss": loss_m.detach(),
         "coarse_siamese_paired": phi_global_a.new_tensor(n_paired / float(n_pairs), dtype=torch.float32),
-    }
-
-
-def distill_teacher_target(
-    teacher_model,
-    ct: torch.Tensor,
-    phi_global: torch.Tensor,
-    c_cube: torch.Tensor,
-    fine_origin_cells: torch.Tensor | tuple[int, int, int] | list[int] | None,
-) -> dict[str, torch.Tensor]:
-    """Run frozen 2-ViT coarse-pyramid teacher's fine branch only (reusing `phi_global` & `c_cube`, zero coarse ViT)."""
-    with torch.no_grad(), torch.amp.autocast(
-        device_type=ct.device.type, dtype=torch.bfloat16, enabled=(ct.device.type == "cuda")
-    ):
-        t_out = teacher_model(
-            ct,
-            phi_global=phi_global.detach(),
-            fine_origin_cells=fine_origin_cells,
-            phase_offset=c_cube.detach(),
-            return_y24=True,
-        )
-    return {
-        "y_24": t_out["y_24"].detach(),
-        "phi_96": t_out["phi_96"].detach(),
-        "phi_192": t_out["phi_192"].detach(),
-        "band": t_out["band"].detach(),
-        "Q": t_out["Q"].detach(),
-    }
-
-
-def distill_2vit_loss(
-    out: dict[str, torch.Tensor],
-    t_out: dict[str, torch.Tensor],
-    ct: torch.Tensor,
-    *,
-    feat_weight: float = 1.0,
-    phase_weight: float = 1.0,
-    band_weight: float = 1.0,
-    q_weight: float = 0.5,
-    beta: float = 0.10,
-) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
-    """Dense 2-ViT -> 1-ViT distillation on `y_24`, unwrapped `phi_96`/`phi_192`, `band`, and `Q`."""
-    valid_192 = (ct != 0).float()[:, None]
-    v_sum = valid_192.sum().clamp_min(1.0)
-    bp_t = t_out["band"].float().sigmoid().detach()
-    w_192 = bp_t.square() * valid_192
-    w_96 = F.avg_pool3d(w_192, 2)
-    valid_24 = (F.max_pool3d(valid_192, 8) > 0.5).float()
-
-    l_feat = (
-        F.smooth_l1_loss(out["y_24"].float(), t_out["y_24"].float().detach(), beta=0.5, reduction="none")
-        .mean(dim=1, keepdim=True)
-        * valid_24
-    ).sum() / valid_24.sum().clamp_min(1.0)
-
-    # Detach the coarse base of `phi_96` so distillation supervises `delta_phi_48` only and cannot
-    # create a runaway feedback loop into `phi_global` (which the teacher itself conditions on).
-    d48_up = trilinear_upsample_3d(out["delta_phi_48"].float(), out["phi_96"].shape[2:])
-    phi96_s = (out["phi_96"].float().detach() - d48_up.detach()) + d48_up
-    l_p96 = (
-        F.smooth_l1_loss(phi96_s, t_out["phi_96"].float().detach(), beta=beta, reduction="none")
-        * w_96
-    ).sum() / w_96.sum().clamp_min(1.0)
-    l_p192 = (
-        F.smooth_l1_loss(out["phi_192"].float(), t_out["phi_192"].float().detach(), beta=beta, reduction="none")
-        * w_192
-    ).sum() / w_192.sum().clamp_min(1.0)
-    l_phase = l_p96 + l_p192
-
-    l_band = (
-        F.binary_cross_entropy_with_logits(out["band"].float(), bp_t, reduction="none") * valid_192
-    ).sum() / v_sum
-
-    w_q = bp_t * valid_192
-    l_q = (
-        F.smooth_l1_loss(out["Q"].float(), t_out["Q"].float().detach(), beta=0.10, reduction="none")
-        .mean(dim=1, keepdim=True)
-        * w_q
-    ).sum() / w_q.sum().clamp_min(1.0)
-
-    total = (
-        float(feat_weight) * l_feat
-        + float(phase_weight) * l_phase
-        + float(band_weight) * l_band
-        + float(q_weight) * l_q
-    )
-    return total, {
-        "distill_feat_loss": l_feat.detach(),
-        "distill_phase_loss": l_phase.detach(),
-        "distill_band_loss": l_band.detach(),
-        "distill_q_loss": l_q.detach(),
-    }
-
-
-def coarse_band_q_loss(
-    out: dict[str, torch.Tensor],
-    ct: torch.Tensor,
-    target_band: torch.Tensor,
-    code: torch.Tensor,
-    target_normal_zyx: torch.Tensor,
-    *,
-    t_distill: dict[str, torch.Tensor] | None = None,
-    distill_scale: float = 0.0,
-) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
-    """Supervise `band_coarse_24` and `Q_coarse_24` on the 24³ grid via 8× pooled GT (+ optional teacher)."""
-    bc = out["band_coarse_24"].float()
-    qc = out["Q_coarse_24"].float()
-    k = int(ct.shape[-1]) // int(bc.shape[-1])
-
-    labeled = (code != 0).float()[:, None]
-    lab_24 = F.avg_pool3d(labeled, k)
-    tb_24 = F.avg_pool3d((target_band.float() / 255.0)[:, None] * labeled, k) / lab_24.clamp_min(1e-6)
-    wb_24 = (lab_24 > 1e-4).float()
-    l_cb = (F.binary_cross_entropy_with_logits(bc, tb_24, reduction="none") * wb_24).sum() / wb_24.sum().clamp_min(1.0)
-
-    n_valid = (target_normal_zyx.float().square().sum(dim=1, keepdim=True) > 0.25).float()
-    nv_24 = F.avg_pool3d(n_valid, k)
-    q_gt = normal_to_Q(target_normal_zyx)
-    q_24 = F.avg_pool3d(q_gt * n_valid, k) / nv_24.clamp_min(1e-6)
-    wq_24 = (nv_24 > 1e-4).float()
-    l_cq = (q_frobenius_sq(qc - q_24) * wq_24[:, 0]).sum() / wq_24.sum().clamp_min(1.0)
-
-    if t_distill is not None and float(distill_scale) > 0.0:
-        ds = float(distill_scale)
-        valid_192 = (ct != 0).float()[:, None]
-        v_24 = F.avg_pool3d(valid_192, k)
-        m_24 = (v_24 > 1e-4).float()
-        bp_t = t_distill["band"].float().sigmoid().detach()
-        tb_d24 = F.avg_pool3d(bp_t * valid_192, k) / v_24.clamp_min(1e-6)
-        l_cb = l_cb + ds * (
-            F.binary_cross_entropy_with_logits(bc, tb_d24, reduction="none") * m_24
-        ).sum() / m_24.sum().clamp_min(1.0)
-        wq_192 = bp_t * valid_192
-        wqd_24 = F.avg_pool3d(wq_192, k)
-        tq_d24 = F.avg_pool3d(t_distill["Q"].float().detach() * wq_192, k) / wqd_24.clamp_min(1e-6)
-        mq_24 = (wqd_24 > 0.01).float()
-        l_cq = l_cq + ds * (q_frobenius_sq(qc - tq_d24) * mq_24[:, 0]).sum() / mq_24.sum().clamp_min(1.0)
-
-    total = l_cb + l_cq
-    return total, {
-        "coarse_band_loss": l_cb.detach(),
-        "coarse_q_loss": l_cq.detach(),
     }
 
 

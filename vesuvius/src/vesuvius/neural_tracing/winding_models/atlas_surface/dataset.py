@@ -21,10 +21,6 @@ from vc_reader.reader import MemoryCache, open_group, open_zarr
 from vesuvius.neural_tracing.winding_models.kernels.quad_sdf import (
     compute_exact_quad_sdf_native,
 )
-from vesuvius.neural_tracing.winding_models.atlas_surface.fiber_labels import FiberLabelStore, MISSING as FIBER_MISSING, oh_code_np
-from vesuvius.neural_tracing.winding_models.atlas_surface.hfiber_cache import (
-    HFiberCache,
-)
 from vesuvius.neural_tracing.winding_models.atlas_surface.certify_wrap_ids import (
     DEFAULT_JITTER_VX,
     JUMP,
@@ -1380,13 +1376,6 @@ class AtlasV9Dataset(Dataset):
         pseudo_scroll_balance_min_count: int = 0,
         pseudo_unseen_boost: float = 1.0,
         pseudo_enable_code3: bool = True,
-        hfiber_cache_dirs: list[str] | tuple[str, ...] | None = None,
-        hfiber_max_fibers: int = 48,
-        hfiber_points_per_fiber: int = 48,
-        hfiber_min_pts: int = 12,
-        fiber_label_dir: str | None = None,
-        air_levels: dict[str, list[int]] | None = None,
-        air_afv_dir: str | None = None,
     ):
         assert split in ("train", "val"), f"Unsupported split={split!r}"
         self.side = int(side if side is not None else index_data.get("side", SIDE))
@@ -1412,8 +1401,8 @@ class AtlasV9Dataset(Dataset):
         self.face_diagonal_prob = face_diagonal_prob
         if self.face_teacher and not self.defer_ct_aug:
             raise ValueError("Shifted face supervision needs native CT augmentation")
-        if self.defer_ct_aug and (not context_2x or air_levels or not enable_intensity_aug):
-            raise ValueError("Native CT augmentation requires context training without air labels")
+        if self.defer_ct_aug and (not context_2x or not enable_intensity_aug):
+            raise ValueError("Native CT augmentation requires context training with intensity augmentation")
         self.enable_intensity_aug = bool(enable_intensity_aug) and (split == "train") and not self.defer_ct_aug
 
         self.scrolls = index_data["scrolls"]
@@ -1624,84 +1613,6 @@ class AtlasV9Dataset(Dataset):
         self._surf_cache_limit = max(0, int(surface_cache_mb)) << 20
         self._surf_cache_bytes = 0
         self._surf_cache: OrderedDict[str, tuple[np.ndarray, np.ndarray]] = OrderedDict()
-        self._hfiber_cache_dirs: tuple[str, ...] = tuple(str(d) for d in (hfiber_cache_dirs or []) if d)
-        self.hfiber_max_fibers = int(hfiber_max_fibers)
-        self.hfiber_points_per_fiber = int(hfiber_points_per_fiber)
-        self.hfiber_min_pts = int(hfiber_min_pts)
-        self._hfiber_cache: HFiberCache | None = None
-        self._fiber_label_dir = str(fiber_label_dir) if fiber_label_dir else None
-        self._fiber_store: FiberLabelStore | None = None
-        self._air_levels = dict(air_levels) if (air_levels and split == "train") else {}
-        self._air_afv_dir = str(air_afv_dir) if air_afv_dir else ""
-        self._air_store: FiberLabelStore | None = None
-        if self._air_levels and not (Path(self._air_afv_dir) / "grid").is_dir():
-            raise FileNotFoundError(f"air_levels needs the AFV fibre labels: no grid/ folder in {self._air_afv_dir!r}")
-
-    def _air_inputs(self, scroll: str, low_zyx, ct_plain: np.ndarray, flips, perm) -> dict:
-        """What the training step needs to find air (`air_labels.air_mask`), in the sample's O_h frame: the CT before
-        intensity augmentation, the larger AFV fibre probability code, and the scroll's grey levels."""
-        if scroll not in self._air_levels or ct_plain.dtype != np.uint8:
-            return {}
-        if self._air_store is None:
-            self._air_store = FiberLabelStore(self._air_afv_dir, channels=("p_h", "p_v"))
-        p = self._air_store.read_window(scroll, low_zyx, self.side).max(axis=0)
-        return {
-            "air_ct": torch.from_numpy(ct_plain),
-            "air_fiber_p": torch.from_numpy(np.ascontiguousarray(apply_oh_np_vol(p, flips, perm))),
-            "air_levels": torch.tensor(self._air_levels[scroll], dtype=torch.float32),
-        }
-
-    def _fiber_code(self, read, flips, perm) -> dict:
-        """Dense fibre label crop (see `fiber_labels.py`) in the sample's O_h frame, or nothing without a label dir.
-        The axis components still need `oh_vector_components` with the returned flips and perm after decoding."""
-        if self._fiber_label_dir is None:
-            return {}
-        if self._fiber_store is None:
-            self._fiber_store = FiberLabelStore(self._fiber_label_dir)
-        code = oh_code_np(read(self._fiber_store), flips, perm)
-        return {
-            "fiber_code": torch.from_numpy(code),
-            "fiber_flips": torch.tensor(tuple(bool(f) for f in flips), dtype=torch.bool),
-            "fiber_perm": torch.tensor(tuple(int(p) for p in perm), dtype=torch.long),
-        }
-
-    def _get_hfiber_cache(self) -> HFiberCache | None:
-        if not self._hfiber_cache_dirs:
-            return None
-        if self._hfiber_cache is None:
-            self._hfiber_cache = HFiberCache(self._hfiber_cache_dirs)
-        return self._hfiber_cache
-
-    def _sample_hfibers(
-        self,
-        scroll: str,
-        orig_zyx: tuple[int, int, int] | np.ndarray,
-        crop_offset_zyx: tuple[int, int, int] | np.ndarray,
-        flips: tuple[bool, bool, bool],
-        perm: tuple[int, int, int],
-        rng: np.random.Generator | None,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        p_cap = self.hfiber_points_per_fiber
-        cache = self._get_hfiber_cache()
-        if cache is None:
-            return (
-                torch.zeros((0, p_cap, 3), dtype=torch.float32),
-                torch.zeros((0, p_cap, 3), dtype=torch.float32),
-                torch.zeros((0, p_cap), dtype=torch.bool),
-            )
-        hf_pts, hf_tan, hf_val = cache.sample_crop(
-            scroll,
-            orig_zyx,
-            crop_offset_zyx,
-            self.side,
-            max_fibers=self.hfiber_max_fibers,
-            points_per_fiber=p_cap,
-            min_pts_in_crop=self.hfiber_min_pts,
-            rng=rng if self.split == "train" else None,
-        )
-        if hf_pts.shape[0] > 0 and (any(flips) or perm != (0, 1, 2)):
-            hf_pts, hf_tan = _transform_sheet_points(hf_pts, hf_tan, hf_val, self.side, flips, perm)
-        return torch.from_numpy(hf_pts), torch.from_numpy(hf_tan), torch.from_numpy(hf_val)
 
     @staticmethod
     def _compute_pool_probs(pool: list[dict], alpha: float, min_count: int = 0) -> np.ndarray | None:
@@ -2360,14 +2271,7 @@ class AtlasV9Dataset(Dataset):
                     ct_pair_aug = apply_nonlinear_ct_aug(ct_pair_aug, rng)
 
             bz, by, bx = item["zyx"]
-            hf_pts, hf_tan, hf_val = self._sample_hfibers(
-                str(item["scroll"]), (bz, by, bx), off, flips1, perm1, rng
-            )
-            fiber = self._fiber_code(
-                lambda st: st.read_pseudo(Path(str(item["sheets_path"])).stem, off, self.side), flips1, perm1
-            )
             return {
-                **fiber,
                 "ct": torch.from_numpy(ct),
                 "target_band": torch.from_numpy(t_band),
                 "code": torch.from_numpy(t_code),
@@ -2379,9 +2283,6 @@ class AtlasV9Dataset(Dataset):
                 "sheet_valid": torch.from_numpy(s_val),
                 "sheet_wrap_id": torch.from_numpy(s_wid),
                 "sheet_is_pseudo": torch.from_numpy(s_pseudo),
-                "hfiber_pts_zyx": hf_pts,
-                "hfiber_tangents": hf_tan,
-                "hfiber_valid": hf_val,
                 "mv_has_pair": bool(has_pair and ct_pair_aug is not None),
                 "mv_ct_pair": torch.from_numpy(ct_pair_aug) if (has_pair and ct_pair_aug is not None) else None,
                 "mv_shift_zyx": torch.tensor(shift_zyx, dtype=torch.long),
@@ -2585,19 +2486,6 @@ class AtlasV9Dataset(Dataset):
             else:
                 ct_pair_aug = None
 
-            hf_pts, hf_tan, hf_val = self._sample_hfibers(
-                str(self.scrolls[s_idx]["scroll"]),
-                orig_low_zyx,
-                low_zyx - orig_low_zyx,
-                flips1,
-                perm1,
-                rng,
-            )
-            fiber = self._fiber_code(
-                lambda st: st.read_window(str(self.scrolls[s_idx]["scroll"]), low_zyx, self.side), flips1, perm1
-            )
-            if self.split == "train":
-                fiber.update(self._air_inputs(str(self.scrolls[s_idx]["scroll"]), low_zyx, ct_plain, flips1, perm1))
             if self.defer_quads:
                 dense = {"quad_inputs": (*built["quad_inputs"], flips1, perm1)}
             else:
@@ -2645,7 +2533,7 @@ class AtlasV9Dataset(Dataset):
                     o_a_w = coarse_origin if coarse_origin is not None else np.full(3, self.coarse_grid // 4, dtype=np.int64)
                     dense.update(self._sample_coarse_siamese_pair(idx, s_idx, low_zyx - self.coarse_cell_vx * o_a_w, (flips1, perm1)))
             return {
-                **fiber, **dense,
+                **dense,
                 "ct": torch.from_numpy(ct),
                 "is_pseudo_cube": False,
                 "sheet_pts_zyx": torch.from_numpy(s_pts),
@@ -2653,9 +2541,6 @@ class AtlasV9Dataset(Dataset):
                 "sheet_valid": torch.from_numpy(s_val),
                 "sheet_wrap_id": torch.from_numpy(s_wid),
                 "sheet_is_pseudo": torch.from_numpy(s_pseudo),
-                "hfiber_pts_zyx": hf_pts,
-                "hfiber_tangents": hf_tan,
-                "hfiber_valid": hf_val,
                 "mv_has_pair": bool(has_pair and ct_pair_aug is not None),
                 "mv_ct_pair": torch.from_numpy(ct_pair_aug) if (has_pair and ct_pair_aug is not None) else None,
                 "mv_shift_zyx": torch.tensor(shift_zyx, dtype=torch.long),
@@ -2773,49 +2658,7 @@ def collate_v9_batch(items: list[dict]) -> dict:
         mv_flips2 = torch.zeros((3,), dtype=torch.bool)
         mv_perm2 = torch.tensor((0, 1, 2), dtype=torch.long)
 
-    hf_pts_list, hf_tan_list, hf_val_list, hf_cidx_list = [], [], [], []
-    hf_n_pts = 48
-    for ci, it in enumerate(items):
-        hp = it.get("hfiber_pts_zyx")
-        if hp is not None:
-            hf_n_pts = int(hp.shape[1])
-            if int(hp.shape[0]) > 0:
-                hf_pts_list.append(hp)
-                hf_tan_list.append(it["hfiber_tangents"])
-                hf_val_list.append(it["hfiber_valid"])
-                hf_cidx_list.append(torch.full((int(hp.shape[0]),), ci, dtype=torch.long))
-    if hf_pts_list:
-        hfiber_pts = torch.cat(hf_pts_list, dim=0)
-        hfiber_tan = torch.cat(hf_tan_list, dim=0)
-        hfiber_val = torch.cat(hf_val_list, dim=0)
-        hfiber_cidx = torch.cat(hf_cidx_list, dim=0)
-    else:
-        hfiber_pts = torch.zeros((0, hf_n_pts, 3), dtype=torch.float32)
-        hfiber_tan = torch.zeros((0, hf_n_pts, 3), dtype=torch.float32)
-        hfiber_val = torch.zeros((0, hf_n_pts), dtype=torch.bool)
-        hfiber_cidx = torch.zeros((0,), dtype=torch.long)
-
-    fiber = {}
-    if any("fiber_code" in it for it in items):
-        s = int(ct.shape[-1])
-        c_fib = next(int(it["fiber_code"].shape[0]) for it in items if "fiber_code" in it)
-        fiber = {
-            "fiber_code": torch.stack([
-                it["fiber_code"] if "fiber_code" in it else torch.full((c_fib, s, s, s), FIBER_MISSING, dtype=torch.uint8)
-                for it in items
-            ]),
-            "fiber_flips": torch.stack([it.get("fiber_flips", torch.zeros(3, dtype=torch.bool)) for it in items]),
-            "fiber_perm": torch.stack([it.get("fiber_perm", torch.arange(3)) for it in items]),
-        }
-
-    if any("air_ct" in it for it in items):   # items without air inputs get NaN levels = no air
-        blank = torch.zeros(ct.shape[1:], dtype=torch.uint8)
-        fiber["air_ct"] = torch.stack([it.get("air_ct", blank) for it in items])
-        fiber["air_fiber_p"] = torch.stack([it.get("air_fiber_p", blank) for it in items])
-        fiber["air_levels"] = torch.stack([it.get("air_levels", torch.full((2,), float("nan"))) for it in items])
-
     return {
-        **fiber,
         "ct": ct,
         **dense,
         "is_pseudo_cube": is_pseudo_cube,
@@ -2825,10 +2668,6 @@ def collate_v9_batch(items: list[dict]) -> dict:
         "sheet_wrap_id": sheet_wid,
         "sheet_cube_idx": sheet_cidx,
         "sheet_is_pseudo": sheet_is_pseudo,
-        "hfiber_pts_zyx": hfiber_pts,
-        "hfiber_tangents": hfiber_tan,
-        "hfiber_valid": hfiber_val,
-        "hfiber_cube_idx": hfiber_cidx,
         "mv_has_pair": mv_has_pair,
         "mv_cube_idx": mv_cube_idx,
         "mv_ct_pair": mv_ct_pair,

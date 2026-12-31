@@ -137,8 +137,6 @@ def load_atlas_checkpoint(
         init_backbone="none",
         pooled_phasor_grid=int(cfg.get("pooled_phasor_grid", 0)),
         pooled_phasor_max_turns=float(cfg.get("pooled_phasor_max_turns", 0.55)),
-        vit_attention_mode=attn_mode,
-        decoder_96_only=bool(cfg.get("decoder_96_only", False)),
         ct_norm=ct_norm,
         phase_snap_width=int(cfg.get("phase_snap_width", 0)),
         phase_snap_max_turns=float(cfg.get("phase_snap_max_turns", 0.3)),
