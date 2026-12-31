@@ -223,47 +223,90 @@ def prepare_cc_labels(predictions_binary):
     return cc_labels
 
 
-def _slab_tracks(predictions_zarr_array, index, offset_zyx):
-    # Pickled tracks of one slab (read, binarize, CC, skeletonize), as stored in the DBM.
-    predictions = predictions_zarr_array[index]
-    predictions = (predictions > 0).astype(np.uint8)
-    if predictions.max() == 0:
-        return pickle.dumps([])
-    cc_labels = prepare_cc_labels(predictions)
-    return pickle.dumps(get_skeleton_tracks(cc_labels, offset_zyx=offset_zyx))
+def _read_slabs(predictions_zarr_array, jobs, axis):
+    """Yield ``(key, bits, offset_zyx)`` for every (key, index, offset) job, in job order, where
+    ``_unpack_slab(bits)`` is ``predictions_zarr_array[index] > 0``. The jobs are slabs across
+    ``axis`` with the same extent along the other two axes.
+
+    Successive slabs are far thinner than a chunk, so reading them one by one decodes (and, for a
+    URL, downloads) every chunk once per slab through it. Here the slabs that start in the same
+    layer of chunks are cut from a single read of it. The read goes one row of chunks at a time,
+    and the slabs waiting for their turn are held as bits, without the empty blocks.
+    """
+    from itertools import groupby
+    row_axis, bit_axis = (a for a in range(3) if a != axis)
+    size = predictions_zarr_array.shape
+    chunk = getattr(predictions_zarr_array, 'chunks', size)
+    row_start, row_stop, _ = jobs[0][1][row_axis].indices(size[row_axis])
+    step = chunk[row_axis]
+    rows = [slice(max(row_start, r), min(row_stop, r + step))
+            for r in range(row_start - row_start % step, row_stop, step)]
+
+    for _, layer in groupby(jobs, key=lambda job: job[1][axis].start // chunk[axis]):
+        layer = list(layer)
+        start = layer[0][1][axis].start
+        stop = max(job[1][axis].stop for job in layer)
+        blocks = [[] for _ in layer]
+        for row in rows:
+            index = [None] * 3
+            index[axis], index[row_axis], index[bit_axis] = (
+                slice(start, stop), row, layer[0][1][bit_axis])
+            read = predictions_zarr_array[tuple(index)]
+            for (_, slab, _), slab_blocks in zip(layer, blocks):
+                cut = [slice(None)] * 3
+                cut[axis] = slice(slab[axis].start - start, slab[axis].stop - start)
+                block = read[tuple(cut)] > 0
+                if block.any():
+                    at = [slice(None)] * 3
+                    at[row_axis] = slice(row.start - row_start, row.stop - row_start)
+                    slab_blocks.append((tuple(at), np.packbits(block, axis=bit_axis)))
+        del read, block
+        for i, (key, slab, offset_zyx) in enumerate(layer):
+            shape = tuple(len(range(*s.indices(n))) for s, n in zip(slab, size))
+            bits, blocks[i] = (shape, bit_axis, blocks[i]), None
+            yield key, bits, offset_zyx
 
 
-_worker_array = None  # the opened array, inherited by forked workers
+def _unpack_slab(bits):
+    shape, bit_axis, blocks = bits
+    slab = np.zeros(shape, np.uint8)
+    for at, block in blocks:
+        slab[at] = np.unpackbits(block, axis=bit_axis, count=shape[bit_axis])
+    return slab
 
 
-def _worker_slab(job):
-    key, index, offset_zyx = job
-    return key, _slab_tracks(_worker_array, index, offset_zyx)
+def _slab_tracks(slab):
+    # (key, pickled tracks) of one slab (CC, skeletonize), as stored in the DBM.
+    key, bits, offset_zyx = slab
+    if not bits[2]:
+        return key, pickle.dumps([])
+    cc_labels = prepare_cc_labels(_unpack_slab(bits))
+    return key, pickle.dumps(get_skeleton_tracks(cc_labels, offset_zyx=offset_zyx))
 
 
-def _run_slabs(predictions_zarr_array, tracks_db, jobs, desc):
+def _run_slabs(predictions_zarr_array, tracks_db, jobs, axis, desc):
     # Compute (key, index, offset) jobs not yet in the DBM, slab_workers slabs at a time.
     # Results are stored in job order, so an interrupted run resumes as before.
     from tqdm import tqdm
     jobs = [j for j in jobs if j[0] not in tracks_db]
     if not jobs:
         return
+    slabs = _read_slabs(predictions_zarr_array, jobs, axis)
     if slab_workers <= 1:
-        for key, index, offset in tqdm(jobs, desc=desc):
-            tracks_db[key] = _slab_tracks(predictions_zarr_array, index, offset)
+        for key, data in tqdm(map(_slab_tracks, slabs), total=len(jobs), desc=desc):
+            tracks_db[key] = data
         return
     import multiprocessing
     from concurrent.futures import ProcessPoolExecutor
-    global _worker_array
-    _worker_array = predictions_zarr_array
     pool = ProcessPoolExecutor(slab_workers, mp_context=multiprocessing.get_context('fork'))
     try:
-        for key, data in tqdm(pool.map(_worker_slab, jobs), total=len(jobs), desc=desc):
+        # buffersize keeps the reader at most a few slabs ahead of the workers.
+        results = pool.map(_slab_tracks, slabs, buffersize=2 * slab_workers)
+        for key, data in tqdm(results, total=len(jobs), desc=desc):
             tracks_db[key] = data
     finally:
         # On an error or Ctrl-C, drop the slabs not started yet; running slabs finish first.
         pool.shutdown(cancel_futures=True)
-        _worker_array = None
 
 
 def extract_horizontal(predictions_zarr_array, tracks_db):
@@ -280,26 +323,64 @@ def extract_horizontal(predictions_zarr_array, tracks_db):
             if key not in tracks_db:
                 tracks_db[key] = pickle.dumps([])
             continue
-        jobs.append((key, slice(z_chunk_min, z_chunk_max), (z_chunk_min, 0, 0)))
-    _run_slabs(predictions_zarr_array, tracks_db, jobs, 'horizontal ribbons')
+        index = (slice(z_chunk_min, z_chunk_max), slice(None), slice(None))
+        jobs.append((key, index, (z_chunk_min, 0, 0)))
+    _run_slabs(predictions_zarr_array, tracks_db, jobs, 0, 'horizontal ribbons')
 
 
 def find_yx_range(predictions_zarr_array):
-    # Returns full-resolution yx bounds.
+    """Full-resolution yx bounds, inclusive, of the foreground on about 20 evenly spaced z slices.
+
+    The slices that share a z chunk are read together, one row or column of chunks at a time
+    from each edge of the volume inwards, until foreground is found. Bounds already found end
+    the scan, so the chunks well inside the scroll are never decoded.
+    """
     from tqdm import tqdm
-    shape = predictions_zarr_array.shape
-    z_limit = shape[0]
+    array = predictions_zarr_array
+    chunk_z, chunk_y, chunk_x = getattr(array, 'chunks', None) or array.shape
+    z_limit, size_y, size_x = array.shape
     z_range_min = min(z_min, z_limit)
     z_range_max = min(z_max, z_limit)
-    min_yx = np.array([shape[1], shape[2]])
+    min_yx = np.array([size_y, size_x])
     max_yx = np.array([0, 0])
     step = max(1, (z_range_max - z_range_min) // 20)
-    for z in tqdm(range(z_range_min, z_range_max, step), desc='finding yx range'):
-        predictions = predictions_zarr_array[z]
-        yxs = np.stack(np.where(predictions > 0), axis=-1)
-        if len(yxs) > 0:
-            min_yx = np.minimum(min_yx, yxs.min(axis=0))
-            max_yx = np.maximum(max_yx, yxs.max(axis=0))
+    slabs = {}
+    for z in range(z_range_min, z_range_max, step):
+        slabs.setdefault(z // chunk_z, []).append(z)
+
+    def occupied(zs, axis, start, stop, other):
+        # Foreground positions in [start, stop) of the axis (1 = y, 2 = x), over the slices zs
+        # and the range ``other`` of the other axis.
+        yx = (slice(start, stop), other) if axis == 1 else (other, slice(start, stop))
+        # Orthogonal indexing decodes a chunk once and keeps only the sampled slices of it.
+        block = array.oindex[(zs, *yx)] if hasattr(array, 'oindex') else array[(zs, *yx)]
+        return start + np.flatnonzero((block > 0).any(axis=(0, 3 - axis)))
+
+    def widen(zs, axis, chunk, size, other):
+        # Lower the minimum and raise the maximum of one axis to include the slices zs.
+        i = axis - 1
+        for start in range(0, min_yx[i], chunk):
+            hits = occupied(zs, axis, start, min(start + chunk, min_yx[i]), other)
+            if len(hits):
+                min_yx[i] = hits[0]
+                break
+        if min_yx[i] == size:
+            return  # every position was scanned: no foreground yet
+        # The position of the minimum is foreground, so the maximum is at least there.
+        max_yx[i] = max(max_yx[i], min_yx[i])
+        for start in range((size - 1) // chunk * chunk, -1, -chunk):
+            stop = min(start + chunk, size)
+            if stop <= max_yx[i] + 1:
+                break
+            hits = occupied(zs, axis, max(start, max_yx[i] + 1), stop, other)
+            if len(hits):
+                max_yx[i] = hits[-1]
+                break
+
+    for zs in tqdm(slabs.values(), desc='finding yx range'):
+        widen(zs, 1, chunk_y, size_y, slice(None))
+        if min_yx[0] < size_y:
+            widen(zs, 2, chunk_x, size_x, slice(min_yx[0], max_yx[0] + 1))
     return min_yx, max_yx
 
 
@@ -344,7 +425,7 @@ def extract_vertical(predictions_zarr_array, tracks_db, axis, min_yx, max_yx):
             index = (slice(z_range_min, z_range_max), slice(None), slice(w, w_max))  # (z, y, t)
             offset_zyx = (z_range_min, 0, w)
         jobs.append((db_key, index, offset_zyx))
-    _run_slabs(predictions_zarr_array, tracks_db, jobs, f'vertical {axis}-stride slabs')
+    _run_slabs(predictions_zarr_array, tracks_db, jobs, axis_idx, f'vertical {axis}-stride slabs')
 
 
 def check_vertical_slab_grid(tracks_dbm_path):

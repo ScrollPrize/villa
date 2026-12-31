@@ -517,6 +517,56 @@ def test_cpu_backend_writes_the_track_format(monkeypatch, tmp_path):
         est.run_cpu('synthetic', str(out))
 
 
+class _CountingArray:
+    """A volume with zarr's ``chunks`` that counts how often each chunk is read."""
+
+    def __init__(self, volume, chunks):
+        self.volume, self.shape, self.chunks = volume, volume.shape, chunks
+        self.reads = {}
+
+    def __getitem__(self, index):
+        spans = [range(*s.indices(n)) for s, n in zip(index, self.shape)]
+        for chunk in np.ndindex(*(-(-n // c) for n, c in zip(self.shape, self.chunks))):
+            if all(span.start < (i + 1) * c and span.stop > i * c
+                   for i, c, span in zip(chunk, self.chunks, spans)):
+                self.reads[chunk] = self.reads.get(chunk, 0) + 1
+        return self.volume[index]
+
+
+@pytest.mark.parametrize('chunks', [(32, 48, 40), (24, 64, 56), (500, 500, 500)])
+@pytest.mark.parametrize('axis', [0, 1, 2])
+def test_read_slabs_equals_reading_each_slab(axis, chunks):
+    rng = np.random.default_rng(axis)
+    volume = (rng.random((100, 130, 147)) < 0.1).astype(np.uint8) * 7
+    volume[:, 40:100, 20:90] = 0  # some blocks are empty
+    volume[48:52] = 0
+    # Off the chunk grid, with gaps as when resuming, and with the last slab cut short.
+    starts = [s for s in range(6, volume.shape[axis], 14) if s != 34]
+    jobs = []
+    for start in starts:
+        index = [slice(5, 97), slice(None), slice(None)]
+        index[axis] = slice(start, min(start + 4, volume.shape[axis]))
+        jobs.append((str(start), tuple(index), (start, 0, 0)))
+    slabs = list(est._read_slabs(_CountingArray(volume, chunks), jobs, axis))
+    assert [(key, offset) for key, _, offset in slabs] == [(key, offset) for key, _, offset in jobs]
+    for (_, index, _), (_, bits, _) in zip(jobs, slabs):
+        slab = est._unpack_slab(bits)
+        assert slab.dtype == np.uint8
+        np.testing.assert_array_equal(slab, volume[index] > 0)
+
+
+@pytest.mark.parametrize('axis', [0, 1, 2])
+def test_read_slabs_reads_each_chunk_once(axis):
+    array = _CountingArray(np.ones((128, 128, 128), np.uint8), (64, 64, 64))
+    jobs = []
+    for start in range(0, 128, 16):
+        index = [slice(None)] * 3
+        index[axis] = slice(start, start + 4)
+        jobs.append((str(start), tuple(index), (0, 0, 0)))
+    assert len(list(est._read_slabs(array, jobs, axis))) == 8
+    assert len(array.reads) == 8 and set(array.reads.values()) == {1}
+
+
 def test_cpu_slabs_thinner_than_downsample_factor_have_no_tracks(monkeypatch):
     # z 0..18 (18 % z_chunk_stride_h == 2) clips the last ribbon, h:16, to 2 slices; z 16..18
     # makes every vertical slab 2 slices deep. With a surface in those slices, such a slab has
@@ -539,6 +589,61 @@ def test_cpu_slabs_thinner_than_downsample_factor_have_no_tracks(monkeypatch):
     est.extract_vertical(volume, database, axis='y', min_yx=min_yx, max_yx=max_yx)
     est.extract_vertical(volume, database, axis='x', min_yx=min_yx, max_yx=max_yx)
     assert database == {'vy:8': pickle.dumps([]), 'vx:20': pickle.dumps([])}
+
+
+def _sampled_yx_range(volume, z_min, z_max):
+    """The reference: every sampled slice, read whole."""
+    lo, hi = np.array(volume.shape[1:]), np.array([0, 0])
+    z_max = min(z_max, len(volume))
+    for z in range(z_min, z_max, max(1, (z_max - z_min) // 20)):
+        yxs = np.argwhere(volume[z] > 0)
+        if len(yxs):
+            lo, hi = np.minimum(lo, yxs.min(axis=0)), np.maximum(hi, yxs.max(axis=0))
+    return lo.tolist(), hi.tolist()
+
+
+@pytest.mark.parametrize('seed', range(40))
+def test_find_yx_range_matches_whole_slices(seed, monkeypatch):
+    zarr = pytest.importorskip('zarr')
+    rng = np.random.default_rng(seed)
+    shape = tuple(int(n) for n in rng.integers(1, 90, size=3))
+    volume = np.zeros(shape, np.uint8)
+    for _ in range(int(rng.integers(0, 6))):  # 0: no foreground at all
+        corner = [int(rng.integers(0, n)) for n in shape]
+        volume[tuple(slice(c, c + int(rng.integers(1, 12))) for c in corner)] = 255
+    array = zarr.create_array(
+        zarr.storage.MemoryStore(), shape=shape, chunks=tuple(min(16, n) for n in shape), dtype='uint8')
+    array[:] = volume
+    z_min = int(rng.integers(0, shape[0]))
+    z_max = int(rng.integers(z_min + 1, shape[0] + 30))
+    monkeypatch.setattr(est, 'z_min', z_min)
+    monkeypatch.setattr(est, 'z_max', z_max)
+    expected = _sampled_yx_range(volume, z_min, z_max)
+    for source in (array, volume):
+        lo, hi = est.find_yx_range(source)
+        assert (lo.tolist(), hi.tolist()) == expected
+
+
+def test_find_yx_range_does_not_decode_the_interior(monkeypatch):
+    class Counting:
+        chunks = (16, 16, 16)
+
+        def __init__(self, volume):
+            self.volume, self.shape, self.voxels = volume, volume.shape, 0
+
+        def __getitem__(self, index):
+            block = self.volume[index]
+            self.voxels += block.size
+            return block
+
+    volume = np.zeros((16, 320, 320), np.uint8)
+    volume[:, 40:280, 40:280] = 1
+    monkeypatch.setattr(est, 'z_min', 0)
+    monkeypatch.setattr(est, 'z_max', 16)
+    source = Counting(volume)
+    lo, hi = est.find_yx_range(source)
+    assert (lo.tolist(), hi.tolist()) == ([40, 40], [279, 279])
+    assert source.voxels < volume.size * 0.6
 
 
 # ------------------------------------------------------------------------------------------
