@@ -616,6 +616,7 @@ def solve_convex_sheet_graph(
         "intra_split_pct": float(100.0 * (d_n > nm_d).mean()) if len(d_n) else 0.0,
         "afv_exact_pct": float(100.0 * (r_f == 0).mean()) if has_fib else 0.0,
         "afv_drop_pct": float(100.0 * fib_drop.mean()) if n_fib > 0 else 0.0,
+        "final_energy": float(_cvx_energy((W_int[vi] - W_int[ui]).astype(np.float64), df, wi, nmi).sum()),
         "stage_a_s": float(t_a),
         "stage_b_s": float(time.perf_counter() - t_b0),
     }
@@ -1029,6 +1030,9 @@ def reconstruct_sheet_graph_phase_zarr(
     """Run full-volume pure-unblended 3-side convex sheet-graph sync and write `fields.zarr/phase`."""
     from .infer_volume import _eval_umbilicus_at_z, _half_tile_geom
 
+    phase_zarr_path = Path(phase_zarr_path)
+    if q_zarr_path is not None:
+        q_zarr_path = Path(q_zarr_path)
     t0 = time.perf_counter()
     D, H, W = (int(vol_shape[0]) // 2, int(vol_shape[1]) // 2, int(vol_shape[2]) // 2)
     out_shape = (D, H, W)
@@ -1306,6 +1310,33 @@ def reconstruct_sheet_graph_phase_zarr(
             merge_mult=merge_mult,
             verbose=True,
         )
+        chosen_cut_sign = 1
+        if len(cut_d) > 0:
+            W_n_neg, _fib_drop_neg, solve_stats_neg = solve_convex_sheet_graph(
+                N,
+                ov_u, ov_v, ov_w,
+                s0_u, s0_v, s0_d, s0_w,
+                cut_u, cut_v, -cut_d, cut_w,
+                nm_u, nm_v, nm_d, nm_w,
+                n_fib=n_fib,
+                fib_u=fib_u, fib_v=fib_v, fib_d=fib_d, fib_w=fib_w, fib_owner=fib_own,
+                merge_mult=merge_mult,
+                verbose=False,
+            )
+            e_pos = float(solve_stats["final_energy"])
+            c_pos = float(solve_stats["cut_exact_pct"])
+            e_neg = float(solve_stats_neg["final_energy"])
+            c_neg = float(solve_stats_neg["cut_exact_pct"])
+            if e_neg < e_pos:
+                W_n, _fib_drop, solve_stats = W_n_neg, _fib_drop_neg, solve_stats_neg
+                chosen_cut_sign = -1
+            print(
+                f"[SheetGraph Cut-Sign] E(+1)={e_pos:,.1f} (CUT={c_pos:.2f}%) "
+                f"vs E(-1)={e_neg:,.1f} (CUT={c_neg:.2f}%) -> chose cut_d={chosen_cut_sign:+d} "
+                f"(OV={solve_stats['ov_exact_pct']:.2f}%)",
+                flush=True,
+            )
+        solve_stats["chosen_cut_sign"] = chosen_cut_sign
 
         # Compute AFV H/V zero_span summary
         if n_fib > 0:
