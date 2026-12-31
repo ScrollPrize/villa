@@ -295,7 +295,7 @@ def _skeletonize_components(
     """
     shape = cc_labels.shape
     vol_voxels = int(cc_labels.size)
-    skel_vol = np.zeros(shape, dtype=np.uint8)
+    skel_vol = np.zeros(shape, dtype=np.min_scalar_type(n_components))
     slices = find_objects(cc_labels, max_label=n_components)
 
     pad_boxes: list[tuple[slice, slice, slice] | None] = []
