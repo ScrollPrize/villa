@@ -5,7 +5,9 @@
 #include <QImage>
 #include <QString>
 
+#include <cstdint>
 #include <filesystem>
+#include <memory>
 #include <optional>
 #include <string>
 #include <unordered_map>
@@ -23,15 +25,17 @@ class InkDetectionOverlayController : public ViewerOverlayControllerBase
     Q_OBJECT
 
 public:
-    // A published ink detection image of the active surface: its file in the
-    // surface's artifact directory (downloaded when first selected).
+    // An ink detection image of the active surface: a published file in the
+    // surface's artifact directory (downloaded when first selected), or a
+    // channel of the surface itself (tracer inpaint's support flags, or an
+    // `ink` / `ink_*` store channel).
     struct Option {
         QString label;
         std::string name;  // the published file (vc::objects::CatalogFile::name)
-        std::string url;   // where it is published
-        std::filesystem::path localPath; // its copy in VC3D's remote cache
+        std::string url;   // where it is published, empty for a surface channel
+        std::filesystem::path localPath; // its copy in VC3D's remote cache; for a surface channel, a key that names no file
         // Set for an image drawn from a channel of the active surface instead of
-        // a published file; localPath then only names the option.
+        // a published file: tracer inpaint's support flags, or an `ink` / `ink_*` map.
         std::string surfaceChannel;
     };
 
@@ -87,11 +91,12 @@ private:
     QImage renderSingleChannelImage(const cv::Mat_<uint8_t>& scalar,
                                     const std::string& colormapId) const;
     void refreshOptionsForActiveSurface();
-    std::string activeSegmentKey() const;
+    std::shared_ptr<QuadSurface> activeSurface() const;
     bool imageMatchesSurface(const QuadSurface& surface) const;
 
     CState* _state{nullptr};
     SurfaceCatalog* _catalog{nullptr};
+    std::weak_ptr<QuadSurface> _optionsSurface;
     std::vector<Option> _options;
     // The image being downloaded (its file), if any.
     std::filesystem::path _fetchingPath;
