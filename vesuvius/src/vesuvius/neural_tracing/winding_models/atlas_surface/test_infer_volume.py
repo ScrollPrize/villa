@@ -872,6 +872,9 @@ def test_middle_of_three_readings_drops_the_jump_of_one(jumping):
     assert np.ptp(out["phi_96"][0] - plane) < 0.1
     # The phase tifxyz surfaces are cut from is the same one
     assert np.abs(_half(out["phi_192_f16"][0]) - out["phi_96"][0]).max() < 0.1
+    # The reading that jumps is laid on by its larger part, so it is the other part where the readings are a sheet apart
+    assert out["spread_96_u8"][0][..., :2].min() > 240
+    assert out["spread_96_u8"][0][..., -5:].max() < 26
 
 
 @pytest.mark.parametrize("dtype", [np.uint8, np.uint16, np.float32])
@@ -964,6 +967,14 @@ def test_scan_scales_end_to_end_mend_the_phase_and_nothing_else(tmp_path):
     assert not phase[_half(ct) == 0].any()
     for field in ("band", "Q"):
         assert _field_bytes(tmp_path / "plain", field) == _field_bytes(tmp_path / "scales", field)
+    assert not (tmp_path / "plain/fields.zarr/spread").exists()
+    spread = np.asarray(open_zarr(str(tmp_path / "scales/fields.zarr/spread"))[:])
+    assert spread.shape == phase.shape and spread.dtype == np.uint8
+    assert not spread[_half(ct) == 0].any()
+    assert spread[inside].max() > 200
+    calm = _GreyPhaseModel((1.0, 0.0, 0.0), (-1.0, 3.0, 0.0), (1.0, -5.0, 0.0))
+    _infer_ramp(volume, tmp_path / "calm", calm, scan_scales=(0.85, 0.75))
+    assert np.asarray(open_zarr(str(tmp_path / "calm/fields.zarr/spread"))[:])[inside].max() < 26
     # One shape and dtype for every pass, so `--compile` compiles once
     assert len(model.inputs) == 3 * 4
     assert {(tuple(x.shape), x.dtype, x.is_contiguous()) for x in model.inputs} == {((2, 1, 32, 32, 32), torch.uint8, True)}

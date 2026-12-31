@@ -17,7 +17,7 @@ Architecture (bounded-RAM, multi-GPU, crash-resumable):
     - Runs Atlas v14 (EMA weights, bf16, channels_last_3d, optional torch.compile) once per tile.
     - Optional ``--scan-scales 0.85,0.75``: reads each tile again with the scan resized by each factor (same
       model, same window, so it sees more of the scan) and keeps the middle value of the phase per voxel.
-      ``band`` and ``Q`` stay those of the plain reading.
+      ``band`` and ``Q`` stay those of the plain reading. ``fields.zarr/spread`` says how far the readings lie apart.
     - Streams raised-cosine tapered ``band`` & ``Q`` directly into output Zarr chunks via a
       bounded-RAM chunk accumulator (spilling only incomplete/shared boundary chunks compressed
       with vc_reader zstd and merging them at the end of Stage 1).
@@ -335,11 +335,14 @@ def middle_phase_of_scan_scales(
     for view in views:
         phi = read_at_scan_scale(model, pieces, view, use_bf16=use_bf16)
         readings.append(torch.stack([_lay_on(p, q, c) for p, q, c in zip(phi, first, cells)]))
-    phi_96 = torch.stack(readings).median(dim=0).values
+    stacked = torch.stack(readings)
+    phi_96 = stacked.median(dim=0).values
+    spread = (stacked.amax(dim=0) - stacked.amin(dim=0)).clamp(max=1.0)
     phi_192 = trilinear_upsample_3d(phi_96[:, None], (side, side, side))[:, 0] if emit_tifxyz else None
     return {
         "phi_96": phi_96.cpu().numpy(),
         "phi_192_f16": phi_192.to(torch.float16).cpu().numpy() if phi_192 is not None else None,
+        "spread_96_u8": (spread * 255.0).round().to(torch.uint8).cpu().numpy(),
     }
 
 
@@ -997,6 +1000,23 @@ def _stage1_worker(
         worker_id=worker_id,
         max_ram_chunks=int(cfg["max_ram_chunks"]),
     )
+    spread_acc = None
+    if views:
+        z_spread = ZarrWriter.open(cfg["spread_zarr"], skip_empty=True)
+        spread_acc = BoundedFieldAccumulator(
+            out_shape=q_shape,
+            chunk_size=chunk_size,
+            channels=0,
+            remaining_local=rem_q,
+            shared_chunks=shared_q_chunks,
+            finalize_fn=lambda ck, n, w, f: _submit_io(
+                _finalize_and_write_band_chunk, ck, q_shape, chunk_size, n, w, f, z_spread
+            ),
+            spill_dir=spill_dir,
+            spill_ext="spr",
+            worker_id=worker_id,
+            max_ram_chunks=int(cfg["max_ram_chunks"]),
+        )
 
     taper_192 = _raised_cosine_taper_3d((side, side, side), margin=max(1, overlap)) + 1e-4
     taper_96 = _raised_cosine_taper_3d((s2, s2, s2), margin=max(1, overlap // 2)) + 1e-4
@@ -1056,6 +1076,8 @@ def _stage1_worker(
                 band_acc.skip_tile(sp.origin_zyx, sp.valid_shape_zyx)
                 qo, qvs = _half_tile_geom(sp) if q_half_res else (sp.origin_zyx, sp.valid_shape_zyx)
                 q_acc.skip_tile(qo, qvs)
+                if spread_acc is not None:
+                    spread_acc.skip_tile(qo, qvs)
                 n_empty_skipped += 1
                 continue
             batch_specs.append(sp)
@@ -1111,6 +1133,13 @@ def _stage1_worker(
                 q_acc.add_tile(qo, qvs, q_i, fg_96_i, taper_96)
             else:
                 q_acc.add_tile(sp.origin_zyx, sp.valid_shape_zyx, q_i, fg_i, taper_192)
+            if spread_acc is not None:
+                spread_i = preds["spread_96_u8"][bi]
+                if q_half_res:
+                    spread_acc.add_tile(qo, qvs, spread_i, fg_96_i, taper_96)
+                else:
+                    spread_i = spread_i.repeat(2, axis=0).repeat(2, axis=1).repeat(2, axis=2)
+                    spread_acc.add_tile(sp.origin_zyx, sp.valid_shape_zyx, spread_i, fg_i, taper_192)
 
             # 2) Save compact 96^3 phase tile asynchronously in C++ zstd I/O pool
             _submit_io(
@@ -1154,6 +1183,8 @@ def _stage1_worker(
     read_pool.shutdown(wait=True)
     band_acc.flush_remaining()
     q_acc.flush_remaining()
+    if spread_acc is not None:
+        spread_acc.flush_remaining()
     _drain_io(0)
     io_pool.shutdown(wait=True)
     if tif_pool is not None:
@@ -2440,6 +2471,7 @@ def run_volume_inference(
     band_path = str(fields_zarr / "band")
     q_path = str(fields_zarr / "Q")
     phase_path = str(fields_zarr / "phase")
+    spread_path = str(fields_zarr / "spread")
     if not resume_from_stage2:
         create_group(fields_zarr, attrs=group_attrs, version=2, overwrite=overwrite)
         zb = ZarrWriter.create(
@@ -2459,6 +2491,17 @@ def run_volume_inference(
             "channels": list(_Q_CHANNEL_NAMES),
             "scale": 127.0 if q_dtype == "int8" else 1.0,
         })
+        if scan_scales:
+            zs = ZarrWriter.create(
+                spread_path, shape=qp_shape, chunks=c3_qp, dtype="uint8",
+                compressor="blosc", cname="zstd", shuffle=1, fill_value=0,
+                version=2, overwrite=True, skip_empty=True,
+            )
+            zs.attrs.put({
+                "voxel_size_um": qp_voxel_um,
+                "downsample_factor": int(qp_ds),
+                "encoding": "uint8, how far the readings of the phase lie apart, 255 = one sheet or more",
+            })
     zp = ZarrWriter.create(
         phase_path, shape=qp_shape, chunks=c3_qp, dtype=phase_dtype,
         compressor="blosc", cname="zstd", shuffle=1, fill_value=0.0,
@@ -2518,6 +2561,7 @@ def run_volume_inference(
         "batch_size": int(batch_size),
         "band_zarr": band_path,
         "q_zarr": q_path,
+        "spread_zarr": spread_path,
         "q_dtype": str(q_dtype),
         "phase_tile_dir": str(phase_tile_dir),
         "bq_spill_dir": str(bq_spill_dir),
@@ -2570,6 +2614,15 @@ def run_volume_inference(
             ),
             merge_workers=merge_workers,
         )
+        if scan_scales:
+            _merge_spilled_field_chunks(
+                bq_spill_dir,
+                "spr",
+                lambda ck, n, w, f: _finalize_and_write_band_chunk(
+                    ck, qp_shape, chunk_size, n, w, f, ZarrWriter.open(spread_path, skip_empty=True)
+                ),
+                merge_workers=merge_workers,
+            )
         print(
             f"[Stage1 done] inferred={sum(r['inferred'] for r in s1_results)} "
             f"empty_skipped={sum(r['empty_skipped'] for r in s1_results)} "
