@@ -2714,7 +2714,34 @@ void CChunkedVolumeViewer::onZoom(int steps, QPointF scenePoint, Qt::KeyboardMod
     auto surf = _surfWeak.lock();
     if (!surf)
         return;
-    if (modifiers & Qt::ShiftModifier) {
+    if ((modifiers & Qt::ControlModifier) && (modifiers & Qt::ShiftModifier)) {
+        // Move the shared focus point along this surface's normal, so every
+        // slice viewer (they all recenter on the same focus POI) scrolls
+        // together instead of only the plane under the cursor. normal() and
+        // loc() are virtual on the Surface base, so this works the same way
+        // regardless of whether this viewer shows a PlaneSurface (XZ/XY/YZ)
+        // or another surface type (e.g. the segmentation "Surface" view).
+        //
+        // Checked before the plain Shift and Ctrl branches below: both of
+        // those test a single bit with `&`, which also matches when the
+        // other modifier is held too, so Ctrl+Shift has to be caught here
+        // first or it silently falls into the Shift branch instead.
+        const cv::Vec3f ptr = surf->pointer();
+        const cv::Vec3f normal = surf->normal(ptr);
+        const bool normalOk = std::isfinite(normal[0]) && std::isfinite(normal[1]) &&
+                               std::isfinite(normal[2]) && cv::norm(normal) > 0.0f;
+        if (normalOk) {
+            const float delta = static_cast<float>(steps) * _zScrollSensitivity;
+            if (_viewerManager && _state) {
+                POI* focus = _state->poi("focus");
+                const cv::Vec3f current = focus ? focus->p : surf->loc(ptr);
+                const cv::Vec3f moved = current + normal * delta;
+                const std::string surfId = _state->findSurfaceId(surf.get());
+                _viewerManager->centerFocusAt(moved, normal, surfId);
+            }
+        }
+        refreshCursorPositionAt(scenePoint);
+    } else if (modifiers & Qt::ShiftModifier) {
         if (_shiftScrollOverride && _shiftScrollOverride(steps, scenePoint, modifiers)) {
             refreshCursorPositionAt(scenePoint);
             return;
