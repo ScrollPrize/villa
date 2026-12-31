@@ -179,6 +179,11 @@ uv sync --extra models
 uv run --extra models python -c "import torch; print(torch.__version__, '| cuda:', torch.cuda.is_available())"
 ```
 
+:::tip[Windows (WSL2): CMake stuck on the Windows PATH]
+WSL appends the Windows `PATH` (`/mnt/c/...`) to the Linux one, and CMake looks through those folders over the slow Windows file share. During `uv sync --extra models` on Ubuntu 24.04 in WSL2, a `volume-cartographer` configure step sat blocked there for more than 7 minutes. Build with a Linux-only `PATH`, or set `appendWindowsPath = false` under `[interop]` in `/etc/wsl.conf`, run `wsl --shutdown` from Windows PowerShell or Command Prompt, and reopen your WSL terminal.
+:::
+
+
 ### Training
 
 Training runs are configured with a single JSON file. Create `configs/ink_tutorial.json` (the `configs` folder doesn't exist yet; create it too), pointing `segments_path` at the folder containing your downloaded segments:
@@ -560,6 +565,17 @@ uv run --extra models python -m vesuvius.ink_detection.inference.infer \
 ```
 
 The `--batch-size 32` assumes a large GPU; drop it to 4 or 1 if you run out of memory.
+
+:::warning[On Windows (WSL2 included), running out of GPU memory can be silent]
+Depending on its CUDA system memory fallback setting, the NVIDIA driver on Windows may move CUDA memory that does not fit on the card into system RAM instead of raising an out-of-memory error, so an oversized batch can just run slower. Flat inference on a 2048×4096 crop of the native 9.362&nbsp;µm render of PHerc. 0139 w043 (forward direction, wall time including `torch.compile`, RTX 4050 Laptop with 6 GB):
+
+| checkpoint | `--batch-size` 8 | 16 | 32 |
+|---|---|---|---|
+| `ink_9um` seed42 step-075000 | 56 s, 0.6 GB | 62 s, 0.9 GB | 67 s, 1.5 GB |
+| [reader-v3](https://huggingface.co/domenicor046/reader-v3) | 97 s, 2.9 GB | 74 s, 5.5 GB | **200 s, card full** |
+
+If a run is slow and `nvidia-smi` shows the card's memory full, try a smaller `--batch-size`.
+:::
 
 Checkpoints embed their training config, so inference rebuilds the model and its normalization automatically. Two things to know when reading the output:
 
