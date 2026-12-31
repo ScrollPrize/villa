@@ -16,7 +16,7 @@ StoreSurfaces::~StoreSurfaces() = default;
 
 std::unique_ptr<QuadSurface> StoreSurfaces::load(const std::string& uuid, bool applyValidity,
                                                  const std::optional<vc::objects::VolumeVoxels>& volume,
-                                                 vc::objects::VolumeAffine* applied)
+                                                 vc::objects::VolumeAffine* applied, std::string* geometryRevision)
 {
     std::unique_ptr<QuadSurface> surface;
     std::optional<vc::objects::PinnedObject> pin;
@@ -40,6 +40,7 @@ std::unique_ptr<QuadSurface> StoreSurfaces::load(const std::string& uuid, bool a
         pin = vc::objects::pinOf(objects_.attachment(), *head, activeGeneration);
     });
     objects_.noteRead(*pin, volume, identity, mapping);
+    if (geometryRevision) *geometryRevision = *pin->geometryRevision;
     surface->setChannelLoader(store_channel_loader(session, objects_.attachment(), *pin->geometryRevision));
     return surface;
 }

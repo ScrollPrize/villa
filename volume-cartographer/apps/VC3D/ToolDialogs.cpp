@@ -104,6 +104,12 @@ RenderParamsDialog::RenderParamsDialog(QWidget* parent,
 
     basic->addRow("Output:", outPick);
     basic->addRow("", chkIncludeTifs_);
+    // Deliberately not persisted across volumes or sessions.
+    volumeRevision_ = new QLineEdit(this);
+    volumeRevision_->setPlaceholderText(tr("Leave blank for a full render"));
+    volumeRevision_->setToolTip(tr("Reuse verified tiles after saved edits or undo at the same Zarr path. "
+                                   "Use only for an immutable CT volume. Change this ID if its data changes."));
+    basic->addRow(tr("Immutable CT revision"), volumeRevision_);
     basic->addRow("Scale (Pg):", spScale_);
     basic->addRow("Group index:", spGroup_);
     basic->addRow("Num slices:", spSlices_);
@@ -150,8 +156,15 @@ RenderParamsDialog::RenderParamsDialog(QWidget* parent,
         const QString t = edtOutput_->text().trimmed();
         const bool isZarr = t.endsWith(".zarr", Qt::CaseInsensitive);
         chkIncludeTifs_->setEnabled(isZarr);
+#if defined(Q_OS_MACOS) || defined(Q_OS_LINUX)
+        volumeRevision_->setEnabled(isZarr && !chkIncludeTifs_->isChecked());
+#else
+        // Atomic directory exchange is unavailable on other platforms.
+        volumeRevision_->setEnabled(false);
+#endif
         if (!isZarr) chkIncludeTifs_->setChecked(false);
     };
+    connect(chkIncludeTifs_, &QCheckBox::toggled, this, updateIncludeTifsEnabled);
     updateIncludeTifsEnabled();
     connect(edtOutput_, &QLineEdit::textChanged, this, [updateIncludeTifsEnabled](const QString&){ updateIncludeTifsEnabled(); });
 
@@ -187,6 +200,10 @@ int RenderParamsDialog::cropWidth() const { return spCropW_->value(); }
 int RenderParamsDialog::cropHeight() const { return spCropH_->value(); }
 double RenderParamsDialog::rotateDegrees() const { return spRotate_->value(); }
 int RenderParamsDialog::flipAxis() const { return cmbFlip_->currentData().toInt(); }
+QString RenderParamsDialog::renderVolumeRevision() const
+{
+    return volumeRevision_->isEnabled() ? volumeRevision_->text().trimmed() : QString{};
+}
 bool RenderParamsDialog::includeTifs() const { return chkIncludeTifs_->isChecked(); }
 
 // ---- RenderParamsDialog: defaults + session helpers ----

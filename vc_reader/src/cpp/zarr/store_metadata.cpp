@@ -17,6 +17,7 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <utility>
 
 namespace vcr::zarr {
 
@@ -260,11 +261,16 @@ std::shared_ptr<const catalog::OpenDataManifest> catalogManifest(bool offline)
     const std::string source(catalog::kDefaultManifestUrl);
     const auto file = catalog::catalogCacheFile(source);
     try {
+        std::shared_ptr<const catalog::OpenDataManifest> initial;
         if (!offline) {
             static std::once_flag loaded;
-            std::call_once(loaded, [&] { (void)catalog::loadCatalog(source, {file, false, 3600, 15}); });
+            std::call_once(loaded, [&] {
+                auto result = catalog::loadCatalog(source, {file, false, 3600, 15});
+                if (result.onDisk)
+                    initial = std::make_shared<const catalog::OpenDataManifest>(std::move(result.manifest));
+            });
         }
-        return catalog::cachedManifest(file);
+        return initial ? initial : catalog::cachedManifest(file);
     } catch (const std::exception&) {
         return nullptr;
     }

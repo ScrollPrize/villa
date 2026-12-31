@@ -174,6 +174,30 @@ inline std::shared_ptr<void> ownFile(const std::string& path)
     });
 }
 
+// The file `path` shared with other processes that share it while the token
+// lives; nullptr when it is owned (here or in another process).
+inline std::shared_ptr<void> shareFile(const std::string& path)
+{
+    using namespace file_ownership_detail;
+    auto& r = registry();
+    const auto k = key(path);
+    std::lock_guard lock(r.mutex);
+    if (r.owned.count(k)) return nullptr;
+#ifndef _WIN32
+    const int fd = lock_file(r, k);
+    if (fd < 0 || !set_lock(fd, byte_of(k), F_RDLCK)) return nullptr;
+#endif
+    return std::shared_ptr<void>(new int(0), [k](void* p) {
+        delete static_cast<int*>(p);
+#ifndef _WIN32
+        auto& r = registry();
+        std::lock_guard lock(r.mutex);
+        const auto found = r.lock_files.find(std::filesystem::path(k).parent_path().string());
+        if (found != r.lock_files.end()) (void)set_lock(found->second, byte_of(k), F_UNLCK);
+#endif
+    });
+}
+
 // Whether a reader, in this process or another, owns `path`.
 inline bool fileOwned(const std::string& path)
 {

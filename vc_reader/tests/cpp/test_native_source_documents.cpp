@@ -333,6 +333,20 @@ void catalog(const fs::path& root)
     for (const auto& entry : fs::recursive_directory_iterator(root / "catalog-volume-cache"))
         require(entry.path().filename() != ".vc_reader_metadata.json", "no summary of the volume is stored");
 
+    // A later open sees a refreshed catalog, including in offline mode.
+    std::string replacement = kManifest;
+    replacement.replace(replacement.find("88.0"), 4, "101.25");
+    auto refreshed = manifestFile;
+    refreshed += ".replacement";
+    write(refreshed, replacement);
+    fs::rename(refreshed, manifestFile);
+    require(volumeMetadata(url, options).energyKeV == 101.25 && askedAll(server) == asked,
+            "later online open reads the refreshed catalog");
+    auto withoutNetwork = options;
+    withoutNetwork.offline = true;
+    require(volumeMetadata(url, withoutNetwork).energyKeV == 101.25 && askedAll(server) == asked,
+            "offline open reads the refreshed catalog");
+
     // Without the catalog the store's own files still answer.
     fs::remove(manifestFile);
     detail::dropRememberedSourceDocuments();

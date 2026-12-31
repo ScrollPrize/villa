@@ -1,10 +1,12 @@
 #include <csignal>
 
 #include <QApplication>
+#include <QCryptographicHash>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
 #include <QScopeGuard>
+#include <QSettings>
 #include <QTemporaryDir>
 #include <QTemporaryFile>
 #include <QThread>
@@ -340,6 +342,99 @@ private slots:
         QSKIP("The AppImage is Linux-only");
 #endif
     }
+
+#if defined(Q_OS_MACOS) || defined(Q_OS_LINUX)
+    void zarrPublication_data()
+    {
+        QTest::addColumn<QByteArray>("mode");
+        QTest::addColumn<bool>("success");
+        QTest::addColumn<bool>("accepted");
+        QTest::newRow("verified") << QByteArray("success") << true << true;
+        QTest::newRow("missing-receipt") << QByteArray("missing") << false << false;
+        QTest::newRow("stale-attempt") << QByteArray("stale") << false << false;
+        QTest::newRow("wrong-output") << QByteArray("wrong-output") << false << false;
+        QTest::newRow("wrong-surface") << QByteArray("wrong-surface") << false << false;
+        QTest::newRow("invalid-revision") << QByteArray("invalid-revision") << false << false;
+        QTest::newRow("nonzero-after-receipt") << QByteArray("failed") << false << false;
+        QTest::newRow("cancel-after-receipt") << QByteArray("cancel") << false << false;
+        QTest::newRow("disabled") << QByteArray("disabled") << true << false;
+        QTest::newRow("with-tiffs") << QByteArray("tiffs") << true << false;
+    }
+
+    void zarrPublication()
+    {
+        QFETCH(QByteArray, mode);
+        QFETCH(bool, success);
+        QFETCH(bool, accepted);
+        QTemporaryDir temp;
+        QVERIFY(temp.isValid());
+        // An installed renderer beside this test takes precedence over PATH.
+        const auto config = qgetenv("VC3D_CONFIG_DIR");
+        const auto restore = qScopeGuard([&] {
+            if (config.isNull()) qunsetenv("VC3D_CONFIG_DIR");
+            else qputenv("VC3D_CONFIG_DIR", config);
+            qunsetenv("VC3D_TEST_PUBLICATION_MODE");
+        });
+        qputenv("VC3D_CONFIG_DIR", QFile::encodeName(temp.path()));
+        QSettings settings(temp.filePath("VC3D.ini"), QSettings::IniFormat);
+        settings.setValue("tools/vc_render_tifxyz_path", temp.filePath("vc_render_tifxyz"));
+        settings.sync();
+        qputenv("VC3D_TEST_PUBLICATION_MODE", mode);
+        QVERIFY(writeScript(temp.filePath("vc_render_tifxyz"), R"SH(
+while [ "$1" != --zarr-output ]; do shift; done
+out="$2"
+mkdir -p "$out"
+case "$VC3D_TEST_PUBLICATION_MODE" in
+  disabled|tiffs) test -z "$VC3D_PUBLICATION_ATTEMPT" && exit 0 || exit 3 ;;
+  missing) exit 0 ;;
+  stale) VC3D_PUBLICATION_ATTEMPT=stale ;;
+  wrong-output) receipt_out=/other ;;
+  wrong-surface) surface=unrelated ;;
+  invalid-revision) revision=invalid ;;
+esac
+test "$VC3D_RENDER_VOLUME_REVISION" = ct-v1 || exit 5
+mkdir -p "$out.render-stage-$VC3D_PUBLICATION_ATTEMPT/zarr"
+printf '{"attempt":"%s","output":"%s","surface":"%s","geometry_revision":"%s","inherited":[],"tile_sha256":{"0/0/0/0":"tile"},"native_sha256":{"0/0/0/0":"mock"}}\n' \
+  "$VC3D_PUBLICATION_ATTEMPT" "${receipt_out:-$out}" \
+  "${surface:-surface-uuid}" "${revision:-47454378-c8c7-4e67-824c-0307ab61e199}" > "$out.publication.json"
+case "$VC3D_TEST_PUBLICATION_MODE" in
+  failed) exit 37 ;;
+  cancel) exec /bin/sleep 15 ;;
+esac
+)SH"));
+        const QString output = temp.filePath("original/render.zarr");
+        CommandLineToolRunner runner(nullptr, {});
+        runner.setVolumePath("volume.zarr");
+        runner.setStore("objects.vcobj", 1.0);
+        runner.setSurface("surface-uuid");
+        runner.setOutputPattern(output);
+        runner.setRenderVolumeRevision(mode == "disabled" ? " " : " ct-v1 ");
+        runner.setIncludeTifs(mode == "tiffs");
+        runner.setRenderOutputFormat(CommandLineToolRunner::RenderOutputFormat::Zarr);
+        QSignalSpy finished(&runner, &CommandLineToolRunner::toolFinished);
+        QVERIFY(runner.execute(CommandLineToolRunner::Tool::RenderTifXYZ,
+                               CommandLineToolRunner::ExecutionOptions::silent()));
+        runner.setOutputPattern(temp.filePath("changed/render.zarr"));
+        runner.setSurface("changed-surface");
+        if (mode == "cancel") {
+            QTRY_VERIFY_WITH_TIMEOUT(QFile::exists(output + ".publication.json"), 2000);
+            runner.cancel();
+        }
+        expectSingleCompletion(finished);
+        QCOMPARE(completionSucceeded(finished), success);
+        QFile marker(output + ".accepted.sha256");
+        QCOMPARE(marker.exists(), accepted);
+        if (accepted) {
+            QVERIFY(QDir(temp.filePath("original")).entryList({"render.zarr.render-stage-*"}).isEmpty());
+            QFile receipt(output + ".publication.json");
+            QVERIFY(receipt.open(QIODevice::ReadOnly));
+            QVERIFY(marker.open(QIODevice::ReadOnly));
+            QCOMPARE(marker.readAll(), QCryptographicHash::hash(
+                receipt.readAll(), QCryptographicHash::Sha256).toHex() + '\n');
+        }
+    }
+
+#endif
 
     void zarrRenderCanRequestSiblingTiffSlices()
     {
