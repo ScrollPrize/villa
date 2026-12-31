@@ -43,7 +43,8 @@ By default `infer_volume` writes:
 
 `--scan-scales 0.85,0.75` reads every tile again with the scan resized to each factor and keeps the middle value of the
 phase per voxel. The window stays at 192 voxels and sees 226 and 256 voxels of the scan. Each scale costs one more
-pass over the volume, `band` and `Q` do not change.
+pass over the volume, `band` and `Q` do not change. Where two sheets lie less than about 12 voxels apart the smaller
+scales can merge them, so try it on one box first when a scroll is wound tightly.
 
 ## Legacy Inference Models
 
