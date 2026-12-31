@@ -141,7 +141,9 @@ class RawZarrVolume:
         self.level_dir = Path(level_dir)
         self.shape = shape_3
         self.chunks = chunk_3
-        self.dtype = np.dtype(dtype)
+        # Decode chunk bytes in storage order, but give PyTorch and CT thresholds native arrays.
+        self._storage_dtype = np.dtype(dtype)
+        self.dtype = self._storage_dtype.newbyteorder("=")
         self._itemsize = int(self.dtype.itemsize)
 
     def _chunk_path(self, cz: int, cy: int, cx: int) -> Path:
@@ -185,7 +187,7 @@ class RawZarrVolume:
                     if len(raw) != slab_bytes:
                         out_DHW[oz0:oz1, oy0:oy1, ox0:ox1] = 0
                         continue
-                    slab = np.frombuffer(raw, dtype=self.dtype).reshape(lz1 - lz0, c1, c2)
+                    slab = np.frombuffer(raw, dtype=self._storage_dtype).reshape(lz1 - lz0, c1, c2)
                     out_DHW[oz0:oz1, oy0:oy1, ox0:ox1] = slab[:, ly0:ly1, lx0:lx1]
 
     def __getitem__(self, selection: tuple[slice, slice, slice]) -> np.ndarray:
@@ -322,7 +324,7 @@ class RawZarrVolume:
                 os.close(fd)
             if len(raw) != slab_bytes:
                 continue
-            slab_DHW = np.frombuffer(raw, dtype=self.dtype).reshape(lz1 - lz0, c1, c2)
+            slab_DHW = np.frombuffer(raw, dtype=self._storage_dtype).reshape(lz1 - lz0, c1, c2)
             out_K[idx_M[sub_Q]] = slab_DHW[lz_Q - lz0, ly_Q, lx_Q]
         return out_K
 
@@ -1106,7 +1108,12 @@ def group_from_source(frame: Frame, zyx_X3: torch.Tensor) -> torch.Tensor:
 
 def tile_validity(raw_DHW: torch.Tensor, tile: int = MASK_TILE) -> torch.Tensor:
     D, H, W = raw_DHW.shape
-    holds_DIJ = raw_DHW.reshape(D, H // tile, tile, W // tile, tile).amax(dim=(2, 4)) != 0
+    tiles = raw_DHW.reshape(D, H // tile, tile, W // tile, tile)
+    if raw_DHW.dtype == torch.uint16:
+        # PyTorch lacks a CPU uint16 maximum. Any nonzero sample marks an unsigned tile as valid.
+        holds_DIJ = tiles.ne(0).any(dim=(2, 4))
+    else:
+        holds_DIJ = tiles.amax(dim=(2, 4)) != 0
     return holds_DIJ.repeat_interleave(tile, dim=1).repeat_interleave(tile, dim=2)
 
 
