@@ -7,6 +7,8 @@ import traceback
 import warnings
 from collections import defaultdict
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
+from contextlib import contextmanager
+from itertools import product
 
 import numpy as np
 from scipy.ndimage import gaussian_filter
@@ -501,6 +503,14 @@ def generate_gaussian_map(patch_size: tuple, sigma_scale: float = 8.0, dtype=np.
     return gaussian_map_np
 
 
+def _normalize_logits(logits, weights, epsilon=1e-8):
+    """Divide sum(w * logits) by sum(w) in place."""
+    # Voxels with weight==0 had no contributions so logits is already 0 there,
+    # and `where=...` leaves them untouched.
+    weights_b = weights[np.newaxis, :, :, :]
+    np.divide(logits, weights_b + epsilon, out=logits, where=weights_b > 0)
+
+
 def _write_blended_chunk(output_store, chunk_info, chunk_logits, chunk_weights, num_classes,
                          finalize_config=None, epsilon=1e-8):
     """Normalise one chunk's weighted logit sum and write it to the output store.
@@ -519,11 +529,7 @@ def _write_blended_chunk(output_store, chunk_info, chunk_logits, chunk_weights, 
         slice(x_start, x_end)
     )
 
-    # Divide in place: voxels with weight==0 had no contributions so
-    # chunk_logits is already 0 there, and `where=...` leaves them untouched.
-    weights_b = chunk_weights[np.newaxis, :, :, :]
-    np.divide(chunk_logits, weights_b + epsilon,
-              out=chunk_logits, where=weights_b > 0)
+    _normalize_logits(chunk_logits, chunk_weights, epsilon)
 
     if finalize_config is not None:
         from vesuvius.models.run.finalize_outputs import apply_finalization
@@ -942,9 +948,14 @@ class InMemoryBlender:
 
     The staged pipeline writes every patch's logits to disk (`vesuvius.predict`), reads them
     back to blend (`vesuvius.blend_logits` / `vesuvius.blend_and_finalize`) and only then
-    finalizes. When the region being predicted fits in memory, this class keeps the two running
-    sums that blending needs, sum(w * logits) and sum(w), over the extent the patches cover, and
-    `write()` produces the same output array that `merge_inference_outputs` would.
+    finalizes. This class keeps the two running sums that blending needs, sum(w * logits) and
+    sum(w), only where patches are still to come, and writes the same output array that
+    `merge_inference_outputs` would.
+
+    The sums are held in blocks of half a patch. A block is allocated when the first patch
+    reaches it, and normalised, finalized and freed once every patch that overlaps it has been
+    passed; an output chunk is written once, when its last block is finished. Memory therefore
+    follows the front of the sliding window instead of the size of the region.
 
     Patches are weighted exactly like `process_chunk` weights the float16 logits it reads back,
     and all-zero (skipped) patches add no weight, as there. Where several patches overlap, the
@@ -955,6 +966,8 @@ class InMemoryBlender:
     above or below add their overlapping part, so every output chunk inside the slab gets the
     same sums as when the whole region is blended at once. A split run gives each part its own
     chunk-aligned slab (see `part_z_range`), so the parts write disjoint chunks.
+
+    Call `prepare_output()`, then `add()` every patch in index order, then `write()`.
     """
 
     def __init__(self, patch_coords, patch_size, num_classes, volume_shape, sigma_scale=8.0, z_range=None):
@@ -963,13 +976,16 @@ class InMemoryBlender:
         self.volume_shape = tuple(int(v) for v in volume_shape)
         self.coords = np.asarray(patch_coords, dtype=np.int64).reshape(-1, 3)
         self.z_range = None if z_range is None else (int(z_range[0]), int(z_range[1]))
-        self.origin, self.shape = self.extent(self.coords, self.patch_size, self.volume_shape, self.z_range)
         self.gaussian = generate_gaussian_map(self.patch_size, sigma_scale=sigma_scale)[0]
-        self.logits = np.zeros((self.num_classes, *self.shape), dtype=np.float32)
-        self.weights = np.zeros(self.shape, dtype=np.float32)
         self.patches_added = 0
         self.patches_skipped_empty = 0
+        self.chunks_written = 0
         self._scratch = None
+        self._output = None  # the open output array, once prepared
+        self._sums = {}      # block -> its (logits, weights) sums
+        self._finished = {}  # block -> its output values and what `_is_constant` needs to know of its logits
+        self._passed = -1    # blocks no patch after this one overlaps are finished
+        self._failed = False
 
     @staticmethod
     def extent(patch_coords, patch_size, volume_shape, z_range=None):
@@ -984,37 +1000,114 @@ class InMemoryBlender:
             lo[0], hi[0] = max(lo[0], z_range[0]), min(hi[0], z_range[1])
         return tuple(int(v) for v in lo), tuple(int(v) for v in np.maximum(hi - lo, 0))
 
+    @staticmethod
+    def _layout(patch_coords, patch_size, volume_shape, chunk, z_range=None):
+        """The block size, and the first and last patch to overlap each block.
+
+        A block is half a patch along the axes where that divides the output chunk, else the chunk.
+        """
+        size = tuple(p // 2 if p > 1 and c % (p // 2) == 0 else c for p, c in zip(patch_size, chunk))
+        coords = np.asarray(patch_coords, dtype=np.int64).reshape(-1, 3)
+        lo, hi = np.maximum(coords, 0), np.minimum(coords + np.asarray(patch_size), np.asarray(volume_shape))
+        if z_range is not None:
+            lo[:, 0], hi[:, 0] = np.maximum(lo[:, 0], z_range[0]), np.minimum(hi[:, 0], z_range[1])
+        first, last = {}, {}
+        for index in np.flatnonzero((hi > lo).all(axis=1)).tolist():
+            spans = [range(a // s, (b - 1) // s + 1) for a, b, s in zip(lo[index].tolist(), hi[index].tolist(), size)]
+            for block in product(*spans):
+                first.setdefault(block, index)
+                last[block] = index
+        return size, first, last
+
+    @staticmethod
+    def _chunk_of(block, size, chunk):
+        return tuple(b * s // c for b, s, c in zip(block, size, chunk))
+
+    @staticmethod
+    def _bounds(cell, size, volume_shape):
+        return [(i * s, min((i + 1) * s, v)) for i, s, v in zip(cell, size, volume_shape)]
+
     @classmethod
-    def required_bytes(cls, patch_coords, patch_size, num_classes, volume_shape, z_range=None):
-        """Memory the float32 sums take: one array per class plus the weights."""
-        _, shape = cls.extent(patch_coords, patch_size, volume_shape, z_range)
-        return (int(num_classes) + 1) * 4 * int(np.prod(shape, dtype=np.int64))
+    def required_bytes(cls, patch_coords, patch_size, num_classes, volume_shape, z_range=None, chunk_size=None):
+        """The most memory the blend holds at once if no patch is empty: float32 sums, one array per
+        class plus the weights, and the output values of finished blocks whose chunk is not complete."""
+        chunk = _blend_output_chunks(patch_size, chunk_size)[1:]
+        size, first, last = cls._layout(patch_coords, patch_size, volume_shape, chunk, z_range)
+        chunk_last = {}
+        for block, index in last.items():
+            key = cls._chunk_of(block, size, chunk)
+            chunk_last[key] = max(chunk_last.get(key, -1), index)
+        change = np.zeros(max(last.values(), default=0) + 2, dtype=np.int64)
+        for block, index in last.items():
+            voxels = int(np.prod([b - a for a, b in cls._bounds(block, size, volume_shape)], dtype=np.int64))
+            sums = (int(num_classes) + 1) * 4 * voxels
+            values = int(num_classes) * 2 * voxels  # float16 logits; finalized values take no more
+            change[first[block]] += sums
+            change[index + 1] += values - sums
+            change[chunk_last[cls._chunk_of(block, size, chunk)] + 1] -= values
+        return int(np.cumsum(change).max())
+
+    @contextmanager
+    def _stop_on_error(self):
+        if self._output is None:
+            raise RuntimeError("prepare_output() must be called before blending.")
+        if self._failed:
+            raise RuntimeError("An earlier error stopped this blend; nothing more is written.")
+        try:
+            yield
+        except BaseException:
+            self._failed = True
+            self._workers.shutdown(cancel_futures=True)
+            raise
 
     def add(self, patch_index, patch_logits):
         """Accumulate one patch, (C, pZ, pY, pX), placed at `patch_coords[patch_index]`.
 
-        Not thread-safe: call it from one thread at a time, in a fixed order, so the sums are
-        reproducible (`vesuvius.predict` uses a single writer thread).
+        Not thread-safe: call it from one thread at a time, in index order, so the sums are
+        reproducible (`vesuvius.predict` uses a single writer thread). Indices may be left out: a
+        later one means those before it are not coming. A patch arriving after a block it overlaps
+        was finished is an error.
         """
-        if not np.any(patch_logits != 0):
-            self.patches_skipped_empty += 1
+        with self._stop_on_error():
+            patch_index = int(patch_index)
+            self._finish_blocks(patch_index - 1)
+            if np.any(patch_logits != 0):
+                self._accumulate(patch_index, patch_logits)
+            else:
+                self.patches_skipped_empty += 1
+            self._finish_blocks(patch_index)
+
+    def _accumulate(self, patch_index, patch_logits):
+        start = self.coords[patch_index].tolist()
+        low, high = [0, 0, 0], list(self.volume_shape)
+        if self.z_range is not None:
+            low[0], high[0] = self.z_range
+        region = [(max(s, a), min(s + p, b)) for s, p, a, b in zip(start, self.patch_size, low, high)]
+        if any(hi <= lo for lo, hi in region):
             return
-        start = self.coords[patch_index] - np.asarray(self.origin)
-        canvas, patch = [], []
-        for s, p, n in zip(start.tolist(), self.patch_size, self.shape):
-            lo, hi = max(s, 0), min(s + p, n)
-            if hi <= lo:
-                return
-            canvas.append(slice(lo, hi))
-            patch.append(slice(lo - s, hi - s))
-        weight = self.gaussian[tuple(patch)]
+        blocks = list(product(*(range(lo // s, (hi - 1) // s + 1) for (lo, hi), s in zip(region, self._block_size))))
+        if any(self._last_patch[block] <= self._passed for block in blocks):
+            raise ValueError(f"Patch {patch_index} was added after patch {self._passed}, when part of its region "
+                             "was already finished; patches must be added in index order.")
+        patch = tuple(slice(lo - s, hi - s) for (lo, hi), s in zip(region, start))
+        weight = self.gaussian[patch]
         # Same float32 product as process_chunk computes, written into a reused buffer.
         if self._scratch is None:
             self._scratch = np.empty((self.num_classes, *self.patch_size), dtype=np.float32)
-        weighted = self._scratch[(slice(None), *(slice(0, s.stop - s.start) for s in patch))]
+        weighted = self._scratch[(slice(None), *(slice(0, hi - lo) for lo, hi in region))]
         np.multiply(patch_logits[(slice(None), *patch)], weight[np.newaxis], out=weighted)
-        self.logits[(slice(None), *canvas)] += weighted
-        self.weights[tuple(canvas)] += weight
+        for block in blocks:
+            bounds = self._bounds(block, self._block_size, self.volume_shape)
+            if block not in self._sums:
+                shape = [b - a for a, b in bounds]
+                self._sums[block] = (np.zeros((self.num_classes, *shape), dtype=np.float32),
+                                     np.zeros(shape, dtype=np.float32))
+            logits, weights = self._sums[block]
+            overlap = [(max(lo, a), min(hi, b)) for (lo, hi), (a, b) in zip(region, bounds)]
+            here = tuple(slice(lo - a, hi - a) for (lo, hi), (a, _) in zip(overlap, bounds))
+            there = tuple(slice(lo - r, hi - r) for (lo, hi), (r, _) in zip(overlap, region))
+            logits[(slice(None), *here)] += weighted[(slice(None), *there)]
+            weights[here] += weight[there]
         self.patches_added += 1
 
     def __setitem__(self, patch_index, patch_logits):
@@ -1032,13 +1125,15 @@ class InMemoryBlender:
         return output_chunks
 
     def prepare_output(self, output_path, chunk_size=None, compression_level=1, finalize_config=None,
-                       verbose=True, create=True, part_id=0, run_id=None, wait_timeout=300):
-        """Create or wait for the shared output before any part starts inference.
+                       verbose=True, create=True, part_id=0, run_id=None, wait_timeout=300, num_workers=None):
+        """Create or wait for the shared output before any part starts inference, and open it.
 
         Split jobs must share a fresh run_id, so an old output cannot release waiting parts.
         Part 0 publishes readiness only after creation completes, including on an empty slab.
+        Blocks and chunks are finished by `num_workers` threads (default: the CPUs this process
+        may use, at most 8). Only this blender's chunks are ever written.
         """
-        self._output_chunks(chunk_size)  # Validate the slab before replacing an existing output.
+        chunk = self._output_chunks(chunk_size)[1:]  # Validate the slab before replacing an existing output.
         if self.z_range is not None and (not run_id or not run_id.strip()):
             raise ValueError("Split in-memory blending requires a non-empty run_id shared by all parts.")
         if create:
@@ -1049,52 +1144,95 @@ class InMemoryBlender:
         else:
             wait_for_zarr_creation(output_path, max_wait_time=wait_timeout, verbose=verbose,
                                    part_id=part_id, run_id=run_id)
-
-    def write(self, output_path, chunk_size=None, finalize_config=None,
-              verbose=True, epsilon=1e-8, num_workers=None):
-        """Normalise, optionally finalize, and write to an already prepared output.
-
-        Chunks are disjoint, so they are finalized and written by `num_workers` threads
-        (default: the CPUs this process may use, at most 8; each thread holds one chunk's copy).
-        This never creates or clears the array: other parts may already have written their slabs.
-        """
-        output_chunks = self._output_chunks(chunk_size)
-        output_store = ZarrWriter.open(output_path, skip_empty=True)
-        steps = output_chunks[1:]
-        ranges = [range((o // c) * c, o + n, c) for o, n, c in zip(self.origin, self.shape, steps)]
-        starts = [(z0, y0, x0) for z0 in ranges[0] for y0 in ranges[1] for x0 in ranges[2]]
-
-        def write_chunk(start):
-            chunk = [(a, min(a + c, v)) for a, c, v in zip(start, steps, self.volume_shape)]
-            # Overlap of the chunk with the canvas, in chunk and in canvas coordinates.
-            in_chunk, in_canvas = [], []
-            for (a, b), o, n in zip(chunk, self.origin, self.shape):
-                lo, hi = max(a, o), min(b, o + n)
-                in_chunk.append(slice(lo - a, hi - a))
-                in_canvas.append(slice(lo - o, hi - o))
-            chunk_weights = np.zeros([b - a for a, b in chunk], dtype=np.float32)
-            chunk_weights[tuple(in_chunk)] = self.weights[tuple(in_canvas)]
-            if not np.any(chunk_weights > 0):
-                return False
-            chunk_logits = np.zeros((self.num_classes, *chunk_weights.shape), dtype=np.float32)
-            chunk_logits[(slice(None), *in_chunk)] = self.logits[(slice(None), *in_canvas)]
-            chunk_info = {'z_start': chunk[0][0], 'z_end': chunk[0][1],
-                          'y_start': chunk[1][0], 'y_end': chunk[1][1],
-                          'x_start': chunk[2][0], 'x_end': chunk[2][1]}
-            _write_blended_chunk(output_store, chunk_info, chunk_logits, chunk_weights,
-                                 self.num_classes, finalize_config, epsilon)
-            return True
-
+        self._output, self._chunk, self._finalize_config = ZarrWriter.open(output_path, skip_empty=True), chunk, finalize_config
+        self._block_size, _, self._last_patch = self._layout(self.coords, self.patch_size, self.volume_shape,
+                                                             chunk, self.z_range)
+        self._chunk_blocks = defaultdict(list)
+        for block in self._last_patch:
+            self._chunk_blocks[self._chunk_of(block, self._block_size, chunk)].append(block)
+        # What is still to be finished, the soonest at the end.
+        self._pending_blocks = sorted(self._last_patch, key=self._last_patch.get, reverse=True)
+        chunk_last = {c: max(self._last_patch[b] for b in blocks) for c, blocks in self._chunk_blocks.items()}
+        self._pending_chunks = sorted(((last, c) for c, last in chunk_last.items()), reverse=True)
         if num_workers is None:
             # process_cpu_count (Python 3.13+) honours CPU affinity, e.g. a Slurm allocation.
-            usable = getattr(os, 'process_cpu_count', os.cpu_count)() or 1
-            num_workers = min(8, usable)
-        with ThreadPoolExecutor(max_workers=num_workers) as executor:
-            written = sum(executor.map(write_chunk, starts))
+            num_workers = min(8, getattr(os, 'process_cpu_count', os.cpu_count)() or 1)
+        self._workers = ThreadPoolExecutor(max_workers=num_workers)
+
+    def _finish_blocks(self, passed):
+        """Finish the blocks no patch after `passed` overlaps, and write the chunks they complete."""
+        if passed <= self._passed:
+            return
+        self._passed = passed
+        blocks = []
+        while self._pending_blocks and self._last_patch[self._pending_blocks[-1]] <= self._passed:
+            block = self._pending_blocks.pop()
+            if block in self._sums:
+                blocks.append(block)
+        sums = [self._sums.pop(block) for block in blocks]
+        self._finished.update(zip(blocks, self._workers.map(self._finish, sums)))
+        chunks = []
+        while self._pending_chunks and self._pending_chunks[-1][0] <= self._passed:
+            chunk = self._pending_chunks.pop()[1]
+            held = {b: self._finished.pop(b) for b in self._chunk_blocks.pop(chunk) if b in self._finished}
+            if held:
+                chunks.append((chunk, held))
+        self.chunks_written += sum(self._workers.map(self._write_chunk, chunks))
+
+    def _finish(self, sums):
+        """A block's output values, whether it has any weight, and the first, lowest and highest of its logits."""
+        logits, weights = sums
+        covered = bool(np.any(weights > 0))
+        _normalize_logits(logits, weights)
+        if self._finalize_config is None:
+            return logits.astype(np.float16), covered, None
+        from vesuvius.models.run.finalize_outputs import finalize_values
+        extremes = [logits.flat[0], logits.min(), logits.max()]
+        values = finalize_values(logits, self.num_classes, self._finalize_config, bool(np.isfinite(extremes).all()))
+        return values, covered, extremes
+
+    def _write_chunk(self, item):
+        """Join a chunk's blocks and write it, unless `apply_finalization` would call the chunk empty.
+
+        Returns whether the patches gave the chunk any weight.
+        """
+        chunk, held = item
+        if not any(covered for _, covered, _ in held.values()):
+            return False
+        bounds = self._bounds(chunk, self._chunk, self.volume_shape)
+        channels = next(iter(held.values()))[0]
+        output = np.empty((len(channels), *(b - a for a, b in bounds)), dtype=channels.dtype)
+        extremes = []
+        # Every block of the chunk, in order, so that the first holds the chunk's first voxel.
+        for block in product(*(range(a // s, (b - 1) // s + 1) for (a, b), s in zip(bounds, self._block_size))):
+            inside = self._bounds(block, self._block_size, self.volume_shape)
+            if block not in held:  # no patch wrote here
+                zeros = np.zeros((self.num_classes, *(b - a for a, b in inside)), dtype=np.float32)
+                held[block] = self._finish((zeros, zeros[0]))
+            values, _, block_extremes = held.pop(block)
+            output[(slice(None), *(slice(a - o, b - o) for (a, b), (o, _) in zip(inside, bounds)))] = values
+            extremes.append(block_extremes)
+        if self._finalize_config is not None:
+            from vesuvius.models.run.finalize_outputs import _is_constant, is_uniform_multiclass
+            first, lowest, highest = extremes[0][0], *np.array(extremes).T[1:]
+            if (_is_constant(np.array([first, lowest.min(), highest.max()]))[0]
+                    or is_uniform_multiclass(output, self._finalize_config)):
+                return True
+        self._output[(slice(None), *(slice(a, b) for a, b in bounds))] = output
+        return True
+
+    def write(self, verbose=True):
+        """Finish and write what is left once the last patch was added.
+
+        This never creates or clears the array: other parts may already have written their slabs.
+        """
+        with self._stop_on_error():
+            self._finish_blocks(len(self.coords))
+        self._workers.shutdown()
         if verbose:
             print(f"Blended {self.patches_added} patches in memory ({self.patches_skipped_empty} empty) "
-                  f"and wrote {written} chunks to {output_path}")
-        return output_path
+                  f"and wrote {self.chunks_written} chunks to {self._output.path}")
+        return self._output.path
 
 # --- Main Merging Function ---
 def merge_inference_outputs(

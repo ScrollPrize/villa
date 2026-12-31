@@ -97,10 +97,11 @@ Notes:
 
 ### Blending in memory
 
-For a region that fits in RAM, `--blend_in_memory` replaces stages 1 and 2 (or
+`--blend_in_memory` replaces stages 1 and 2 (or
 `blend_and_finalize`) with one command. Instead of writing every patch's logits and reading
 them back, `predict` keeps the two running sums the blend needs, sum(w * logits) and sum(w),
-over the region the patches cover, and writes the finalized output when inference ends:
+where patches are still to come, and writes each finalized output chunk once the last patch that
+overlaps it is done:
 
 ```bash
 vesuvius.predict --model_path /path/to/model \
@@ -114,10 +115,12 @@ The output has the same shape, chunks, dtype and values as
 written. Where patches overlap, the float32 sums are added in patch order rather than in the
 order the chunked blend visits them, so a voxel can occasionally differ by one uint8 step.
 
-Memory: `(num_classes + 1) * 4` bytes per voxel of the region the patches cover, which is the
-bbox grown by up to one patch on each side. For a 512³ bbox and the 2-class m7 surface model
-(192³ patches) that region is 862 × 863 × 863 voxels, 7.2 GiB. `predict` checks this against the
-available memory before inference starts.
+Memory: `(num_classes + 1) * 4` bytes per voxel of the blocks (half a patch wide, when that divides
+the output chunk) that patches have reached and not yet left behind, plus the finished values of
+output chunks still incomplete. Patches run in Z, Y, X order, so this grows with the Y and X size of
+the region but not with its Z size: a little more than one patch of Z slices. `predict` prints the
+most it can need, which is when no patch is empty, and checks it against the available memory before
+inference starts. If a run is interrupted, the output holds only the chunks finished so far.
 
 With `--num_parts N --part_id I`, each part blends one Z slab of that region instead: the chunk
 rows the patches cover are divided between the parts (the same chunk-row split
@@ -126,9 +129,8 @@ including the ones that start in the slab below, and writes only the chunks of i
 are independent jobs writing disjoint chunks of the same output. Part 0 creates the output before
 inference; the others wait for it before starting inference. No part recreates the array when it
 finishes, so they can finish in any order and together write exactly what a single process would.
-Memory per part is
-`(num_classes + 1) * 4` bytes per voxel of its slab, so more parts need less RAM each; the cost is
-that a patch crossing a slab boundary is run by both parts.
+Parts are for sharing the work between jobs: they save memory only when their slabs are thinner than
+a patch, and a patch crossing a slab boundary is run by both parts.
 
 Split in-memory runs require `--blend_run_id`: generate it once and pass the same value to every
 part, including jobs submitted separately on other machines. Use a **new ID for every fresh run**.

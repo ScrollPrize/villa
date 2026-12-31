@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import sys
+import time
 from pathlib import Path
+from threading import Event
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -27,13 +30,13 @@ def _patches(num_classes):
     return coords, logits
 
 
-def _write_parts(parent: Path, coords, logits):
+def _write_parts(parent: Path, coords, logits, volume=VOLUME):
     """The two stores vesuvius.predict writes for one part."""
     store = ZarrWriter.create(parent / "logits_part_0.zarr", shape=logits.shape,
                               chunks=(1, logits.shape[1], *PATCH), dtype=np.float16, skip_empty=True)
     store[:] = logits
     store.attrs["patch_size"] = list(PATCH)
-    store.attrs["original_volume_shape"] = list(VOLUME)
+    store.attrs["original_volume_shape"] = list(volume)
     coords_store = ZarrWriter.create(parent / "coordinates_part_0.zarr", shape=coords.shape,
                                      chunks=coords.shape, dtype=np.int32)
     coords_store[:] = coords
@@ -65,6 +68,9 @@ def test_in_memory_blend_matches_blend_and_finalize(tmp_path: Path, num_classes,
                             verbose=False, finalize_config=finalize_config)
 
     blender = InMemoryBlender(coords, PATCH, num_classes, VOLUME)
+    in_memory = tmp_path / "in_memory.zarr"
+    blender.prepare_output(str(in_memory), chunk_size=(12, 12, 12),
+                           finalize_config=finalize_config, verbose=False)
     if through_writer:
         with BoundedPatchWriter(blender, max_workers=1, max_inflight=4) as writer:
             for index, patch in enumerate(logits):
@@ -72,10 +78,7 @@ def test_in_memory_blend_matches_blend_and_finalize(tmp_path: Path, num_classes,
     else:
         for index, patch in enumerate(logits):
             blender.add(index, patch)
-    in_memory = tmp_path / "in_memory.zarr"
-    blender.prepare_output(str(in_memory), chunk_size=(12, 12, 12),
-                           finalize_config=finalize_config, verbose=False)
-    blender.write(str(in_memory), chunk_size=(12, 12, 12), finalize_config=finalize_config, verbose=False)
+    blender.write(verbose=False)
 
     assert blender.patches_skipped_empty == 1
     expected, actual = _read(staged), _read(in_memory)
@@ -90,10 +93,10 @@ def test_in_memory_blend_covers_only_the_patch_extent(tmp_path: Path) -> None:
     assert InMemoryBlender.required_bytes(coords, PATCH, 2, VOLUME) == 3 * 4 * 16 ** 3
 
     blender = InMemoryBlender(coords, PATCH, 2, VOLUME)
-    blender.add(0, np.ones((2, *PATCH), dtype=np.float16))
     out = tmp_path / "out.zarr"
     blender.prepare_output(str(out), finalize_config=FinalizeConfig(mode="binary"), verbose=False)
-    blender.write(str(out), finalize_config=FinalizeConfig(mode="binary"), verbose=False)
+    blender.add(0, np.ones((2, *PATCH), dtype=np.float16))
+    blender.write(verbose=False)
     result = _read(out)
     assert result.shape == (1, *VOLUME)
     assert result[0, 8:24, 8:24, 8:24].min() > 0
@@ -139,6 +142,14 @@ def test_main_passes_in_memory_blend_settings(monkeypatch: pytest.MonkeyPatch, t
     assert config["finalize_config"].threshold == 0.3
 
 
+def test_main_says_that_a_failed_blend_is_incomplete(monkeypatch, tmp_path: Path, capsys) -> None:
+    output = str(tmp_path / "blended.zarr")
+    monkeypatch.setattr(inference, "Inferer", lambda **kwargs: SimpleNamespace(infer=lambda: None))
+    monkeypatch.setattr(sys, "argv", ["vesuvius.predict", *_required_args(tmp_path), "--blend_in_memory", output])
+    assert inference.main() == 1
+    assert f"{output} is incomplete" in capsys.readouterr().out
+
+
 def test_main_passes_parts_with_blend_in_memory(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     captured = {}
     output = str(tmp_path / "blended.zarr")
@@ -170,15 +181,15 @@ def _blend_in_parts(coords, logits, num_classes, num_parts, out, chunk, finalize
         z_range = part_z_range(coords, PATCH, VOLUME, chunk[0], num_parts, part)
         keep = patches_in_z_range(coords, PATCH[0], z_range)
         blender = InMemoryBlender(coords[keep], PATCH, num_classes, VOLUME, z_range=z_range)
-        for local, index in enumerate(keep):
-            blender.add(local, logits[index])
         blender.prepare_output(str(out), chunk_size=chunk, finalize_config=finalize_config, verbose=False,
                                create=part == 0, part_id=part, run_id="test-run")
+        for local, index in enumerate(keep):
+            blender.add(local, logits[index])
         slabs.append(z_range)
         blenders.append(blender)
     # Part 0 finishing last must not erase any of the earlier writes.
     for blender in reversed(blenders):
-        blender.write(str(out), chunk_size=chunk, finalize_config=finalize_config, verbose=False)
+        blender.write(verbose=False)
     return slabs
 
 
@@ -349,3 +360,147 @@ def test_main_rejects_invalid_blend_initialization(monkeypatch, tmp_path, extra_
     with pytest.raises(SystemExit) as exc:
         inference.main()
     assert exc.value.code == 2
+
+
+def _blend_both_ways(tmp_path, coords, logits, volume, chunk, finalize_config):
+    """The output of the staged blend and of the in-memory one, and the blender's peak bytes."""
+    parent = tmp_path / "parts"
+    parent.mkdir()
+    num_classes = logits.shape[1]
+    _write_parts(parent, coords, logits, volume)
+    staged = tmp_path / "staged.zarr"
+    merge_inference_outputs(str(parent), str(staged), chunk_size=chunk, num_workers=1, verbose=False,
+                            finalize_config=finalize_config)
+    blender = InMemoryBlender(coords, PATCH, num_classes, volume)
+    out = tmp_path / "in_memory.zarr"
+    blender.prepare_output(str(out), chunk_size=chunk, finalize_config=finalize_config, verbose=False)
+    peak = 0
+    for index, patch in enumerate(logits):
+        blender.add(index, patch)
+        held = [array for sums in blender._sums.values() for array in sums]
+        held += [values for values, _, _ in blender._finished.values()]
+        peak = max(peak, sum(array.nbytes for array in held))
+    blender.write(verbose=False)
+    assert not blender._sums and not blender._finished
+    return _read(staged), _read(out), peak
+
+
+@pytest.mark.parametrize("chunk", [None, (8, 8, 8), (16, 24, 8), (12, 12, 12)])
+@pytest.mark.parametrize(
+    ("num_classes", "finalize_config"),
+    [
+        (1, FinalizeConfig(mode="binary")),  # a voxel no patch covered is 0.5 here, not background
+        (2, FinalizeConfig(mode="binary")),
+        (3, FinalizeConfig(mode="multiclass")),
+        (3, FinalizeConfig(mode="multiclass", threshold=0.5)),
+        (4, FinalizeConfig(mode="binary", is_multi_task=True, target_info={
+            "ink": {"start_channel": 0, "end_channel": 2}, "sheet": {"start_channel": 2, "end_channel": 4}})),
+        (2, None),
+    ],
+)
+def test_blending_by_blocks_matches_blend_and_finalize(tmp_path: Path, num_classes, finalize_config, chunk) -> None:
+    # Most patches are empty, so chunks end up covered in part or not at all, and some are uniform.
+    coords, logits = _patches(num_classes)
+    rng = np.random.default_rng(1)
+    logits[rng.random(len(logits)) < 0.8] = 0
+    logits[-1] = 1.5
+    expected, actual, _ = _blend_both_ways(tmp_path, coords, logits, VOLUME, chunk, finalize_config)
+    assert expected.any()
+    np.testing.assert_array_equal(actual, expected)
+
+
+def test_memory_follows_the_window_not_the_volume(tmp_path: Path) -> None:
+    volume = (128, 40, 40)
+    coords = np.array([(z, y, x) for z in range(0, 113, 8) for y in range(0, 25, 8) for x in range(0, 25, 8)])
+    logits = np.random.default_rng(0).normal(0.0, 3.0, (len(coords), 2, *PATCH)).astype(np.float16)
+    expected, actual, peak = _blend_both_ways(tmp_path, coords, logits, volume, None, FinalizeConfig(mode="binary"))
+    np.testing.assert_array_equal(actual, expected)
+    whole_region = 3 * 4 * int(np.prod(volume))
+    assert peak <= InMemoryBlender.required_bytes(coords, PATCH, 2, volume) < whole_region / 4
+
+
+def test_patches_may_be_left_out_but_not_come_late(tmp_path: Path) -> None:
+    coords, logits = _patches(2)
+    blender = InMemoryBlender(coords, PATCH, 2, VOLUME)
+    with pytest.raises(RuntimeError, match="prepare_output"):
+        blender.add(0, logits[0])
+    blender.prepare_output(str(tmp_path / "out.zarr"), verbose=False)
+    blender.add(len(coords) - 1, logits[-1])
+    with pytest.raises(ValueError, match="index order"):
+        blender.add(0, logits[0])
+
+
+def test_memory_bound_holds_when_patches_are_left_out(tmp_path: Path) -> None:
+    volume = (64, 16, 16)
+    coords = np.array([(z, 0, 0) for z in range(0, 49, 8)])
+    blender = InMemoryBlender(coords, PATCH, 2, volume)
+    blender.prepare_output(str(tmp_path / "out.zarr"), verbose=False)
+    held = []
+    accumulate = blender._accumulate
+
+    def measured(*args):
+        accumulate(*args)
+        held.append(sum(array.nbytes for sums in blender._sums.values() for array in sums)
+                    + sum(values.nbytes for values, _, _ in blender._finished.values()))
+
+    blender._accumulate = measured
+    for index in (0, 4):
+        blender.add(index, np.ones((2, *PATCH), dtype=np.float16))
+    assert max(held) <= InMemoryBlender.required_bytes(coords, PATCH, 2, volume)
+
+
+def test_chunks_without_weight_are_not_written(tmp_path: Path) -> None:
+    # A narrow Gaussian is exactly 0 near the patch border, also where the logits are not finite.
+    out = tmp_path / "out.zarr"
+    blender = InMemoryBlender([(0, 0, 0)], PATCH, 2, PATCH, sigma_scale=100)
+    blender.prepare_output(str(out), chunk_size=(4, 4, 4), verbose=False)
+    blender.add(0, np.full((2, *PATCH), np.nan, dtype=np.float16))
+    blender.write(verbose=False)
+    assert not (out / "0.0.0.0").exists() and (out / "0.2.2.2").exists()
+
+
+@pytest.mark.parametrize("stage", ["_accumulate", "_finish"])
+def test_a_failed_patch_stops_queued_patches(tmp_path: Path, monkeypatch, stage) -> None:
+    coords, logits = _patches(2)
+    out = tmp_path / "out.zarr"
+    blender = InMemoryBlender(coords, PATCH, 2, VOLUME)
+    blender.prepare_output(str(out), finalize_config=FinalizeConfig(mode="binary"), verbose=False)
+
+    step = getattr(blender, stage)
+
+    def fail(*args):
+        step(*args)
+        raise MemoryError
+
+    with monkeypatch.context() as patched, pytest.raises(MemoryError):
+        patched.setattr(blender, stage, fail)
+        for index, patch in enumerate(logits):
+            blender.add(index, patch)
+    written = _read(out)
+    with pytest.raises(RuntimeError, match="earlier error"):
+        blender.add(len(coords) - 1, logits[-1])
+    with pytest.raises(RuntimeError, match="earlier error"):
+        blender.write(verbose=False)
+    np.testing.assert_array_equal(_read(out), written)
+
+
+@pytest.mark.parametrize("flush", [False, True])
+def test_a_failed_write_waits_for_other_chunks(tmp_path: Path, monkeypatch, flush) -> None:
+    coords = [(0, 0, 0)] * (2 if flush else 1)
+    blender = InMemoryBlender(coords, PATCH, 1, PATCH)
+    blender.prepare_output(str(tmp_path / "out.zarr"), chunk_size=(8, 16, 16), num_workers=2, verbose=False)
+    started, finished = Event(), Event()
+
+    def write(store, key, data):
+        if key[1].start == 0:
+            assert started.wait(5)
+            raise OSError("disk full")
+        started.set()
+        time.sleep(0.05)
+        finished.set()
+
+    monkeypatch.setattr(ZarrWriter, "__setitem__", write)
+    with pytest.raises(OSError, match="disk full"):
+        blender.add(0, np.ones((1, *PATCH), dtype=np.float16))
+        blender.write(verbose=False)
+    assert finished.is_set()
