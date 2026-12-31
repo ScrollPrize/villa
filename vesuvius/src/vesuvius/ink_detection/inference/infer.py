@@ -49,6 +49,7 @@ from vesuvius.ink_detection.volume_io import (
     select_volume_level,
 )
 from vesuvius.utils.cli import HyphenUnderscoreParser
+from vesuvius.utils.dataloader_workers import keep_worker_descriptors_private
 
 
 
@@ -1374,6 +1375,7 @@ def infer_single_zarr(
             persistent_workers=True,
             prefetch_factor=args.prefetch_factor,
             multiprocessing_context="spawn",
+            worker_init_fn=keep_worker_descriptors_private,
         )
     if args.loader_threads > 0:
         loader = ThreadedBatchLoader(

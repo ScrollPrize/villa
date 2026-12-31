@@ -51,6 +51,7 @@ from vesuvius.ink_detection.volume_io import (
     read_bboxes_with_padding,
 )
 from vesuvius.utils.cli import HyphenUnderscoreParser
+from vesuvius.utils.dataloader_workers import keep_worker_descriptors_private
 
 
 LOGGER = logging.getLogger("vesuvius.ink_detection.inference.infer_full3d_tifxyz")
@@ -951,6 +952,7 @@ def run_native_inference(
             persistent_workers=True,
             prefetch_factor=int(args.prefetch_factor),
             multiprocessing_context="spawn",
+            worker_init_fn=keep_worker_descriptors_private,
         )
     loader = DataLoader(**loader_kwargs)
     accumulator = ChunkAccumulator3D(
