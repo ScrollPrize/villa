@@ -22,6 +22,7 @@ from vesuvius.ink_detection.inference.infer import (
     compute_chunk_contribution_counts,
     compute_equal_length_mirror_axes,
     compute_importance_map_2d,
+    compute_nonempty_mask_from_lowres_array,
     flat_preprocessing_from_config,
     infer_folder,
     iter_blocks,
@@ -71,6 +72,33 @@ def test_pyramid_substitution_and_mask_alignment_warn_factually(tmp_path, caplog
     assert mask.shape == (3, 2)
     assert "Requested input level 0 was not found; using level 1" in caplog.text
     assert "Mask shape (2, 3) did not match Zarr shape (3, 2)" in caplog.text
+
+
+@pytest.mark.parametrize("depth_first", [True, False])
+def test_occupancy_scan_reads_one_chunk_row_at_a_time(tmp_path, depth_first):
+    values = np.zeros((3, 10, 7), dtype=np.uint8)
+    values[0, 0, 0] = values[1, 4, 3] = values[2, 9, 6] = 1
+    chunks = (3, 4, 4)
+    if not depth_first:
+        values, chunks = values.transpose(1, 2, 0), (4, 4, 3)
+    path = tmp_path / "volume.zarr"
+    create_group(path).create_array("0", shape=values.shape, chunks=chunks, dtype="u1")[:] = values
+    array = open_group(path)["0"]
+    row_axis = 1 if depth_first else 0
+    rows_read = []
+
+    class RecordingArray:
+        shape, chunks = array.shape, array.chunks
+
+        def __getitem__(self, key):
+            block = np.asarray(array[key])
+            rows_read.append(block.shape[row_axis])
+            return block
+
+    occupancy = compute_nonempty_mask_from_lowres_array(RecordingArray())
+
+    np.testing.assert_array_equal(occupancy, values.any(axis=0 if depth_first else 2))
+    assert rows_read == [4, 4, 2]
 
 
 def test_flat_preprocessing_accepts_exact_training_contracts():
