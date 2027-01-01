@@ -3,10 +3,11 @@ from __future__ import annotations
 
 import numpy as np
 import pytest
-import zarr
 
 from vesuvius.models.datasets import intensity_properties as ip
 from vesuvius.models.datasets import intensity_sampling as isamp
+
+zarr = pytest.importorskip("zarr")
 
 
 class _CountingZarr:
@@ -88,6 +89,70 @@ def test_sparse_foreground_fallback_never_loads_full_volume(tmp_path):
     expected_set = {float(img_data[1, 2, 3]), float(img_data[10, 11, 12])}
     assert len(vals) == 20
     assert set(vals).issubset(expected_set)
+
+
+def _store(path, data, chunks):
+    z = zarr.open_array(str(path), mode="w", shape=data.shape, chunks=chunks, dtype=data.dtype)
+    z[:] = data
+    return z
+
+
+def _one_proposal_at_a_time(img, lbl, num_samples):
+    """Reference for the batched sampler: draw a voxel, keep it if labelled, stop at the quota."""
+    rs = np.random.RandomState(1234)
+    sampled = []
+    for _ in range(max(num_samples * 20, 20000)):
+        if len(sampled) == num_samples:
+            break
+        at = tuple(int(rs.randint(0, dim)) for dim in lbl.shape)
+        if lbl[at] > 0:
+            sampled.append(float(img[at]))
+    return sampled
+
+
+def test_foreground_quota_is_not_filled_from_the_first_chunk(tmp_path):
+    # Two equal, fully labelled chunks; the image value tells which chunk a sample came from.
+    img_data = np.zeros((16, 16, 32), dtype=np.uint8)
+    img_data[..., 16:] = 1
+    lbl_data = np.ones_like(img_data)
+    img_z = _store(tmp_path / "img.zarr", img_data, (16, 16, 16))
+    lbl_z = _store(tmp_path / "lbl.zarr", lbl_data, (16, 16, 16))
+
+    vals = ip._sample_foreground_from_zarr(img_z, lbl_z, num_samples=1024, vol_idx=0)
+
+    assert vals == _one_proposal_at_a_time(img_data, lbl_data, 1024)
+    assert 400 < sum(vals) < 624
+
+
+@pytest.mark.parametrize("num_samples", [150, 1024, 6000])
+@pytest.mark.parametrize("shape, img_chunks, lbl_chunks", [
+    ((20, 22, 24), (12, 12, 12), (8, 8, 8)),
+    ((60, 70), (32, 32), (25, 25)),
+])
+def test_foreground_matches_one_proposal_at_a_time(tmp_path, shape, img_chunks, lbl_chunks, num_samples):
+    rng = np.random.default_rng(3)
+    img_data = rng.integers(0, 256, size=shape, dtype=np.uint8)
+    lbl_data = (rng.random(shape) < 0.3).astype(np.uint8)
+    img_w = _CountingZarr(_store(tmp_path / "img.zarr", img_data, img_chunks), forbid_full_slice=True)
+    lbl_w = _CountingZarr(_store(tmp_path / "lbl.zarr", lbl_data, lbl_chunks), forbid_full_slice=True)
+
+    vals = ip._sample_foreground_from_zarr(img_w, lbl_w, num_samples=num_samples, vol_idx=0)
+
+    assert len(vals) == num_samples
+    assert vals == _one_proposal_at_a_time(img_data, lbl_data, num_samples)
+
+
+def test_sparse_foreground_fallback_matches_full_volume_sampling(tmp_path):
+    rng = np.random.default_rng(13)
+    img_data = rng.integers(0, 256, size=(32, 32, 32), dtype=np.uint8)
+    lbl_data = np.zeros_like(img_data)
+    lbl_data.reshape(-1)[rng.choice(lbl_data.size, size=40, replace=False)] = 1
+    img_w = _CountingZarr(_store(tmp_path / "img.zarr", img_data, (12, 12, 12)), forbid_full_slice=True)
+    lbl_w = _CountingZarr(_store(tmp_path / "lbl.zarr", lbl_data, (16, 16, 16)), forbid_full_slice=True)
+
+    vals = ip._sample_foreground_from_zarr(img_w, lbl_w, num_samples=200, vol_idx=0)
+
+    assert vals == ip._sample_foreground_from_numpy(img_data, lbl_data, 200)
 
 
 @pytest.mark.parametrize("seed", [0, 1, 2])

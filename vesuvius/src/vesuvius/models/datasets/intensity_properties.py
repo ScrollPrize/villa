@@ -109,14 +109,21 @@ def _chunk_shape(arr) -> Tuple[int, ...]:
     return tuple(max(1, int(c)) for c in chunks)
 
 
-def _sample_coords_grouped(zarr_array, coords: Tuple[np.ndarray, ...], vol_idx: int) -> Tuple[List[float], int]:
-    """Read each touched Zarr chunk at most once and gather sampled values."""
+def _read_coords_grouped(zarr_array, coords: Tuple[np.ndarray, ...], vol_idx: int,
+                         quiet: bool = False) -> Tuple[np.ndarray, np.ndarray]:
+    """Read each touched Zarr chunk at most once.
+
+    Returns ``(values, valid)`` in the order of ``coords``; samples in a chunk that
+    cannot be read have ``valid=False``. ``quiet`` skips any read error silently.
+    """
     shape = zarr_array.shape
     ndim = len(shape)
     chunks = _chunk_shape(zarr_array)
     n = len(coords[0])
+    out = np.empty(n, dtype=np.float64)
+    valid = np.ones(n, dtype=bool)
     if n == 0:
-        return [], 0
+        return out, valid
 
     grid = tuple((s + c - 1) // c for s, c in zip(shape, chunks))
     keys = tuple(coord // c for coord, c in zip(coords, chunks))
@@ -131,8 +138,6 @@ def _sample_coords_grouped(zarr_array, coords: Tuple[np.ndarray, ...], vol_idx: 
     starts = np.concatenate(([0], splits))
     ends = np.concatenate((splits, [n]))
 
-    out = np.empty(n, dtype=np.float64)
-    valid = np.ones(n, dtype=bool)
     for s, e in zip(starts, ends):
         idxs = order[s:e]
         i0 = int(idxs[0])
@@ -142,16 +147,22 @@ def _sample_coords_grouped(zarr_array, coords: Tuple[np.ndarray, ...], vol_idx: 
         )
         try:
             block = np.asarray(zarr_array[slices])
-        except (ValueError, IndexError) as exc:
-            print(f"Warning: Skipping {len(idxs)} sample(s) in volume {vol_idx} chunk {slices} due to error: {exc}")
+        except Exception as exc:
+            if not quiet:
+                if not isinstance(exc, (ValueError, IndexError)):
+                    raise
+                print(f"Warning: Skipping {len(idxs)} sample(s) in volume {vol_idx} chunk {slices} due to error: {exc}")
             valid[idxs] = False
             continue
         local = tuple(coord[idxs] - sl.start for coord, sl in zip(coords, slices))
         out[idxs] = block[local]
+    return out, valid
 
-    if valid.all():
-        return out.tolist(), n
-    return out[valid].tolist(), int(valid.sum())
+
+def _sample_coords_grouped(zarr_array, coords: Tuple[np.ndarray, ...], vol_idx: int) -> Tuple[List[float], int]:
+    """Gather the sampled values that could be read, in the order of ``coords``."""
+    values, valid = _read_coords_grouped(zarr_array, coords, vol_idx)
+    return values[valid].tolist(), int(valid.sum())
 
 
 def sample_from_zarr_with_progress(zarr_array, num_samples, vol_idx):
@@ -348,86 +359,63 @@ def _sample_foreground_from_zarr(img_zarr, lbl_zarr, num_samples: int, vol_idx: 
     """
     Sample foreground intensities (label > 0) from zarr arrays without loading entire arrays.
 
-    Strategy: chunk-grouped random coordinate proposals with acceptance where lbl > 0,
-    followed by a bounded-memory chunk-by-chunk scan if acceptance is too low.
+    Strategy: random coordinate proposals accepted where lbl > 0, evaluated a batch at a
+    time with one read per touched chunk, followed by a chunk-by-chunk scan of the label
+    if acceptance is too low. Samples are kept in proposal order, so they do not depend on
+    the chunk layout or the batch size.
     """
-    shape = lbl_zarr.shape
+    shape = tuple(lbl_zarr.shape)
+    img_shape = tuple(img_zarr.shape)
     ndim = len(shape)
     if ndim not in (2, 3):
         raise ValueError(f"Unsupported label dimensionality: {ndim}")
 
-    chunks = _chunk_shape(lbl_zarr)
     rs = np.random.RandomState(1234)
     sampled: List[float] = []
     max_trials = max(num_samples * 20, 20000)
-    batch_size = min(4096, max_trials)
     trials = 0
+    batch = num_samples
     use_progress = num_samples > 10000
     pbar = tqdm(total=num_samples, desc=f"Sampling fg zarr vol {vol_idx}", leave=False) if use_progress else None
 
-    grid = tuple((s + c - 1) // c for s, c in zip(shape, chunks))
-    while len(sampled) < num_samples and trials < max_trials:
-        bc = min(batch_size, max_trials - trials)
-        trials += bc
-        coords = tuple(rs.randint(0, dim, size=bc) for dim in shape)
-        keys = tuple(coord // c for coord, c in zip(coords, chunks))
-        if ndim == 2:
-            cid = keys[0] * grid[1] + keys[1]
-        else:
-            cid = (keys[0] * grid[1] + keys[1]) * grid[2] + keys[2]
-        order = np.argsort(cid, kind='stable')
-        scid = cid[order]
-        splits = np.flatnonzero(np.diff(scid)) + 1
-        starts = np.concatenate(([0], splits))
-        ends = np.concatenate((splits, [bc]))
-
-        for s, e in zip(starts, ends):
-            if len(sampled) >= num_samples:
-                break
-            idxs = order[s:e]
-            i0 = int(idxs[0])
-            slices = tuple(
-                slice(int(k[i0] * c), min(int((k[i0] + 1) * c), dim))
-                for k, c, dim in zip(keys, chunks, shape)
-            )
-            try:
-                lbl_blk = np.asarray(lbl_zarr[slices])
-                local = tuple(coord[idxs] - sl.start for coord, sl in zip(coords, slices))
-                hit_mask = lbl_blk[local] > 0
-                if not hit_mask.any():
-                    continue
-                img_blk = np.asarray(img_zarr[slices])
-                vals = img_blk[tuple(ax[hit_mask] for ax in local)].astype(np.float64)
-            except Exception:
-                continue
-            need = num_samples - len(sampled)
-            take = vals[:need].tolist()
-            sampled.extend(take)
-            if pbar:
-                pbar.update(len(take))
+    while len(img_shape) == ndim and len(sampled) < num_samples and trials < max_trials:
+        batch = min(max(batch, 4096), 262144, max_trials - trials)
+        trials += batch
+        # One row per trial: the same draws as one randint call per axis per trial.
+        points = rs.randint(0, shape, size=(batch, ndim))
+        labels, valid = _read_coords_grouped(lbl_zarr, tuple(points.T), vol_idx, quiet=True)
+        hits = points[valid & (labels > 0)]
+        if img_shape != shape:
+            hits = hits[(hits < img_shape).all(axis=1)]
+        values, valid = _read_coords_grouped(img_zarr, tuple(hits.T), vol_idx, quiet=True)
+        # Cut in proposal order; cutting while walking the chunks would keep only the first ones.
+        accepted = values[valid][:num_samples - len(sampled)].tolist()
+        sampled.extend(accepted)
+        if pbar:
+            pbar.update(len(accepted))
+        # Next batch: what the acceptance so far says is still needed, plus 10%.
+        remaining = num_samples - len(sampled)
+        batch = remaining * trials * 11 // (10 * len(sampled)) if sampled else max_trials
 
     if pbar:
         pbar.close()
 
-    # Bounded-memory chunk-by-chunk fallback when acceptance is too low.
-    if len(sampled) < max(100, int(0.1 * num_samples)):
+    # Chunk-by-chunk fallback when acceptance is too low: the same voxels as
+    # _sample_foreground_from_numpy on the full arrays, without loading them.
+    if len(sampled) < max(100, int(0.1 * num_samples)) and img_shape == shape:
         try:
-            fg_chunks = []
-            for slices in _iter_chunk_slices(shape, chunks):
-                lbl_blk = np.asarray(lbl_zarr[slices])
-                rel = np.argwhere(lbl_blk > 0)
-                if rel.size == 0:
-                    continue
-                origins = np.array([sl.start for sl in slices], dtype=np.int64)
-                fg_chunks.append(rel + origins)
-            if fg_chunks:
-                fg_idx = np.concatenate(fg_chunks, axis=0)
-                replace = len(fg_idx) < num_samples
-                sel = rs.choice(len(fg_idx), size=num_samples, replace=replace)
-                picked = fg_idx[sel]
-                picked_coords = tuple(picked[:, axis] for axis in range(ndim))
-                sampled, _ = _sample_coords_grouped(img_zarr, picked_coords, vol_idx)
+            fg_flat = []
+            for slices in _iter_chunk_slices(shape, _chunk_shape(lbl_zarr)):
+                rel = np.nonzero(np.asarray(lbl_zarr[slices]) > 0)
+                if rel[0].size:
+                    fg_flat.append(np.ravel_multi_index(tuple(r + sl.start for r, sl in zip(rel, slices)), shape))
+            if fg_flat:
+                fg_idx = np.sort(np.concatenate(fg_flat))  # C order, as np.argwhere gives
+                sel = np.random.RandomState(1234).choice(
+                    len(fg_idx), size=num_samples, replace=len(fg_idx) < num_samples)
+                sampled, _ = _sample_coords_grouped(img_zarr, np.unravel_index(fg_idx[sel], shape), vol_idx)
         except Exception:
+            # Return whatever we have
             pass
     return sampled
 
