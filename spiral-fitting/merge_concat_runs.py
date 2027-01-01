@@ -114,6 +114,10 @@ def save_tifxyz(pts, out_winding_dir, step_size, voxel_um, source, layout_metada
     `pts` is (H,W,3) in x,y,z order with -1 for invalid, in the layout
     `layout_metadata` records. A new surface receives a fresh random UUID."""
     os.makedirs(out_winding_dir, exist_ok=True)
+    # A mask.tif left by an earlier surface here would hide vertices of this one.
+    mask_path = os.path.join(out_winding_dir, "mask.tif")
+    if os.path.exists(mask_path):
+        os.remove(mask_path)
     tifffile.imwrite(os.path.join(out_winding_dir, "x.tif"), pts[..., 0].astype(np.float32))
     tifffile.imwrite(os.path.join(out_winding_dir, "y.tif"), pts[..., 1].astype(np.float32))
     tifffile.imwrite(os.path.join(out_winding_dir, "z.tif"), pts[..., 2].astype(np.float32))
