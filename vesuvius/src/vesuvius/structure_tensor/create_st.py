@@ -12,6 +12,7 @@ from vc_reader.reader import ZarrWriter, create_group, open_zarr
 
 from vesuvius.models.run.inference import Inferer
 from vc_reader.torch import structure_tensor
+from .st_metal import compute_eigenvectors_metal, st_metal_available
 from .vf_format import zarr_codec
 
 def _ceildiv(a: int, b: int) -> int:
@@ -335,7 +336,10 @@ class StructureTensorInferer(Inferer, nn.Module):
                 processed_count += batch_size
                 self.current_patch_write_index = processed_count
 
-        torch.cuda.empty_cache()
+        if torch.device(self.device).type == "cuda":
+            torch.cuda.empty_cache()
+        elif torch.device(self.device).type == "mps":
+            torch.mps.empty_cache()
 
         if self.verbose:
             print(f"Written {self.current_patch_write_index}/{total} patches.")
@@ -408,6 +412,11 @@ def _eigh_and_sanitize(M: torch.Tensor):
 
 
 def _compute_eigenvectors_impl(block: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    if st_metal_available(block):
+        return compute_eigenvectors_metal(block)
+    if block.device.type == "mps":
+        w_cpu, v_cpu = _compute_eigenvectors_impl(block.cpu())
+        return w_cpu.to(block.device), v_cpu.to(block.device)
     _, dz, dy, dx = block.shape
     N = dz * dy * dx
 
@@ -567,7 +576,12 @@ def _finalize_structure_tensor_torch(
     # Dataset & DataLoader
     # Resolve device (backward compatible default)
     if device is None:
-        device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+        if torch.cuda.is_available():
+            device = torch.device('cuda')
+        elif torch.backends.mps.is_available():
+            device = torch.device('mps')
+        else:
+            device = torch.device('cpu')
     else:
         device = torch.device(device)
     
@@ -630,6 +644,8 @@ def _finalize_structure_tensor_torch(
         del block, eigvals_block_gpu, eigvecs_block_gpu, v_corrected
         if device.type == "cuda":
             torch.cuda.empty_cache()
+        elif device.type == "mps":
+            torch.mps.empty_cache()
 
         # ---------- Write OME-style outputs (downsampled + quantized) ----------
         if ome_out:
@@ -757,7 +773,7 @@ def main():
 
     # Other arguments
     parser.add_argument('--device', type=str, default='cuda', 
-                        help='Device to use (cuda, cpu)')
+                        help='Device to use (cuda, mps, cpu)')
     parser.add_argument('--verbose', action='store_true', 
                         help='Enable verbose output')
     parser.add_argument('--zarr-compressor', type=str, default='zstd',
