@@ -1,12 +1,14 @@
-// Grid meshing and the grid-space UV lift used by SLIM flattening.
+// Grid meshing, the grid-space UV lift used by SLIM flattening, and the rim of a mesh read back onto a grid.
 
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <doctest/doctest.h>
 
+#include "vc/core/util/QuadSurface.hpp"
 #include "vc/core/util/SurfaceMeshing.hpp"
 
 #include <filesystem>
 #include <fstream>
+#include <memory>
 
 using namespace vc::meshing;
 
@@ -174,4 +176,74 @@ TEST_CASE("readUvObj reads vertices, UVs and the first three corners of each fac
     std::filesystem::remove(path);
     UvMesh missing;
     CHECK_FALSE(readUvObj(path.string(), missing));
+}
+
+namespace {
+// The mesh vc_tifxyz2obj writes for a surface of scale 1/8.
+UvMesh exported(const cv::Mat_<cv::Vec3f>& points)
+{
+    const auto grid = meshGrid(points);
+    UvMesh mesh;
+    mesh.vertices = grid.positions;
+    for (const auto& cell : grid.cells) mesh.uvs.push_back({8.f * cell[1], 8.f * cell[0]});
+    for (const auto& f : grid.faces) mesh.faces.push_back({{f[0], f[1], f[2]}, {f[0], f[1], f[2]}});
+    return mesh;
+}
+
+// The grid vc_obj2tifxyz --tifxyz-source makes of that mesh.
+cv::Mat_<cv::Vec3f> imported(const UvMesh& mesh, float downsample = 1.f)
+{
+    UvGridRasterizer rasterizer;
+    rasterizer.setSrcScale({0.125f, 0.125f});
+    rasterizer.setUVDownsample(downsample);
+    rasterizer.setMesh(mesh.vertices, mesh.uvs, mesh.faces);
+    rasterizer.determineGridDimensions();
+    const std::unique_ptr<QuadSurface> surface(rasterizer.createQuadSurface());
+    return surface->rawPointsPtr()->clone();
+}
+
+const cv::Vec3f kInvalid(-1.f, -1.f, -1.f);
+
+// Whether the quads between columns c and c + 1 are all missing.
+bool open(const cv::Mat_<cv::Vec3f>& points, int c)
+{
+    for (int r = 0; r + 1 < points.rows; ++r)
+        if (points(r, c) != kInvalid && points(r, c + 1) != kInvalid && points(r + 1, c) != kInvalid &&
+            points(r + 1, c + 1) != kInvalid)
+            return false;
+    return true;
+}
+}
+
+TEST_CASE("UvGridRasterizer keeps the rim of an exported and edited grid")
+{
+    auto points = sheet(12, 9);
+    invalidate(points, 5, 4);
+    auto mesh = exported(points);
+    for (auto& v : mesh.vertices) v[2] += 3.f;  // the edit moves points, not UVs or faces
+
+    const auto back = imported(mesh);
+    REQUIRE(back.size() == points.size());
+    for (int r = 0; r < points.rows; ++r)
+        for (int c = 0; c < points.cols; ++c)
+            CHECK(back(r, c) == (r == 5 && c == 4 ? kInvalid : points(r, c) + cv::Vec3f(0.f, 0.f, 3.f)));
+}
+
+TEST_CASE("UvGridRasterizer leaves the gaps of a mesh open")
+{
+    // Two strips with an empty column between them. At half the density the
+    // samples on both sides of that column are neighbours.
+    auto points = sheet(7, 11);
+    for (int r = 0; r < points.rows; ++r) invalidate(points, r, 5);
+    auto mesh = exported(points);
+    const auto half = imported(mesh, 2.f);
+    REQUIRE(half.cols == 6);
+    CHECK(open(half, 2));
+
+    // The same strips, the right one moved beside the left one in UV space.
+    for (auto& uv : mesh.uvs)
+        if (uv[0] > 40.f) uv[0] -= 8.f;
+    const auto moved = imported(mesh);
+    REQUIRE(moved.cols == 10);
+    CHECK(open(moved, 4));
 }
