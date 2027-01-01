@@ -36,6 +36,7 @@ from vesuvius.ink_detection.training.dilation import (
     resolve_dilation_distances,
 )
 from vesuvius.ink_detection.models.input_padding import center_pad_input_depth
+from vesuvius.ink_detection.models.rocm_ink import enable_rocm_ink_kernels
 from vesuvius.ink_detection.training.metrics import BalancedAccuracy, Confusion
 from vesuvius.ink_detection.training.stitching import run_model_forward
 from vesuvius.ink_detection.types import ConfusionCounts, MetricBatch, SamplingPolicy
@@ -621,6 +622,8 @@ def _run_training(request: TrainingRequest) -> int:
             )
         loss = DeepSupervisionWrapper(loss, weights)
 
+    if config.ink.data.mode == "flat" and config.mixed_precision == "fp16":
+        enable_rocm_ink_kernels(model, accelerator.device)
     speed_up_3d_convs_on_mps(model, accelerator.device)
     model, optimizer, train_loader, val_loader = accelerator.prepare(
         model, optimizer, train_loader, val_loader
