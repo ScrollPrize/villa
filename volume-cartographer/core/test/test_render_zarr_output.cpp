@@ -171,6 +171,51 @@ TEST_CASE("vc_render_tifxyz writes, resumes and partitions a Zarr pyramid")
     }
 }
 
+TEST_CASE("a missing TIFF part leaves every slice available for retry")
+{
+    const char* renderer = std::getenv("VC_RENDER_TIFXYZ_BIN");
+    REQUIRE(renderer);
+    const auto root = fs::temp_directory_path() /
+                      ("vc-render-parts-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    fs::create_directories(root);
+    const auto merge = [&](const fs::path& dir, int parts) {
+        const auto command = std::string("\"") + renderer + "\" -g 0 --scale 1 --merge-tiff-parts --num-parts " +
+                             std::to_string(parts) + " --tif-output \"" + dir.string() + "\"";
+        return std::system(command.c_str());
+    };
+    // Two tile rows. The second worker has published only its first slice.
+    std::vector<std::uint8_t> top(256 * 16), bottom(top.size());
+    std::fill_n(top.begin(), 128 * 16, 42);
+    std::fill_n(bottom.begin() + 128 * 16, 128 * 16, 73);
+    const auto write = [&](const char* name, const auto& pixels) {
+        vcr::sources::writeTiff(root / name, pixels.data(), "|u1", 256, 16);
+    };
+    write("00.part0.tif", top);
+    write("00.part1.tif", bottom);
+    write("01.part0.tif", top);
+    CHECK(merge(root, 2) != 0);
+    CHECK_FALSE(fs::exists(root / "00.tif"));
+    CHECK_FALSE(fs::exists(root / "01.tif"));
+    for (const char* name : {"00.part0.tif", "00.part1.tif", "01.part0.tif"})
+        CHECK(fs::exists(root / name));
+
+    write("01.part1.tif", bottom);
+    write("01.part1.tif.tmp.12.34", top);
+    CHECK(merge(root / "absent", 2) != 0);
+    CHECK(merge(root, 2) == 0);
+    CHECK(fs::exists(root / "01.part1.tif.tmp.12.34"));
+    CHECK_FALSE(fs::exists(root / "01.part1.tif"));
+    CHECK(fs::exists(root / "00.tif"));
+    CHECK(fs::exists(root / "01.tif"));
+
+    // With three workers and two tile rows the last worker has no file.
+    write("02.part0.tif", top);
+    write("02.part1.tif", bottom);
+    CHECK(merge(root, 3) == 0);
+    CHECK(fs::exists(root / "02.tif"));
+    fs::remove_all(root);
+}
+
 TEST_CASE("vc_render_tifxyz exits non-zero when a remote volume cannot be read")
 {
     const char* renderer = std::getenv("VC_RENDER_TIFXYZ_BIN");
