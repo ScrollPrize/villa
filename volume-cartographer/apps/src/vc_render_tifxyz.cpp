@@ -58,6 +58,7 @@ static constexpr double kScaleTolerance = 0.10;
 static FILE* g_logFile = nullptr;       // non-null when --log-path active
 static std::string g_logPrefix;         // e.g. "[part 2/8] " — prepended when logging to file
 static bool g_flipNormals = false;      // negate surface normals (--flip-normals); reverses slice ordering along the normal
+static bool g_autoFlipNormals = false;  // choose --flip-normals per surface from its curvature (--auto-flip-normals)
 static bool g_logRunning = false;      // protected by g_logFlushMutex
 static std::mutex g_logFlushMutex;
 static std::condition_variable g_logFlushWake;
@@ -167,6 +168,17 @@ static void computeCanvasOrigin(const cv::Size& size, float& u0, float& v0)
     v0 = -0.5f * (size.height - 1.0f);
 }
 
+// The grid raster of the canvas pixels `pixels` of a `fullSize` canvas rendered at `renderScale`.
+static vcr::grid::Raster canvasRaster(const QuadSurface& surf, const cv::Size& fullSize, const cv::Rect& pixels,
+                                      float renderScale)
+{
+    float u0, v0;
+    computeCanvasOrigin(fullSize, u0, v0);
+    u0 += float(pixels.x);
+    v0 += float(pixels.y);
+    return surf.gridRaster(double(u0 / renderScale), double(v0 / renderScale), renderScale, pixels.size());
+}
+
 // Surface coordinates (working-level voxels, XYZ) to indices of the rendered
 // pyramid level: index = scale * c + offset per axis, from the two levels' placements.
 struct LevelMap {
@@ -192,6 +204,7 @@ static LevelMap mapToLevel(const vcr::zarr::LevelPlacement& working, const vcr::
 struct RenderSurface {
     cv::Mat_<cv::Vec3f> vertices;
     std::unique_ptr<vcr::grid::Surface> grid;
+    bool flipNormals = false;  // sample layers along the negated normal (--flip-normals, or --auto-flip-normals' choice)
 };
 
 static RenderSurface renderSurface(const QuadSurface& surf, vcr::grid::Interpolation interpolation, float scaleSeg,
@@ -223,10 +236,197 @@ static RenderSurface renderSurface(const QuadSurface& surf, vcr::grid::Interpola
         vcr::grid::Vertices{reinterpret_cast<const float*>(r.vertices.ptr()), r.vertices.rows, r.vertices.cols,
                             r.vertices.step1(), nullptr, valid.data()},
         std::move(options));
+    r.flipNormals = g_flipNormals;
     return r;
 }
 
-// A tile's layers at `offsets` along the (--flip-normals: negated) normal, linear or
+// Which way the rendered part of a surface faces the scroll centre, for --auto-flip-normals. The sheet wraps around
+// the umbilicus axis, so in each band of height along `axis` a circle fitted to the whole surface's positions (across
+// the axis) has its centre on the scroll's side; a local bend in the rendered part cannot move it. The grid cells
+// whose centres the rendered raster `crop` covers then vote on whether their normals point away from that centre, so
+// the evidence is measured geometry, not interpolated pixels. A band does not vote when its rendered normals are nearly
+// parallel (too flat to tell), when the surface covers less than kCurvedArc of the circle, or when a constant direction
+// explains the band's normals as well as the circle does (a local bend, or parts of the band facing opposite ways).
+struct ScrollSide {
+    std::size_t away = 0, toward = 0;  // sampled rendered cells whose normal points away from / toward the centre
+    std::size_t cellsPerSample = 1;    // grid cells each sample stands for (more than 1 only on very large crops)
+    int bands = 0, curvedBands = 0;
+};
+
+// The smallest stride that samples a rows x cols grid with at most maxPoints points.
+static int samplingStride(int rows, int cols, double maxPoints)
+{
+    int step = std::max(1, int(std::ceil(std::sqrt(double(rows) * double(cols) / maxPoints))));
+    while (double((rows + step - 1) / step) * double((cols + step - 1) / step) > maxPoints)
+        ++step;
+    return step;
+}
+
+static ScrollSide scrollSide(const vcr::grid::Surface& grid, const vcr::grid::Raster& crop, const cv::Vec3d& axis)
+{
+    constexpr double kCurvedArc = 15.0 * CV_PI / 180;
+    // Mean squared transverse component of unit normals on a uniform arc.
+    const double minSpread = (1.0 - std::sin(kCurvedArc) / kCurvedArc) / 2;
+    constexpr double kMaxPoints = 200000.0;
+    constexpr std::size_t kPointsPerBand = 2000;
+    constexpr std::size_t kMaxBands = 16;
+    constexpr double kInf = std::numeric_limits<double>::infinity();
+    ScrollSide side;
+    const auto& vertices = grid.vertices();
+    const int cellRows = vertices.rows - 1, cellCols = vertices.cols - 1;
+    const double det = crop.sx * crop.sy - crop.kx * crop.ky;
+    if (cellRows < 1 || cellCols < 1 || crop.width < 1 || crop.height < 1 || det == 0)
+        return side;
+
+    // Height along the axis, position and normal across it, at cell centres, sorted by height.
+    const cv::Vec3d a = cv::normalize(axis);
+    const cv::Vec3d e1 = cv::normalize(std::abs(a[0]) < 0.9 ? cv::Vec3d(1, 0, 0) - a * a[0] : cv::Vec3d(0, 1, 0) - a * a[1]);
+    const cv::Vec3d e2 = a.cross(e1);
+    struct Sample {
+        double h, x, y;
+        cv::Vec2d normal;
+    };
+    const auto samplesAt = [&](const std::vector<float>& xy) {
+        const std::size_t n = xy.size() / 2;
+        std::vector<float> xyz(3 * n), normals(3 * n);
+        grid.pointsAt(xy.data(), n, xyz.data(), normals.data());
+        std::vector<Sample> out;
+        out.reserve(n);
+        for (std::size_t i = 0; i < n; ++i) {
+            const cv::Vec3d p(xyz[3 * i], xyz[3 * i + 1], xyz[3 * i + 2]);
+            const cv::Vec3d q(normals[3 * i], normals[3 * i + 1], normals[3 * i + 2]);
+            if (std::isfinite(p.dot(p)) && std::isfinite(q.dot(q)))
+                out.push_back(Sample{p.dot(a), p.dot(e1), p.dot(e2), cv::Vec2d(q.dot(e1), q.dot(e2))});
+        }
+        std::sort(out.begin(), out.end(), [](const Sample& l, const Sample& r) { return l.h < r.h; });
+        return out;
+    };
+
+    // The whole surface fits the circles.
+    std::vector<float> xy;
+    const int fitStep = samplingStride(cellRows, cellCols, kMaxPoints);
+    for (int r = 0; r < cellRows; r += fitStep)
+        for (int c = 0; c < cellCols; c += fitStep) {
+            xy.push_back(float(c) + 0.5f);
+            xy.push_back(float(r) + 0.5f);
+        }
+    const std::vector<Sample> fit = samplesAt(xy);
+
+    // The cells whose centres fall on the rendered raster vote: invert the raster's pixel-to-grid map, and keep a
+    // cell when its centre lies within half a pixel of the raster.
+    const auto pixelOf = [&](double x, double y) {
+        x -= crop.x0;
+        y -= crop.y0;
+        return cv::Vec2d((x * crop.sy - y * crop.kx) / det, (y * crop.sx - x * crop.ky) / det);
+    };
+    const auto inCrop = [&](const cv::Vec2d& p) {
+        return p[0] >= -0.5 && p[0] < crop.width - 0.5 && p[1] >= -0.5 && p[1] < crop.height - 0.5;
+    };
+    double gx0 = kInf, gx1 = -kInf, gy0 = kInf, gy1 = -kInf;
+    for (const double i : {-0.5, crop.width - 0.5})
+        for (const double j : {-0.5, crop.height - 0.5}) {
+            const double x = crop.x0 + i * crop.sx + j * crop.kx, y = crop.y0 + i * crop.ky + j * crop.sy;
+            gx0 = std::min(gx0, x);
+            gx1 = std::max(gx1, x);
+            gy0 = std::min(gy0, y);
+            gy1 = std::max(gy1, y);
+        }
+    const int c0 = std::max(0, int(std::floor(gx0 - 0.5))), c1 = std::min(cellCols - 1, int(std::ceil(gx1 - 0.5)));
+    const int r0 = std::max(0, int(std::floor(gy0 - 0.5))), r1 = std::min(cellRows - 1, int(std::ceil(gy1 - 0.5)));
+    if (c0 > c1 || r0 > r1)
+        return side;
+    const int voteStep = samplingStride(r1 - r0 + 1, c1 - c0 + 1, kMaxPoints);
+    side.cellsPerSample = std::size_t(voteStep) * std::size_t(voteStep);
+    xy.clear();
+    for (int r = r0; r <= r1; r += voteStep)
+        for (int c = c0; c <= c1; c += voteStep)
+            if (inCrop(pixelOf(c + 0.5, r + 0.5))) {
+                xy.push_back(float(c) + 0.5f);
+                xy.push_back(float(r) + 0.5f);
+            }
+    const std::vector<Sample> votes = samplesAt(xy);
+    if (fit.empty() || votes.empty())
+        return side;
+
+    // Bands are height intervals cut at fit quantiles, so samples of equal height stay together in fit and votes.
+    const auto below = [](const Sample& s, double h) { return s.h < h; };
+    const int bands = int(std::clamp<std::size_t>(fit.size() / kPointsPerBand, 1, kMaxBands));
+    for (int b = 0; b < bands; ++b) {
+        const double h0 = b == 0 ? -kInf : fit[fit.size() * b / bands].h;
+        const double h1 = b + 1 == bands ? kInf : fit[fit.size() * (b + 1) / bands].h;
+        const auto f0 = std::lower_bound(fit.begin(), fit.end(), h0, below);
+        const auto f1 = std::lower_bound(fit.begin(), fit.end(), h1, below);
+        const auto v0 = std::lower_bound(votes.begin(), votes.end(), h0, below);
+        const auto v1 = std::lower_bound(votes.begin(), votes.end(), h1, below);
+        if (v0 == v1 || f1 - f0 < 3)
+            continue;
+        ++side.bands;
+
+        // A tilted plane can span a large arc in projection, but its normals are all parallel.
+        cv::Matx22d scatter = cv::Matx22d::zeros();
+        for (auto v = v0; v != v1; ++v)
+            scatter += v->normal * v->normal.t();
+        cv::Vec2d spread;
+        if (!cv::eigen(scatter, spread) || spread[1] < double(v1 - v0) * minSpread)
+            continue;
+
+        // Least-squares circle x^2 + y^2 + Dx + Ey + F = 0 through the whole band, about its mean for conditioning.
+        double mx = 0, my = 0;
+        for (auto f = f0; f != f1; ++f) {
+            mx += f->x;
+            my += f->y;
+        }
+        mx /= double(f1 - f0);
+        my /= double(f1 - f0);
+        cv::Matx33d m = cv::Matx33d::zeros();
+        cv::Vec3d rhs(0, 0, 0);
+        for (auto f = f0; f != f1; ++f) {
+            const double x = f->x - mx, y = f->y - my;
+            const cv::Vec3d v(x, y, 1.0);
+            m += v * v.t();
+            rhs -= v * (x * x + y * y);
+        }
+        cv::Mat def;
+        cv::solve(cv::Mat(m), cv::Mat(rhs), def, cv::DECOMP_SVD);
+        const double cx = mx - def.at<double>(0) / 2, cy = my - def.at<double>(1) / 2;
+        if (!std::isfinite(cx) || !std::isfinite(cy))
+            continue;
+
+        std::vector<double> angle;
+        angle.reserve(std::size_t(f1 - f0));
+        cv::Vec2d normalSum(0, 0);
+        double radialAlignment = 0;
+        for (auto f = f0; f != f1; ++f) {
+            const cv::Vec2d radial(f->x - cx, f->y - cy);
+            const double length = cv::norm(radial);
+            angle.push_back(std::atan2(radial[1], radial[0]));
+            normalSum += f->normal;
+            if (length > 0)
+                radialAlignment += f->normal.dot(radial) / length;
+        }
+        std::sort(angle.begin(), angle.end());
+        double gap = angle.front() + 2 * CV_PI - angle.back();
+        for (std::size_t i = 1; i < angle.size(); ++i)
+            gap = std::max(gap, angle[i] - angle[i - 1]);
+        if (2 * CV_PI - gap < kCurvedArc)
+            continue;
+        // The best constant direction scores |sum of normals|. The circle must explain the band's normals better.
+        if (std::abs(radialAlignment) <= cv::norm(normalSum))
+            continue;
+
+        ++side.curvedBands;
+        for (auto v = v0; v != v1; ++v) {
+            const double out = v->normal.dot(cv::Vec2d(v->x - cx, v->y - cy));
+            if (out > 0)
+                ++side.away;
+            else if (out < 0)
+                ++side.toward;
+        }
+    }
+    return side;
+}
+
+// A tile's layers at `offsets` along the normal (negated with surface.flipNormals), linear or
 // nearest, optionally reduced to one image; NaN where the surface has no point.
 static vcr::grid::Result sampleTile(const RenderSurface& surface, const vcr::grid::Raster& raster,
                                     vcr::Array& volume, const vcr::ElementType& type, const std::vector<float>& offsets,
@@ -237,7 +437,7 @@ static vcr::grid::Result sampleTile(const RenderSurface& surface, const vcr::gri
     request.levels.front().cuda = vc::cuda::toolReaderOf(volume);
     request.order = order;
     request.offsets = offsets;
-    if (g_flipNormals)
+    if (surface.flipNormals)
         for (auto& o : request.offsets)
             o = -o;
     request.composite = composite;
@@ -461,12 +661,9 @@ static void renderTiles(
             const int w = std::min(int(CW), outSize.width - x0), h = std::min(int(CH), outSize.height - y0);
             const cv::Rect src = sourceRect(x0, y0, x0 + w - 1, y0 + h - 1, tgtSize, rotQuad, flipAxis);
 
-            // The tile's framebuffer pixels, the top-left one at canvas offset (u0, v0).
-            float u0, v0; computeCanvasOrigin(fullSize, u0, v0);
-            u0 += float(crop.x + src.x);
-            v0 += float(crop.y + src.y);
-            const auto raster = surf.gridRaster(double(u0 / renderScale), double(v0 / renderScale), renderScale,
-                                                src.size());
+            // The tile's framebuffer pixels on the canvas.
+            const auto raster = canvasRaster(surf, fullSize, cv::Rect(crop.x + src.x, crop.y + src.y, src.width, src.height),
+                                             renderScale);
 
             std::vector<cv::Mat> slices;
             if (isComposite) {
@@ -910,6 +1107,10 @@ int main(int argc, char *argv[])
         // left-handed frame. So --flip-normals is usually what we want: it negates N so the
         // slice stack grows in front of the sheet rather than behind it.
         ("flip-normals", po::bool_switch()->default_value(false), "Negate surface normals (reverses slice ordering along the normal)")
+        ("auto-flip-normals", po::bool_switch()->default_value(false),
+            "Estimate the scroll centre from the full surface around the scan's z axis. Flip if the rendered "
+            "part's normals point away from it. Stops with an error if that part is too flat or too mixed to tell. "
+            "Assumes an intact roll: on a split or strongly deformed scroll the choice can be wrong")
         // The output size comes from the surface's scale (meta.json). A surface whose measured vertex spacing is more
         // than kScaleTolerance off that scale is rendered anyway with a warning; this switch stops with an error instead,
         // and also when the spacing cannot be measured along an axis (no valid neighbouring vertices).
@@ -1154,6 +1355,11 @@ int main(int argc, char *argv[])
     double rotate_angle = parsed["rotate"].as<double>();
     int flip_axis = parsed["flip"].as<int>();
     g_flipNormals = parsed["flip-normals"].as<bool>();
+    g_autoFlipNormals = parsed["auto-flip-normals"].as<bool>();
+    if (g_flipNormals && g_autoFlipNormals) {
+        logPrintf(stderr, "Error: --flip-normals and --auto-flip-normals are mutually exclusive\n");
+        return EXIT_FAILURE;
+    }
     const bool quickTif = parsed["quick-tif"].as<bool>();
     const bool strictScale = parsed["strict-scale"].as<bool>();
 
@@ -1403,6 +1609,7 @@ int main(int argc, char *argv[])
     }
     if (flip_axis >= 0) logPrintf(stdout, "Flip: %s\n", flip_axis == 0 ? "V" : flip_axis == 1 ? "H" : "Both");
     if (g_flipNormals) logPrintf(stdout, "Flip normals: on\n");
+    if (g_autoFlipNormals) logPrintf(stdout, "Flip normals: auto (chosen per surface)\n");
     if (interpolation == vcr::grid::Interpolation::Bicubic)
         logPrintf(stdout, "Surface interpolation: bicubic\n");
 
@@ -1556,6 +1763,37 @@ int main(int argc, char *argv[])
                   tgt_size.width, tgt_size.height, double(tgt_scale),
                   crop.width, crop.height, crop.x, crop.y);
 
+        std::optional<RenderSurface> prepared;
+        if (g_autoFlipNormals) {
+            prepared = renderSurface(*surf, interpolation, scale_seg, hasAffine, affineTransform, levelMap);
+            // The scan's z axis (the scroll's long axis) mapped like the vertices: store registration, --affine, level.
+            std::array<double, 3> z = {0.0, 0.0, 1.0};
+            if (!(toVolume == vcr::catalog::Affine::identity())) z = toVolume.mapDirection(z);
+            if (hasAffine) z = affineTransform.mapDirection(z);
+            const cv::Vec3d axis(z[0] * levelMap.scale[0], z[1] * levelMap.scale[1], z[2] * levelMap.scale[2]);
+            const ScrollSide side =
+                scrollSide(*prepared->grid, canvasRaster(*surf, full_size, crop, float(render_scale)), axis);
+            const std::size_t votes = side.away + side.toward, cells = votes * side.cellsPerSample;
+            const double away = votes ? double(side.away) / double(votes) : 0.0;
+            const double agree = std::max(away, 1.0 - away);
+            // At least 100 rendered grid cells vote, 60% of them on one side; under 90% the other side is reported below.
+            if (cells < 100 || agree < 0.6) {
+                logPrintf(stderr, "Error: --auto-flip-normals cannot tell which side of %s faces the scroll centre: "
+                          "%zu rendered grid cells vote, %.0f%% of them point away from it, %d of %d height bands "
+                          "are curved enough to judge. Choose --flip-normals by hand\n",
+                          seg_folder.string().c_str(), cells, 100.0 * away, side.curvedBands, side.bands);
+                return false;
+            }
+            prepared->flipNormals = away > 0.5;
+            logPrintf(stdout, "Auto flip normals: %s (the normals point away from the scroll centre at %.0f%% of %zu "
+                      "rendered grid cells; %d of %d height bands curved enough to judge)\n",
+                      prepared->flipNormals ? "on" : "off", 100.0 * away, cells, side.curvedBands, side.bands);
+            if (agree < 0.9)
+                logPrintf(stdout, "Warning: %.0f%% of the rendered grid cells face the other way from the fitted "
+                          "centre (a fold, or a mesh whose orientation changes); their layers may run away from the "
+                          "centre. Render that part separately to check it\n", 100.0 * (1.0 - agree));
+        }
+
         const int rotQuad = rotQuadGlobal;
 
         // Determine output dtype
@@ -1685,7 +1923,8 @@ int main(int argc, char *argv[])
 
         // ---- Render pass ----
         {
-            const auto surface = renderSurface(*surf, interpolation, scale_seg, hasAffine, affineTransform, levelMap);
+            const auto surface = prepared ? std::move(*prepared)
+                                          : renderSurface(*surf, interpolation, scale_seg, hasAffine, affineTransform, levelMap);
             auto* tifs = tifWriters.empty() ? nullptr : &tifWriters;
             if (useU16)
                 renderTiles<uint16_t>(*surf, surface, volume, sourceType,
