@@ -488,13 +488,15 @@ cv::Vec2d UvGridRasterizer::gridPosition(const cv::Vec2f& uv) const {
 // does not fill: a gap stays a gap.
 void UvGridRasterizer::keepRimVertices(cv::Mat_<cv::Vec3f>& points) const {
     long long X[3], Y[3];
-    const auto snap = [&](const UvFace& face) {
+    const auto snap = [&](const UvFace& face) {  // false for a triangle that leaves the grid
         for (int k = 0; k < 3; ++k) {
             if (face.v[k] < 0 || face.v[k] >= (int)vertices.size() || face.vt[k] < 0 || face.vt[k] >= (int)uvs.size())
                 return false;
             const cv::Vec2d at = gridPosition(uvs[face.vt[k]]);
             X[k] = std::llround(at[0] * SUBPIXEL);
             Y[k] = std::llround(at[1] * SUBPIXEL);
+            if (X[k] < 0 || X[k] > (points.cols - 1) * SUBPIXEL || Y[k] < 0 || Y[k] > (points.rows - 1) * SUBPIXEL)
+                return false;
         }
         return true;
     };
@@ -505,8 +507,7 @@ void UvGridRasterizer::keepRimVertices(cv::Mat_<cv::Vec3f>& points) const {
         if (!snap(face)) continue;
         for (int k = 0; k < 3; ++k) {
             const cv::Point p(static_cast<int>(X[k] / SUBPIXEL), static_cast<int>(Y[k] / SUBPIXEL));
-            if (X[k] % SUBPIXEL || Y[k] % SUBPIXEL || !p.inside({0, 0, points.cols, points.rows}) || valid(p.y, p.x))
-                continue;
+            if (X[k] % SUBPIXEL || Y[k] % SUBPIXEL || valid(p.y, p.x)) continue;
             points(p) = vertices[face.v[k]];
             added.push_back(p);
         }
