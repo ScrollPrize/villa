@@ -3753,7 +3753,9 @@ gui = [
     { name = "pyqt6" },
 ]
 label-transfer = [
+    { name = "numba" },
     { name = "scipy" },
+    { name = "tqdm" },
     { name = "vc-reader" },
 ]
 models = [
@@ -3838,6 +3840,7 @@ requires-dist = [
     { name = "nnunetv2", marker = "extra == 'all'", specifier = ">=2.8.1,<2.9" },
     { name = "nnunetv2", marker = "extra == 'models'", specifier = ">=2.8.1,<2.9" },
     { name = "numba", marker = "extra == 'all'", specifier = ">=0.60.0" },
+    { name = "numba", marker = "extra == 'label-transfer'", specifier = ">=0.60.0" },
     { name = "numba", marker = "extra == 'models'", specifier = ">=0.60.0" },
     { name = "numcodecs", marker = "extra == 'all'", specifier = ">=0.15.1,<0.17" },
     { name = "numcodecs", marker = "extra == 'models'", specifier = ">=0.15.1,<0.17" },
@@ -3887,6 +3890,7 @@ requires-dist = [
     { name = "torchvision", marker = "sys_platform != 'win32' and extra == 'models'", specifier = ">=0.27" },
     { name = "tqdm", marker = "extra == 'all'", specifier = ">=4.67.1" },
     { name = "tqdm", marker = "extra == 'blending'", specifier = ">=4.67.1" },
+    { name = "tqdm", marker = "extra == 'label-transfer'", specifier = ">=4.67.1" },
     { name = "tqdm", marker = "extra == 'models'", specifier = ">=4.67.1" },
     { name = "vc-object-store", marker = "extra == 'all'", editable = "../vc_object_store" },
     { name = "vc-object-store", marker = "extra == 'models'", editable = "../vc_object_store" },

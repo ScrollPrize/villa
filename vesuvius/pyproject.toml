@@ -106,6 +106,8 @@ tests = ["pytest>=8.4.2", "tifffile>=2024.8.30"]
 label-transfer = [
     "vc-reader",
     "scipy>=1.13.1",
+    "numba>=0.60.0",
+    "tqdm>=4.67.1",
 ]
 
 # Convenience alias to install everything
