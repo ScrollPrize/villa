@@ -1,3 +1,4 @@
+import platform
 from types import SimpleNamespace
 from unittest import mock
 
@@ -47,6 +48,38 @@ def test_diagnostic_does_not_assume_shared_memory(monkeypatch, device):
         fit_spiral.FitContext.check_cuda_ready(SimpleNamespace(progress=None, device=torch.device('cuda')))
     assert caught.value.__cause__ is failure
     assert 'drop_caches' not in str(caught.value)
+
+
+@pytest.mark.parametrize('release, alloc_conf, error, hinted', [
+    ('6.18.33.2-microsoft-standard-WSL2', 'expandable_segments:True',
+     'CUDA driver error: unknown error', True),
+    ('6.18.33.2-microsoft-standard-WSL2', 'expandable_segments:False',
+     'CUDA driver error: unknown error', False),
+    ('6.18.33.2-microsoft-standard-WSL2', None,
+     'CUDA driver error: unknown error', False),
+    ('6.18.33.2-microsoft-standard-WSL2', 'expandable_segments:True',
+     'CUDA error: out of memory', False),
+    ('6.18.33.2-microsoft-standard-WSL2', 'expandable_segments:True',
+     'No CUDA GPUs are available', False),
+    ('6.8.0-60-generic', 'expandable_segments:True',
+     'CUDA driver error: unknown error', False),
+])
+def test_wsl_expandable_segments_failure_names_the_workaround(
+        monkeypatch, release, alloc_conf, error, hinted):
+    failure = RuntimeError(error)
+    monkeypatch.setattr(fit_spiral.sys, 'platform', 'linux')
+    monkeypatch.setattr(platform, 'release', lambda: release)
+    if alloc_conf is None:
+        monkeypatch.delenv('PYTORCH_CUDA_ALLOC_CONF', raising=False)
+    else:
+        monkeypatch.setenv('PYTORCH_CUDA_ALLOC_CONF', alloc_conf)
+    monkeypatch.setattr(torch.cuda, 'get_device_name', lambda: 'NVIDIA RTX A4000')
+    monkeypatch.setattr(torch, 'empty', mock.Mock(side_effect=failure))
+    with pytest.raises(RuntimeError, match='before loading fit inputs') as caught:
+        fit_spiral.FitContext.check_cuda_ready(SimpleNamespace(progress=None, device=torch.device('cuda')))
+    assert caught.value.__cause__ is failure
+    assert error in str(caught.value)
+    assert ('PYTORCH_CUDA_ALLOC_CONF=expandable_segments:False' in str(caught.value)) is hinted
 
 
 @pytest.mark.parametrize('device', ['mps', 'cpu'])
