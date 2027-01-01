@@ -13,13 +13,10 @@ from torch import nn
 from torch.nn import functional as F
 from torch.utils.checkpoint import checkpoint
 
-from vesuvius.neural_tracing.winding_models.atlas_winding.atlas_mini_h import standardise
 from vesuvius.neural_tracing.winding_models.legacy.winding_surface_v4.winding_model import AtlasWindingModel
-from vesuvius.neural_tracing.winding_models.triton_kernels import (
-    ConvGNSiLU3d,
-    convert_conv3d_to_channels_last_3d,
-    trilinear_upsample_3d,
-)
+from vesuvius.neural_tracing.winding_models.kernels.convolution import convert_conv3d_to_channels_last_3d
+from vesuvius.neural_tracing.winding_models.kernels.group_norm import ConvGNSiLU3d
+from vesuvius.neural_tracing.winding_models.kernels.upsample import trilinear_upsample_3d
 from vesuvius.neural_tracing.winding_models.legacy.winding_surface_v4.geometry import (
     compute_cube_shared_frame,
     compute_stack_transported_frames,
@@ -1146,7 +1143,6 @@ class AtlasSurfaceModel(nn.Module):
     ) -> dict[str, object]:
         """Decode M target windings into full (coarse + fine) 3D surface grids & validity masks."""
         m = cube_idx.shape[0]
-        device = cube_idx.device
         c_shape = tuple(int(v) for v in enc["band_p"].shape[2:])
         if phi_m is None:
             ph_src = enc["phase"].detach() if self.detach_physical_heads_for_surface else enc["phase"]
