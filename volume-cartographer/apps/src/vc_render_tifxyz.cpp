@@ -37,6 +37,7 @@
 #include <condition_variable>
 #include <cstdarg>
 #include <exception>
+#include <stdexcept>
 #include <thread>
 #include <optional>
 #include <omp.h>
@@ -573,28 +574,65 @@ static bool readableTiff(const std::filesystem::path& path)
 
 // Merges the .partN.tif files of a multi-part render, tile by tile: a tile comes
 // from the first part that rendered anything there. The parts are removed.
-static bool mergeTiffParts(const std::string& outputPath, int numParts)
+static bool mergeTiffParts(const std::string& outputPath, int numParts, bool zarrPyramid)
 {
-    std::filesystem::path outDir(outputPath);
-    if (!std::filesystem::is_directory(outDir)) outDir = outDir.parent_path();
-    if (outDir.empty()) outDir = ".";
+    namespace fs = std::filesystem;
+    const fs::path outDir(outputPath);
+    if (!fs::is_directory(outDir)) {
+        logPrintf(stderr, "Not a TIFF output directory: %s\n", outputPath.c_str());
+        return false;
+    }
 
-    std::map<std::filesystem::path, std::vector<std::filesystem::path>> groups;
-    for (const auto& entry : std::filesystem::directory_iterator(outDir)) {
-        const std::string fname = entry.path().filename().string();
-        const auto pos = fname.find(".part");
-        if (pos == std::string::npos || fname.find(".tif", pos) == std::string::npos) continue;
-        groups[outDir / (fname.substr(0, pos) + ".tif")].push_back(entry.path());
+    std::map<fs::path, std::set<fs::path>> groups;
+    for (const auto& entry : fs::directory_iterator(outDir)) {
+        if (entry.path().extension() != ".tif" || !entry.is_regular_file()) continue;
+        const auto stem = entry.path().stem().string();
+        const auto pos = stem.find_first_not_of("0123456789");
+        if (pos == 0 || pos == std::string::npos || stem.compare(pos, 5, ".part") != 0 ||
+            pos + 5 == stem.size() ||
+            stem.find_first_not_of("0123456789", pos + 5) != std::string::npos) continue;
+        groups[outDir / (stem.substr(0, pos) + ".tif")].insert(entry.path());
     }
     if (groups.empty()) {
         logPrintf(stderr, "No .partN.tif files found in %s\n", outDir.c_str());
         return false;
     }
 
+    // Check the whole stack before publishing any slice or deleting its parts.
+    // An unwritten tile reads as zero, just like a tile outside the sheet.
+    for (const auto& [finalPath, files] : groups) {
+        std::size_t expected = numParts;
+        if (files.size() < expected) {
+            // Trailing workers may own no rows. Pyramid workers divide bands
+            // of 32 tile rows, other workers divide individual tile rows.
+            try {
+                vcr::sources::SourceReader first(vcr::sources::imageSource(files.begin()->string()), {});
+                const std::size_t band = zarrPyramid ? 128 * 32 : 128;
+                const std::size_t bands = (first.shape().at(0) + band - 1) / band;
+                if (!bands) throw std::runtime_error("empty TIFF");
+                const auto perPart = (bands + numParts - 1) / numParts;
+                expected = (bands + perPart - 1) / perPart;
+            } catch (const std::exception& e) {
+                logPrintf(stderr, "Cannot inspect %s: %s\n", files.begin()->string().c_str(), e.what());
+                return false;
+            }
+        }
+        for (std::size_t i = 0; i < expected; ++i) {
+            const auto part = outDir / (finalPath.stem().string() + ".part" + std::to_string(i) + ".tif");
+            if (!files.contains(part)) {
+                logPrintf(stderr, "Missing TIFF part %s. No slices merged.\n", part.string().c_str());
+                return false;
+            }
+        }
+        if (files.size() != expected) {
+            logPrintf(stderr, "Unexpected TIFF parts for %s. No slices merged.\n", finalPath.string().c_str());
+            return false;
+        }
+    }
+
     logPrintf(stdout, "Merging %zu TIFF(s) from %d parts...\n", groups.size(), numParts);
     size_t failures = 0;
-    for (auto& [finalPath, partFiles] : groups) {
-        std::sort(partFiles.begin(), partFiles.end());
+    for (const auto& [finalPath, partFiles] : groups) {
         try {
             std::vector<std::unique_ptr<vcr::sources::SourceReader>> parts;
             for (const auto& part : partFiles)
@@ -946,7 +984,7 @@ int main(int argc, char *argv[])
             "projection.")
         ("num-parts", po::value<int>()->default_value(1), "Parts for multi-VM")
         ("part-id", po::value<int>()->default_value(0), "Part ID (0-indexed)")
-        ("merge-tiff-parts", po::bool_switch()->default_value(false), "Merge partial TIFFs from multi-VM render")
+        ("merge-tiff-parts", po::bool_switch()->default_value(false), "Merge TIFFs using the workers' --num-parts, --zarr-output and --pyramid settings")
         ("pyramid", po::value<bool>()->default_value(true), "Build pyramid levels L1-L5 (default: true)")
         ("resume", po::bool_switch()->default_value(false), "Skip chunks that already exist on disk")
         ("pre", po::bool_switch()->default_value(false), "Create zarr + all level datasets")
@@ -1028,7 +1066,7 @@ int main(int argc, char *argv[])
     if (mergeTiffFlag) {
         if (numParts < 2) { logPrintf(stderr, "Error: --merge-tiff-parts needs --num-parts >= 2\n"); return EXIT_FAILURE; }
         if (!wantTif) { logPrintf(stderr, "Error: --merge-tiff-parts requires --tif-output\n"); return EXIT_FAILURE; }
-        return mergeTiffParts(tifOutputArg, numParts) ? EXIT_SUCCESS : EXIT_FAILURE;
+        return mergeTiffParts(tifOutputArg, numParts, wantZarr && wantPyramid) ? EXIT_SUCCESS : EXIT_FAILURE;
     }
 
     std::string volumeSource = parsed.count("volume") ? parsed["volume"].as<std::string>() : "";
