@@ -1,6 +1,12 @@
 #include <QApplication>
 #include "segmentation/SegmentationModule.hpp"
 #include "segmentation/SurfaceStoreEdit.hpp"
+#include "segmentation/tools/SegmentationEditManager.hpp"
+#include "segmentation/SegmentationWidget.hpp"
+#include "segmentation/growth/SegmentationGrower.hpp"
+#include "support/TracerGeneration.hpp"
+#include <QThreadPool>
+#include <atomic>
 #include <QElapsedTimer>
 #include <QTemporaryDir>
 #include <QThread>
@@ -35,6 +41,129 @@ void openStoreAsProject(CState& state, const QString& path, const QString& autho
     if (!std::filesystem::exists(projectPath))
         vc::project::ProjectDocument::create(projectPath, "test", path.toStdString(), false);
     state.setVpkg(VolumePkg::open(projectPath));
+}
+
+// Stop in the middle of a growth, then the save and a reopen through the catalog: directly, from an edit
+// session (the autosave writes it), and with a store that refuses the save.
+void checkStoppedGrowthIsKept(const std::filesystem::path& dir)
+{
+    using namespace vc::objects;
+    auto require = [](bool value, const char* message) { if (!value) throw std::runtime_error(message); };
+    auto pump = [&](const std::function<bool()>& done, const char* message) {
+        QElapsedTimer timer; timer.start();
+        while (!done() && timer.elapsed() < 20000) {
+            QApplication::processEvents();
+            QThread::msleep(1);
+        }
+        require(done(), message);
+    };
+    // Without normal grids the tracer extends the plane.
+    const auto volume = vc3d::test::createVolume(dir / "growth.zarr",
+                                                 {.shapeZYX = {256, 256, 256}, .chunkShapeZYX = {64, 64, 64}});
+    const auto path = dir / "growth.vcobj";
+    OpenOptions options; options.author = "stopped-growth-test";
+    { auto created = ObjectStore::create(path, options); }
+    CState state;
+    openStoreAsProject(state, QString::fromStdString(path.string()), "stopped-growth-test");
+    const auto attachment = *state.storeFor("surface");
+    cv::Mat_<cv::Vec3f> points(4, 4);
+    for (int r = 0; r < 4; ++r)
+        for (int c = 0; c < 4; ++c) points(r, c) = {100.f + 16.f * c, 100.f + 16.f * r, 128.f};
+    QuadSurface seed(points, {1.f / 16.f, 1.f / 16.f});
+    const auto uuid = util::newUuid();
+    {
+        auto request = state.objectStoreSession()->newRequest(attachment);
+        request.expectedObjects = {{uuid, std::nullopt}};
+        request.operations = createSurfaceOperations(uuid, "seed", {}, volumeCoordinates(volume->id(), 1),
+                                                     {"stopped-growth-test"}, seed.meta, quad_surface_geometry(seed));
+        state.objectStoreSession()->submit(attachment, request);
+    }
+    auto reopen = [&] { return SurfaceCatalog::open(state.objectStoreSession(), attachment, {volume->id()}, uuid); };
+    const auto opened = reopen();
+    auto& kept = *opened.surface;
+
+    QString status;
+    std::optional<SegmentationGrower::Outcome> outcome;
+    bool autosaved = false;
+    SegmentationWidget widget;
+    SegmentationEditManager edits;
+    SegmentationModule module(&widget, &edits, nullptr, nullptr, &state, nullptr, false);
+    module.setStorePinResolver([&](const QuadSurface*) -> std::optional<SegmentationModule::StoreOrigin> {
+        return SegmentationModule::StoreOrigin{opened.pin, opened.view};
+    });
+    state.setSurface("segmentation", opened.surface, false, false);
+    SegmentationGrower::UiCallbacks callbacks;
+    callbacks.showStatus = [&](const QString& text, int) { status = text; };
+    SegmentationGrower grower({&module, &widget, &state, nullptr}, callbacks);
+    QObject::connect(&module, &SegmentationModule::statusMessageRequested, &module,
+                     [&](const QString& text, int) { status = text; });
+    QObject::connect(&module, &SegmentationModule::autosaveCompleted, &module, [&](bool ok) { autosaved = ok; });
+    QObject::connect(&module, &SegmentationModule::growthInProgressChanged, &module,
+                     [&](bool running) { if (!running) outcome = grower.outcome(); });
+
+    // The tracer waits inside its second generation until Stop has been pressed on this thread.
+    auto growAndStop = [&] {
+        outcome.reset();
+        std::atomic<bool> inside{false}, resume{false};
+        const vc::test::OnTracerGeneration second(2, [&] {
+            inside = true;
+            while (!resume) QThread::msleep(1);
+        });
+        // Also when a check below throws: the worker uses the locals above.
+        struct Release {
+            std::atomic<bool>& resume;
+            ~Release() { resume = true; QThreadPool::globalInstance()->waitForDone(); }
+        } release{resume};
+        SegmentationGrower::VolumeContext context;
+        context.activeVolume = volume;
+        context.activeVolumeId = volume->id();
+        require(grower.start(context, SegmentationGrowthMethod::Tracer, SegmentationGrowthDirection::All, 4, false),
+                "the growth starts");
+        pump([&] { return inside.load(); }, "the growth reaches its second generation");
+        require(grower.requestStop(), "a running growth can be stopped");
+        resume = true;
+        pump([&] { return outcome.has_value(); }, "the stopped growth ends");
+        require(status == outcome->message, "the outcome carries the last status");
+    };
+    auto cells = [](QuadSurface& surface) { return cv::countNonZero(surface.channel("mask", SURF_CHANNEL_NORESIZE)); };
+    auto equal = [](const cv::Mat& a, const cv::Mat& b) {
+        return !a.empty() && a.size() == b.size() && a.type() == b.type() && cv::norm(a, b, cv::NORM_INF) == 0;
+    };
+    auto requireStored = [&] {
+        const auto stored = reopen();
+        require(equal(*stored.surface->rawPointsPtr(), *kept.rawPointsPtr()), "the grid reopens as it was grown");
+        for (const char* name : {"mask", "generations"})
+            require(equal(stored.surface->channel(name, SURF_CHANNEL_NORESIZE), kept.channel(name, SURF_CHANNEL_NORESIZE)),
+                    "the mask and the generations reopen as they were grown");
+        require(stored.surface->meta.value("stop_reason", std::string()) == "stopped", "the stop reason is stored");
+    };
+
+    growAndStop();
+    require(outcome->ok && !outcome->savePending && status.contains("Growth stopped after 1 of 4"),
+            "a stopped growth without an edit session is saved");
+    const int first = cells(kept);
+    require(first > 16, "a stopped growth keeps what it has grown");
+    requireStored();
+
+    require(module.beginEditingSession(opened.surface), "the grown surface can be edited");
+    growAndStop();
+    require(outcome->ok && outcome->savePending && status.contains("not saved yet"),
+            "a growth in an edit session says that its save is pending");
+    require(cells(*reopen().surface) == first, "and it is not stored yet");
+    module.flushAutosave();
+    pump([&] { return autosaved; }, "the autosave writes the stopped growth");
+    const int second = cells(kept);
+    require(second > first, "the second growth added points");
+    requireStored();
+    module.endEditingSession();
+
+    // Someone else changes the stored object, so the store refuses the next save.
+    state.objectStoreSession()->editRecords(attachment, {uuid}, [](ObjectRecord& record) { record.name = "renamed"; });
+    growAndStop();
+    require(!outcome->ok && !outcome->savePending && status.contains("not saved"),
+            "a refused save is a failed growth, and the last status says so");
+    require(cells(kept) > second && cells(*reopen().surface) == second, "the stored surface is the one saved before");
+    state.closeProject();
 }
 }
 int runSurfacePanelStoreTests()
@@ -252,6 +381,7 @@ int runSurfacePanelStoreTests()
         require(related->topLevelItemCount() == 2 && !related->findItems("scan-b", Qt::MatchExactly).isEmpty(),
                 "a committed registration appears in the Transforms dock");
         state.closeProject();
+        checkStoppedGrowthIsKept(fs::path(dir.path().toStdString()));
         std::cerr << "surface panel store tests passed\n";
         return 0;
     } catch (const std::exception& error) {

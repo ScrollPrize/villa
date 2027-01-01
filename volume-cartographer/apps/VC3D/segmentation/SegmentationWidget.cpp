@@ -121,6 +121,8 @@ void SegmentationWidget::buildUi()
     // Forward growth panel signals
     connect(_growthPanel, &SegmentationGrowthPanel::growSurfaceRequested,
             this, &SegmentationWidget::growSurfaceRequested);
+    connect(_growthPanel, &SegmentationGrowthPanel::growthStopRequested,
+            this, &SegmentationWidget::growthStopRequested);
     connect(_growthPanel, &SegmentationGrowthPanel::growthMethodChanged,
             this, &SegmentationWidget::growthMethodChanged);
     connect(_growthPanel, &SegmentationGrowthPanel::growthMethodChanged,
@@ -365,6 +367,7 @@ void SegmentationWidget::setGrowthInProgress(bool running)
     _growthInProgress = running;
     _growthPanel->setGrowthInProgress(running);
 }
+void SegmentationWidget::setGrowthStoppable(bool stoppable) { _growthPanel->setGrowthStoppable(stoppable); }
 void SegmentationWidget::setNormalGridAvailable(bool available) { _growthPanel->setNormalGridAvailable(available); }
 void SegmentationWidget::setNormalGridPathHint(const QString& hint) { _growthPanel->setNormalGridPathHint(hint); }
 void SegmentationWidget::setNormalGridPath(const QString& path) { _growthPanel->setNormalGridPath(path); }

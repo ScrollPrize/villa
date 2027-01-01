@@ -301,6 +301,10 @@ void applyGrowthChannels(QuadSurface& surface, QuadSurface& result)
         surface.meta[INPAINT_SUPPORT_CHANNEL] = *summary;
     else
         surface.meta.erase(INPAINT_SUPPORT_CHANNEL);
+    if (const auto reason = result.meta.find("stop_reason"); reason != result.meta.end())
+        surface.meta["stop_reason"] = *reason;
+    else
+        surface.meta.erase("stop_reason");
 }
 
 bool clearInpaintSupport(QuadSurface& surface, std::vector<VertexDelta>& deltas)

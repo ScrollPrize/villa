@@ -252,12 +252,17 @@ TracerGrowthResult runTracerGrowth(const SegmentationGrowthRequest& request,
                                       nlohmann::json{},
                                       correctionCollection,
                                       context.allowedGrowthMask.empty() ? nullptr : &context.allowedGrowthMask,
-                                      level.placement);
+                                      level.placement,
+                                      context.control.get());
 
         // Note: the mask channel is preserved inside the tracer
 
         result.surface = surface;
         result.statusMessage = QStringLiteral("Tracer growth completed");
+        if (surface && surface->meta.is_object() && surface->meta.value("stop_reason", std::string()) == "stopped") {
+            result.statusMessage = QStringLiteral("Growth stopped after %1 of %2 full steps; the grown part was kept")
+                                       .arg(context.control->generations_done.load()).arg(request.steps);
+        }
     } catch (const std::exception& ex) {
         result.error = QStringLiteral("Tracer growth failed: %1").arg(ex.what());
     }

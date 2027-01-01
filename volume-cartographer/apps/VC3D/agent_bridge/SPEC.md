@@ -388,8 +388,13 @@ surface's store UUID. Methods on segments need an open project and volume (-3200
 - Editing must have an active materialized segment.
 - `segmentation.grow` accepts tracer and corrections growth.
   Manual add is an editing mode, not a growth method.
-- Explicit save returns `jobId:null` when nothing is dirty; otherwise it
-  creates an `autosave` job completed by the real save signal.
+- A `growth` job fails if growth or an immediate surface write fails.
+  `result.savePending:true` means the grown surface awaits autosave.
+- `segmentation.save` returns `jobId:null` when idle. Its `autosave` job
+  reports the first write to finish. If a write is already running, success
+  can cover only that earlier revision. For pending growth, wait until
+  `state.get` shows `autosave.saveInProgress:false`, then call
+  `segmentation.save` if `autosave.pending` is still true.
 - Manual-add begin/finish, line mode, interpolation, undo, correction point
   mode, push/pull, and synthetic canvas input all use the active
   `SegmentationModule` session.
@@ -584,7 +589,7 @@ is the sole bridge method without an MCP tool.
 | `vc3d_attach_store` | `stores.attach` | Attach an existing local store to the open project without changing routing. |
 | `vc3d_attach_volume` | `volume.attach` | Attach one local zarr volume or remote `.zarr` URL to the open project without changing the current primary volume. Returns a `volume` job; compose with `vc3d_list_overlay_volumes` and `vc3d_set_overlay` to display it. |
 | `vc3d_auto_fill_windings` | `points.auto_fill_windings` |
-| `vc3d_cancel_job` | `job.cancel` | Request cancellation of a running job by `jobId` (or by `source`). Only `tool`/`seeding`/`lasagna`/`import` jobs are cancellable; `growth`/`flatten`/`catalog`/`volume`/`autosave`/`export` return an error. Request-only — poll `vc3d_job_status` for the terminal state. |
+| `vc3d_cancel_job` | `job.cancel` | Request cancellation of a running job by `jobId` (or by `source`). Only `tool`/`seeding`/`lasagna`/`import` jobs and tracer `growth` are cancellable; a stopped growth succeeds with the partial surface. Inpaint, correction and copy growth, `flatten`/`catalog`/`volume`/`autosave`/`export` return an error. Request-only — poll `vc3d_job_status` for the terminal state. |
 | `vc3d_center_viewer` | `viewer.center_on_point` | Center a viewer pane on a 3D volume point. |
 | `vc3d_clear_all_points` | `points.clear_all` |
 | `vc3d_clear_point_collection` | `points.clear_collection` |

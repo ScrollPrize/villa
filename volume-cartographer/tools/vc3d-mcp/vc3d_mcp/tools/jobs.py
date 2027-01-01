@@ -63,9 +63,9 @@ async def vc3d_cancel_job(
     Cancellable sources: "tool" (tracer.run_trace / render.tifxyz child
     processes), "seeding" (seeding batch), "lasagna" (optimization), "import"
     (objects.import stops before its next object; the job then fails with
-    result.cancelled=true and the partial report). NOT cancellable -- these
-    return -32010 and must be waited out: "growth" (segmentation.grow runs as
-    a QtConcurrent future with no cancel API), flatten jobs (self-owned, no
+    result.cancelled=true and the partial report), "growth" (tracer growth
+    keeps the partial surface, so the job succeeds). NOT cancellable -- these return -32010 and must be waited out:
+    growth that inpaints, applies corrections or copies, flatten jobs (self-owned, no
     cancel handle) and "export".
 
     Identify the job by either argument (at least one is required):

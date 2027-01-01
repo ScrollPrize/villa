@@ -192,9 +192,10 @@ void SurfaceStoreEdit::save(QuadSurface& surface, const cv::Rect& rect, const st
                 request.operations.push_back(std::move(*edit));
         }
         // Surface meta VC3D computes and keeps with the channels it describes:
-        // tracer inpaint's summary of its support flags. Written when it differs
-        // from the stored value, and cleared when the surface dropped it.
-        for (const char* key : {INPAINT_SUPPORT_CHANNEL}) {
+        // tracer inpaint's summary of its support flags, and why the last growth
+        // ended. Written when it differs from the stored value, and cleared when
+        // the surface dropped it.
+        for (const char* key : {INPAINT_SUPPORT_CHANNEL, "stop_reason"}) {
             const auto current = reader.currentObject(_uuid);
             const auto stored = current && !current->record.meta.empty()
                                     ? nlohmann::json::parse(current->record.meta, nullptr, false)

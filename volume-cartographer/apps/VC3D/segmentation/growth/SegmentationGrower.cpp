@@ -17,6 +17,7 @@
 #include "vc/core/types/VolumePkg.hpp"
 #include "vc/core/util/Surface.hpp"
 #include "vc/core/util/QuadSurface.hpp"
+#include "vc/tracer/Tracer.hpp"
 
 #include <QtConcurrent/QtConcurrent>
 
@@ -667,6 +668,12 @@ bool SegmentationGrower::start(const VolumeContext& volumeContext,
     ctx.allowedGrowthMask = request.allowedGrowthMask;
 
     ctx.growthVolumeId = growthVolumeId;
+    const auto inpaint = request.customParams.find("inpaint");
+    const bool willInpaint = inpaint == request.customParams.end() ? inpaintOnly : *inpaint == true;
+    // Finishing a correction clears its pending points.
+    if (!willInpaint && !usingCorrections && !request.manualAddPreview) {
+        ctx.control = std::make_shared<TracerControl>();
+    }
 
     if (method == SegmentationGrowthMethod::Corrections) {
         if (usingCorrections) {
@@ -691,6 +698,20 @@ bool SegmentationGrower::start(const VolumeContext& volumeContext,
 
     _running = true;
     _context.module->setGrowthInProgress(true);
+    _control = ctx.control;
+    if (_control) {
+        _context.widget->setGrowthStoppable(true);
+        _progressTimer.disconnect(this);
+        connect(&_progressTimer, &QTimer::timeout, this, [this, steps = request.steps]() {
+            // A failed autosave keeps its message on the status bar.
+            if (!_control || _control->state != TracerControl::State::Running || !_callbacks.showStatus ||
+                _context.module->autosaveStatus().failed) {
+                return;
+            }
+            _callbacks.showStatus(tr("Growing surface: %1 of %2 steps done").arg(_control->generations_done.load()).arg(steps), 0);
+        });
+        _progressTimer.start(500);
+    }
 
     ActiveRequest pending;
     pending.volumeContext = volumeContext;
@@ -738,11 +759,32 @@ bool SegmentationGrower::start(const VolumeContext& volumeContext,
     return true;
 }
 
-void SegmentationGrower::finalize(bool ok)
+bool SegmentationGrower::requestStop()
 {
+    if (!_control || !_control->requestStop()) {
+        return false;
+    }
+    if (_context.widget) {
+        _context.widget->setGrowthStoppable(false);
+    }
+    if (_callbacks.showStatus) {
+        _callbacks.showStatus(tr("Stopping growth..."), 0);
+    }
+    return true;
+}
+
+void SegmentationGrower::finalize(bool ok, const QString& message, bool savePending)
+{
+    _progressTimer.stop();
+    _control.reset();
+    if (_context.widget) {
+        _context.widget->setGrowthStoppable(false);
+    }
+    _outcome = Outcome{ok, savePending, message};
     if (_context.module) {
         _context.module->setGrowthInProgress(false);
     }
+    _outcome.reset();
     _running = false;
     _activeRequest.reset();
 }
@@ -930,7 +972,7 @@ bool SegmentationGrower::startCopyWithNt(const VolumeContext& volumeContext)
 void SegmentationGrower::onFutureFinished()
 {
     if (!_watcher) {
-        finalize(false);
+        finalize(false, {});
         return;
     }
 
@@ -938,11 +980,13 @@ void SegmentationGrower::onFutureFinished()
     _watcher.reset();
 
     if (!_activeRequest) {
-        finalize(false);
+        finalize(false, {});
         return;
     }
 
+    QString lastStatus;
     auto showStatus = [&](const QString& text, int timeout) {
+        lastStatus = text;
         if (_callbacks.showStatus) {
             _callbacks.showStatus(text, timeout);
         }
@@ -954,7 +998,7 @@ void SegmentationGrower::onFutureFinished()
     if (!result.error.isEmpty()) {
         qCInfo(lcSegGrowth) << "Tracer growth error" << result.error;
         showStatus(result.error, kStatusLong);
-        finalize(false);
+        finalize(false, lastStatus);
         return;
     }
 
@@ -962,21 +1006,21 @@ void SegmentationGrower::onFutureFinished()
         // The service created the surfaces; they reach the panel through commit events.
         if (result.createdSurfaces.size() != 2) {
             showStatus(tr("Displacement copy did not produce front/back outputs."), kStatusLong);
-            finalize(false);
+            finalize(false, lastStatus);
             return;
         }
         showStatus(tr("Displacement copy created surfaces %1 (front) and %2 (back).")
                        .arg(QString::fromStdString(result.createdSurfaces[0]),
                             QString::fromStdString(result.createdSurfaces[1])),
                    kStatusLong);
-        finalize(true);
+        finalize(true, lastStatus);
         return;
     }
 
     if (!result.surface) {
         qCInfo(lcSegGrowth) << "Tracer growth returned null surface";
         showStatus(tr("Tracer growth did not return a surface."), kStatusMedium);
-        finalize(false);
+        finalize(false, lastStatus);
         return;
     }
 
@@ -987,7 +1031,7 @@ void SegmentationGrower::onFutureFinished()
                        ? tr("Manual Add tracer preview updated.")
                        : tr("Manual Add tracer preview update failed."),
                    ok ? kStatusShort : kStatusLong);
-        finalize(ok);
+        finalize(ok, lastStatus);
         return;
     }
 
@@ -1089,11 +1133,10 @@ void SegmentationGrower::onFutureFinished()
         _context.module->publishEditDraft();
     }
 
+    bool saved = true;
     if (!sessionActive) {
         if (surfaceToPersist && _context.module) {
-            if (!_context.module->saveSurface(surfaceToPersist)) {
-                showStatus(tr("Failed to save the grown segmentation to the object store."), kStatusLong);
-            }
+            saved = _context.module->saveSurface(surfaceToPersist);
         }
     } else if (_context.module) {
         _context.module->requestAutosaveFromGrowth();
@@ -1163,8 +1206,12 @@ void SegmentationGrower::onFutureFinished()
     bool correctionsSaved = true;
     // Keep the growth's corrections with the revisions before and after it.
     auto* annotated = primarySurface ? primarySurface : request.segmentationSurface.get();
-    if (request.usingCorrections && request.beforePin && request.correctionsBounds && _context.module && annotated &&
-        _context.state && _context.state->currentVolume() && _context.module->saveSurface(annotated)) {
+    const bool annotate = request.usingCorrections && request.beforePin && request.correctionsBounds &&
+                          _context.module && annotated && _context.state && _context.state->currentVolume();
+    if (annotate && sessionActive) {
+        saved = _context.module->saveSurface(annotated);
+    }
+    if (annotate && saved) {
         if (const auto afterPin = _context.module->storePin(annotated)) {
             vc3d::corrections::GrowthAnnotation annotation;
             annotation.surfaceUuid = afterPin->reference().objectUuid;
@@ -1204,15 +1251,18 @@ void SegmentationGrower::onFutureFinished()
         }
     }
 
-    if (request.usingCorrections && _context.module && correctionsSaved) {
+    if (request.usingCorrections && _context.module && saved && correctionsSaved) {
         _context.module->clearPendingCorrections();
     }
 
     qCInfo(lcSegGrowth) << "Tracer growth completed successfully";
     delete result.surface;
 
+    const bool savePending = sessionActive && !annotate && _context.module->autosaveStatus().pending;
     QString message;
-    if (!correctionsSaved) {
+    if (!saved) {
+        message = tr("Growth ended, but the object store refused the grown surface: it is only on screen, not saved.");
+    } else if (!correctionsSaved) {
         message = tr("Growth completed, but corrections were not saved; pending corrections were kept.");
     } else if (inpaintSupportSummary) {
         // Ahead of the worker's generic message, which every tracer run sets.
@@ -1230,7 +1280,10 @@ void SegmentationGrower::onFutureFinished()
     } else {
         message = tr("Tracer growth complete.");
     }
+    if (savePending) {
+        message += tr(" (not saved yet)");
+    }
     showStatus(message, kStatusLong);
 
-    finalize(true);
+    finalize(saved, lastStatus, savePending);
 }

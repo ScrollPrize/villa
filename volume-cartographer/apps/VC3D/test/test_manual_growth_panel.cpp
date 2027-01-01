@@ -61,6 +61,23 @@ private slots:
         QCOMPARE(restored.growWorkers(), 8);
     }
 
+    void stopGrowthButton()
+    {
+        SegmentationGrowthPanel growth("test");
+        growth.setGrowthMethod(SegmentationGrowthMethod::Tracer);
+        auto* stop = growth.findChild<QPushButton*>("stopGrowth");
+        QVERIFY(stop);
+        QSignalSpy requested(&growth, &SegmentationGrowthPanel::growthStopRequested);
+        growth.setGrowthInProgress(true);
+        QVERIFY(!stop->isEnabled()); // Inpaint and copies run to the end.
+        growth.setGrowthStoppable(true);
+        QVERIFY(stop->isEnabled());
+        stop->click();
+        QCOMPARE(requested.count(), 1);
+        growth.setGrowthStoppable(false);
+        QVERIFY(!stop->isEnabled());
+    }
+
     void growthVolumeSelection()
     {
         SegmentationGrowthPanel growth("test");
