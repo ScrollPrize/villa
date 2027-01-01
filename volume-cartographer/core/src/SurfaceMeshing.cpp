@@ -63,6 +63,12 @@ LiftedUVs liftGridUVs(const GridMesh& fine, const cv::Mat_<cv::Vec3f>& coarsePoi
     if (coarseUVs.size() != coarse.cells.size()) throw std::invalid_argument("one UV per coarse vertex");
     cv::Mat_<int> index(coarsePoints.size(), -1);
     for (std::size_t i = 0; i < coarse.cells.size(); ++i) index(coarse.cells[i]) = static_cast<int>(i);
+    // meshGrid indexes only valid vertices, and every valid quad contributes
+    // all four corners. The index therefore also tells us which quads exist.
+    const auto hasQuad = [&](int r, int c) {
+        return index(r, c) >= 0 && index(r, c + 1) >= 0 &&
+               index(r + 1, c) >= 0 && index(r + 1, c + 1) >= 0;
+    };
     const auto uvOf = [&](int r, int c) { return coarseUVs[index(r, c)]; };
     // The UV of grid position (gr, gc) under decimated quad (qr, qc). The quad's
     // faces are (r+1,c)(r,c)(r,c+1) below the diagonal u+v=1 and
@@ -85,27 +91,37 @@ LiftedUVs liftGridUVs(const GridMesh& fine, const cv::Mat_<cv::Vec3f>& coarsePoi
         const int row = fine.cells[i][0], col = fine.cells[i][1];
         const double gr = double(row) / stride;
         const double gc = double(col) / stride;
-        // The valid decimated quad nearest to the vertex, within two cells: the
-        // one it lies in when there is one. Distances are in fine cells.
+        const auto liftFrom = [&](int r, int c) {
+            const cv::Vec2d uv = quadUV(r, c, gr, gc);
+            lifted.uvs[i] = cv::Vec2f(float(uv[0]), float(uv[1]));
+            lifted.valid[i] = 1;
+        };
+
+        // A containing quad has distance zero. On shared edges try the first
+        // one in row-major order, matching the strict comparison below.
+        const int firstRow = std::max(0, int(std::ceil(gr)) - 1);
+        const int firstCol = std::max(0, int(std::ceil(gc)) - 1);
+        if (firstRow < rows - 1 && firstCol < cols - 1 && hasQuad(firstRow, firstCol)) {
+            liftFrom(firstRow, firstCol);
+            continue;
+        }
+
+        // At holes and borders, find the nearest valid quad within two cells.
         const int reach = 2 * stride;
         int best = std::numeric_limits<int>::max();
         int bestRow = -1, bestCol = -1;
         for (int r = std::max(0, int(std::ceil(gr)) - 3); r <= std::min(rows - 2, int(std::floor(gr)) + 2); ++r)
             for (int c = std::max(0, int(std::ceil(gc)) - 3); c <= std::min(cols - 2, int(std::floor(gc)) + 2); ++c) {
-                if (!loc_valid(coarsePoints, cv::Vec2d(r, c))) continue;
                 const int dr = row - std::clamp(row, r * stride, (r + 1) * stride);
                 const int dc = col - std::clamp(col, c * stride, (c + 1) * stride);
                 const int d = dr * dr + dc * dc;
-                if (d <= reach * reach && d < best) {
+                if (d <= reach * reach && d < best && hasQuad(r, c)) {
                     best = d;
                     bestRow = r;
                     bestCol = c;
                 }
             }
-        if (bestRow < 0) continue;
-        const cv::Vec2d uv = quadUV(bestRow, bestCol, gr, gc);
-        lifted.uvs[i] = cv::Vec2f(float(uv[0]), float(uv[1]));
-        lifted.valid[i] = 1;
+        if (bestRow >= 0) liftFrom(bestRow, bestCol);
     }
     return lifted;
 }
