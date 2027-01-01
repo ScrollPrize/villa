@@ -10,7 +10,7 @@ autocast a no-op when the tensors are on MPS.
 import os
 import torch
 
-__all__ = ["select_device", "amp_device_type", "sync", "empty_cache"]
+__all__ = ["select_device", "amp_device_type", "sync", "empty_cache", "keep_worker_descriptors_private"]
 
 
 def select_device(prefer: str | None = None) -> torch.device:
@@ -49,3 +49,25 @@ def empty_cache(device: torch.device | None = None) -> None:
         torch.cuda.empty_cache()
     if getattr(torch.backends, "mps", None) and torch.backends.mps.is_available():
         torch.mps.empty_cache()
+
+
+def keep_worker_descriptors_private(_worker_id: int) -> None:
+    """DataLoader ``worker_init_fn``: let spawned workers exit without a 5 s wait each on macOS.
+
+    Same function as in ScrollPrize/villa#2608 (by @nerln), copied because this folder runs without the
+    ``vesuvius`` package. With torch's file_system sharing strategy (the only one on macOS) each worker
+    starts a torch_shm_manager. It inherits the pipe the parent watches to see the worker exit and outlives
+    the worker, so every join in the DataLoader shutdown runs into its 5 s timeout.
+    """
+    if torch.multiprocessing.get_sharing_strategy() != "file_system":
+        return
+    try:
+        descriptors = [int(name) for name in os.listdir("/dev/fd")]
+    except (OSError, ValueError):
+        return
+    for descriptor in descriptors:
+        if descriptor > 2:
+            try:
+                os.set_inheritable(descriptor, False)
+            except OSError:
+                pass
