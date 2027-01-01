@@ -7,6 +7,7 @@
 #include <cmath>
 #include <fstream>
 #include <iostream>
+#include <iterator>
 #include <limits>
 #include <sstream>
 #include <stdexcept>
@@ -346,6 +347,7 @@ QuadSurface* UvGridRasterizer::createQuadSurface(float mesh_units) {
     for (const auto& face : faces) {
         rasterizeTriangle(*points, face);
     }
+    keepRimVertices(*points);
 
     // Count valid points
     int valid_count = 0;
@@ -471,6 +473,72 @@ void UvGridRasterizer::calculateScaleFromGrid(const cv::Mat_<cv::Vec3f>& points,
     std::cout << "Calculated scale factors from grid: " << scale[0] << ", " << scale[1] << " micrometers" << std::endl;
 }
 
+cv::Vec2d UvGridRasterizer::gridPosition(const cv::Vec2f& uv) const {
+    const double rx = std::max<double>(uv_max[0] - uv_min[0], 1e-12);
+    const double ry = std::max<double>(uv_max[1] - uv_min[1], 1e-12);
+    return {(double(uv[0]) - uv_min[0]) / rx * (grid_size[0] - 1),
+            (double(uv[1]) - uv_min[1]) / ry * (grid_size[1] - 1)};
+}
+
+// The fill rule gives a grid point on an edge to one of the two triangles that
+// share the edge. On the rim toward the first row and the last column, also
+// beside a hole, that triangle does not exist, so a vc_tifxyz2obj export came
+// back without those points, edited or not. Put each one back where the vertex
+// lies on a grid point, unless that completes a grid cell which the mesh itself
+// does not fill: a gap stays a gap.
+void UvGridRasterizer::keepRimVertices(cv::Mat_<cv::Vec3f>& points) const {
+    long long X[3], Y[3];
+    const auto snap = [&](const UvFace& face) {
+        for (int k = 0; k < 3; ++k) {
+            if (face.v[k] < 0 || face.v[k] >= (int)vertices.size() || face.vt[k] < 0 || face.vt[k] >= (int)uvs.size())
+                return false;
+            const cv::Vec2d at = gridPosition(uvs[face.vt[k]]);
+            X[k] = std::llround(at[0] * SUBPIXEL);
+            Y[k] = std::llround(at[1] * SUBPIXEL);
+        }
+        return true;
+    };
+    const auto valid = [&](int r, int c) { return vc::geometry::validSurfacePoint(points(r, c)); };
+
+    std::vector<cv::Point> added;
+    for (const auto& face : faces) {
+        if (!snap(face)) continue;
+        for (int k = 0; k < 3; ++k) {
+            const cv::Point p(static_cast<int>(X[k] / SUBPIXEL), static_cast<int>(Y[k] / SUBPIXEL));
+            if (X[k] % SUBPIXEL || Y[k] % SUBPIXEL || !p.inside({0, 0, points.cols, points.rows}) || valid(p.y, p.x))
+                continue;
+            points(p) = vertices[face.v[k]];
+            added.push_back(p);
+        }
+    }
+    if (added.empty()) return;
+
+    // Twice the area of each grid cell that triangles lying in it fill.
+    cv::Mat_<int> filled(points.size(), 0);
+    for (const auto& face : faces) {
+        if (!snap(face)) continue;
+        const int c = static_cast<int>(std::min({X[0], X[1], X[2]}) / SUBPIXEL);
+        const int r = static_cast<int>(std::min({Y[0], Y[1], Y[2]}) / SUBPIXEL);
+        if (std::max({X[0], X[1], X[2]}) <= (c + 1) * SUBPIXEL && c + 1 < points.cols &&
+            std::max({Y[0], Y[1], Y[2]}) <= (r + 1) * SUBPIXEL && r + 1 < points.rows)
+            filled(r, c) += static_cast<int>(std::abs(edgeFn(X[0], Y[0], X[1], Y[1], X[2], Y[2])));
+    }
+    const auto keep = [&](const cv::Point& p) {
+        bool in_mesh = false;
+        for (int r = std::max(p.y - 1, 0); r <= std::min(p.y, points.rows - 2); ++r)
+            for (int c = std::max(p.x - 1, 0); c <= std::min(p.x, points.cols - 2); ++c) {
+                if (filled(r, c) == 2 * SUBPIXEL * SUBPIXEL)
+                    in_mesh = true;
+                else if (valid(r, c) && valid(r, c + 1) && valid(r + 1, c) && valid(r + 1, c + 1))
+                    return false;
+            }
+        return in_mesh;
+    };
+    std::vector<cv::Point> dropped;
+    std::copy_if(added.begin(), added.end(), std::back_inserter(dropped), [&](const cv::Point& p) { return !keep(p); });
+    for (const auto& p : dropped) points(p) = cv::Vec3f(-1, -1, -1);
+}
+
 void UvGridRasterizer::rasterizeTriangle(cv::Mat_<cv::Vec3f>& points, const UvFace& face) {
     // Validate indices
     for (int k = 0; k < 3; ++k) {
@@ -493,14 +561,12 @@ void UvGridRasterizer::rasterizeTriangle(cv::Mat_<cv::Vec3f>& points, const UvFa
     // architecture); the top-left fill rule assigns each pixel that lands
     // on a shared edge to exactly one triangle, so a grid-aligned surface
     // is covered without the periodic gaps a float barycentric test left.
-    const double rx = std::max<double>(uv_max[0] - uv_min[0], 1e-12);
-    const double ry = std::max<double>(uv_max[1] - uv_min[1], 1e-12);
     long long X[3], Y[3];
     double gx[3], gy[3];
     for (int k = 0; k < 3; ++k) {
-        const cv::Vec2f uv = uvs[face.vt[k]];
-        gx[k] = (double(uv[0]) - uv_min[0]) / rx * (grid_size[0] - 1);
-        gy[k] = (double(uv[1]) - uv_min[1]) / ry * (grid_size[1] - 1);
+        const cv::Vec2d at = gridPosition(uvs[face.vt[k]]);
+        gx[k] = at[0];
+        gy[k] = at[1];
         X[k] = std::llround(gx[k] * SUBPIXEL);
         Y[k] = std::llround(gy[k] * SUBPIXEL);
     }
