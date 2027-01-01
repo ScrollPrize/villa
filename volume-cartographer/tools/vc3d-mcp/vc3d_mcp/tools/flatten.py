@@ -87,7 +87,8 @@ async def vc3d_flatten_slim(
 
     segment_id: id of the segment to flatten.
     iterations: flatboi iterations, >= 1 (default 50).
-    tolerance: convergence tolerance; 0 (default) runs all iterations.
+    tolerance: convergence tolerance; 0 (default) runs all iterations, or
+        fewer once the energy is minimal up to rounding error.
     energy_type: "symmetric_dirichlet" (default) or "conformal".
     keep_percent: percentage of source grid points to keep, in (0, 100].
     Default 100 = full-resolution SLIM (no decimation), the production-

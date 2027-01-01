@@ -133,7 +133,7 @@
     {
       "name": "ci-windows-mingw",
       "displayName": "CI Windows (MSYS2 UCRT64 gcc, Release, NSIS packaging)",
-      "description": "Native Windows build under an MSYS2 UCRT64 shell. Dependencies come from mingw-w64 pacman packages; flatboi (PaStiX) is unavailable on Windows and defaults off.",
+      "description": "Native Windows build under an MSYS2 UCRT64 shell. Dependencies come from mingw-w64 pacman packages; flatboi factorizes with Eigen, because PaStiX is unavailable on Windows.",
       "generator": "Ninja",
       "binaryDir": "${sourceDir}/build/${presetName}",
       "cacheVariables": {
@@ -149,7 +149,7 @@
     {
       "name": "windows-msvc",
       "displayName": "Windows (MSVC + vcpkg, RelWithDebInfo)",
-      "description": "Native Windows build with the Visual Studio 2022 MSVC toolchain and vcpkg-provided dependencies. Requires VCPKG_ROOT to point at a bootstrapped vcpkg checkout; run from a VS x64 developer environment (or VS2022's CMake integration) so cl.exe and Ninja are on PATH. flatboi (PaStiX) is unavailable on Windows and defaults off.",
+      "description": "Native Windows build with the Visual Studio 2022 MSVC toolchain and vcpkg-provided dependencies. Requires VCPKG_ROOT to point at a bootstrapped vcpkg checkout; run from a VS x64 developer environment (or VS2022's CMake integration) so cl.exe and Ninja are on PATH. flatboi has not been tried with MSVC and defaults off.",
       "generator": "Ninja",
       "binaryDir": "${sourceDir}/build/windows-msvc",
       "cacheVariables": {

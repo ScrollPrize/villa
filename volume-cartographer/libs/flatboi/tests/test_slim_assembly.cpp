@@ -113,6 +113,27 @@ void initialize(igl::SLIMData& s, bool alternate, igl::MappingEnergyType energy)
     igl::slim_precompute(v, f, uv, s, energy, b, bc, 3.7);
 }
 
+// Low waves unfold almost isometrically and use the Laplacian from the start;
+// high ones stretch the patch and need the full matrix first.
+void wavy_patch(igl::SLIMData& s, double height, igl::MappingEnergyType energy)
+{
+    constexpr int n = 24;
+    Eigen::MatrixXd v(n * n, 3), uv(n * n, 2), bc(0, 2);
+    Eigen::MatrixXi f(2 * (n - 1) * (n - 1), 3);
+    Eigen::VectorXi b(0);
+    for (int i = 0; i < n * n; ++i) {
+        const double x = i % n, y = i / n;
+        v.row(i) << x, y, height * std::sin(.7 * x) * std::cos(.5 * y);
+        uv.row(i) << x, y;
+    }
+    for (int i = 0, k = 0; i < n * (n - 1); ++i)
+        if (i % n != n - 1) {
+            f.row(k++) << i, i + 1, i + n;
+            f.row(k++) << i + 1, i + n + 1, i + n;
+        }
+    igl::slim_precompute(v, f, uv, s, energy, b, bc, 0.);
+}
+
 void tetrahedron(igl::SLIMData& s)
 {
     Eigen::MatrixXd v(4, 3), uv, bc(0, 3);
@@ -340,6 +361,64 @@ TEST_CASE("SLIM releases solver state when a problem is destroyed")
         igl::slim_solve(s, 2);
         require(s.V_o.allFinite(), "Destroyed-instance reuse failed");
     }
+}
+
+TEST_CASE("SLIM residual is minus half the energy gradient")
+{
+    for (const auto energy : {igl::MappingEnergyType::SYMMETRIC_DIRICHLET, igl::MappingEnergyType::CONFORMAL}) {
+        igl::SLIMData s;
+        wavy_patch(s, 1., energy);
+        igl::slim_solve(s, 1);
+        igl::slim::update_weights_and_closest_rotations(s, s.V_o);
+        const Eigen::VectorXd residual = igl::slim::triangle_residual(s);
+        Eigen::SparseMatrix<double> L;
+        igl::slim::build_linear_system(s, L);
+        const Eigen::VectorXd x = Eigen::Map<const Eigen::VectorXd>(s.V_o.data(), s.V_o.size());
+        require((residual - (s.rhs - L * x)).cwiseAbs().maxCoeff() < 1e-9, "Residual differs from the assembled system");
+
+        const Eigen::VectorXd direction = Eigen::VectorXd::LinSpaced(x.size(), 0., 50.).array().sin();
+        const auto energy_at = [&](double t) {
+            const Eigen::VectorXd moved = x + t * direction;
+            return igl::slim::compute_energy(s, Eigen::Map<const Eigen::MatrixXd>(moved.data(), s.v_n, 2));
+        };
+        const double slope = (energy_at(1e-5) - energy_at(-1e-5)) / 2e-5, expected = -2. * residual.dot(direction);
+        require(std::abs(slope - expected) < 1e-6 * std::abs(expected), "Residual differs from the energy gradient");
+    }
+}
+
+TEST_CASE("SLIM L-BFGS reaches the minimum with few factorizations")
+{
+    for (const auto energy : {igl::MappingEnergyType::SYMMETRIC_DIRICHLET, igl::MappingEnergyType::CONFORMAL})
+        for (const double height : {.2, 2.}) {
+            igl::SLIMData exact, s, copied;
+            wavy_patch(exact, height, energy);
+            igl::slim_solve(exact, 300);
+            wavy_patch(s, height, energy);
+            s.use_lbfgs = true;
+            int steps = 0, factorizations = 0;
+            for (; steps < 300 && !s.stationary; ++steps) {
+                igl::slim_solve(s, 1);
+                factorizations += s.lbfgs.s.empty();
+                if (steps == 5)
+                    copied = s;
+            }
+            require(s.stationary, "L-BFGS did not converge");
+            require(2 * factorizations < steps, "L-BFGS factorized too often");
+            require(s.energy <= exact.energy * (1. + 1e-9), "L-BFGS stopped above the minimum");
+            igl::slim_solve(copied, 300);
+            require(copied.stationary && std::abs(copied.energy - s.energy) < 1e-9 * s.energy, "A copy converged elsewhere");
+        }
+}
+
+TEST_CASE("SLIM L-BFGS leaves soft constraints to repeated factorization")
+{
+    igl::SLIMData exact, s;
+    initialize(exact, false, igl::MappingEnergyType::SYMMETRIC_DIRICHLET);
+    initialize(s, false, igl::MappingEnergyType::SYMMETRIC_DIRICHLET);
+    s.use_lbfgs = true;
+    igl::slim_solve(exact, 5);
+    igl::slim_solve(s, 5);
+    same(exact.V_o, s.V_o);
 }
 
 TEST_CASE("SLIM applies soft constraints to the requested coordinates")

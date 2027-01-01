@@ -140,7 +140,7 @@ create a `CMakeUserPresets.json` (gitignored) that pins `CMAKE_TOOLCHAIN_FILE` t
 your vcpkg and select the resulting local preset — otherwise VS reconfigures
 against the wrong vcpkg and rebuilds every dependency.
 
-Note: the flatboi SLIM flattening tool (PaStiX-based) is not available on Windows; Docker or WSL still covers that workflow.
+Note: the MSYS2 build and the installer include the flatboi SLIM flattening tool, which factorizes with Eigen there because PaStiX is not available on Windows. The MSVC build leaves flatboi out; Docker or WSL still covers that workflow.
 
 #### macOS
 

@@ -153,13 +153,44 @@ struct TriangleAssembly {
 };
 }  // namespace detail
 
+#ifdef PASTIX6
+using Cholesky = igl::Pastix6LLT;
+#else
+/* Drop-in for Pastix6LLT on top of Eigen, for platforms without PaStiX. */
+class Cholesky {
+public:
+    using SparseMatrix = Eigen::SparseMatrix<double>;
+
+    void analyzePattern(const SparseMatrix& A) { llt_.analyzePattern(A); }
+
+    void factorize(const SparseMatrix& A)
+    {
+        llt_.factorize(A);
+        if (llt_.info() != Eigen::Success)
+            throw std::runtime_error("SLIM: Cholesky factorization failed");
+    }
+
+    /* rhs may hold several columns of the system size one after another. */
+    Eigen::VectorXd solve(const Eigen::VectorXd& rhs) const
+    {
+        Eigen::VectorXd x(rhs.size());
+        const Eigen::Index n = llt_.rows(), cols = rhs.size() / n;
+        Eigen::Map<Eigen::MatrixXd>(x.data(), n, cols) =
+            llt_.solve(Eigen::Map<const Eigen::MatrixXd>(rhs.data(), n, cols));
+        return x;
+    }
+
+private:
+    Eigen::SimplicialLLT<SparseMatrix> llt_;
+};
+#endif
+
 /* Copies retain the SLIM problem but rebuild mutable numerical caches.
    Moves transfer ownership. Destruction releases both assembly and solver. */
 struct Cache {
     std::unique_ptr<detail::TriangleAssembly> triangles;
-#ifdef PASTIX6
-    std::unique_ptr<igl::Pastix6LLT> solver;
-#endif
+    std::unique_ptr<Cholesky> solver;    // SLIM proxy matrix, u and v coupled
+    std::unique_ptr<Cholesky> laplacian; // weighted Laplacian, shared by u and v
     Cache() = default;
     Cache(const Cache&) {}
     Cache& operator=(const Cache& other)
