@@ -136,6 +136,28 @@ def _read_sidecar_meta(sidecar):
         return json.load(f)
 
 
+def _resolve_pool_device(device):
+    """Resolve optional FIT_SPIRAL_LASAGNA_POOL_DEVICE override for resident pools."""
+    raw = os.environ.get('FIT_SPIRAL_LASAGNA_POOL_DEVICE')
+    if raw is None:
+        return device
+    value = raw.strip().lower()
+    if value in ('', 'auto'):
+        return device
+    if value == 'cpu':
+        return torch.device('cpu')
+    if value == 'cuda':
+        if device.type == 'cuda':
+            return device
+        if not torch.cuda.is_available():
+            raise RuntimeError(
+                'FIT_SPIRAL_LASAGNA_POOL_DEVICE=cuda requires an available CUDA device')
+        return torch.device('cuda')
+    raise ValueError(
+        f"Unsupported FIT_SPIRAL_LASAGNA_POOL_DEVICE={raw!r}; "
+        "expected 'auto', 'cpu', or 'cuda'")
+
+
 def prepare_lasagna_volume(
     scroll_zarr,
     *,
@@ -168,6 +190,7 @@ def prepare_lasagna_volume(
     device = fit_device() if device is None else torch.device(device)
     if device.type == 'cuda' and not torch.cuda.is_available():
         raise RuntimeError('sparse CUDA volume sampling requires an available CUDA device')
+    pool_device = _resolve_pool_device(device)
     if source is None:
         raise RuntimeError('Lasagna sampling is enabled, but the fit names no '
                            'Lasagna dataset')
@@ -207,17 +230,18 @@ def prepare_lasagna_volume(
 
     roi_shape = (z_hi - z_lo, reference_shape[1], reference_shape[2])
     from sparse_cuda_cache import ResidentBrickPool, SparseLasagnaStore
+    pool_target = 'CPU' if pool_device.type == 'cpu' else 'GPU'
     normal_cache = None
     if use_normals:
         if progress is not None:
             progress.begin(
-                'loading', 'Loading normal volumes onto GPU',
+                'loading', f'Loading normal volumes onto {pool_target}',
                 step=0, total_steps=0, unit='bricks')
         normal_cache = ResidentBrickPool(
             normal_sidecar,
             origin_zyx=(z_lo, 0, 0),
             z_roi=(z_lo, z_hi),
-            device=device,
+            device=pool_device,
             label='lasagna normals',
             expected_channels=2,
             progress_callback=(
@@ -230,13 +254,13 @@ def prepare_lasagna_volume(
     if use_spacing:
         if progress is not None:
             progress.begin(
-                'loading', 'Loading gradient volume onto GPU',
+                'loading', f'Loading gradient volume onto {pool_target}',
                 step=0, total_steps=0, unit='bricks')
         grad_cache = ResidentBrickPool(
             grad_sidecar,
             origin_zyx=(z_lo, 0, 0),
             z_roi=(z_lo, z_hi),
-            device=device,
+            device=pool_device,
             label='lasagna grad_mag',
             expected_channels=1,
             expected_shape_zyx=reference_shape,

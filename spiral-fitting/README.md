@@ -186,6 +186,38 @@ allocate the graph path's persistent LR buffer.
 `FIT_SPIRAL_GRAPH_RK4_MAX` caps the graphs kept for the forward and the backward
 pass each (default 256, oldest evicted first).
 
+## Opt-in low-VRAM host offload
+
+Both controls are off by default and preserve upstream GPU-resident behavior when unset:
+
+- `FIT_SPIRAL_LASAGNA_POOL_DEVICE=cpu` (default `auto`; also accepts `cuda`) keeps
+  the resident Lasagna normal and `grad_mag` brick pools in host RAM via
+  `ResidentBrickPool(device='cpu')` instead of GPU VRAM.
+- `FIT_SPIRAL_HOST_ADAMW_MIN_BYTES=<bytes>` (default `0`, disabled) offloads FP32
+  AdamW moments (`exp_avg`, `exp_avg_sq`) for dense fused CUDA FP32 parameters at
+  or above the byte threshold (for example `536870912` for 512 MiB) to pinned host
+  RAM and runs exact fused CUDA `adamw` updates via double-buffered async transfers
+  (`FIT_SPIRAL_HOST_ADAMW_CHUNK_ELEMS`, default `8388608`). Bidirectional
+  resident/host checkpoint `load_state_dict` reloads are supported.
+
+**When to enable:** Enable only when stock GPU-resident fitting OOMs. Streaming
+moments over PCIe every step adds a measured ~1.8x–4.4x step-time penalty depending
+on GPU and PCIe bandwidth (~1.8x slower on L4 at 8k, ~4.4x slower on A100 at 13k).
+On RTX 3060 at 8k the optimizer took a median 0.343 s per step. The default
+run exhausted GPU memory at step 0, so no matched timing ratio is available.
+
+**Host RAM requirements:** Plan for `>=32 GiB` host RAM at 8k slices (~22.7 GiB
+peak RSS, 6.1 GiB page-locked moments) and `>=64 GiB` host RAM at 13k slices
+(~37.2 GiB peak RSS, 9.75 GiB page-locked moments).
+
+**Compatibility and untested modes:** Do **not** combine
+`FIT_SPIRAL_HOST_ADAMW_MIN_BYTES` with `optimizer_flow_lazy_moments=True` (or
+`shared_second_moment`, AMP, closures, sparse grads, or non-contiguous grads);
+unsupported modes fail closed with `ValueError`, as does changing the threshold
+mid-run. Multi-GPU/DDP (where each rank pins its own moments, scaling host RAM
+by rank count), WSL2, and container pinned-memory (`RLIMIT_MEMLOCK`) limits are
+untested.
+
 ## Input manifest
 
 `fit_spiral.py --inputs MANIFEST` names every input a command-line fit reads

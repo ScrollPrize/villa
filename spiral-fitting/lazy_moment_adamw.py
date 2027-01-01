@@ -11,6 +11,8 @@ clipping precedents; the grouping and robust threshold rules here are custom.
 """
 
 import math
+import os
+from torch.optim.adamw import adamw
 
 import torch
 
@@ -139,8 +141,242 @@ class LazyMomentAdamW(torch.optim.AdamW):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.conditioning_stats = {}
+        self._host_streams = {}
+        self._host_clocks = {}
+        self._host_policy = None
+
+    @staticmethod
+    def _host_offload_min_bytes():
+        value = int(os.environ.get('FIT_SPIRAL_HOST_ADAMW_MIN_BYTES', '0'))
+        if value < 0:
+            raise ValueError("Negative host threshold")
+        return value
+
+    @staticmethod
+    def _is_host_offload_eligible(group, p, minimum):
+        return (
+            minimum > 0
+            and p.numel() * p.element_size() >= minimum
+            and bool(group.get('fused'))
+            and p.is_cuda
+            and p.dtype == torch.float32
+            and p.is_contiguous()
+            and not any(
+                group.get(k)
+                for k in ('lazy_moments', 'shared_second_moment',
+                          'amsgrad', 'maximize', 'capturable', 'differentiable')
+            )
+        )
+
+    @staticmethod
+    def _check_host_slot(slot, p):
+        if not isinstance(slot, dict):
+            raise ValueError("Invalid optimizer slot")
+        if not slot:
+            return
+        if set(slot) != {"step", "exp_avg", "exp_avg_sq"}:
+            raise ValueError("Incomplete or unsupported fused AdamW slot")
+        for key in ("exp_avg", "exp_avg_sq"):
+            value = slot[key]
+            if (not torch.is_tensor(value) or value.shape != p.shape
+                    or value.dtype != torch.float32 or value.layout != torch.strided):
+                raise ValueError("Invalid moment " + key)
+        clock = slot["step"]
+        if not torch.is_tensor(clock) or clock.ndim != 0 or clock.dtype != torch.float32:
+            raise ValueError("Invalid fused AdamW clock")
+
+    def load_state_dict(self, state_dict):
+        minimum = self._host_offload_min_bytes()
+        if minimum == 0:
+            result = super().load_state_dict(state_dict)
+            self._host_policy = minimum
+            return result
+        if self._optimizer_load_state_dict_pre_hooks or self._optimizer_load_state_dict_post_hooks:
+            raise ValueError("Host offload does not support optimizer load hooks")
+        if not isinstance(state_dict, dict):
+            raise ValueError("Invalid optimizer checkpoint")
+        saved_state = state_dict.get('state')
+        if not isinstance(saved_state, dict) or any(
+                not isinstance(slot, dict) for slot in saved_state.values()):
+            raise ValueError("Invalid optimizer state mapping")
+        saved_groups = state_dict.get('param_groups')
+        if (not isinstance(saved_groups, list)
+                or len(saved_groups) != len(self.param_groups)
+                or any(not isinstance(g, dict) or not isinstance(g.get('params'), list)
+                       for g in saved_groups)):
+            raise ValueError("Invalid optimizer parameter groups")
+        id_to_param_group = {}
+        for live_g, saved_g in zip(self.param_groups, saved_groups):
+            if len(live_g['params']) != len(saved_g['params']):
+                raise ValueError('Mismatched optimizer parameter count')
+            for pid, p in zip(saved_g['params'], live_g['params']):
+                if type(pid) is not int or pid < 0:
+                    raise ValueError('Invalid parameter ID')
+                if pid in id_to_param_group:
+                    raise ValueError("Duplicate parameter ID")
+                if p.numel() * p.element_size() >= minimum:
+                    if not all(self._is_host_offload_eligible(g, p, minimum)
+                               for g in (live_g, saved_g)):
+                        raise ValueError("Incompatible live or saved host group")
+                    slot = saved_state.get(pid, {})
+                    self._check_host_slot(slot, p)
+                    # Check values only on reload. Reading a CUDA scalar in
+                    # the per-step preflight would synchronize every update.
+                    if slot:
+                        step = slot['step'].item()
+                        if not math.isfinite(step) or step < 1 or not step.is_integer():
+                            raise ValueError("Invalid fused AdamW clock value")
+                id_to_param_group[pid] = (live_g, p)
+        if set(saved_state) - set(id_to_param_group):
+            raise ValueError("Unknown parameter ID")
+        trimmed_state = {}
+        deferred_host = []
+        for pid, slot in saved_state.items():
+            target = id_to_param_group.get(pid)
+            if target is not None and isinstance(slot, dict):
+                live_g, p = target
+                if self._is_host_offload_eligible(live_g, p, minimum):
+                    kept = {}
+                    pulled = {}
+                    for k, v in slot.items():
+                        if k in ('exp_avg', 'exp_avg_sq') and isinstance(v, torch.Tensor):
+                            if tuple(v.shape) != tuple(p.shape):
+                                raise ValueError(
+                                    f'Host AdamW checkpoint shape mismatch for {k}: '
+                                    f'{tuple(v.shape)} != {tuple(p.shape)}')
+                            pulled[k] = v
+                        else:
+                            kept[k] = v
+                    trimmed_state[pid] = kept
+                    if pulled:
+                        deferred_host.append((p, pulled))
+                    continue
+            trimmed_state[pid] = slot
+        trimmed = dict(state_dict)
+        trimmed['state'] = trimmed_state
+        super().load_state_dict(trimmed)
+        for p, pulled in deferred_host:
+            live_slot = self.state[p]
+            for k, v in pulled.items():
+                dst = torch.empty(p.shape, dtype=p.dtype, device='cpu', pin_memory=True)
+                dst.copy_(v.detach())
+                live_slot[k] = dst
+
+        self._host_policy = minimum
 
     def step(self, closure=None):
+        # Opt-in host-offloaded FP32 AdamW path. Keep the upstream path untouched when disabled.
+        minimum = self._host_offload_min_bytes()
+        if self._host_policy is not None and self._host_policy != minimum:
+            raise ValueError("Changing the host threshold requires a fresh optimizer or checkpoint reload")
+        if minimum == 0:
+            loss = self._resident_step(closure)
+            self._host_policy = minimum
+            return loss
+        chunk = int(os.environ.get('FIT_SPIRAL_HOST_ADAMW_CHUNK_ELEMS', '8388608'))
+        if chunk <= 0 or closure is not None or hasattr(self, 'grad_scale') or hasattr(self, 'found_inf'):
+            raise ValueError('Host AdamW requires positive chunks, no closure and no AMP')
+        selected = []
+        for group in self.param_groups:
+            for p in group['params']:
+                if p.grad is None or p.numel() * p.element_size() < minimum:
+                    continue
+                if (not group.get('fused') or not p.is_cuda or p.dtype != torch.float32
+                        or p.is_sparse or p.grad.is_sparse
+                        or p.grad.dtype != torch.float32 or p.grad.device != p.device
+                        or not p.is_contiguous() or not p.grad.is_contiguous()
+                        or any(group.get(k) for k in ('lazy_moments', 'shared_second_moment',
+                                'amsgrad', 'maximize', 'capturable', 'differentiable'))):
+                    raise ValueError('Host AdamW only supports dense fused CUDA FP32')
+                self._check_host_slot(self.state.get(p, {}), p)
+                selected.append((group, p, p.grad))
+        self._host_policy = minimum
+        for _, p, _ in selected:
+            p.grad = None
+        try:
+            loss = self._resident_step()
+        finally:
+            for _, p, g in selected:
+                p.grad = g
+        for group, p, grad in selected:
+            self._host_step(group, p, grad, chunk)
+        return loss
+
+    @torch.no_grad()
+    def _host_step(self, group, p, grad, chunk):
+        # Exact fused FP32 AdamW with double-buffered pinned host moments,
+        # persistent per-device transfer streams, reusable scalar clock,
+        # and transient staging buffer (zero permanent VRAM overhead).
+        state = self.state[p]
+        if not state:
+            state['step'] = torch.zeros((), dtype=torch.float32, device=p.device)
+            for key in ('exp_avg', 'exp_avg_sq'):
+                state[key] = torch.zeros(p.shape, dtype=p.dtype, device='cpu', pin_memory=True)
+        for key in ('exp_avg', 'exp_avg_sq'):
+            if state[key].device.type != 'cpu' or not state[key].is_pinned():
+                state[key] = state[key].detach().to(device='cpu', dtype=p.dtype).contiguous().pin_memory()
+        host = [state[key].view(-1) for key in ('exp_avg', 'exp_avg_sq')]
+        n = p.numel()
+        chunk = min(n, chunk)
+        dev_key = p.device.index
+        streams = self._host_streams.get(dev_key)
+        if streams is None:
+            streams = (torch.cuda.Stream(device=p.device), torch.cuda.Stream(device=p.device))
+            self._host_streams[dev_key] = streams
+        upload, download = streams
+        clock = self._host_clocks.get(dev_key)
+        if clock is None:
+            clock = torch.zeros((), dtype=torch.float32, device=p.device)
+            self._host_clocks[dev_key] = clock
+        main = torch.cuda.current_stream(p.device)
+        buf = torch.empty((2, 2, chunk), dtype=p.dtype, device=p.device)
+        buf.record_stream(upload)
+        buf.record_stream(download)
+        upload.wait_stream(main)
+        done = [None, None]
+        ready = [None, None]
+        p_flat = p.view(-1)
+        g_flat = grad.view(-1)
+        beta1, beta2 = group['betas']
+        lr = group['lr']
+        weight_decay = group['weight_decay']
+        eps = group['eps']
+
+        def enqueue(slot, start):
+            stop = min(start + chunk, n)
+            with torch.cuda.stream(upload):
+                if done[slot] is not None:
+                    upload.wait_event(done[slot])
+                for dst, src in zip(buf[slot], host):
+                    dst[:stop - start].copy_(src[start:stop], non_blocking=True)
+                ready[slot] = upload.record_event()
+
+        try:
+            enqueue(0, 0)
+            for i, start in enumerate(range(0, n, chunk)):
+                slot = i % 2
+                stop = min(start + chunk, n)
+                if stop < n:
+                    enqueue(1 - slot, stop)
+                main.wait_event(ready[slot])
+                m, v = buf[slot, :, :stop - start]
+                clock.copy_(state['step'])
+                adamw([p_flat[start:stop]], [g_flat[start:stop]], [m], [v],
+                      [], [clock], fused=True, amsgrad=False, maximize=False,
+                      beta1=beta1, beta2=beta2,
+                      lr=lr, weight_decay=weight_decay, eps=eps)
+                download.wait_stream(main)
+                with torch.cuda.stream(download):
+                    for dst, src in zip(host, (m, v)):
+                        dst[start:stop].copy_(src, non_blocking=True)
+                    done[slot] = download.record_event()
+            state['step'].copy_(clock)
+        finally:
+            # CPU checkpoint readers and the next step see completed writes.
+            upload.synchronize()
+            download.synchronize()
+
+    def _resident_step(self, closure=None):
         custom = []
         for group in self.param_groups:
             masked = bool(group.get('lazy_moments'))
