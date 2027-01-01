@@ -1,10 +1,18 @@
 import numpy as np
 from vc_reader.geometry import label_components
 import torch
-from typing import Dict, Optional, Tuple
+from typing import Dict, Optional, Tuple, Union
 from skimage.metrics import variation_of_information
 
 from .base_metric import BaseMetric
+
+_DIAGNOSTIC_KEYS = (
+    "voi_gt_only_split",
+    "voi_gt_only_merge",
+    "union_dilution_ratio",
+    "n_merged_gt_components",
+    "merged_gt_voxel_fraction",
+)
 
 
 class VOIMetric(BaseMetric):
@@ -19,6 +27,15 @@ class VOIMetric(BaseMetric):
         voi_split: H(PR | GT) - over-segmentation term
         voi_merge: H(GT | PR) - under-segmentation term
         voi_score: normalized to [0,1] (higher is better)
+
+    When include_diagnostics=True, also returns finite float diagnostics:
+        voi_gt_only_split: H(PR | GT) evaluated on GT foreground voxels only
+        voi_gt_only_merge: H(GT | PR) evaluated on GT foreground voxels only
+        union_dilution_ratio: |GT U PR| / max(1, |GT|)
+        n_merged_gt_components: count of GT components touched by a predicted
+            foreground component overlapping >= 2 GT components
+        merged_gt_voxel_fraction: fraction of GT foreground voxels belonging to
+            merged GT components
     """
 
     def __init__(
@@ -27,15 +44,18 @@ class VOIMetric(BaseMetric):
         use_union_mask: bool = True,
         alpha: float = 1.0,
         ignore_index: Optional[int] = None,
+        include_diagnostics: bool = False,
     ):
         super().__init__("voi")
         self.connectivity = connectivity
         self.use_union_mask = use_union_mask
         self.alpha = alpha
         self.ignore_index = ignore_index
+        self.include_diagnostics = include_diagnostics
 
     def compute(self, pred: torch.Tensor, gt: torch.Tensor, **kwargs) -> Dict[str, float]:
         mask = kwargs.get("mask")
+        include_diagnostics = kwargs.get("include_diagnostics", self.include_diagnostics)
         return compute_voi(
             pred=pred,
             gt=gt,
@@ -44,6 +64,7 @@ class VOIMetric(BaseMetric):
             alpha=self.alpha,
             ignore_index=self.ignore_index,
             mask=mask,
+            include_diagnostics=include_diagnostics,
         )
 
 
@@ -60,12 +81,71 @@ def _bbox3d(mask: np.ndarray) -> Optional[Tuple[slice, slice, slice]]:
     return (sls[0], sls[1], sls[2])
 
 
+def _compute_voi_diagnostics_3d(
+    pred_lab: np.ndarray,
+    gt_lab: np.ndarray,
+) -> Dict[str, float]:
+    """
+    Compute GT-support VOI, union dilution, and merged-GT-component attribution
+    diagnostics from connected-component label volumes.
+    """
+    gt_m = gt_lab > 0
+    pr_m = pred_lab > 0
+    gt_count = int(gt_m.sum())
+    union_count = int((gt_m | pr_m).sum())
+    union_dilution_ratio = float(union_count) / float(max(1, gt_count))
+
+    if gt_count == 0:
+        return {
+            "voi_gt_only_split": 0.0,
+            "voi_gt_only_merge": 0.0,
+            "union_dilution_ratio": union_dilution_ratio,
+            "n_merged_gt_components": 0.0,
+            "merged_gt_voxel_fraction": 0.0,
+        }
+
+    gt_vals = gt_lab[gt_m]
+    pr_on_gt = pred_lab[gt_m]
+    gt_split, gt_merge = variation_of_information(gt_vals, pr_on_gt)
+    voi_gt_only_split = max(0.0, float(gt_split))
+    voi_gt_only_merge = max(0.0, float(gt_merge))
+
+    n_merged_gt_components = 0.0
+    merged_gt_voxel_fraction = 0.0
+
+    overlap = pr_on_gt > 0
+    if overlap.any():
+        gt_ov = gt_vals[overlap].astype(np.uint64, copy=False)
+        pr_ov = pr_on_gt[overlap].astype(np.uint64, copy=False)
+        pair_keys = np.unique((pr_ov << np.uint64(32)) | gt_ov)
+        pr_ids = pair_keys >> np.uint64(32)
+        gt_ids = (pair_keys & np.uint64(0xFFFFFFFF)).astype(np.int64, copy=False)
+
+        unique_pr, pr_counts = np.unique(pr_ids, return_counts=True)
+        merging_pr = unique_pr[pr_counts >= 2]
+        if merging_pr.size > 0:
+            merged_gt_ids = np.unique(gt_ids[np.isin(pr_ids, merging_pr)])
+            gt_sizes = np.bincount(gt_vals)
+            merged_gt_voxels = int(gt_sizes[merged_gt_ids].sum())
+            n_merged_gt_components = float(merged_gt_ids.size)
+            merged_gt_voxel_fraction = float(merged_gt_voxels) / float(gt_count)
+
+    return {
+        "voi_gt_only_split": voi_gt_only_split,
+        "voi_gt_only_merge": voi_gt_only_merge,
+        "union_dilution_ratio": union_dilution_ratio,
+        "n_merged_gt_components": n_merged_gt_components,
+        "merged_gt_voxel_fraction": merged_gt_voxel_fraction,
+    }
+
+
 def _compute_voi_3d(
     pred_bin: np.ndarray,
     gt_bin: np.ndarray,
     connectivity: int,
     use_union_mask: bool,
     alpha: float,
+    include_diagnostics: bool = False,
 ) -> Dict[str, float]:
     """
     Compute VOI for a single 3D volume pair.
@@ -74,12 +154,15 @@ def _compute_voi_3d(
     # Early out if nothing remains
     union = gt_bin | pred_bin
     if not union.any():
-        return {
+        result = {
             "voi_total": 0.0,
             "voi_split": 0.0,
             "voi_merge": 0.0,
             "voi_score": 1.0,
         }
+        if include_diagnostics:
+            result.update({k: 0.0 for k in _DIAGNOSTIC_KEYS})
+        return result
 
     # Crop to union bounding box for speed
     slc = _bbox3d(union)
@@ -121,12 +204,15 @@ def _compute_voi_3d(
     # Transform to [0,1] score (higher is better)
     voi_score = float(1.0 / (1.0 + alpha * voi_total))
 
-    return {
+    result = {
         "voi_total": voi_total,
         "voi_split": float(voi_split),
         "voi_merge": float(voi_merge),
         "voi_score": voi_score,
     }
+    if include_diagnostics:
+        result.update(_compute_voi_diagnostics_3d(pred_lab=pred_lab, gt_lab=gt_lab))
+    return result
 
 
 def compute_voi(
@@ -137,6 +223,7 @@ def compute_voi(
     alpha: float = 1.0,
     ignore_index: Optional[int] = None,
     mask: Optional[torch.Tensor] = None,
+    include_diagnostics: bool = False,
 ) -> Dict[str, float]:
     """
     Compute VOI metric for batched 3D predictions and ground truth.
@@ -149,9 +236,12 @@ def compute_voi(
         alpha: Strength parameter for score transform
         ignore_index: Label value to ignore
         mask: Optional binary mask for valid regions
+        include_diagnostics: Include GT-support VOI, union dilution ratio, and
+            merged GT component attribution keys alongside the 4 default keys
 
     Returns:
-        Dict with voi_total, voi_split, voi_merge, voi_score
+        Dict with voi_total, voi_split, voi_merge, voi_score (and the 5
+        diagnostic keys when include_diagnostics=True)
     """
     # Convert BFloat16 to Float32 before numpy conversion
     if pred.dtype == torch.bfloat16:
@@ -218,6 +308,7 @@ def compute_voi(
     voi_splits = []
     voi_merges = []
     voi_scores = []
+    diag_accum = {k: [] for k in _DIAGNOSTIC_KEYS} if include_diagnostics else None
 
     for i in range(batch_size):
         pred_vol = pred_np[i]
@@ -241,16 +332,78 @@ def compute_voi(
             connectivity=connectivity,
             use_union_mask=use_union_mask,
             alpha=alpha,
+            include_diagnostics=include_diagnostics,
         )
 
         voi_totals.append(result["voi_total"])
         voi_splits.append(result["voi_split"])
         voi_merges.append(result["voi_merge"])
         voi_scores.append(result["voi_score"])
+        if diag_accum is not None:
+            for k in _DIAGNOSTIC_KEYS:
+                diag_accum[k].append(result[k])
 
-    return {
+    out = {
         "voi_total": float(np.mean(voi_totals)),
         "voi_split": float(np.mean(voi_splits)),
         "voi_merge": float(np.mean(voi_merges)),
         "voi_score": float(np.mean(voi_scores)),
     }
+    if diag_accum is not None:
+        for k in _DIAGNOSTIC_KEYS:
+            out[k] = float(np.mean(diag_accum[k]))
+    return out
+
+
+def _to_tensor(value: Union[torch.Tensor, np.ndarray]) -> torch.Tensor:
+    if isinstance(value, torch.Tensor):
+        return value
+    arr = np.asarray(value)
+    if arr.dtype in (np.uint16, np.uint32, np.uint64):
+        arr = arr.astype(np.int64)
+    return torch.as_tensor(arr)
+
+
+def diagnose_voi_merges(
+    pred: Union[torch.Tensor, np.ndarray],
+    gt: Union[torch.Tensor, np.ndarray],
+    connectivity: int = 26,
+    ignore_index: Optional[int] = None,
+    mask: Optional[Union[torch.Tensor, np.ndarray]] = None,
+) -> Dict[str, float]:
+    """
+    Compute GT-support VOI, union dilution, and merged-sheet attribution
+    diagnostics for a prediction/ground-truth pair.
+
+    Accepts 3D (D, H, W) volumes as well as batched 4D/5D tensors matching
+    ``compute_voi`` conventions.
+
+    Returns:
+        Dict of finite floats with keys:
+            voi_gt_only_split
+            voi_gt_only_merge
+            union_dilution_ratio
+            n_merged_gt_components
+            merged_gt_voxel_fraction
+    """
+    pred_t = _to_tensor(pred)
+    gt_t = _to_tensor(gt)
+    mask_t = _to_tensor(mask) if mask is not None else None
+
+    if pred_t.ndim == 3 and gt_t.ndim == 3:
+        pred_t = pred_t.unsqueeze(0).unsqueeze(0)
+        gt_t = gt_t.unsqueeze(0).unsqueeze(0)
+        if mask_t is not None and mask_t.ndim == 3:
+            mask_t = mask_t.unsqueeze(0).unsqueeze(0)
+
+    full = compute_voi(
+        pred=pred_t,
+        gt=gt_t,
+        connectivity=connectivity,
+        use_union_mask=True,
+        alpha=1.0,
+        ignore_index=ignore_index,
+        mask=mask_t,
+        include_diagnostics=True,
+    )
+    return {k: full[k] for k in _DIAGNOSTIC_KEYS}
