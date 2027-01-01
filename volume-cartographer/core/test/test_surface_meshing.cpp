@@ -117,6 +117,29 @@ TEST_CASE("liftGridUVs is exact in grid space when border rows and columns are i
     }
 }
 
+TEST_CASE("liftGridUVs falls back across a missing quad and breaks distance ties in grid order")
+{
+    auto points = sheet(7, 13);
+    invalidate(points, 3, 6); // Only coarse quad columns 0 and 3 survive.
+    const int stride = 3;
+    const auto sampled = decimateGrid(points, stride);
+    const auto coarse = meshGrid(sampled);
+    std::vector<cv::Vec2d> uvs;
+    for (const auto& cell : coarse.cells) {
+        const double c = cell[1];
+        uvs.emplace_back(c * c * c, cell[0]);
+    }
+
+    GridMesh fine;
+    fine.cells = {{2, 6}, {2, 9}, {2, 10}};
+    const auto lifted = liftGridUVs(fine, sampled, coarse, uvs, stride);
+    REQUIRE(lifted.valid.size() == 3);
+    REQUIRE(lifted.valid[0] && lifted.valid[1] && lifted.valid[2]);
+    CHECK(lifted.uvs[0][0] == 2.f); // Equidistant: extend the left quad.
+    CHECK(lifted.uvs[1][0] == 27.f); // Only the right quad contains this edge.
+    CHECK(lifted.uvs[2][0] == float(27.0 + 37.0 / 3.0));
+}
+
 TEST_CASE("liftGridUVs leaves a vertex with no decimated quad within two cells invalid")
 {
     // Columns 0..8 hold the only decimated quads (stride 4); column 16 is two
