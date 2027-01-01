@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -76,71 +75,17 @@ def select_volume_level(
         raise FileNotFoundError(message) from exc
 
 
-def _multiscales_array_keys(root: Any) -> list[str]:
-    """Return existing child array paths declared by OME-NGFF multiscales."""
-    multiscales = getattr(root, "multiscales", None)
-    if not multiscales:
-        attrs = getattr(root, "attrs", None)
-        if isinstance(attrs, Mapping):
-            multiscales = attrs.get("multiscales")
-            if not multiscales:
-                ome = attrs.get("ome")
-                if isinstance(ome, Mapping):
-                    multiscales = ome.get("multiscales")
-    if not isinstance(multiscales, Sequence) or isinstance(multiscales, (str, bytes)):
-        return []
-    keys: list[str] = []
-    seen: set[str] = set()
-    for entry in multiscales:
-        if not isinstance(entry, Mapping):
-            continue
-        datasets = entry.get("datasets")
-        if not isinstance(datasets, Sequence) or isinstance(datasets, (str, bytes)):
-            continue
-        for dataset in datasets:
-            if not isinstance(dataset, Mapping):
-                continue
-            raw_path = dataset.get("path")
-            if not isinstance(raw_path, str):
-                continue
-            key = raw_path.strip("/")
-            if not key or key in seen:
-                continue
-            try:
-                child = root[key]
-            except (KeyError, FileNotFoundError):
-                continue
-            if hasattr(child, "shape"):
-                keys.append(key)
-                seen.add(key)
-    return keys
-
-
-def list_volume_array_keys(
-    root: Any,
-    *,
-    max_probe_levels: int = 16,
-) -> list[str]:
-    """List child array keys, falling back to metadata or numeric probes when unlistable."""
+def list_volume_array_keys(root: Any) -> list[str]:
+    """Names of the arrays in a Zarr group, also when the host cannot list it."""
     try:
         return [str(key) for key in root.array_keys()]
-    except (ValueError, PermissionError, OSError):
-        pass
-
-    multiscale_keys = _multiscales_array_keys(root)
-    if multiscale_keys:
-        return multiscale_keys
-
-    keys: list[str] = []
-    for level in range(max_probe_levels):
-        key = str(level)
-        try:
-            child = root[key]
-        except (KeyError, FileNotFoundError):
-            continue
-        if hasattr(child, "shape"):
-            keys.append(key)
-    return keys
+    except (ValueError, PermissionError):
+        # Plain HTTP has no listing and some S3 hosts refuse it; the OME
+        # metadata still names the pyramid levels.
+        multiscales = root.attrs.get("multiscales")
+        if not multiscales:
+            raise
+        return [str(dataset["path"]) for dataset in multiscales[0]["datasets"]]
 
 
 def open_volume(
