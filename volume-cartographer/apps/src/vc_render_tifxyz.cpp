@@ -473,10 +473,29 @@ static void renderTiles(
                 // Composite mode: nearest voxels, always u8 (the caller rejects uint16 sources).
                 slices = {toImage<uint8_t>(sampleTile(surface, raster, volume, type, compositeOffsets, 0, compositeMethod), 0)};
             } else if (accumMethod) {
-                for (int zi = 0; zi < numSlices; ++zi) {
-                    const std::vector<float> steps(allOffsets.begin() + std::ptrdiff_t(zi * sps),
-                                                   allOffsets.begin() + std::ptrdiff_t((zi + 1) * sps));
-                    slices.push_back(toImage<T>(sampleTile(surface, raster, volume, type, steps, 1, accumMethod), 0));
+                // Share the surface positions and normals across slices. At most 32 float
+                // layers (2 MiB per 128 x 128 tile) are materialized before reduction.
+                // A lone zero offset must still work without a valid normal.
+                const std::size_t batch = numSlices > 1 && sps > 1 && !vc::cuda::enabledForTool()
+                    ? std::max<std::size_t>(1, 32 / sps) : 1;
+                for (std::size_t first = 0; first < allOffsets.size(); first += batch * sps) {
+                    const auto end = std::min(first + batch * sps, allOffsets.size());
+                    const std::vector<float> steps(allOffsets.begin() + first, allOffsets.begin() + end);
+                    if (batch == 1) {
+                        slices.push_back(toImage<T>(sampleTile(surface, raster, volume, type, steps, 1, accumMethod), 0));
+                        continue;
+                    }
+                    const auto layers = sampleTile(surface, raster, volume, type, steps, 1, std::nullopt);
+                    const auto pixels = std::size_t(layers.width) * layers.height;
+                    vcr::grid::Result slice;
+                    slice.width = layers.width;
+                    slice.height = layers.height;
+                    slice.layers = 1;
+                    slice.values.resize(pixels);
+                    for (std::size_t k = 0; k < steps.size(); k += sps) {
+                        vcr::composite::reduce(layers.values.data() + k * pixels, sps, pixels, *accumMethod, slice.values.data());
+                        slices.push_back(toImage<T>(slice, 0));
+                    }
                 }
             } else {
                 const auto layers = sampleTile(surface, raster, volume, type, allOffsets, 1, std::nullopt);
