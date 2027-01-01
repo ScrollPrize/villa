@@ -51,6 +51,7 @@ COPY entrypoint.py /app
 COPY processing.py /app
 COPY inference.py /app
 COPY profiling.py /app
+COPY checkpoint_io.py /app
 COPY model_timesformer.py /app
 COPY model_resnet3d.py /app
 COPY model_resnet3d_3d_decoder.py /app

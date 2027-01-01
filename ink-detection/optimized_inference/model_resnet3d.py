@@ -10,6 +10,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from checkpoint_io import load_torch_checkpoint
 from models.resnetall import generate_model
 
 logger = logging.getLogger(__name__)
@@ -192,11 +193,7 @@ def load_model(
         Wrapped model implementing InferenceModel protocol
     """
     try:
-        try:
-            checkpoint = torch.load(model_path, map_location='cpu', weights_only=False)
-        except Exception as e:
-            logger.warning(f"Full checkpoint load failed: {e}, retrying with weights_only=True")
-            checkpoint = torch.load(model_path, map_location='cpu', weights_only=True)
+        checkpoint = load_torch_checkpoint(model_path, map_location="cpu", mmap=True)
 
         state_dict = _extract_state_dict(checkpoint)
         inferred_depth = infer_resnet_depth(state_dict)

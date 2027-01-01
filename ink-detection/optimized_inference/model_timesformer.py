@@ -1,11 +1,14 @@
 """
 TimeSformer model for ink detection inference.
 """
+import inspect
 import logging
 import torch
 import torch.nn as nn
 import pytorch_lightning as pl
 from timesformer_pytorch import TimeSformer
+
+from checkpoint_io import load_torch_checkpoint
 
 logger = logging.getLogger(__name__)
 
@@ -85,17 +88,32 @@ def load_model(model_path: str, device: torch.device, num_frames: int = 26) -> T
     try:
         logger.info(f"Loading TimeSformer model from: {model_path} with {num_frames} frames")
 
-        # Try to load with PyTorch Lightning first
-        try:
-            model = RegressionPLModel.load_from_checkpoint(model_path, strict=False, num_frames=num_frames)
-            logger.info("Model loaded with PyTorch Lightning")
-        except Exception as e:
-            logger.warning(f"PyTorch Lightning loading failed: {e}, trying manual loading")
-            # Fallback to manual loading
+        # Try PyTorch Lightning first only when it exposes weights_only=True.
+        load_from_ckpt = RegressionPLModel.load_from_checkpoint
+        supports_weights_only = "weights_only" in inspect.signature(load_from_ckpt).parameters
+        model = None
+        if supports_weights_only:
+            try:
+                model = load_from_ckpt(
+                    model_path,
+                    map_location="cpu",
+                    strict=False,
+                    num_frames=num_frames,
+                    weights_only=True,
+                )
+                logger.info("Model loaded with PyTorch Lightning")
+            except Exception as e:
+                logger.warning(f"PyTorch Lightning safe loading failed: {e}, trying manual loading")
+        else:
+            logger.info(
+                "PyTorch Lightning load_from_checkpoint does not expose weights_only; using safe manual loading"
+            )
+
+        if model is None:
             model = RegressionPLModel(pred_shape=(1, 1), num_frames=num_frames)
-            checkpoint = torch.load(model_path, map_location='cpu', weights_only=False)
-            model.load_state_dict(checkpoint['state_dict'], strict=False)
-            logger.info("Model loaded manually")
+            checkpoint = load_torch_checkpoint(model_path, map_location="cpu", mmap=True)
+            model.load_state_dict(checkpoint["state_dict"], strict=False)
+            logger.info("Model loaded manually with weights_only=True and mmap=True")
 
         # Setup multi-GPU if available
         if torch.cuda.device_count() > 1:
