@@ -2189,7 +2189,6 @@ def run_certification(args: argparse.Namespace) -> None:
 
     oracle_mode = str(args.oracle).lower()
     if oracle_mode == "atlas_v9":
-        from vesuvius.neural_tracing.winding_models.wsm.checkpoint_io import load_torch_checkpoint
         from vesuvius.neural_tracing.winding_models.wsm.infer_volume import (
             _apply_perm_3d,
             _extract_view_fields,
@@ -2205,7 +2204,7 @@ def run_certification(args: argparse.Namespace) -> None:
             raise ValueError("--atlas-ckpt and --atlas-cfg are required when --oracle=atlas_v9")
         v9_cfg = load_v9_config(Path(args.atlas_cfg))
         model = build_v9_model(v9_cfg, init_backbone="none", grad_checkpointing=False).to(device)
-        ck = load_torch_checkpoint(args.atlas_ckpt, map_location="cpu")
+        ck = torch.load(str(args.atlas_ckpt), map_location="cpu", weights_only=True, mmap=True)
         sd = {
             k.replace("_orig_mod.", "").replace("module.", ""): v
             for k, v in (ck.get("ema_model") or ck.get("model")).items()

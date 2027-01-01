@@ -27,7 +27,6 @@ import torch.nn.functional as F
 
 from vc_reader.reader import MemoryCache, open_group
 
-from vesuvius.neural_tracing.winding_models.wsm.checkpoint_io import load_torch_checkpoint
 from vesuvius.neural_tracing.winding_models.wsm.dataset import _coerce_raw_ct
 from vesuvius.neural_tracing.winding_models.wsm.model import build_v9_model, normalize_ct, trilinear_upsample_3d
 
@@ -100,7 +99,7 @@ def predict_coarse_with_features(
 
 
 def _load_winding_model(ckpt_path: Path, device: torch.device):
-    ck = load_torch_checkpoint(ckpt_path, map_location="cpu")
+    ck = torch.load(ckpt_path, map_location="cpu", weights_only=True, mmap=True)
     cfg = dict(ck["cfg"])
     model = build_v9_model(cfg, init_backbone="none", grad_checkpointing=False).to(device)
     sd_raw = ck.get("ema_model", ck["model"])

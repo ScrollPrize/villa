@@ -16,7 +16,6 @@ import torch.nn.functional as F
 from torch.utils.data import DataLoader
 
 from vesuvius.neural_tracing.winding_models.wsm.augmentation.coarse_mesh import CoarseMeshGPUAugment
-from vesuvius.neural_tracing.winding_models.wsm.checkpoint_io import load_torch_checkpoint
 from vesuvius.neural_tracing.winding_models.wsm.losses.mesh import compute_coarse3_mesh_loss
 from vesuvius.neural_tracing.winding_models.wsm.surface_decoder.dataset import (
     PromptedMeshCoarse3Dataset,
@@ -405,7 +404,7 @@ def main():
     best_err = 1e9
     local_sched_start = 0
     if args.resume is not None and args.resume.is_file():
-        ck = load_torch_checkpoint(args.resume, map_location="cpu")
+        ck = torch.load(args.resume, map_location="cpu", weights_only=True, mmap=True)
         miss_m, unexp_m = base_model.load_state_dict(ck["model"], strict=False)
         miss_e, unexp_e = ema_model.load_state_dict(ck["ema_model"], strict=False)
         assert not unexp_m and not unexp_e, f"Unexpected keys on resume: {unexp_m}, {unexp_e}"
