@@ -1668,7 +1668,7 @@ void SurfacePanelController::refreshStoreFilters()
             answers.focus = answer(focus, focusRadius);
             answers.pointSets = answer(pointSets, kPointSetTolerance);
             if (zRange) {
-                constexpr double kUnbounded = std::numeric_limits<double>::max();
+                constexpr double kUnbounded = 1e30; // Stays finite when mapped into another frame.
                 vc::objects::ObjectSelection selection;
                 selection.kind = "surface";
                 selection.volume = volume.volume;

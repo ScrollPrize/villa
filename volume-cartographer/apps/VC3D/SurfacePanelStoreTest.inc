@@ -194,6 +194,13 @@ int runSurfacePanelStoreTests()
         require(catalog.row(shown)->fromCatalog() && catalog.row(shown)->source == catalogAttachment, "rows know their store");
         require(catalog.row(shown)->mapping == vc::objects::VolumeAffine::scale(0.5) && !catalog.row(shown)->toolInput(),
                 "catalog rows are scaled to the open volume's level");
+        hideUnapproved.setChecked(false);
+        // At z = 1 in the open volume; the remote one has no bounds to reach a range yet.
+        zLower.setValue(0.5);
+        pump([&] { return visible() == std::vector<std::string>{shown}; }, "the Z range keeps mapped surfaces that reach it");
+        zLower.setValue(1.5);
+        pump([&] { return visible().empty(); }, "the Z range excludes mapped surfaces below it");
+        zLower.setValue(zLower.minimum());
 
         require(panel.activateSurfaceById(shown, &error), "catalog surfaces open");
         require((*activated.back()->rawPointsPtr())(1, 2) == cv::Vec3f(1, 0.5f, 1), "in the open volume's voxels");
