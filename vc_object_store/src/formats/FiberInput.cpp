@@ -29,6 +29,30 @@ std::string fileUuid(const nlohmann::json& root, const std::filesystem::path& pa
     return fiberIdentity(root, path, options).at("uuid").get<std::string>();
 }
 
+// The name a file has on disk. A case-insensitive volume opens it under other
+// spellings too, and a name-based identity must not depend on which one was used.
+// A name that matches a directory entry exactly, or no file at all, is returned as is;
+// a spelling that cannot be traced to one entry is refused.
+std::filesystem::path onDisk(const std::filesystem::path& path,
+    std::map<std::filesystem::path, std::set<std::filesystem::path>>& listings)
+{
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    if (!fs::exists(path, ec)) return path;
+    const auto directory = fs::absolute(path).parent_path();
+    auto [names, fresh] = listings.try_emplace(directory);
+    if (fresh)
+        for (fs::directory_iterator it(directory, ec), end; !ec && it != end; it.increment(ec))
+            names->second.insert(it->path().filename());
+    if (names->second.empty() || names->second.contains(path.filename())) return path;
+    std::vector<fs::path> matches;
+    for (const auto& name : names->second)
+        if (fs::equivalent(directory / name, path, ec)) matches.push_back(name);
+    if (matches.size() != 1)
+        throw std::runtime_error("fiber file is named differently on disk; use its exact name: " + path.string());
+    return path.parent_path() / matches.front();
+}
+
 Prepared fiberDocument(const nlohmann::json& root, const std::filesystem::path& path,
     const SourceIngestOptions& options = {})
 {
@@ -50,12 +74,15 @@ std::vector<Prepared> fibers(const std::filesystem::path& path, const std::vecto
     std::set<std::string> existing, incoming;
     for (const auto& uuid : available) existing.insert(util::canonicalUuid(uuid));
     std::vector<Prepared> batch;
+    size_t embedded = 0; // leading documents that came inside a collection
+    std::map<fs::path, std::set<fs::path>> listings;
     const auto add = [&](const Json& document, const fs::path& source) {
         auto decoded = fiberDocument(document, source, options);
         if (!incoming.insert(decoded.object.uuid).second) throw std::runtime_error("duplicate fiber UUID in import");
         batch.push_back(std::move(decoded));
     };
-    const auto read = [&](const fs::path& source) {
+    const auto read = [&](const fs::path& given) {
+        const auto source = onDisk(given, listings);
         const auto root = readJson(source);
         if (root.is_object() && root.value("type", "") == "vc3d_fiber") add(root, source);
         else {
@@ -63,6 +90,7 @@ std::vector<Prepared> fibers(const std::filesystem::path& path, const std::vecto
                 !root.at("point_collections").is_array()) throw std::runtime_error("expected fiber JSON or fiber collection");
             for (const auto& document : root.at("point_collections"))
                 add(document, source.parent_path() / (util::canonicalUuid(document.at("uuid").get<std::string>()) + ".json"));
+            embedded = batch.size();
         }
     };
     if (fs::is_directory(path)) {
@@ -77,19 +105,24 @@ std::vector<Prepared> fibers(const std::filesystem::path& path, const std::vecto
     } else read(path);
     if (batch.empty()) throw std::runtime_error("no fibers were found");
     // Versions 1 and 3 name branch targets only by file; they resolve through the peer file's UUID.
+    // So do the version-4 files VC3D saved before the store, whose branches have a branch_file but
+    // no target_uuid. Inside a collection branch_file names no file, so target_uuid stays required.
     // Reciprocal declarations are reconciled by the relationship importer.
     std::map<fs::path, std::string> fileUuids;
     for (size_t i = 0; i < batch.size(); ++i) {
         const auto source = fs::path(batch[i].object.storageRef);
         // Copy before appending peers, which can reallocate the batch.
         const auto metadata = batch[i].source;
-        const bool byFile = metadata.value("version", 0) < 4;
+        const bool legacy = metadata.value("version", 0) < 4;
         auto dropped = Json::array();
         for (const auto* key : {"branches", "adjacent_branches"}) {
             auto kept = Json::array();
             for (auto branch : metadata.value(key, Json::array())) {
+                const bool byFile = legacy ||
+                    (i >= embedded && !branch.contains("target_uuid") && branch.contains("branch_file"));
                 const auto peerPath = [&] {
-                    return source.parent_path() / fs::path(branch.at("branch_file").get<std::string>()).filename();
+                    return onDisk(source.parent_path() /
+                        fs::path(branch.at("branch_file").get<std::string>()).filename(), listings);
                 };
                 // Only a declaration that must be resolved from an absent file can dangle.
                 const bool known = !byFile && branch.contains("target_uuid") &&
@@ -117,7 +150,7 @@ std::vector<Prepared> fibers(const std::filesystem::path& path, const std::vecto
                     throw std::runtime_error("branch target UUID does not match its artifact");
                 add(peer, peerPath());
             }
-            if ((byFile || !dropped.empty()) && metadata.contains(key)) batch[i].source[key] = std::move(kept);
+            if (metadata.contains(key)) batch[i].source[key] = std::move(kept);
         }
         if (!dropped.empty()) batch[i].source["dropped_branches"] = std::move(dropped);
     }

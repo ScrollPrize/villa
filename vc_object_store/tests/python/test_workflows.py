@@ -563,9 +563,15 @@ def test_fiber_collection_and_linked_file_import_use_uuid_endpoints(db, tmp_path
     with ObjectStore.create(str(tmp_path / 'roundtrip.vcobj'), author='test') as other:
         result = other.ingest_geometry_source('fiber', collection)
         assert not result['problems'] and result['ingested'] == 2 and result['edges_imported'] == 1
-    # No filename-based endpoint repair, even when both files are available.
+    # Without a target UUID a loose file's branch resolves by its branch_file, as VC3D saved it
+    # before the store. A collection's branch_file names no file, even when one has that name.
     del first['branches'][0]['target_uuid']
     root.write_text(json.dumps(first))
+    with ObjectStore.create(str(tmp_path / 'by-file.vcobj'), author='test') as other:
+        result = other.ingest_geometry_source('fiber', root)
+        assert not result['problems'] and result['ingested'] == 2 and result['edges_imported'] == 1
+    collection.write_text(json.dumps(dict(type='vc3d_fiber_collection', version=1, point_collections=[first, second])))
+    root = collection
     with ObjectStore.create(str(tmp_path / 'invalid.vcobj'), author='test') as other:
         assert other.ingest_geometry_source('fiber', root)['problems']
         assert other.object_count('fiber') == 0
