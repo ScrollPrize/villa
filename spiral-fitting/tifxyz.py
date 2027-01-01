@@ -262,6 +262,9 @@ def save_tifxyz(zyxs, path, uuid, step_size, voxel_size_um, source, *, layout_me
         zyxs, step_size, voxel_size_um, coordinate_scale)
     path = f'{path}/{uuid}'
     os.makedirs(path, exist_ok=True)
+    # A mask.tif left by an earlier surface here would hide vertices of this one.
+    if os.path.exists(f'{path}/mask.tif'):
+        os.remove(f'{path}/mask.tif')
     Image.fromarray(np.asarray(zyxs[..., 2], dtype=np.float32)).save(f'{path}/x.tif')
     Image.fromarray(np.asarray(zyxs[..., 1], dtype=np.float32)).save(f'{path}/y.tif')
     Image.fromarray(np.asarray(zyxs[..., 0], dtype=np.float32)).save(f'{path}/z.tif')
