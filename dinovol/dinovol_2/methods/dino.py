@@ -19,7 +19,7 @@ from dinovol_2.ops.point_embeddings import gather_variable_points, sample_normal
 from .dino_data import build_dino_ibot_collate_fn
 from dinovol_2.training.schedules import CosineScheduler
 from dinovol_2.training.config import dino_model_config
-from dinovol_2.training.checkpoint import method_state
+from dinovol_2.training.checkpoint import load_torch_checkpoint, method_state
 from dinovol_2.training.compilation import resolve_compile_settings
 from .base import TrainingMethod, StepOutput
 
@@ -244,7 +244,7 @@ class DinoMethod(TrainingMethod):
     def _load_gram_teacher_from_checkpoint(self, checkpoint_path: str | Path) -> None:
         if self.gram_teacher_backbone is None:
             return
-        checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
+        checkpoint = load_torch_checkpoint(checkpoint_path, map_location="cpu")
         if "format_version" in checkpoint:
             checkpoint = method_state(checkpoint, expected_method=self.name)
         if checkpoint.get("gram_teacher_backbone") is not None:

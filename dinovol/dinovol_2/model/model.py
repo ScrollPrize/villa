@@ -11,7 +11,7 @@ from torch.nn.init import trunc_normal_
 from torch.nn.utils.parametrizations import weight_norm
 from torch.utils.checkpoint import checkpoint
 
-from dinovol_2.training.checkpoint import backbone_state, method_state
+from dinovol_2.training.checkpoint import backbone_state, load_torch_checkpoint, method_state
 from dinovol_2.ops.point_embeddings import sample_grid_points, sample_selected_grid_points
 from dinovol_2.model.backbone import (
     build_backbone, materialize_backbone_config as _materialize_backbone_config,
@@ -525,9 +525,7 @@ class DinoVitStudentTeacher(nn.Module):
         """
         if self.student.backbone.embedding_type != "deeper":
             raise ValueError("pretrained_cnn_weights requires embedding_type='deeper'")
-        # Full training checkpoints also contain NumPy RNG state. As with the
-        # other pretrained loaders, only load trusted checkpoint files.
-        checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
+        checkpoint = load_torch_checkpoint(checkpoint_path, map_location="cpu")
         source, _ = backbone_state(checkpoint)
         prefixes = ("down_projection.stem.", "down_projection.stages.")
         source = {key: value for key, value in source.items() if key.startswith(prefixes)}
@@ -557,7 +555,7 @@ class DinoVitStudentTeacher(nn.Module):
             self._freeze_teacher()
             return
 
-        checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
+        checkpoint = load_torch_checkpoint(checkpoint_path, map_location="cpu")
         if "format_version" in checkpoint:
             checkpoint = method_state(checkpoint, expected_method="dino")
         if "teacher" in checkpoint:
