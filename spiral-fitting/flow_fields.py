@@ -8,6 +8,7 @@ import torch.nn.functional as F
 
 import flow_grad_smoothing
 import flow_triton
+from config import validate_flow_coarse_scale_factor
 from geom_utils import grid_sample_border
 
 
@@ -445,12 +446,13 @@ class CartesianFlowField(nn.Module):
         self.num_stages = int(num_stages)
         assert self.num_stages >= 1
         self.direct_lr = direct_lr
-        self.spatial_scale_factor = int(spatial_scale_factor)
+        self.spatial_scale_factor = validate_flow_coarse_scale_factor(spatial_scale_factor)
         resolution = [int(s) for s in resolution]
+        lr_shape = [s // self.spatial_scale_factor for s in resolution]
         self.flows = nn.ParameterList([
             nn.Parameter(torch.zeros([self.num_stages, 3, *shape]))
             for shape in [
-                [s // spatial_scale_factor for s in resolution],
+                lr_shape,
                 resolution,
             ]
         ])
@@ -459,10 +461,25 @@ class CartesianFlowField(nn.Module):
         self._lr_grad_acc = None
         self._pending_direct = False
 
+    def _check_sampleable_shapes(self):
+        lr_shape = tuple(self.flows[0].shape[2:])
+        hr_shape = tuple(self.flows[1].shape[2:])
+        if any(s < 1 for s in hr_shape):
+            raise ValueError(
+                f'CartesianFlowField fine lattice shape {hr_shape} has a zero-sized axis'
+            )
+        if any(s < 1 for s in lr_shape):
+            raise ValueError(
+                f'CartesianFlowField coarse lattice shape {lr_shape} '
+                f'(fine={hr_shape}, spatial_scale_factor={self.spatial_scale_factor}) '
+                'has a zero-sized axis'
+            )
+
     def _prepare_upsampled_fields(self):
         # Shared state for get_sampler / get_integrator in upsampled-LR mode.
         # Returns (low_field, high_field, acc), each [num_stages, 3, Z, Y, X];
         # acc is None outside training (no grad, or frozen fields).
+        self._check_sampleable_shapes()
         lr_flow, hr_flow = self.flows[0], self.flows[1]
         hr_shape = tuple(hr_flow.shape[2:])
         # HR flow is already at the target resolution, so only LR interpolates.
@@ -530,21 +547,38 @@ class CartesianFlowField(nn.Module):
         whole walk is one autograd node (see flow_triton); the eager fallback
         composes one _RK4SparseFlowIntegrate node per slab.
         """
+        self._check_sampleable_shapes()
         if flow_triton.direct_lr_enabled(self.direct_lr):
-            if flow_triton.rk4_triton_available(self.flows[0], self.flows[1]):
+            triton_ok = flow_triton.rk4_triton_available(self.flows[0], self.flows[1])
+            shape_ok = flow_triton.rk4_direct_shape_supported(self.flows[0], self.flows[1])
+            if triton_ok and shape_ok:
                 return self._get_direct_integrator()
             if flow_triton.direct_lr_requested():
+                if not triton_ok:
+                    raise RuntimeError(
+                        'FIT_SPIRAL_DIRECT_LR=1 asks for direct low-resolution sampling, which exists only in the '
+                        f'fused Triton kernel (CUDA float32 lattices; here {self.flows[0].device}, {self.flows[0].dtype}). '
+                        'Unset it, or set FIT_SPIRAL_DIRECT_LR=0, for the upsampled field.')
                 raise RuntimeError(
-                    'FIT_SPIRAL_DIRECT_LR=1 asks for direct low-resolution sampling, which exists only in the '
-                    f'fused Triton kernel (CUDA float32 lattices; here {self.flows[0].device}, {self.flows[0].dtype}). '
-                    'Unset it, or set FIT_SPIRAL_DIRECT_LR=0, for the upsampled field.')
+                    'FIT_SPIRAL_DIRECT_LR=1 asks for direct low-resolution sampling, which requires at least 2 '
+                    f'cells per spatial axis on both lattices (got coarse={tuple(self.flows[0].shape[2:])}, '
+                    f'fine={tuple(self.flows[1].shape[2:])}). Unset it, or set FIT_SPIRAL_DIRECT_LR=0, for '
+                    'the upsampled field.')
             if not getattr(self, '_upsampled_noted', False):
                 self._upsampled_noted = True
-                print(f'flow field: no fused kernel on {self.flows[0].device}, using the upsampled field '
-                      '(model_flow_field_direct_lr applies only where the kernel runs)', flush=True)
+                if triton_ok and not shape_ok:
+                    print(
+                        f'flow field: coarse/fine lattice shapes ({tuple(self.flows[0].shape[2:])} / '
+                        f'{tuple(self.flows[1].shape[2:])}) have an axis smaller than 2 cells; '
+                        'direct-LR Triton sampling requires >= 2 cells per axis, using the upsampled field',
+                        flush=True)
+                else:
+                    print(f'flow field: no fused kernel on {self.flows[0].device}, using the upsampled field '
+                          '(model_flow_field_direct_lr applies only where the kernel runs)', flush=True)
         low_field, high_field, acc = self._prepare_upsampled_fields()
 
-        if flow_triton.rk4_triton_available(low_field, high_field, acc):
+        if (flow_triton.rk4_triton_available(low_field, high_field, acc)
+                and flow_triton.rk4_shape_supported(low_field, high_field)):
             low_c, high_c = low_field.contiguous(), high_field.contiguous()
 
             def integrate(y_flat, h, n_steps, reverse=False):
@@ -834,13 +868,13 @@ class CylindricalFlowField(_DirectSampledFlowField):
         super().__init__()
         self.num_stages = int(num_stages)
         assert self.num_stages >= 1
-        self.spatial_scale_factor = int(spatial_scale_factor)
+        self.spatial_scale_factor = validate_flow_coarse_scale_factor(spatial_scale_factor)
         Z, Y, X = (int(s) for s in resolution)
 
         nz_hr = Z
         nr_hr = max(2, min(Y, X) // 2)
-        nz_lr = max(2, nz_hr // spatial_scale_factor)
-        nr_lr = max(2, nr_hr // spatial_scale_factor)
+        nz_lr = max(2, nz_hr // self.spatial_scale_factor)
+        nr_lr = max(2, nr_hr // self.spatial_scale_factor)
 
         # The lr lattice has spatial_scale_factor-wider rings, so its ring r covers the same
         # circumference as the hr ring r*spatial_scale_factor; the factors cancel in
@@ -1094,7 +1128,7 @@ class BSplineFlowField(_DirectSampledFlowField):
         super().__init__()
         self.num_stages = int(num_stages)
         assert self.num_stages >= 1
-        self.spatial_scale_factor = int(spatial_scale_factor)
+        self.spatial_scale_factor = validate_flow_coarse_scale_factor(spatial_scale_factor)
         # Direct sampling needs >= 2 control points per axis
         # (sample_field_bspline divides by shape-1), unlike the cartesian LR
         # lattice, which is only ever an F.interpolate input.

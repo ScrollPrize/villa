@@ -46,6 +46,16 @@ def rk4_triton_available(*tensors):
     )
 
 
+def rk4_shape_supported(*fields):
+    # The fused trilinear backward clamps floor coordinates to [0, S - 2] and
+    # accesses both floor and floor + 1, so every spatial axis needs >= 2 cells.
+    return all(min(f.shape[-3:]) >= 2 for f in fields if f is not None)
+
+
+def rk4_direct_shape_supported(low, high):
+    return rk4_shape_supported(low, high)
+
+
 def direct_lr_enabled(default=False):
     # Sample the LR flow lattice directly at query points instead of
     # upsampling it to HR resolution every step. Same function except within
@@ -1407,6 +1417,11 @@ def rk4_integrate(y0, low_field, high_field, high_scale, acc, h, n_steps,
     # with `reverse`). The grad-vs-inference split lives here because
     # Function.forward always runs with grad disabled, so it cannot decide
     # itself whether stage points for the adjoint sweep must be kept.
+    if not rk4_shape_supported(low_field, high_field):
+        raise ValueError(
+            'rk4_integrate requires at least 2 cells per spatial axis '
+            f'(got low={tuple(low_field.shape[2:])}, high={tuple(high_field.shape[2:])})'
+        )
     if torch.is_grad_enabled() and y0.requires_grad:
         return TritonRK4Integrate.apply(
             y0, low_field, high_field, high_scale, acc, h, n_steps, reverse)
@@ -1526,6 +1541,11 @@ def rk4_direct_integrate(y0, low, high, lo_scale, hi_scale, acc_lo, acc_hi,
                          h, n_steps, reverse=False):
     # low :: slabs, 3, Zl, Yl, Xl and high :: slabs, 3, Z, Y, X; the slabs
     # are applied in order (reverse order with `reverse`).
+    if not rk4_direct_shape_supported(low, high):
+        raise ValueError(
+            'rk4_direct_integrate requires at least 2 cells per spatial axis '
+            f'(got low={tuple(low.shape[2:])}, high={tuple(high.shape[2:])})'
+        )
     if torch.is_grad_enabled() and y0.requires_grad:
         return TritonRK4DirectIntegrate.apply(
             y0, low, high, lo_scale, hi_scale, acc_lo, acc_hi, h, n_steps,

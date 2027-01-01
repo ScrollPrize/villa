@@ -29,7 +29,8 @@ from fit_session import (AUTOSAVE_CHECKPOINT_NAME, AUTOSAVE_INTERVAL_ITERATIONS,
                          SpiralRunConfig, run_mutable_config,
                          write_autosave_metadata)
 from checkpoint_migrations import tolerate_config
-from config import Config, FitConfig, filter_known_config_keys
+from config import (Config, FitConfig, filter_known_config_keys,
+                    validate_flow_lattice_config)
 from spiral_progress import NullProgressReporter, ProgressReporter
 
 
@@ -562,6 +563,8 @@ def merge_session_config(checkpoint, run_config, warn):
     """
     config = Config().as_dict()
     checkpoint_profile_config = None
+    model_z_begin = int(run_config.z_begin)
+    model_z_end = int(run_config.z_end)
     if checkpoint:
         from checkpoint_io import load_checkpoint_cpu
         checkpoint_config = load_checkpoint_cpu(checkpoint)
@@ -569,6 +572,12 @@ def merge_session_config(checkpoint, run_config, warn):
             if not isinstance(checkpoint_config, dict) or not isinstance(
                     checkpoint_config.get('cfg'), Mapping):
                 raise ValueError("Checkpoint has no current Spiral configuration")
+            if ('z_begin' in checkpoint_config
+                    and 'z_end' in checkpoint_config
+                    and checkpoint_config['z_begin'] is not None
+                    and checkpoint_config['z_end'] is not None):
+                model_z_begin = int(checkpoint_config['z_begin'])
+                model_z_end = int(checkpoint_config['z_end'])
             # Dropped and defaulted keys are tolerated and reported;
             # only an invalid stored value refuses.
             durable, notes = tolerate_config(
@@ -599,6 +608,12 @@ def merge_session_config(checkpoint, run_config, warn):
     # Report and remove unknown keys before applying overrides or counts.
     advanced_config = filter_known_config_keys(
         run_config.config, config, label="advanced config", warn=warn)
+    validate_flow_lattice_config(
+        {**config, **advanced_config},
+        z_begin=model_z_begin,
+        z_end=model_z_end,
+        require_direct_lr=os.environ.get("FIT_SPIRAL_DIRECT_LR") == "1",
+    )
     return config, checkpoint_profile_config, advanced_config
 
 

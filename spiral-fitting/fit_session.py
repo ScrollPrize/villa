@@ -23,7 +23,9 @@ from typing import Any, Callable, Iterable, Mapping
 from urllib.parse import urlsplit
 import zipfile
 
-from config import Config
+from config import (Config, filter_known_config_keys,
+                    validate_flow_coarse_scale_factor,
+                    validate_flow_lattice_config)
 from lasagna_source import (LASAGNA_CHANNELS, LasagnaSource, LasagnaSourceError,
                             check_identity, fiber_directions_path,
                             is_remote_location, lasagna_scale_for,
@@ -1853,6 +1855,35 @@ def validate_session_request(
             validate_checkpoint_container(paths.checkpoint)
         except (OSError, ValueError) as exc:
             errors.append({"field": "checkpoint", "message": str(exc)})
+
+    coarse_factor_invalid = False
+    if "model_flow_coarse_scale_factor" in run.config:
+        try:
+            validate_flow_coarse_scale_factor(
+                run.config["model_flow_coarse_scale_factor"])
+        except ValueError as exc:
+            coarse_factor_invalid = True
+            errors.append({
+                "field": "run.config.model_flow_coarse_scale_factor",
+                "message": str(exc),
+            })
+
+    if not paths.checkpoint and not coarse_factor_invalid and run.z_begin < run.z_end:
+        defaults = Config().as_dict()
+        known = filter_known_config_keys(
+            run.config, defaults, label="advanced config", warn=lambda _: None)
+        try:
+            validate_flow_lattice_config(
+                {**defaults, **known},
+                z_begin=run.z_begin,
+                z_end=run.z_end,
+                require_direct_lr=os.environ.get("FIT_SPIRAL_DIRECT_LR") == "1",
+            )
+        except ValueError as exc:
+            errors.append({
+                "field": "run.config.model_flow_coarse_scale_factor",
+                "message": str(exc),
+            })
     return errors
 
 
