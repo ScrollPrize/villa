@@ -3,6 +3,7 @@ import importlib
 import inspect
 import os
 import json
+import numpy as np
 import torch
 from typing import Union, List, Tuple, Dict, Any, Optional
 import tempfile
@@ -31,6 +32,16 @@ except ImportError:
     HF_AVAILABLE = False
 
 __all__ = ['load_model', 'initialize_network', 'load_model_for_inference', 'load_model_from_checkpoint']
+
+
+def _load_checkpoint(path):
+    """Load a checkpoint without running pickled code.
+
+    nnU-Net keeps NumPy scalars in its training log, so those are allowed too.
+    """
+    numpy_scalars = [np._core.multiarray.scalar, np.dtype, np.dtypes.Float32DType, np.dtypes.Float64DType]
+    with torch.serialization.safe_globals(numpy_scalars):
+        return torch.load(path, map_location="cpu", weights_only=True, mmap=True)
 
 
 def _iter_python_modules(folder: str, current_module: str):
@@ -243,12 +254,7 @@ def load_model(model_folder: str, fold: Union[int, str] = 0, checkpoint_name: st
     if should_print:
         print(f"Loading checkpoint: {checkpoint_file}")
     
-    try:
-        # Try with weights_only=False first (required for PyTorch 2.6+)
-        checkpoint = torch.load(checkpoint_file, map_location=torch.device('cpu'), weights_only=False)
-    except TypeError:
-        # Fallback for older PyTorch versions that don't have weights_only parameter
-        checkpoint = torch.load(checkpoint_file, map_location=torch.device('cpu'))
+    checkpoint = _load_checkpoint(checkpoint_file)
 
     trainer_name = checkpoint['trainer_name']
     configuration_name = checkpoint['init_args']['configuration']
@@ -529,7 +535,7 @@ def load_model_from_checkpoint(checkpoint_path, device='cuda'):
     """Load model from train.py checkpoint using vesuvius utilities"""
     
     # First load the checkpoint to extract configuration
-    checkpoint = torch.load(checkpoint_path, map_location=device, weights_only=False)
+    checkpoint = _load_checkpoint(checkpoint_path)
     
     # Import required modules
     from vesuvius.models.configuration.config_manager import ConfigManager
