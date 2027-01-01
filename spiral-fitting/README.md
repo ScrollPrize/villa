@@ -139,6 +139,14 @@ and NVIDIA's manual cache-flush workaround. The application never flushes system
 caches itself. Early initialization does not guarantee that the full fit will
 fit in shared CPU/GPU memory.
 
+Under WSL2, NVIDIA drivers older than R615 can fail every CUDA allocation with
+`CUDA driver error: unknown error` when PyTorch uses expandable segments
+([pytorch#192330](https://github.com/pytorch/pytorch/issues/192330); seen on RTX
+workstation GPUs). Fits and `render_ink.py` turn expandable segments on unless
+`PYTORCH_CUDA_ALLOC_CONF` is already set. Update the NVIDIA driver on Windows, or set
+`PYTORCH_CUDA_ALLOC_CONF=expandable_segments:False`, which can use more GPU memory.
+The startup check names both options when it recognizes this failure.
+
 Validate with the existing environment, from the repository root:
 
 ```sh

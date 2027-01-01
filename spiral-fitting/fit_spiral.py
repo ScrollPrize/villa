@@ -12,6 +12,7 @@ import copy
 import gc
 import json
 import math
+import platform
 try:
     import resource
 except ImportError:  # pragma: no cover - unavailable on Windows
@@ -1382,6 +1383,19 @@ class FitContext:
                         message += '\nHost memory: ' + '; '.join(fields)
                     except OSError:
                         pass
+            elif (sys.platform == 'linux'
+                    and 'unknown error' in str(exc).lower()
+                    and 'microsoft' in platform.release().lower()
+                    and 'expandable_segments:True'
+                    in os.environ.get('PYTORCH_CUDA_ALLOC_CONF', '')):
+                message += (
+                    '\nUnder WSL2, some NVIDIA drivers older than R615 fail every '
+                    'CUDA allocation when PyTorch uses expandable segments, which '
+                    'Spiral turns on by default. Update the NVIDIA driver on '
+                    'Windows, or set '
+                    'PYTORCH_CUDA_ALLOC_CONF=expandable_segments:False before '
+                    'starting Spiral (this can use more GPU memory). See '
+                    'https://github.com/pytorch/pytorch/issues/192330')
             raise RuntimeError(message) from exc
 
     def load_host_inputs(self):
