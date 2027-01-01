@@ -13,7 +13,7 @@ import torch
 import torch.nn.functional as F
 from vc_reader.reader import open_zarr
 
-from lasagna_volume import ChannelGroup, LasagnaVolume
+from lasagna_volume import ChannelGroup, LasagnaVolume, is_remote_location
 
 # --- Chunk sampling statistics ---
 CHUNK_STATS_ENABLED = False
@@ -90,9 +90,23 @@ def resolve_streaming_zarr_source(
 	chunk objects live in the visible sibling tree.  Opening that visible tree
 	locally would turn every not-yet-cached chunk into Zarr's fill value.  For a
 	split cache, use the marker's authoritative remote artifact instead.
+
+	As in the native loader, a group path that is an absolute remote URL is used
+	as given, and a manifest opened from a remote location resolves relative
+	group paths against the manifest's remote directory.
 	"""
 
 	group_path = str(group.zarr_path)
+	if is_remote_location(group_path):
+		parsed = urlsplit(group_path.strip())
+		return StreamingZarrSource(
+			urlunsplit(parsed._replace(path=parsed.path.rstrip("/"))), remote=True
+		)
+	if vol.remote_base:
+		return StreamingZarrSource(
+			_join_remote_artifact_url(vol.remote_base, _safe_relative_zarr_key(group_path)),
+			remote=True,
+		)
 	marker_path = vol.path.parent / "lasagna-remote.json"
 	if marker_path.is_file():
 		# A VC3D marker means the artifact is authoritative.  A copied .zarray
@@ -334,6 +348,45 @@ def _zarr_spatial_shape(zarr_path: str, shape: tuple[int, ...]) -> tuple[tuple[i
 	raise ValueError(f"expected 3D or 4D zarr at {zarr_path}, got shape={shape}")
 
 
+def _check_flat_group_channels(*, group_name: str, group: object, zarr_path: str, attrs: object) -> None:
+	"""A flat CZYX array written by labels_to_lasagna_normals.py records its channel order in
+	preprocess_params.channels. Both loaders read channels by the manifest's positions, so a manifest
+	must name the same channels in the same slots: either the whole recorded list or a leading part
+	of it (a manifest saved before normal_valid was appended). Arrays that record nothing are not
+	checked. `attrs` may be a callable so that per-channel 3D arrays never touch their metadata.
+	If the metadata cannot be read, the layout is unknown: slots 0-3 (cos, grad_mag, nx, ny) are the
+	same in every layout, but slot 4 is pred_dt or normal_valid depending on --no-pred-dt, so a
+	manifest that declares more than four channels stops with the read error.
+	"""
+	declared = [str(c) for c in getattr(group, "channels", [])]
+	try:
+		if callable(attrs):
+			attrs = attrs()
+		params = attrs.get("preprocess_params") if attrs is not None else None
+	except Exception as exc:
+		if len(declared) <= 4:
+			return
+		raise ValueError(
+			f"manifest group {group_name!r} declares channels {declared} for {zarr_path}, but that array's "
+			f"metadata could not be read ({type(exc).__name__}: {exc}). Slot 4 holds pred_dt or normal_valid "
+			f"depending on how the array was written, so it cannot be read by position safely. Make the array's "
+			f".zattrs readable, or declare only its first four channels {declared[:4]}."
+		) from exc
+	written = params.get("channels") if isinstance(params, dict) else None
+	if not isinstance(written, (list, tuple)) or not written:
+		return
+	written = [str(c) for c in written]
+	if declared == written[: len(declared)]:
+		return
+	raise ValueError(
+		f"manifest group {group_name!r} declares channels {declared} for {zarr_path}, but that array was "
+		f"written with channels {written} (its preprocess_params.channels). Channels are read by position, so "
+		f"they would be mixed up. Set this group's \"channels\" in the manifest to {written} (or a leading "
+		f"part of it, e.g. {written[:4]}) and load again. This happens when a label volume is regenerated "
+		f"with a different --no-pred-dt setting under a saved manifest."
+	)
+
+
 def _validate_group_zarr_shape(
 	*,
 	vol: LasagnaVolume,
@@ -341,9 +394,13 @@ def _validate_group_zarr_shape(
 	group: object,
 	zarr_path: str,
 	shape: tuple[int, ...],
+	attrs: object = None,
 ) -> tuple[int, int, int, bool]:
-	"""Validate opened zarr shape against manifest base_shape_zyx when available."""
+	"""Validate opened zarr shape against manifest base_shape_zyx when available, and a flat
+	array's recorded channel layout against the manifest's channel list."""
 	(Z, Y, X), is_3d = _zarr_spatial_shape(zarr_path, shape)
+	if not is_3d:
+		_check_flat_group_channels(group_name=group_name, group=group, zarr_path=zarr_path, attrs=attrs)
 	if vol.base_shape_zyx is not None:
 		expected = _omezarr_level_shape(vol.base_shape_zyx, int(group.scaledown))
 		if (Z, Y, X) != expected:
@@ -407,6 +464,7 @@ class FitData3D:
 	origin_fullres: tuple[float, float, float]  # (x0, y0, z0) in fullres voxels
 	spacing: tuple[float, float, float]          # (sx, sy, sz) voxel size in fullres units (cos channel)
 	atlas_lines: AtlasLines3D | None = None
+	normal_valid: torch.Tensor | None = None  # (1, 1, Z, Y, X) uint8: 255 = source normal present (optional channel)
 	channel_spacing: dict[str, tuple[float, float, float]] | None = None  # per-channel override
 	source_to_base: float = 1.0                  # source-to-base factor for tifxyz coord conversion
 	winding_min: float | None = None     # min valid winding value (from zarr metadata)
@@ -563,6 +621,7 @@ class FitData3D:
 			nx=_gs(self.nx, lambda t: (t - 128.0) / 127.0, "nx"),
 			ny=_gs(self.ny, lambda t: (t - 128.0) / 127.0, "ny"),
 			pred_dt=_gs(self.pred_dt, lambda t: t, "pred_dt"),
+			normal_valid=_gs(self.normal_valid, lambda t: t / 255.0, "normal_valid"),
 			corr_points=self.corr_points,
 			winding_volume=self.winding_volume,
 			origin_fullres=self.origin_fullres,
@@ -687,6 +746,9 @@ class FitData3D:
 		if ny_t is not None:
 			ny_t = (ny_t - 128.0) / 127.0
 		pred_dt_t = raw.get("pred_dt")
+		nvalid_t = raw.get("normal_valid")
+		if nvalid_t is not None:
+			nvalid_t = nvalid_t / 255.0
 
 		return FitData3D(
 			cos=cos_t,
@@ -694,6 +756,7 @@ class FitData3D:
 			nx=nx_t,
 			ny=ny_t,
 			pred_dt=pred_dt_t,
+			normal_valid=nvalid_t,
 			corr_points=self.corr_points,
 			winding_volume=self.winding_volume,
 			origin_fullres=self.origin_fullres,
@@ -744,6 +807,7 @@ class FitData3D:
 			nx=_gs(self.nx, lambda t: (t - 128.0) / 127.0, "nx"),
 			ny=_gs(self.ny, lambda t: (t - 128.0) / 127.0, "ny"),
 			pred_dt=_gs(self.pred_dt, lambda t: t, "pred_dt"),
+			normal_valid=_gs(self.normal_valid, lambda t: t / 255.0, "normal_valid"),
 			corr_points=self.corr_points,
 			winding_volume=self.winding_volume,
 			origin_fullres=self.origin_fullres,
@@ -878,6 +942,7 @@ def load_single_channel(
 		group=group,
 		zarr_path=zarr_path,
 		shape=shape,
+		attrs=lambda: getattr(zsrc, "attrs", None),
 	)
 	ds_i = int(round(group.sd_fac * s2b))
 	if crop is not None:
@@ -1172,8 +1237,8 @@ def get_preprocessed_params(path: str) -> dict:
 	# This is a fallback only; modern manifests do not validate data at startup.
 	last_exc: Exception | None = None
 	for group_name, g in sorted(vol.groups.items(), key=lambda item: item[1].sd_fac):
-		zarr_path = str(vol.path.parent / g.zarr_path)
 		try:
+			zarr_path = resolve_streaming_zarr_source(vol, g).zarr_path
 			zsrc = open_zarr(zarr_path)
 			shape = tuple(int(v) for v in zsrc.shape)
 			Z, Y, X, _is_3d = _validate_group_zarr_shape(
@@ -1182,6 +1247,7 @@ def get_preprocessed_params(path: str) -> dict:
 				group=g,
 				zarr_path=zarr_path,
 				shape=shape,
+				attrs=lambda: getattr(zsrc, "attrs", None),
 			)
 			return _params_from_shape(
 				scaledown=g.sd_fac,
@@ -1242,6 +1308,7 @@ def load_3d(
 			group=group,
 			zarr_path=zarr_path,
 			shape=shape,
+			attrs=lambda: getattr(zsrc, "attrs", None),
 		)
 
 		# Full base-to-zarr factor: crop is in base coords
@@ -1275,6 +1342,7 @@ def load_3d(
 	nx_t = _read_channel("nx")
 	ny_t = _read_channel("ny")
 	pred_dt_t = None if ("pred_dt" in _skip or "pred_dt" not in all_ch) else _read_channel("pred_dt")
+	nvalid_t = None if ("normal_valid" in _skip or "normal_valid" not in all_ch) else _read_channel("normal_valid")
 
 	# Build per-channel spacing in base (VC3D) coordinates.
 	# spacing = channel_scaledown * source_to_base  (base voxels per zarr voxel)
@@ -1291,6 +1359,7 @@ def load_3d(
 			("nx", nx_t),
 			("ny", ny_t),
 			("pred_dt", pred_dt_t),
+			("normal_valid", nvalid_t),
 		]
 		if tensor is not None
 	]
@@ -1322,6 +1391,7 @@ def load_3d(
 		nx=nx_t,
 		ny=ny_t,
 		pred_dt=pred_dt_t,
+		normal_valid=nvalid_t,
 		corr_points=None,
 		winding_volume=None,
 		origin_fullres=origin_fullres,
@@ -1392,6 +1462,7 @@ def load_3d_streaming(
 			group=group,
 			zarr_path=zarr_path,
 			shape=shape,
+			attrs=lambda: getattr(reader, "attrs", None),
 		)
 
 		# Build channel index mapping

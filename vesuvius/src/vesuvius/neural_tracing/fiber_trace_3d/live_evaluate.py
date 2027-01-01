@@ -33,7 +33,7 @@ from lasagna import tiled_predict3d as tiled
 from lasagna import demand_predict3d as demand
 from lasagna.inference_provenance import atomic_write, json_digest, sha256_file
 from vc_reader.reader import open_group
-from vesuvius.neural_tracing.fiber_trace_2d.sampling import volume_cache_dirs
+from vesuvius.neural_tracing.datasets.common import volume_cache_dirs
 from vesuvius.neural_tracing.fiber_trace_3d import inference_adapter
 from vesuvius.neural_tracing.fiber_trace_3d.inference_cache import resolve_prediction_cache
 from vesuvius.neural_tracing.fiber_trace_3d.infer import _checkpoint_config_for_inference, _resolve_inference_precision

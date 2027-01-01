@@ -5,7 +5,6 @@ import torch
 
 from vesuvius.neural_tracing.winding_models.legacy.winding_surface_v4 import (
     AtlasSurfaceModel,
-    AtlasWindingModel,
     GrowConfig,
     load_surface_model,
 )

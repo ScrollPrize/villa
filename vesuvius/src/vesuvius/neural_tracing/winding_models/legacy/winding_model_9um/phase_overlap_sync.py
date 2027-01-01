@@ -476,8 +476,8 @@ def sync_tiled_phase_blocks(
     branch_cut_angle_rad: float = 0.0,
 ) -> dict[str, object]:
     """Run band_p-weighted Z_2 sign-sync + continuous offset sync on raw phi_96 tiles
-    followed by ONE global circular alignment (shared with atlas_surface.tiled_stitch)."""
-    from vesuvius.neural_tracing.winding_models.atlas_surface.tiled_stitch import (
+    followed by ONE global circular alignment (shared with wsm.tiled_stitch)."""
+    from vesuvius.neural_tracing.winding_models.wsm.tiled_stitch import (
         stitch_tiles_volume,
     )
 
