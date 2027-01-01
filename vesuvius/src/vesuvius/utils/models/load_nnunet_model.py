@@ -3,13 +3,10 @@ import importlib
 import inspect
 import os
 import json
-import pickle
-import pickletools
-import re
+import numpy as np
 import torch
 from typing import Union, List, Tuple, Dict, Any, Optional
 import tempfile
-import zipfile
 
 
 def load_json(file_path: str) -> dict:
@@ -35,6 +32,16 @@ except ImportError:
     HF_AVAILABLE = False
 
 __all__ = ['load_model', 'initialize_network', 'load_model_for_inference', 'load_model_from_checkpoint']
+
+
+def _load_checkpoint(path):
+    """Load a checkpoint without running pickled code.
+
+    nnU-Net keeps NumPy scalars in its training log, so those are allowed too.
+    """
+    numpy_scalars = [np._core.multiarray.scalar, np.dtype, np.dtypes.Float32DType, np.dtypes.Float64DType]
+    with torch.serialization.safe_globals(numpy_scalars):
+        return torch.load(path, map_location="cpu", weights_only=True, mmap=True)
 
 
 def _iter_python_modules(folder: str, current_module: str):
@@ -172,462 +179,6 @@ def _build_network_from_trainer(
         enable_deep_supervision=False,
     )
 
-_SAFE_NUMPY_DTYPE_NAMES = (
-    "BoolDType",
-    "Int8DType",
-    "Int16DType",
-    "Int32DType",
-    "Int64DType",
-    "UInt8DType",
-    "UInt16DType",
-    "UInt32DType",
-    "UInt64DType",
-    "LongLongDType",
-    "ULongLongDType",
-    "Float16DType",
-    "Float32DType",
-    "Float64DType",
-    "LongDoubleDType",
-    "Complex64DType",
-    "Complex128DType",
-    "CLongDoubleDType",
-)
-
-
-_ALLOWED_NUMPY_KINDS = frozenset({"b", "i", "u", "f", "c"})
-_SAFE_NUMPY_DTYPE_SPEC_RE = re.compile(r"^[<>=|]?(?:\?|[A-Za-z][A-Za-z0-9_]*)$")
-_UNSAFE_NDARRAY = object()
-_OTHER_PICKLE_VALUE = object()
-_STACK_STRING_OPS = frozenset({"STRING", "UNICODE", "SHORT_BINUNICODE", "BINUNICODE", "BINUNICODE8"})
-_PUSH_OTHER_OPS = frozenset({
-    "INT",
-    "BININT",
-    "BININT1",
-    "BININT2",
-    "LONG",
-    "LONG1",
-    "LONG4",
-    "BINSTRING",
-    "SHORT_BINSTRING",
-    "BINBYTES",
-    "SHORT_BINBYTES",
-    "BINBYTES8",
-    "BYTEARRAY8",
-    "NEXT_BUFFER",
-    "NONE",
-    "NEWTRUE",
-    "NEWFALSE",
-    "FLOAT",
-    "BINFLOAT",
-    "EMPTY_LIST",
-    "EMPTY_TUPLE",
-    "EMPTY_DICT",
-    "EMPTY_SET",
-    "EXT1",
-    "EXT2",
-    "EXT4",
-    "PERSID",
-})
-_REPLACE_TOP_OPS = frozenset({"READONLY_BUFFER", "TUPLE1", "BINPERSID"})
-_POP_MARK_PUSH_OTHER_OPS = frozenset({"LIST", "TUPLE", "DICT", "FROZENSET"})
-_POP_MARK_KEEP_TARGET_OPS = frozenset({"APPENDS", "SETITEMS", "ADDITEMS"})
-_MEMO_PUT_OPS = frozenset({"PUT", "BINPUT", "LONG_BINPUT"})
-_MEMO_GET_OPS = frozenset({"GET", "BINGET", "LONG_BINGET"})
-
-
-def _allowed_numpy_dtype_types(np_module: Any) -> frozenset[type]:
-    """Return exact NumPy dtype classes allowed for passive checkpoint metadata."""
-    numpy_dtypes = getattr(np_module, "dtypes", None)
-    if numpy_dtypes is None:
-        return frozenset({np_module.dtype})
-    types = {
-        dtype_cls
-        for dtype_name in _SAFE_NUMPY_DTYPE_NAMES
-        if (dtype_cls := getattr(numpy_dtypes, dtype_name, None)) is not None
-    }
-    return frozenset(types) if types else frozenset({np_module.dtype})
-
-
-def _validate_numpy_dtype(dt: Any, *, np_module: Any = None) -> Any:
-    """Validate that ``dt`` is an exact unstructured numeric or boolean NumPy dtype."""
-    if np_module is None:
-        import numpy as np_module
-
-    if not isinstance(dt, np_module.dtype):
-        raise pickle.UnpicklingError(f"Disallowed numpy dtype object: {type(dt)!r}")
-    allowed_types = _allowed_numpy_dtype_types(np_module)
-    if type(dt) not in allowed_types or dt.kind not in _ALLOWED_NUMPY_KINDS:
-        raise pickle.UnpicklingError(f"Disallowed numpy dtype: {dt!r}")
-    if dt.hasobject or dt.fields is not None or dt.names is not None or dt.subdtype is not None:
-        raise pickle.UnpicklingError(f"Disallowed structured or object numpy dtype: {dt!r}")
-    return dt
-
-
-def _safe_numpy_dtype(*args: Any, **kwargs: Any) -> Any:
-    """Wrapper for ``numpy.dtype`` permitting only simple numeric/boolean dtypes."""
-    import numpy as np
-
-    if not args or len(args) > 3:
-        raise pickle.UnpicklingError(f"Disallowed numpy.dtype positional argument count: {len(args)}")
-    if not set(kwargs).issubset({"align", "copy"}):
-        raise pickle.UnpicklingError(f"Disallowed numpy.dtype keyword arguments: {sorted(kwargs)!r}")
-    spec = args[0]
-    if type(spec) not in (str, bytes):
-        raise pickle.UnpicklingError(f"Disallowed numpy.dtype specification type: {type(spec)!r}")
-    try:
-        spec_text = spec.decode("ascii") if isinstance(spec, bytes) else spec
-    except UnicodeDecodeError as exc:
-        raise pickle.UnpicklingError("Disallowed non-ASCII numpy.dtype specification") from exc
-    if len(spec_text) > 64 or not _SAFE_NUMPY_DTYPE_SPEC_RE.fullmatch(spec_text):
-        raise pickle.UnpicklingError(f"Disallowed numpy.dtype specification: {spec!r}")
-    for flag in (*args[1:], *kwargs.values()):
-        if type(flag) is not bool and not (type(flag) is int and flag in (0, 1)):
-            raise pickle.UnpicklingError(f"Disallowed numpy.dtype flag: {flag!r}")
-    try:
-        dt = np.dtype(*args, **kwargs)
-    except (TypeError, ValueError, OverflowError) as exc:
-        raise pickle.UnpicklingError(f"Invalid numpy.dtype specification: {spec!r}") from exc
-    return _validate_numpy_dtype(dt, np_module=np)
-
-
-def _safe_numpy_scalar(dtype: Any, obj: Any = None) -> Any:
-    """Wrapper for NumPy ``multiarray.scalar`` restricted to numeric/boolean dtypes."""
-    import numpy as np
-
-    multiarray = np._core.multiarray if hasattr(np, "_core") else np.core.multiarray
-    validated_dtype = _validate_numpy_dtype(dtype, np_module=np)
-    if obj is None:
-        return multiarray.scalar(validated_dtype)
-    if type(obj) not in (bytes, bytearray):
-        raise pickle.UnpicklingError(f"Disallowed numpy scalar buffer type: {type(obj)!r}")
-    raw = bytes(obj) if type(obj) is bytearray else obj
-    try:
-        return multiarray.scalar(validated_dtype, raw)
-    except (TypeError, ValueError) as exc:
-        raise pickle.UnpicklingError(f"Invalid numpy scalar payload for dtype {validated_dtype!r}") from exc
-
-
-def _safe_numpy_reconstruct(subtype: Any, shape: Any, dtype: Any) -> Any:
-    """Wrapper for NumPy ``multiarray._reconstruct`` restricted to base ``np.ndarray``."""
-    import numpy as np
-
-    multiarray = np._core.multiarray if hasattr(np, "_core") else np.core.multiarray
-    if subtype is not np.ndarray:
-        raise pickle.UnpicklingError(f"Disallowed numpy array subtype: {subtype!r}")
-    if type(shape) is not tuple or any(type(dim) is not int or dim < 0 for dim in shape):
-        raise pickle.UnpicklingError(f"Disallowed numpy array shape: {shape!r}")
-    if not (type(dtype) in (bytes, str) and dtype in (b"b", b"B", b"", "b", "B", "")):
-        _validate_numpy_dtype(dtype, np_module=np)
-    return multiarray._reconstruct(subtype, shape, dtype)
-
-
-def _is_unsafe_ndarray_target(module: str, name: str) -> bool:
-    return (name == "ndarray" or name.strip() == "ndarray") and (
-        module == "numpy" or module.startswith("numpy.")
-    )
-
-
-def _split_global_arg(arg: Any) -> Tuple[str, str]:
-    if type(arg) is not str:
-        raise pickle.UnpicklingError(f"Malformed pickle global target: {arg!r}")
-    parts = arg.split(" ", 1)
-    if len(parts) != 2:
-        raise pickle.UnpicklingError(f"Malformed pickle global target: {arg!r}")
-    return parts[0], parts[1]
-
-
-def _reject_unsafe_ndarray_ops_in_stream(source: Any, *, strict: bool) -> None:
-    """Scan one pickle stream and reject direct ``numpy.ndarray`` invocation/construction."""
-    stack: List[Any] = []
-    metastack: List[List[Any]] = []
-    memo: Dict[int, Any] = {}
-    saw_stop = False
-
-    try:
-        for opcode, arg, _pos in pickletools.genops(source):
-            name = opcode.name
-            if name in ("PROTO", "FRAME"):
-                continue
-            if name == "STOP":
-                if not stack:
-                    raise pickle.UnpicklingError("Malformed pickle stream: empty stack at STOP")
-                saw_stop = True
-                return
-            if name == "MARK":
-                metastack.append(stack)
-                stack = []
-            elif name == "POP":
-                if stack:
-                    stack.pop()
-                elif metastack:
-                    stack = metastack.pop()
-                else:
-                    raise pickle.UnpicklingError("Malformed pickle stream: empty stack at POP")
-            elif name == "POP_MARK":
-                if not metastack:
-                    raise pickle.UnpicklingError("Malformed pickle stream: empty metastack at POP_MARK")
-                stack = metastack.pop()
-            elif name == "DUP":
-                if not stack:
-                    raise pickle.UnpicklingError("Malformed pickle stream: empty stack at DUP")
-                stack.append(stack[-1])
-            elif name in _STACK_STRING_OPS:
-                stack.append(arg if type(arg) is str else _OTHER_PICKLE_VALUE)
-            elif name in _PUSH_OTHER_OPS:
-                stack.append(_OTHER_PICKLE_VALUE)
-            elif name in _REPLACE_TOP_OPS:
-                if not stack:
-                    raise pickle.UnpicklingError(f"Malformed pickle stream: empty stack at {name}")
-                stack[-1] = _OTHER_PICKLE_VALUE
-            elif name == "TUPLE2":
-                if len(stack) < 2:
-                    raise pickle.UnpicklingError("Malformed pickle stream: stack underflow at TUPLE2")
-                del stack[-2:]
-                stack.append(_OTHER_PICKLE_VALUE)
-            elif name == "TUPLE3":
-                if len(stack) < 3:
-                    raise pickle.UnpicklingError("Malformed pickle stream: stack underflow at TUPLE3")
-                del stack[-3:]
-                stack.append(_OTHER_PICKLE_VALUE)
-            elif name == "APPEND":
-                if len(stack) < 2:
-                    raise pickle.UnpicklingError("Malformed pickle stream: stack underflow at APPEND")
-                stack.pop()
-                stack[-1] = _OTHER_PICKLE_VALUE
-            elif name == "SETITEM":
-                if len(stack) < 3:
-                    raise pickle.UnpicklingError("Malformed pickle stream: stack underflow at SETITEM")
-                del stack[-2:]
-                stack[-1] = _OTHER_PICKLE_VALUE
-            elif name in _POP_MARK_PUSH_OTHER_OPS:
-                if not metastack:
-                    raise pickle.UnpicklingError(f"Malformed pickle stream: empty metastack at {name}")
-                stack = metastack.pop()
-                stack.append(_OTHER_PICKLE_VALUE)
-            elif name in _POP_MARK_KEEP_TARGET_OPS:
-                if not metastack:
-                    raise pickle.UnpicklingError(f"Malformed pickle stream: empty metastack at {name}")
-                stack = metastack.pop()
-            elif name in _MEMO_PUT_OPS:
-                if not stack:
-                    raise pickle.UnpicklingError(f"Malformed pickle stream: empty stack at {name}")
-                memo[arg] = stack[-1]
-            elif name == "MEMOIZE":
-                if not stack:
-                    raise pickle.UnpicklingError("Malformed pickle stream: empty stack at MEMOIZE")
-                memo[len(memo)] = stack[-1]
-            elif name in _MEMO_GET_OPS:
-                stack.append(memo.get(arg, _OTHER_PICKLE_VALUE))
-            elif name == "GLOBAL":
-                module, cls_name = _split_global_arg(arg)
-                stack.append(_UNSAFE_NDARRAY if _is_unsafe_ndarray_target(module, cls_name) else _OTHER_PICKLE_VALUE)
-            elif name == "STACK_GLOBAL":
-                if len(stack) < 2:
-                    raise pickle.UnpicklingError("Malformed pickle stream: stack underflow at STACK_GLOBAL")
-                cls_name = stack.pop()
-                module = stack.pop()
-                if type(module) is not str or type(cls_name) is not str:
-                    raise pickle.UnpicklingError("Disallowed dynamic STACK_GLOBAL target in checkpoint")
-                stack.append(_UNSAFE_NDARRAY if _is_unsafe_ndarray_target(module, cls_name) else _OTHER_PICKLE_VALUE)
-            elif name == "REDUCE":
-                if len(stack) < 2:
-                    raise pickle.UnpicklingError("Malformed pickle stream: stack underflow at REDUCE")
-                stack.pop()
-                if stack[-1] is _UNSAFE_NDARRAY:
-                    raise pickle.UnpicklingError("Direct numpy.ndarray reduction is not allowed in checkpoints")
-                stack[-1] = _OTHER_PICKLE_VALUE
-            elif name == "NEWOBJ":
-                if len(stack) < 2:
-                    raise pickle.UnpicklingError("Malformed pickle stream: stack underflow at NEWOBJ")
-                stack.pop()
-                cls = stack.pop()
-                if cls is _UNSAFE_NDARRAY:
-                    raise pickle.UnpicklingError(
-                        "Direct numpy.ndarray construction via NEWOBJ is not allowed in checkpoints"
-                    )
-                stack.append(_OTHER_PICKLE_VALUE)
-            elif name == "NEWOBJ_EX":
-                if len(stack) < 3:
-                    raise pickle.UnpicklingError("Malformed pickle stream: stack underflow at NEWOBJ_EX")
-                stack.pop()
-                stack.pop()
-                cls = stack.pop()
-                if cls is _UNSAFE_NDARRAY:
-                    raise pickle.UnpicklingError(
-                        "Direct numpy.ndarray construction via NEWOBJ_EX is not allowed in checkpoints"
-                    )
-                stack.append(_OTHER_PICKLE_VALUE)
-            elif name == "OBJ":
-                if not metastack:
-                    raise pickle.UnpicklingError("Malformed pickle stream: empty metastack at OBJ")
-                args = stack
-                stack = metastack.pop()
-                if args and args[0] is _UNSAFE_NDARRAY:
-                    raise pickle.UnpicklingError(
-                        "Direct numpy.ndarray construction via OBJ is not allowed in checkpoints"
-                    )
-                stack.append(_OTHER_PICKLE_VALUE)
-            elif name == "INST":
-                if not metastack:
-                    raise pickle.UnpicklingError("Malformed pickle stream: empty metastack at INST")
-                stack = metastack.pop()
-                module, cls_name = _split_global_arg(arg)
-                if _is_unsafe_ndarray_target(module, cls_name):
-                    raise pickle.UnpicklingError(
-                        "Direct numpy.ndarray construction via INST is not allowed in checkpoints"
-                    )
-                stack.append(_OTHER_PICKLE_VALUE)
-            elif name == "BUILD":
-                if len(stack) < 2:
-                    raise pickle.UnpicklingError("Malformed pickle stream: stack underflow at BUILD")
-                stack.pop()
-                if stack[-1] is _UNSAFE_NDARRAY:
-                    raise pickle.UnpicklingError("Direct BUILD on numpy.ndarray class is not allowed in checkpoints")
-                stack[-1] = _OTHER_PICKLE_VALUE
-            else:
-                raise pickle.UnpicklingError(f"Unsupported pickle opcode in checkpoint: {name}")
-    except (ValueError, EOFError) as exc:
-        if strict:
-            raise pickle.UnpicklingError(f"Invalid pickle stream in checkpoint: {exc}") from exc
-        raise
-
-    if strict and not saw_stop:
-        raise pickle.UnpicklingError("Truncated pickle stream in checkpoint")
-
-
-def _reject_unsafe_ndarray_ops_in_file(path: Union[str, os.PathLike]) -> None:
-    """Reject checkpoint pickle streams that directly invoke or construct ``numpy.ndarray``."""
-    with open(path, "rb") as fh:
-        magic = fh.read(4)
-        fh.seek(0)
-        # Match torch.serialization._is_zipfile() so appended-zip polyglots stay on the legacy scan path.
-        if magic == b"PK\x03\x04":
-            try:
-                zf = zipfile.ZipFile(fh, "r")
-            except zipfile.BadZipFile:
-                return
-            with zf:
-                for info in zf.infolist():
-                    name = info.filename
-                    if name == "data.pkl" or name.endswith("/data.pkl") or name.endswith(".pkl"):
-                        data = zf.read(info)
-                        if b"ndarray" not in data and b"\x93" not in data:
-                            continue
-                        _reject_unsafe_ndarray_ops_in_stream(data, strict=True)
-            return
-
-        file_size = os.fstat(fh.fileno()).st_size
-        # Legacy torch.save writes 5 pickle streams before raw binary tensor storage:
-        # MAGIC_NUMBER, PROTOCOL_VERSION, sys_info, payload object, and storage keys.
-        for _ in range(5):
-            if fh.tell() >= file_size:
-                break
-            try:
-                _reject_unsafe_ndarray_ops_in_stream(fh, strict=False)
-            except pickle.UnpicklingError:
-                raise
-            except (ValueError, EOFError):
-                break
-
-
-def _validate_loaded_object(obj: Any) -> Any:
-    """Verify loaded metadata contains no ndarray subclasses or disallowed NumPy dtypes."""
-    import argparse
-
-    import numpy as np
-
-    seen: set[int] = set()
-    stack: List[Any] = [obj]
-    while stack:
-        current = stack.pop()
-        if isinstance(current, torch.Tensor):
-            continue
-        if isinstance(current, np.ndarray):
-            if type(current) is not np.ndarray:
-                raise pickle.UnpicklingError(f"Disallowed numpy array subclass: {type(current)!r}")
-            _validate_numpy_dtype(current.dtype, np_module=np)
-            continue
-        if isinstance(current, np.dtype):
-            _validate_numpy_dtype(current, np_module=np)
-            continue
-        if isinstance(current, np.generic):
-            _validate_numpy_dtype(current.dtype, np_module=np)
-            continue
-        if isinstance(current, (dict, list, tuple, set, frozenset, argparse.Namespace)):
-            obj_id = id(current)
-            if obj_id in seen:
-                continue
-            seen.add(obj_id)
-            if isinstance(current, dict):
-                stack.extend(current.keys())
-                stack.extend(current.values())
-            elif isinstance(current, argparse.Namespace):
-                stack.extend(vars(current).values())
-            else:
-                stack.extend(current)
-    return obj
-
-
-def _safe_checkpoint_globals() -> List[Any]:
-    """Return passive metadata globals allowed in weights-only checkpoint loads."""
-    import argparse
-    from pathlib import Path, PosixPath, WindowsPath
-
-    import numpy as np
-
-    has_numpy_private_core = hasattr(np, "_core")
-    scalar_primary = (
-        "numpy._core.multiarray.scalar"
-        if has_numpy_private_core
-        else "numpy.core.multiarray.scalar"
-    )
-    reconstruct_primary = (
-        "numpy._core.multiarray._reconstruct"
-        if has_numpy_private_core
-        else "numpy.core.multiarray._reconstruct"
-    )
-    allowed: List[Any] = [
-        argparse.Namespace,
-        Path,
-        PosixPath,
-        WindowsPath,
-        (_safe_numpy_dtype, "numpy.dtype"),
-        np.ndarray,
-        (_safe_numpy_scalar, scalar_primary),
-        (_safe_numpy_reconstruct, reconstruct_primary),
-    ]
-    if has_numpy_private_core:
-        # Support checkpoints saved with NumPy 1.x module paths under NumPy 2.x.
-        allowed.extend([
-            (_safe_numpy_scalar, "numpy.core.multiarray.scalar"),
-            (_safe_numpy_reconstruct, "numpy.core.multiarray._reconstruct"),
-        ])
-    numpy_dtypes = getattr(np, "dtypes", None)
-    if numpy_dtypes is not None:
-        for dtype_name in _SAFE_NUMPY_DTYPE_NAMES:
-            dtype_cls = getattr(numpy_dtypes, dtype_name, None)
-            if dtype_cls is not None:
-                allowed.append(dtype_cls)
-    return allowed
-
-
-def _load_torch_checkpoint(path: Union[str, os.PathLike], *, mmap: bool = True) -> Any:
-    """Safely load a torch checkpoint on CPU with ``weights_only=True`` and optional mmap."""
-    if isinstance(path, (str, os.PathLike)) and os.path.exists(path):
-        _reject_unsafe_ndarray_ops_in_file(path)
-    allowed = _safe_checkpoint_globals()
-    try:
-        with torch.serialization.safe_globals(allowed):
-            loaded = torch.load(path, map_location=torch.device("cpu"), weights_only=True, mmap=mmap)
-    except RuntimeError as exc:
-        if mmap and "mmap can only be used with files saved with" in str(exc):
-            with torch.serialization.safe_globals(allowed):
-                loaded = torch.load(path, map_location=torch.device("cpu"), weights_only=True, mmap=False)
-        else:
-            raise
-    return _validate_loaded_object(loaded)
-
-
 def load_model(model_folder: str, fold: Union[int, str] = 0, checkpoint_name: str = 'checkpoint_final.pth', 
             device='cuda', custom_plans_json=None, custom_dataset_json=None, verbose: bool = False, rank: int = 0):
     """
@@ -703,7 +254,7 @@ def load_model(model_folder: str, fold: Union[int, str] = 0, checkpoint_name: st
     if should_print:
         print(f"Loading checkpoint: {checkpoint_file}")
     
-    checkpoint = _load_torch_checkpoint(checkpoint_file)
+    checkpoint = _load_checkpoint(checkpoint_file)
 
     trainer_name = checkpoint['trainer_name']
     configuration_name = checkpoint['init_args']['configuration']
@@ -756,14 +307,14 @@ def load_model(model_folder: str, fold: Union[int, str] = 0, checkpoint_name: st
             enable_deep_supervision=False
         )
     
+    device = torch.device(device)
+    network = network.to(device)
+    
     network_state_dict = checkpoint['network_weights']
     if not isinstance(network, OptimizedModule):
         network.load_state_dict(network_state_dict)
     else:
         network._orig_mod.load_state_dict(network_state_dict)
-
-    device = torch.device(device)
-    network = network.to(device)
     
     network.eval()
     
@@ -984,7 +535,7 @@ def load_model_from_checkpoint(checkpoint_path, device='cuda'):
     """Load model from train.py checkpoint using vesuvius utilities"""
     
     # First load the checkpoint to extract configuration
-    checkpoint = _load_torch_checkpoint(checkpoint_path)
+    checkpoint = _load_checkpoint(checkpoint_path)
     
     # Import required modules
     from vesuvius.models.configuration.config_manager import ConfigManager
