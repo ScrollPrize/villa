@@ -11,7 +11,7 @@ from torch.nn.init import trunc_normal_
 from torch.nn.utils.parametrizations import weight_norm
 from torch.utils.checkpoint import checkpoint
 
-from dinovol_2.training.checkpoint import backbone_state, load_torch_checkpoint, method_state
+from dinovol_2.training.checkpoint import backbone_state, load_pretrained_checkpoint, method_state
 from dinovol_2.ops.point_embeddings import sample_grid_points, sample_selected_grid_points
 from dinovol_2.model.backbone import (
     build_backbone, materialize_backbone_config as _materialize_backbone_config,
@@ -525,7 +525,7 @@ class DinoVitStudentTeacher(nn.Module):
         """
         if self.student.backbone.embedding_type != "deeper":
             raise ValueError("pretrained_cnn_weights requires embedding_type='deeper'")
-        checkpoint = load_torch_checkpoint(checkpoint_path, map_location="cpu")
+        checkpoint = load_pretrained_checkpoint(checkpoint_path)
         source, _ = backbone_state(checkpoint)
         prefixes = ("down_projection.stem.", "down_projection.stages.")
         source = {key: value for key, value in source.items() if key.startswith(prefixes)}
@@ -555,7 +555,7 @@ class DinoVitStudentTeacher(nn.Module):
             self._freeze_teacher()
             return
 
-        checkpoint = load_torch_checkpoint(checkpoint_path, map_location="cpu")
+        checkpoint = load_pretrained_checkpoint(checkpoint_path)
         if "format_version" in checkpoint:
             checkpoint = method_state(checkpoint, expected_method="dino")
         if "teacher" in checkpoint:

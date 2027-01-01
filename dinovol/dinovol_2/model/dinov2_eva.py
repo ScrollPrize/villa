@@ -1039,8 +1039,8 @@ class Eva(nn.Module):
 
     def load_pretrained_weights(self, state_dict, backbone_only=False, unchunk=False):
         if isinstance(state_dict, str):
-            from dinovol_2.training.checkpoint import backbone_state, load_torch_checkpoint
-            saved = load_torch_checkpoint(state_dict, map_location="cpu")
+            from dinovol_2.training.checkpoint import backbone_state, load_pretrained_checkpoint
+            saved = load_pretrained_checkpoint(state_dict)
             state_dict, _ = backbone_state(saved)
 
         if unchunk:
