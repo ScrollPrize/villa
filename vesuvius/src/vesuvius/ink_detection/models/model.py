@@ -9,6 +9,7 @@ from torch import nn
 
 from vesuvius.ink_detection.config import InkConfig
 from vesuvius.ink_detection.models.hybrid_3d2d import Local3DStem2DUNet
+from vesuvius.ink_detection.models.swin_3d2d import Swin3DStem2DUNet
 
 
 def _build_network(config_dict: dict, *, op_dims: int) -> nn.Module:
@@ -116,7 +117,7 @@ def _make_2p5d_model(config: InkConfig) -> SliceChannel2DModel:
     )
 
 
-def _make_3d_stem_2d_model(config: InkConfig) -> Local3DStem2DUNet:
+def _prepare_3d_stem_2d_network(config: InkConfig) -> tuple[int, int, nn.Module]:
     input_depth = config.model.crop_size[0]
     network_config = _base_build_mapping(config)
     source_model_config = dict(network_config["model_config"])
@@ -134,8 +135,22 @@ def _make_3d_stem_2d_model(config: InkConfig) -> Local3DStem2DUNet:
         name: {**dict(target), "z_projection_mode": "none"}
         for name, target in network_config["targets"].items()
     }
+    return input_depth, stem_channels, _build_network(network_config, op_dims=2)
+
+
+def _make_3d_stem_2d_model(config: InkConfig) -> Local3DStem2DUNet:
+    input_depth, stem_channels, network = _prepare_3d_stem_2d_network(config)
     return Local3DStem2DUNet(
-        _build_network(network_config, op_dims=2),
+        network,
+        input_depth=input_depth,
+        stem_channels=stem_channels,
+    )
+
+
+def _make_swin_3d_stem_2d_model(config: InkConfig) -> Swin3DStem2DUNet:
+    input_depth, stem_channels, network = _prepare_3d_stem_2d_network(config)
+    return Swin3DStem2DUNet(
+        network,
         input_depth=input_depth,
         stem_channels=stem_channels,
     )
@@ -154,4 +169,9 @@ def make_model(config: InkConfig) -> nn.Module:
         "unet_3d_stem_2d",
     }:
         return _make_3d_stem_2d_model(config)
+    if model_type in {
+        "vesuvius_swin_3d_stem_2d",
+        "swin_3d_stem_2d",
+    }:
+        return _make_swin_3d_stem_2d_model(config)
     raise ValueError(f"Unsupported model_type {model_type!r}")
