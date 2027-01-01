@@ -46,7 +46,7 @@ from vesuvius.neural_tracing.winding_models.wsm.surface_decoder.model import Pro
 
 
 def _load_coarse3_head(ckpt_path: Path, device: torch.device) -> PromptedMeshCoarse3Head:
-    ck = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+    ck = torch.load(ckpt_path, map_location="cpu", weights_only=True, mmap=True)
     model = PromptedMeshCoarse3Head(**ck["cfg"]).to(device)
     model.load_state_dict(ck.get("ema_model", ck["model"]), strict=True)
     model.eval()

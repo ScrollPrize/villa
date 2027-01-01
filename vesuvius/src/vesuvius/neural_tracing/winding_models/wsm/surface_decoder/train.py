@@ -404,7 +404,7 @@ def main():
     best_err = 1e9
     local_sched_start = 0
     if args.resume is not None and args.resume.is_file():
-        ck = torch.load(args.resume, map_location=device, weights_only=False)
+        ck = torch.load(args.resume, map_location="cpu", weights_only=True, mmap=True)
         miss_m, unexp_m = base_model.load_state_dict(ck["model"], strict=False)
         miss_e, unexp_e = ema_model.load_state_dict(ck["ema_model"], strict=False)
         assert not unexp_m and not unexp_e, f"Unexpected keys on resume: {unexp_m}, {unexp_e}"

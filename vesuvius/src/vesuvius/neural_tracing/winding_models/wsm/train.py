@@ -1776,7 +1776,7 @@ def main() -> None:
             print(f"Warm-started from {warm_start} EMA at step {source['step']} with fresh optimizer and schedule")
         del source
     if has_resume:
-        ck = torch.load(cfg["resume"], map_location="cpu", weights_only=False)
+        ck = torch.load(cfg["resume"], map_location="cpu", weights_only=True, mmap=True)
         start_step = int(ck.get("step", 0))
         sd = {k.replace("_orig_mod.", "").replace("module.", ""): v for k, v in ck["model"].items()}
         model.load_state_dict(sd, strict=True)

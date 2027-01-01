@@ -152,7 +152,7 @@ def base_backbone_weights():
     from huggingface_hub import hf_hub_download
 
     path = hf_hub_download(BASE_REPO, BASE_FILE, revision=BASE_REVISION)
-    weights, _ = backbone_state(torch.load(path, map_location="cpu", weights_only=False))
+    weights, _ = backbone_state(torch.load(path, map_location="cpu", weights_only=False, mmap=True))
     return weights
 
 

@@ -51,7 +51,7 @@ def _setup_dist() -> tuple[bool, int, int, torch.device]:
 
 
 def _load_winding_ckpt(path: Path, device: torch.device) -> tuple[AtlasV9Model, dict, int]:
-    ck = torch.load(path, map_location="cpu", weights_only=False)
+    ck = torch.load(path, map_location="cpu", weights_only=True, mmap=True)
     cfg = dict(ck.get("cfg") or {})
     step = int(ck.get("step", 0))
     model = build_v9_model(cfg, init_backbone="none", grad_checkpointing=False).to(device)

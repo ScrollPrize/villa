@@ -120,7 +120,7 @@ def load_atlas_checkpoint(
     ct_norm_override: str | None = None,
 ) -> tuple[AtlasV9Model, dict[str, Any]]:
     """Load any Atlas v9–v14 checkpoint (full or plane_axial_g2/g3) onto `device`."""
-    ck = torch.load(str(ckpt_path), map_location="cpu", weights_only=False)
+    ck = torch.load(str(ckpt_path), map_location="cpu", weights_only=True, mmap=True)
     cfg = dict(ck.get("cfg", {}))
     attn_mode = (
         str(vit_attention_mode_override)

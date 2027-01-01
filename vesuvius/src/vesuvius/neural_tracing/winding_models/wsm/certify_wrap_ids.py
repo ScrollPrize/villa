@@ -2204,7 +2204,7 @@ def run_certification(args: argparse.Namespace) -> None:
             raise ValueError("--atlas-ckpt and --atlas-cfg are required when --oracle=atlas_v9")
         v9_cfg = load_v9_config(Path(args.atlas_cfg))
         model = build_v9_model(v9_cfg, init_backbone="none", grad_checkpointing=False).to(device)
-        ck = torch.load(str(args.atlas_ckpt), map_location="cpu", weights_only=False)
+        ck = torch.load(str(args.atlas_ckpt), map_location="cpu", weights_only=True, mmap=True)
         sd = {
             k.replace("_orig_mod.", "").replace("module.", ""): v
             for k, v in (ck.get("ema_model") or ck.get("model")).items()

@@ -99,7 +99,7 @@ def predict_coarse_with_features(
 
 
 def _load_winding_model(ckpt_path: Path, device: torch.device):
-    ck = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+    ck = torch.load(ckpt_path, map_location="cpu", weights_only=True, mmap=True)
     cfg = dict(ck["cfg"])
     model = build_v9_model(cfg, init_backbone="none", grad_checkpointing=False).to(device)
     sd_raw = ck.get("ema_model", ck["model"])
