@@ -4297,10 +4297,17 @@ class FitContext:
         # Final outputs
         # ==========================================================================
 
+        # Export the state the checkpoint saves, not the last step's. Rebind
+        # first so the last training step's cached integrator closure no longer
+        # pins the persistent flow-field gradient accumulators, then release
+        # those buffers on every rank before final checkpoint saving and export.
+        self._bind_transform_to_current_parameters()
+        self.spiral_and_transform.release_flow_grad_buffers()
+        if self.device.type == 'cuda':
+            torch.cuda.empty_cache()
+
         suffix = 'fitted'
         if self.dist.is_main_process:
-            # Export the state the checkpoint saves, not the last step's.
-            self._bind_transform_to_current_parameters()
             progress.begin(
                 'saving_checkpoint', 'Saving final checkpoint',
                 detail=f'checkpoint_{suffix}.ckpt')
