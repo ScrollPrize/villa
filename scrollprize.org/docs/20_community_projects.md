@@ -54,7 +54,7 @@ For state-of-the-art updates join our [Discord server](https://discord.com/invit
 
 ### 🌟 Highlighted
 
-- [vesuvius](https://github.com/scrollprize/vesuvius): Python library for accessing Vesuvius Challenge data. Allows direct access to scroll data without managing download scripts or storing terabytes of CT scans locally.
+- [vesuvius](https://github.com/ScrollPrize/villa/tree/main/vesuvius): Python library for accessing Vesuvius Challenge data. Allows direct access to scroll data without managing download scripts or storing terabytes of CT scans locally.
 
 - [VC3D](https://github.com/ScrollPrize/villa/tree/main/volume-cartographer): the team’s interactive tool for viewing, segmenting, and virtually unwrapping scroll volumes.
 
@@ -62,7 +62,7 @@ For state-of-the-art updates join our [Discord server](https://discord.com/invit
 
 ### 🛠️ Tools
 
-- [vesuvius-c](https://github.com/ScrollPrize/villa/tree/main/deprecated/vesuvius-c): C library for accessing Vesuvius Challenge data (deprecated — prefer the [`vesuvius`](https://github.com/scrollprize/vesuvius) Python library or VC3D).
+- [vesuvius-c](https://github.com/ScrollPrize/villa/tree/main/deprecated/vesuvius-c): C library for accessing Vesuvius Challenge data (deprecated — prefer the [`vesuvius`](https://github.com/ScrollPrize/villa/tree/main/vesuvius) Python library or VC3D).
 
 - [vesuvius-gui](https://github.com/jrudolph/vesuvius-gui) is a single binary GUI to render volumes and segments on-the-fly. By Johannes Rudolph
 
@@ -76,6 +76,8 @@ For state-of-the-art updates join our [Discord server](https://discord.com/invit
 - [vesuvius-repro](https://github.com/TAUIL-Abd-Elilah/vesuvius-repro): Regional reproducibility spot-checks of one selected 256³ region (central 128³ scored) from each of 41 m7 artifacts across 36 scrolls. Forty TTA-off checks match at Dice 0.9983–1.0000; PHerc. Paris. 4 matches at 0.9999 with TTA on. The audit exposed previously missing configuration provenance; [#1253](https://github.com/ScrollPrize/villa/pull/1253) now records TTA, and maintainers backfilled existing artifacts. Also resolves each artifact's CT level. By TAUIL Abd Elilah
 
 - [vesuvius-catalog](https://github.com/Schurkai/vesuvius-catalog): scriptable catalog CLI/library for the open-data bucket - answers which samples have segments, ink outputs or surface predictions at which resolutions, resolves S3/HTTPS data URLs (JSON/CSV output for scripting), and includes working openers for the bucket's OME-Zarr v2 stores under zarr-python 3.
+
+- [vesuvius-accelerators](https://github.com/mh0pe/vesuvius-accelerators) by mh0pe. MIT-licensed Python and C99/OpenMP package (`vesuvius_core`) providing exact `FP64` trilinear sampling, 8-voxel spatial-hash neighbor lookup, `Stage-2` tile screening for off-depth Reader V5 384×384 tiles, batch thin-plate spline fitting, multi-threaded `liblzma` compression, thread-safe POSIX segment caching, and offline memory budgeting; runs and tests without a GPU.
 
 ## Segmentation
 
@@ -198,6 +200,12 @@ For state-of-the-art updates join our [Discord server](https://discord.com/invit
 
 - [spiral-winding-audit](https://github.com/TAUIL-Abd-Elilah/spiral-winding-audit) by TAUIL Abd Elilah. Finds and repairs windings that the snap step of the PHerc. 343 recipe stacks onto one surface. Along radial rays in the raw CT, 15–17% of consecutive snapped windings on PHerc. 0175A and 0800 fits sit within 2 voxels of each other and render the same papyrus (1.7% on the awarded PHerc. 343 pair), because the surface prediction has 81–91% of the CT's bright layers there. `repair --ct` keeps nodes that sit on CT layers the prediction misses and moves stacked nodes to the bright CT layer between their neighbours (PHerc. 0175A band: 15.5% → 6.3% stacked; CT at moved nodes 95 → 123). Also a per-node audit (same sheet, skipped wrap, off any sheet) and a mask of the single-sheet pieces that are read once. CPU only; tifxyz and OME-Zarr in, tifxyz out; 26 tests on a synthetic scroll.
 
+- [faster-herculex](https://github.com/mh0pe/faster-herculex) by mh0pe. MIT-licensed behavior-equivalent patches against HerculeX `c1fe85f` making CPU `unroll-trace --mode m7` 1.7–2.3× faster and accelerating its standalone single-core turn-number solver 6.0× on AVX-512 Xeon CPUs, with SHA-256 byte identity across all 10,883 files in 12 benchmark configs.
+
+- [cut-and-rejoin](https://github.com/mh0pe/cut-and-rejoin) by mh0pe. MIT-licensed CPU-only tools that compare independent `HerculeX` traces (`m7` surface prediction and `lasagna` gap field), cut sheets at disagreements to reduce layer switches, rejoin agreed fragments across overlapping slabs, export `tifxyz` meshes, and audit layer-change rates against `ATLAS-30K` references.
+
+- [marks-between-scans](https://github.com/mh0pe/marks-between-scans) by mh0pe. MIT-licensed toolkit transferring traced `tifxyz` meshes from older CT scans to rebuilt `vctomo-pag1000` reconstructions (shifted 9–42 voxels across nine published sheets) using local `72³` block correlation and 1-in-5 leave-one-out validation. Across 1,047 sites on 18 scrolls, 90th-percentile error is 0.09–0.34 voxel (0.12–0.54 voxel vs. independent `scikit-image` phase correlation).
+
 ### 📦 Materials
 
 #### 🌟 Highlighted
@@ -246,6 +254,22 @@ For state-of-the-art updates join our [Discord server](https://discord.com/invit
 - [Surface geometry failure diagnostic](https://github.com/Jinhojeong/vesuvius-surface-geometry-diagnostic) by Jinho Jeong. Geometry-stratified analysis of where surface models fail in compressed regions (villa #191): compressed sheets are fused rather than missed across three architectures, the CT carries no intensity dip between contacting sheets, and neither the model's probability field nor local CT geometry supplies a boundary either. Includes oracle measurements showing the official topometrics blend does not respond to repairing these merges, a patch-mode eval entry point and a 200-patch ground-truth pool so any surface model or splitter can be scored the same way.
 
 - [unmerge-cli](https://github.com/Jinhojeong/vesuvius-unmerge) by Jinho Jeong. Splits fused sheet instances by carrying identity through a contact from the resolved surroundings, using an anisotropic random-walk solve seeded from neighbouring instance labels. On raw predictions it refuses to split and flags the weld instead, since no boundary signal exists there. Applied to the published PHerc1218 instance labels it produced [pherc1218-topological-repair](https://www.kaggle.com/datasets/jhjeong0815/pherc1218-topological-repair), 54,377 repaired fusion sites in three tiers, listed as a companion dataset by [vesuvius-sheet-tools](https://github.com/IyanDopico/vesuvius-sheet-tools). That project independently cross-checked the flagged sites with its own intensity splitter and a matched spatial control, finding them 2.89x enriched for fused stacks over background.
+
+- [Sheet-switch frequency and surface size after cutting and rejoining traces of carbonized papyrus](https://github.com/mh0pe/vesuvius-worklog/blob/main/papers/01-sheet-switch-frequency-and-surface-size-cut-and-rejoin.md) by mh0pe (preprint, not peer reviewed). Four-arm equal-area evaluation across PHerc. 1299, 1451, 1545, and 332: switches fell from 0.566–1.324 to 0.306–0.415 per 100 steps (PHerc. 1299 and 1451 met both marks; 1545 missed size ratio 1.41; 332 missed both).
+
+- [Correlated turn-number errors in repeated tracing of carbonized papyrus](https://github.com/mh0pe/vesuvius-worklog/blob/main/papers/05-correlated-turn-number-errors-in-repeated-tracing.md) by mh0pe (preprint, not peer reviewed). Paired-seed winding fits on 3,522 hand-labelled points of PHerc. 332 shared 466 (`FR20`, κ = 0.90) and 511 (`WC21`) identical wrong turns; 96/104 and 106 errors persisted after 5 mm median smoothing.
+
+- [Non-uniqueness and near-optimality in exact turn assignments for papyrus surface patches](https://github.com/mh0pe/vesuvius-worklog/blob/main/papers/14-non-uniqueness-in-exact-turn-assignments.md) by mh0pe (preprint, not peer reviewed). Quantifies exact objective-value ties in `HerculeX` turn-assignment graphs with an independent min-cost flow certificate.
+
+- [Repeatability of blinded vision-model judgments of papyrus sheet continuity in computed tomography](https://github.com/mh0pe/vesuvius-worklog/blob/main/papers/16-repeatability-of-blinded-vision-model-sheet-continuity.md) by mh0pe (preprint, not peer reviewed). Readers caught `68/68` planted switches yet repeated only `20/40` real-trace verdicts across rounds 1–2 (κ = 0.27); fixed-image `Qwen2.5-VL` (`11/40`) and `SmolVLM2` (`14/39`) showed near-chance repeatability.
+
+- [When the published Vesuvius surface-scoring formula rewards merged sheets in synthetic masks](https://github.com/mh0pe/vesuvius-worklog/blob/main/papers/18-when-vesuvius-surface-score-rewards-merged-sheets.md) by mh0pe (preprint, not peer reviewed). Across 132 recall/noise/merge cells (24 synthetic cases), merging raises the implemented composite score in 91 separate-sheet and 85 spiral cells (99 and 106 host default at singleton depth); false pixels alone raise 101 and 106 (71 and 82 host).
+
+- [Estimating one-sided papyrus surface area in 34 Herculaneum scans and evaluating denominators for mapping coverage](https://github.com/mh0pe/vesuvius-worklog/blob/main/papers/19-papyrus-surface-area-census-34-scans.md) by mh0pe (preprint, not peer reviewed). Estimates ~311,500 cm² one-sided papyrus area across 34 scans (0.975 calibration ratio on PHerc. 139).
+
+- [Silent loss of precision in transposed convolutions on a tensor processing unit during papyrus surface segmentation](https://github.com/mh0pe/vesuvius-worklog/blob/main/papers/20-tpu-transposed-convolution-precision-loss.md) by mh0pe (preprint, not peer reviewed). Documents `torch_xla` dropping `mat_mul_precision()` on transposed and backward convolutions (0.01735 → 0.0000014 single-layer diff; 441 → 11 voxel flips on PHerc. 172, Dice 0.086202 → 0.086212; upstream fix PR `pytorch/xla#9779`).
+
+- [Local sub-voxel surface transfer and downstream contrast evaluation across reconstructed Herculaneum micro-CT volumes](https://github.com/mh0pe/vesuvius-worklog/blob/main/papers/21-local-sheet-registration-across-rebuilt-ct-scans.md) by mh0pe (preprint, not peer reviewed). Across 1,047 matched sites on 18 paired `vctomo-pag1000` scrolls, local `72³` block correlation gives 0.192 vox pooled LOO p90 (`1,046/1,047` within 0.50 vox) vs. 20.440 median copied; 8-sheet Reader V3 + V5 contrast test stays inconclusive (1.1996×, 95% CI 0.60–1.58).
 
 ### 📊 Visualization
 
@@ -343,6 +367,10 @@ For state-of-the-art updates join our [Discord server](https://discord.com/invit
 
 - [first-letters-survey](https://github.com/Bullo27/first-letters-survey) by Matteo Bulloni. `fls.py` goes from a First Letters scroll to `ink_9um` maps on a freshly grown patch in one command (a seed on the m7 surface prediction inside the scan mask, the tracer and parameters of VC3D's GrowPatch, a native-resolution render, both depth directions), streaming from the open-data bucket. Includes a survey of the 21 scrolls on the First Letters list without catalog segments (65 patches, 971 cm², no letters found) and a calibration, planned before inference, on PHerc0841, a scroll the models never saw: the ink shows only at blob level on the team's surfaces and automatically grown patches leave the text-bearing sheet, so a null from this pipeline says little.
 
+- [fast-ink-maps](https://github.com/mh0pe/fast-ink-maps) by mh0pe. MIT-licensed CUDA pipeline that streams only touched `.vcd3d.zarr` CT blocks, cuts 3D surface slabs on GPU, and runs Reader V5 (`DomRusso2/reader-v5`) and Reader V3 (`ScrollPrize/villa`) across five normal depths on front and back sides of `tifxyz` sheets. Primary kernels target Blackwell (`sm_100`/`sm_103`), with an additive Ampere (`sm_80`) suite; on one B200 it draws 36 sheets of PHerc. 1545 (152.6 cm²) at five depths in 255 s and 236 s (6.9–7.7× faster than the baseline timing scaled to five depths).
+
+- [vesuvius-hunt-skill](https://github.com/mh0pe/vesuvius-hunt-skill) by mh0pe. MIT-licensed agent skill and standalone CLI toolkit for testing proposed Greek letters and words in CT ink maps. Enforces run-level preflight and teardown guards, dual-reader five-depth scoring (Reader V3 and Reader V5), mirrored/opposite-face/shifted negative controls, blind review packaging, and optional local Greek corpus checks.
+
 #### 📦 Materials
 
 - [Scroll 1 Ink Labels](https://discord.com/channels/1079907749569237093/1223849912467460116). Nicola Bodill produced more accurate labels for ink detection based on the prediction of the Grand Prize winner model
@@ -353,11 +381,9 @@ For state-of-the-art updates join our [Discord server](https://discord.com/invit
 
 - [Crackle labels on Scroll 1](https://dl.ash2txt.org/community-uploads/bruniss/) by Sean Johnson
 
-- [Ink Generator]
-(https://github.com/StewartSethA/VesuviusInkGenerator) by Seth Stewart, ink volume sample patches generated using gradient ascent
+- [Ink Generator](https://github.com/StewartSethA/VesuviusInkGenerator) by Seth Stewart, ink volume sample patches generated using gradient ascent
 
-- [Ink feature visualization]
-(https://github.com/StewartSethA/ink-seer) by Seth Stewart, ink feature vector clustering and visualization via t-SNE to distinguish ink from non-ink features
+- [Ink feature visualization](https://github.com/StewartSethA/ink-seer) by Seth Stewart, ink feature vector clustering and visualization via t-SNE to distinguish ink from non-ink features
 
 - [Scroll 5 Ink Labels](https://github.com/Bodillium/Herculaneum-Scroll-Labels) by Nicola Bodill. Early ink labels for Scroll 5.
 
@@ -368,6 +394,20 @@ For state-of-the-art updates join our [Discord server](https://discord.com/invit
 - [Grand Prize Presentation](https://www.youtube.com/watch?v=F5ak1pRaqVo&ab_channel=VesuviusChallenge) by Youssef Nader and Julian Schilliger
 
 - [First Ink on scroll 1](https://caseyhandmer.wordpress.com/2023/08/05/reading-ancient-scrolls/) by Casey Handmer
+
+- [Negative controls for cross-resolution confirmation of ink in Herculaneum papyrus scans](https://github.com/mh0pe/vesuvius-worklog/blob/main/papers/02-negative-controls-cross-resolution-ink.md) by mh0pe (preprint, not peer reviewed). Measures false confirmation when re-checking coarse ink candidates on sharper scans against blank-back and random controls (withdrawing an internal claim 38 min after control firing).
+
+- [Transfer of simulated-stroke and photograph-supervised ink detectors to opened Herculaneum papyri](https://github.com/mh0pe/vesuvius-worklog/blob/main/papers/04-simulated-stroke-and-photo-supervision-transfer.md) by mh0pe (preprint, not peer reviewed). Reports 24 matched fits across held-out opened papyri comparing simulated vs. photographic ink supervision and testing bare-tissue-in-outline responses.
+
+- [Identifying the written face of Herculaneum papyrus from fibre orientation and air gaps in computed tomography](https://github.com/mh0pe/vesuvius-worklog/blob/main/papers/06-identifying-written-face-from-ct-fibres-and-gaps.md) by mh0pe (preprint, not peer reviewed). Tests label-free recto/verso orientation from raw CT fiber direction and air gaps (`103/200` pieces consistent across three placements).
+
+- [Repeatability of candidate letter identifications after retracing Herculaneum papyrus in the same scan](https://github.com/mh0pe/vesuvius-worklog/blob/main/papers/08-repeatability-of-letter-identifications-after-retracing.md) by mh0pe (preprint, not peer reviewed). Reports `11/48` candidate letters (22.9%) repeating after retracing across 22 scrolls; controlled recuts gave `25/44` reference letters (57%) vs. `5/21` back marks (24%, ratio 2.39, 95% CI 1.06–5.35).
+
+- [A mirror-asymmetry test for writing on ink maps of Herculaneum papyri](https://github.com/mh0pe/vesuvius-worklog/blob/main/papers/09-mirror-asymmetry-test-for-writing-on-ink-maps.md) by mh0pe (preprint, not peer reviewed). On 115 sharp maps (104 units) from 5 scrolls, asymmetric capitals produced 330 calls on original maps vs. 104 on reflected maps (share 0.76, 95% CI 0.72–0.80), compared with 354 vs. 371 for symmetric capitals; notes limitations on 1,237 coarse maps and PHerc. 139 blank exposure.
+
+- [Physical signs and blank-face controls for distinguishing ink from fibre in Herculaneum papyri](https://github.com/mh0pe/vesuvius-worklog/blob/main/papers/11-physical-signs-and-blank-face-controls-ink-vs-fibre.md) by mh0pe (preprint, not peer reviewed). Tests roughness (−0.60, 95% CI −0.97 to −0.23), bright layer beneath bare marks (3.9 vs. 3.1 on ink), and back-based calibration (59.5% vs. 49.4% on PHerc. 841; 33.7% vs. 49.1% on fragments).
+
+- [Numerical reproducibility of papyrus ink maps across arithmetic formats, tile grids and accelerators](https://github.com/mh0pe/vesuvius-worklog/blob/main/papers/13-numerical-reproducibility-of-papyrus-ink-maps.md) by mh0pe (preprint, not peer reviewed). Shows 96 px tile-grid shifts flip 5,072 binary decisions vs. 8 for `FP16`+`FP32`-sum (0.0000 median AUROC delta) and documents T4 ↔ TPU v5e-1 SHA-256 parity across 36 maps.
 
 #### 📊 Visualization
 
@@ -413,6 +453,8 @@ For state-of-the-art updates join our [Discord server](https://discord.com/invit
 
 - [ARGUS](https://github.com/DarthCeltic/argus): an independent local workbench that keeps every result tied to its physical scroll, source data, model and evidence receipt, and refuses when identities or inputs do not match. Runnable example ([docs/PUBLIC_RUN.md](https://github.com/DarthCeltic/argus/blob/main/docs/PUBLIC_RUN.md)): `argus run pherc0139-w016-ink9um-control` acquires a bounded crop of public PHerc0139 data and scores Villa's released `ink_9um` checkpoint as a held-out control; a run without a single-use authorisation, or with a replayed one, is refused. Uses Villa's tools as providers, ships no CT data or model weights, Apache-2.0. By DarthCeltic and clexious
 
+- [awesome-project-vesuvius](https://github.com/mh0pe/awesome-project-vesuvius) by mh0pe. MIT-licensed, schema-checked JSON catalog of open-source Vesuvius Challenge software, viewers, models, Hugging Face datasets, formal proofs, preprints, and write-ups, complementing this page with automated validation and daily ecosystem sync.
+
 ### 📦 Materials
 
 - [CT scanning campfire scrolls](https://dl.ash2txt.org/community-uploads/waynewaynehello/) Ahron Wayne replicated the carbonization process of a papyrus scroll and scanned it with his personal CT scanner
@@ -420,6 +462,14 @@ For state-of-the-art updates join our [Discord server](https://discord.com/invit
 ### 📝 Reports
 
 - [Hard-Hearted Scrolls](https://uknowledge.uky.edu/cs_etds/138/), PhD Dissertation by Stephen Parsons
+
+- [vesuvius-worklog](https://github.com/mh0pe/vesuvius-worklog) by mh0pe. Central index for 8 MIT-licensed Vesuvius Challenge repositories, Hugging Face releases, upstream PRs, formal equivalence receipts, reproducible benchmark CSVs, and 18 publication-cleared research preprints (Markdown, LaTeX, and PDF in [`papers/`](https://github.com/mh0pe/vesuvius-worklog/tree/main/papers)).
+
+- [Reassessment of 1,109 methods set aside in a program for virtual unrolling and ink detection](https://github.com/mh0pe/vesuvius-worklog/blob/main/papers/00-reassessment-of-methods-set-aside.md) by mh0pe (preprint, not peer reviewed). Audits 1,109 historical dismissals (`946` cleared entries reported; `163` touching an embargoed specimen omitted pending clearance): across the full register, `97/540` tested failures carry strong negative evidence and `94` were later reversed in whole or in part.
+
+- [Executable research protocols and fault detection in scientific software written by artificial intelligence agents](https://github.com/mh0pe/vesuvius-worklog/blob/main/papers/07-executable-research-protocols-and-fault-detection.md) by mh0pe (preprint, not peer reviewed). Reports that `171/415` registered rules (41%) were computable in real runs (`38/40` blind recoding agreement, κ = 0.89), and across 36 matched changes existing and review tests caught 17 and 22 (3 overlapping).
+
+- [Machine-checked formal equivalence and bit-exact algorithmic acceleration in virtual unrolling pipelines](https://github.com/mh0pe/vesuvius-worklog/blob/main/papers/22-formal-equivalence-and-exact-acceleration-in-virtual-unrolling.md) by mh0pe (preprint, not peer reviewed). Documents 379 Lean 4.37.1 theorems (standard axioms only; 7 mutated theorems rejected), 7/7 equivalence suites, simulated B200 parity CI, and verified upstream speedups including `reader-v5#4` (13.8–14.5×), local `villa#3246` (56.8–62.9× pre-`664678b`), and `herculex#21` (1.7–2.3×).
 
 # Contributions
 If you want to contribute and add any resource please submit a PR! 😊🚀
