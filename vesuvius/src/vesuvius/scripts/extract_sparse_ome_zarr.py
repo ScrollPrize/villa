@@ -19,12 +19,14 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import math
 from concurrent.futures import ProcessPoolExecutor, as_completed
+from itertools import product
 from pathlib import Path
 from typing import Dict, List, Set, Tuple
 
 import numpy as np
-from vc_reader.reader import ZarrWriter, create_group, ome_multiscales, open_node
+from vc_reader.reader import ZarrReader, ZarrWriter, create_group, ome_multiscales, open_node
 from tqdm import tqdm
 
 from vc_reader import tifxyz
@@ -167,26 +169,30 @@ def compute_relevant_chunks(
 
 def compute_chunks_for_level(
     level0_chunks: Set[Tuple[int, int, int]],
-    level: int,
+    base: ZarrReader,
+    target: ZarrReader,
+    placement: Tuple[Tuple[float, ...], Tuple[float, ...]],
 ) -> Set[Tuple[int, int, int]]:
-    """Map level-0 chunks to corresponding chunks at lower resolution.
-
-    Parameters
-    ----------
-    level0_chunks : Set[Tuple[int, int, int]]
-        Set of level-0 chunk indices.
-    level : int
-        Target resolution level (1, 2, 3, ...).
-
-    Returns
-    -------
-    Set[Tuple[int, int, int]]
-        Set of chunk indices at the target level.
-    """
-    factor = 2 ** level
+    """Find target chunks overlapping the selected level-0 voxel cells."""
+    scale, offset = placement
+    base_shape, base_chunks = base.shape, base.chunks
+    shape, chunks = target.shape, target.chunks
     level_chunks = set()
-    for cz, cy, cx in level0_chunks:
-        level_chunks.add((cz // factor, cy // factor, cx // factor))
+    for index in level0_chunks:
+        ranges = []
+        for axis, i in enumerate(index):
+            start = i * base_chunks[axis]
+            stop = min(start + base_chunks[axis], base_shape[axis])
+            # placement maps voxel centres. Project the two outer faces instead.
+            lo = (start - 0.5 - offset[axis]) / scale[axis] + 0.5
+            hi = (stop - 0.5 - offset[axis]) / scale[axis] + 0.5
+            if hi <= 0 or lo >= shape[axis]:
+                break
+            first = math.floor(max(0, lo) / chunks[axis])
+            end = math.ceil(min(shape[axis], hi) / chunks[axis])
+            ranges.append(range(first, end))
+        else:
+            level_chunks.update(product(*ranges))
     return level_chunks
 
 
@@ -351,7 +357,9 @@ def extract_sparse_ome_zarr(
     # Compute chunks for all levels
     chunks_by_level: Dict[int, Set[Tuple[int, int, int]]] = {0: level0_chunks}
     for level in range(1, num_levels):
-        chunks_by_level[level] = compute_chunks_for_level(level0_chunks, level)
+        chunks_by_level[level] = compute_chunks_for_level(
+            level0_chunks, src_arr, source[str(level)], source.placement(str(level))
+        )
         logger.info(f"Level {level}: {len(chunks_by_level[level])} chunks")
 
     # Create output zarr
@@ -361,26 +369,27 @@ def extract_sparse_ome_zarr(
         logger.warning(f"Removing existing {output_zarr}")
         shutil.rmtree(output_zarr)
 
-    root = create_group(output_zarr, overwrite=True, auth=None)
+    root = create_group(output_zarr, version=source.version, overwrite=True, auth=None)
 
     # Create arrays for all levels
     for level in range(num_levels):
-        scale = 2 ** level
-        level_shape = tuple((s + scale - 1) // scale for s in volume_shape)
-        level_chunks = tuple(min(c, s) for c, s in zip(chunk_size, level_shape))
+        array = source[str(level)]
+        ZarrWriter.create_like(output_zarr / str(level), array, fill_value=0, auth=None)
+        logger.info(f"Created level {level}: shape={array.shape}")
 
-        ZarrWriter.create_like(
-            output_zarr / str(level),
-            src_arr,
-            shape=level_shape,
-            chunks=level_chunks,
-            fill_value=0,
-            auth=None,
-        )
-        logger.info(f"Created level {level}: shape={level_shape}")
-
-    # Write OME-Zarr metadata
-    root.attrs["multiscales"] = [ome_multiscales(name="volume", levels=num_levels - 1, unit="micrometer")]
+    # Keep the source transforms, but only advertise the levels we copied.
+    if source.multiscales:
+        meta = source.multiscales[0]
+        multiscales = [dict(meta, datasets=meta["datasets"][:num_levels])]
+        if "multiscales" in source.attrs.get("ome", {}):
+            root.attrs["ome"] = {
+                "version": source.attrs["ome"]["version"],
+                "multiscales": multiscales,
+            }
+        else:
+            root.attrs["multiscales"] = multiscales
+    else:
+        root.attrs["multiscales"] = [ome_multiscales(name="volume", levels=num_levels - 1, unit="micrometer")]
     logger.info("Wrote OME-Zarr metadata")
 
     # Copy chunks
