@@ -1429,6 +1429,18 @@ void checkOtherScanCopies(const fs::path& directory)
     session->editRecords(attachment, {copy}, [](ObjectRecord& record) { record.name = "renamed"; });
     session->editRecords(attachment, {own}, [](ObjectRecord& record) { record.name = "renamed"; });
     pump([&] { return listsOnce() && catalog.row(own)->record.name == "renamed"; }, "edits keep one row per surface");
+    // Deleting the listed copy deletes the surface: no other copy takes its place,
+    // now or on the next full read.
+    const auto deleted = catalog.row(onlyB) ? onlyB : onlyC;
+    (void)session->editCurrent(attachment, {own, deleted}, [](const StoreReader&, const std::string& uuid) {
+        return std::vector<TransactionOperation>{RetireObjectOp{uuid}};
+    });
+    const auto listsDrawn = [&] { return !catalog.loading() && catalog.rows().size() == 1 && catalog.row(drawn); };
+    pump(listsDrawn, "a deleted surface leaves the list");
+    catalog.setSource(std::nullopt, nullptr, {});
+    catalog.setSource(attachment, volume, {"scan-a", 1});
+    pump([&] { return !catalog.loading() && !catalog.rows().empty(); }, "the list is read again");
+    require(listsDrawn(), "another scan's copy does not replace a deleted surface");
 }
 }
 

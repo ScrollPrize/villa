@@ -48,6 +48,8 @@ std::string catalogSegment(const nlohmann::json& meta)
 
 // The rows of `requested` (all when nullopt) in the volume. Of a segment's
 // copies the volume's own is listed, or one of another scan's when it has none.
+// The copy is chosen with deleted ones included, so that deleting the listed one
+// hides the segment instead of bringing up another copy.
 Listing list(ObjectStoreSession& session, const std::vector<AttachmentIdentity>& listed, const VolumeVoxels& volume,
              const std::optional<std::vector<std::string>>& requested, const std::atomic_bool& cancel)
 {
@@ -59,6 +61,7 @@ Listing list(ObjectStoreSession& session, const std::vector<AttachmentIdentity>&
     selection.volume = volume.volume;
     selection.targetScale = volume.scale;
     selection.includeUnbound = true;
+    selection.includeRetired = true;
     if (requested) selection.uuids = *requested;
     std::map<AttachmentIdentity, std::shared_ptr<const VolumeTransforms>, decltype([](const auto& a, const auto& b) {
         return std::tie(a.storeUuid, a.generation) < std::tie(b.storeUuid, b.generation);
@@ -83,10 +86,10 @@ Listing list(ObjectStoreSession& session, const std::vector<AttachmentIdentity>&
             continue;
         }
         if (!segment.empty()) own.insert(segment);
-        listing.rows.push_back(std::move(row));
+        if (!row.record.retired) listing.rows.push_back(std::move(row));
     }
     for (auto& [segment, row] : otherScans)
-        if (!own.contains(segment)) listing.rows.push_back(std::move(row));
+        if (!own.contains(segment) && !row.record.retired) listing.rows.push_back(std::move(row));
     return listing;
 }
 }
