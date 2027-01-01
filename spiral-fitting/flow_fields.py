@@ -1,4 +1,5 @@
 import os
+import sys
 from typing import Optional
 
 import numpy as np
@@ -653,6 +654,32 @@ class CartesianFlowField(nn.Module):
         else:
             hr_param.grad.add_(hr_grad)
 
+    def release_grad_buffers(self):
+        """Release persistent field gradient accumulators and cached graph state.
+
+        Drops the caller-owned dense gradient buffers and any CUDA/HIP graphs
+        that pin their storage, plus parameter ``.grad`` references so the
+        memory can be reclaimed outside training (for example before final
+        checkpoint saving and mesh export). Subsequent training calls
+        re-allocate the buffers cleanly on demand.
+        """
+        if (self._field_grad_acc is not None
+                or getattr(self, '_graph_low_buf', None) is not None):
+            graph_mod = sys.modules.get('graph_rk4')
+            if graph_mod is not None:
+                graph_mod.clear()
+            elif _graph_rk4_enabled():
+                import graph_rk4
+                graph_rk4.clear()
+        self._field_grad_acc = None
+        self._lr_grad_acc = None
+        self._pending_lr_upsampled = None
+        self._pending_direct = False
+        if hasattr(self, '_graph_low_buf'):
+            self._graph_low_buf = None
+        for flow in self.flows:
+            flow.grad = None
+
     def smooth_grad_(self, sigma_hr_cells, across_sigma_hr_cells=0.0,
                      low_res_sigma_hr_cells=0.0):
         """Gaussian-smooth both lattices' gradients in place (isotropic).
@@ -761,6 +788,12 @@ class _DirectSampledFlowField(nn.Module):
                 outputs,
                 [leaf.grad for _, leaf in pending if leaf.grad is not None],
             )
+
+    def release_grad_buffers(self):
+        """Release any pending field-graph records and parameter gradients."""
+        self._pending_field_graphs = None
+        for flow in getattr(self, 'flows', ()):
+            flow.grad = None
 
 
 def _cylindrical_query_coords(normalised_zyx, nz, nr):
@@ -1047,6 +1080,15 @@ class CylindricalFlowField(_DirectSampledFlowField):
             return
         super().apply_accumulated_field_grad()
 
+    def release_grad_buffers(self):
+        """Release fused gradient/scatter accumulators and parameter gradients."""
+        super().release_grad_buffers()
+        self._lr_grad_acc = None
+        self._hr_grad_acc = None
+        self._lr_scatter_acc = None
+        self._hr_scatter_acc = None
+        self._pending_fused = False
+
     def smooth_grad_(self, sigma_hr_cells, across_sigma_hr_cells=0.0,
                      low_res_sigma_hr_cells=0.0):
         """Gaussian-smooth both lattices' gradients in place: ``sigma_hr_cells``
@@ -1184,6 +1226,13 @@ class BSplineFlowField(_DirectSampledFlowField):
                 (self.flows[1], self._hr_grad_acc)))
             return
         super().apply_accumulated_field_grad()
+
+    def release_grad_buffers(self):
+        """Release fused gradient accumulators and parameter gradients."""
+        super().release_grad_buffers()
+        self._lr_grad_acc = None
+        self._hr_grad_acc = None
+        self._pending_fused = False
 
     def smooth_grad_(self, sigma_hr_cells, across_sigma_hr_cells=0.0,
                      low_res_sigma_hr_cells=0.0):

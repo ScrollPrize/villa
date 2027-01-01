@@ -520,6 +520,12 @@ class SpiralAndTransform(nn.Module):
             self.cfg['model_flow_field_type'],
             low_res_along_voxels=low_res_sigma_voxels)
 
+    def release_flow_grad_buffers(self):
+        """Release persistent flow-field gradient accumulators when idle."""
+        release = getattr(self.flow_field, 'release_grad_buffers', None)
+        if release is not None:
+            release()
+
     def get_shared_transform_tensors(self):
         """The tiny graph paths every evaluation of one transform instance
         shares: the dr-per-winding softplus, the scaled linear logits, and the
