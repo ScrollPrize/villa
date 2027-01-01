@@ -27,7 +27,12 @@ from vesuvius.ink_detection.data.patch_finding_default import (
 from vesuvius.ink_detection.data.patch_finding_subtiling import build_patch_index
 from vesuvius.ink_detection.data.segment import discover_segment_labels
 from vesuvius.ink_detection.types import Segment
-from vesuvius.ink_detection.volume_io import normalized_source_path, open_volume, open_volume_root
+from vesuvius.ink_detection.volume_io import (
+    list_volume_array_keys,
+    normalized_source_path,
+    open_volume,
+    open_volume_root,
+)
 from vesuvius.utils.cli import HyphenUnderscoreParser
 
 
@@ -340,7 +345,7 @@ def _build_download_plan(
     recompress: str,
 ) -> dict[str, object]:
     array_keys = sorted(
-        (str(key) for key in source_group.array_keys()),
+        list_volume_array_keys(source_group),
         key=lambda value: int(value) if value.isdigit() else value,
     )
     return {
@@ -389,7 +394,7 @@ def _create_output_arrays(source_group, output_path: Path, recompress: str):
     codec = codec_from_recompress_preset(recompress)
     root.attrs.update(dict(source_group.attrs))
     array_keys = sorted(
-        (str(key) for key in source_group.array_keys()),
+        list_volume_array_keys(source_group),
         key=lambda value: int(value) if value.isdigit() else value,
     )
     for key in array_keys:
@@ -914,7 +919,7 @@ def build_dataset_chunk_plan(
         auth_json_path=source_spec.volume_auth_json,
     )
     scale_keys = sorted(
-        int(key) for key in source_group.array_keys() if str(key).isdigit()
+        int(key) for key in list_volume_array_keys(source_group) if key.isdigit()
     )
     if int(source_spec.volume_scale) not in scale_keys:
         raise KeyError(
