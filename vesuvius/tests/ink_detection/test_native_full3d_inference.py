@@ -286,6 +286,26 @@ def test_importance_maps_and_sparse_accumulator_round_half_to_even():
     assert not output[:, :, 2:].any()
 
 
+def test_accumulator_normalizes_voxels_covered_only_by_a_gaussian_corner():
+    # With --overlap 0 a patch edge is covered by one patch, at weights below 1e-6.
+    weights = native.create_importance_map((16, 16, 16), mode="gaussian")
+    assert 0 < weights.min() < 1e-6
+    output = np.zeros((16, 16, 16), dtype=np.uint8)
+    target = native.ChunkId(0, 0, 0)
+    accumulator = native.ChunkAccumulator3D(
+        output=output,
+        target_chunks={target},
+        contribution_counts={target: 1},
+        chunk_shape_zyx=(16, 16, 16),
+    )
+    accumulator.add_patch(
+        patch_start_zyx=(0, 0, 0),
+        probabilities=np.full((16, 16, 16), 0.8, dtype=np.float32),
+        weights=weights,
+    )
+    assert np.all(output == 204)
+
+
 def test_native_dataset_normalizes_only_valid_voxels_and_builds_surface_channel(
     monkeypatch,
 ):
