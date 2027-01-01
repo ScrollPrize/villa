@@ -8,7 +8,6 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from checkpoint_io import load_torch_checkpoint
 from models.resnetall import generate_model
 
 logger = logging.getLogger(__name__)
@@ -215,7 +214,7 @@ def load_model(model_path: str, device: torch.device, num_frames: int = 62) -> R
             model_path,
             num_frames,
         )
-        checkpoint = load_torch_checkpoint(model_path, map_location="cpu", mmap=True)
+        checkpoint = torch.load(model_path, map_location="cpu", weights_only=True, mmap=True)
         state_dict = _strip_known_prefixes(_extract_state_dict(checkpoint))
         with_norm = any(key.startswith("normalization.") for key in state_dict)
 

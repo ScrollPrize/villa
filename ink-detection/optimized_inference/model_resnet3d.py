@@ -10,7 +10,6 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from checkpoint_io import load_torch_checkpoint
 from models.resnetall import generate_model
 
 logger = logging.getLogger(__name__)
@@ -193,7 +192,7 @@ def load_model(
         Wrapped model implementing InferenceModel protocol
     """
     try:
-        checkpoint = load_torch_checkpoint(model_path, map_location="cpu", mmap=True)
+        checkpoint = torch.load(model_path, map_location='cpu', weights_only=True, mmap=True)
 
         state_dict = _extract_state_dict(checkpoint)
         inferred_depth = infer_resnet_depth(state_dict)
