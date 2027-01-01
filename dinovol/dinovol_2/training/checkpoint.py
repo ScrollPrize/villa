@@ -1,9 +1,39 @@
 """Versioned checkpoint readers shared by training and inference."""
 from __future__ import annotations
 
+import pickle
 from typing import Any, Mapping
 
+import numpy as np
+import torch
+
 FORMAT_VERSION = 2
+
+
+class _CheckpointArray(np.ndarray):
+    """Stands in for numpy.ndarray so that a file cannot call it to build an array from raw bytes."""
+
+    def __new__(cls, *args):
+        raise pickle.UnpicklingError('Checkpoints may not construct arrays directly')
+
+
+def _reconstruct_array(subtype, shape, dtype):
+    return np._core.multiarray._reconstruct(_CheckpointArray, shape, dtype)
+
+
+def load_pretrained_checkpoint(path):
+    """Load a checkpoint for its weights without running pickled code.
+
+    Training checkpoints also hold NumPy RNG state, so NumPy arrays are allowed.
+    """
+    numpy_state = [
+        (_reconstruct_array, 'numpy._core.multiarray._reconstruct'),
+        (_CheckpointArray, 'numpy.ndarray'),
+        np.dtype,
+        np.dtypes.UInt32DType,
+    ]
+    with torch.serialization.safe_globals(numpy_state):
+        return torch.load(path, map_location='cpu', weights_only=True, mmap=True)
 
 
 def method_state(checkpoint: Mapping[str, Any], *, expected_method: str | None = None):
