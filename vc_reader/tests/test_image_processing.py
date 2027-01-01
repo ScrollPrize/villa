@@ -103,6 +103,83 @@ def test_distance_transform_indices_match_scipy(shape, density):
         np.testing.assert_allclose(out["label_sdt"][0], distance, rtol=1e-6, atol=1e-6)
 
 
+@pytest.mark.parametrize(
+    "shape",
+    [(1, 1), (1, 17), (17, 1), (13, 29), (1, 1, 1), (1, 1, 17), (17, 1, 1), (2, 2, 2), (7, 13, 19)],
+)
+def test_distance_transform_fast_path_matches_fallback(shape):
+    rng = np.random.default_rng(7)
+    masks = [
+        np.zeros(shape, dtype=np.uint8),
+        np.ones(shape, dtype=np.uint8),
+        (sum(np.indices(shape)) & 1).astype(np.uint8),
+        (rng.random(shape) < .15).astype(np.uint8),
+    ]
+    for backend in _backends():
+        for mode in ("signed", "outside", "inside"):
+            for implicit_background in (False, True):
+                fast = A.Pipeline(
+                    [A.DistanceTransform(mode=mode, implicit_background=implicit_background)],
+                    targets={"label": A.Label()},
+                    backend=backend,
+                )
+                fallback = A.Pipeline(
+                    [A.DistanceTransform(mode=mode, indices="_nearest", implicit_background=implicit_background)],
+                    targets={"label": A.Label()},
+                    backend=backend,
+                )
+                for mask in masks:
+                    expected = fallback({"label": mask[None]}, seed=0)["label_sdt"]
+                    actual = fast({"label": mask[None]}, seed=0)["label_sdt"]
+                    np.testing.assert_array_equal(actual, expected)
+
+
+@pytest.mark.parametrize("shape", [(13, 29), (7, 13, 19)])
+def test_distance_transform_layouts_and_normals(shape):
+    base = (np.random.default_rng(11).random((1, *shape)) < .2).astype(np.uint8)
+    f_order = np.asfortranarray(base)
+    assert f_order.flags.f_contiguous and not f_order.flags.c_contiguous
+
+    if len(shape) == 2:
+        padded = np.zeros((1, shape[0] * 2, shape[1] + 2), dtype=np.uint8)
+        padded[:, ::2, 1:-1] = base
+        strided = padded[:, ::2, 1:-1]
+    else:
+        padded = np.zeros((1, shape[0] * 2, shape[1] + 2, shape[2] * 2), dtype=np.uint8)
+        padded[:, ::2, 1:-1, ::2] = base
+        strided = padded[:, ::2, 1:-1, ::2]
+    assert not strided.flags.c_contiguous and not strided.flags.f_contiguous
+
+    normals = "_normals" if len(shape) == 3 else ""
+    for backend in _backends():
+        fast = A.Pipeline([A.DistanceTransform(normals=normals)], targets={"label": A.Label()}, backend=backend)
+        fallback = A.Pipeline([A.DistanceTransform(indices="_nearest")], targets={"label": A.Label()}, backend=backend)
+        ref = fallback({"label": base}, seed=0)
+        out_c = fast({"label": base}, seed=0)
+        out_f = fast({"label": f_order}, seed=0)
+        out_s = fast({"label": strided}, seed=0)
+        np.testing.assert_array_equal(out_c["label_sdt"], ref["label_sdt"])
+        np.testing.assert_array_equal(out_f["label_sdt"], out_c["label_sdt"])
+        np.testing.assert_array_equal(out_s["label_sdt"], out_c["label_sdt"])
+        if normals:
+            np.testing.assert_array_equal(out_f["label_normals"], out_c["label_normals"])
+            np.testing.assert_array_equal(out_s["label_normals"], out_c["label_normals"])
+            sdt = out_c["label_sdt"][0].astype(np.float64)
+            grads = []
+            for axis in range(3):
+                g = sdt
+                for a in range(3):
+                    p = np.pad(g, [(1, 1) if k == a else (0, 0) for k in range(3)], mode="edge")
+                    lo = [slice(0, g.shape[k]) if k == a else slice(None) for k in range(3)]
+                    md = [slice(1, g.shape[k] + 1) if k == a else slice(None) for k in range(3)]
+                    hi = [slice(2, g.shape[k] + 2) if k == a else slice(None) for k in range(3)]
+                    g = p[tuple(hi)] - p[tuple(lo)] if a == axis else (3. * p[tuple(lo)] + 10. * p[tuple(md)] + 3. * p[tuple(hi)]) / 16.
+                grads.append(g)
+            norm = np.maximum(np.sqrt(grads[0] ** 2 + grads[1] ** 2 + grads[2] ** 2), 1e-6)
+            expected_normals = np.stack([grads[0] / norm, grads[1] / norm, grads[2] / norm]).astype(np.float32)
+            np.testing.assert_allclose(out_c["label_normals"], expected_normals, atol=1e-6, rtol=1e-6)
+
+
 @pytest.mark.parametrize("shape", [(17, 19), (9, 11, 13)])
 def test_morphology_footprints_match_scipy_iterations(shape):
     scipy = pytest.importorskip("scipy.ndimage")
