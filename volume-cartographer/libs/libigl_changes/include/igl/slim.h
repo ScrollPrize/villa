@@ -12,6 +12,8 @@
 #include "MappingEnergyType.h"
 #include <Eigen/Dense>
 #include <Eigen/Sparse>
+#include <cstddef>
+#include <deque>
 #include "slim_assembly.h"
 
 // This option makes the iterations faster (all except the first) by caching the
@@ -52,12 +54,18 @@ struct SLIMData
   double exp_factor;
   /// only supported for 3d
   bool mesh_improvement_3d;
+  /// Keep a factorization for several iterations and correct it with L-BFGS
+  /// instead of factorizing in every one. Takes effect for 2D symmetric
+  /// Dirichlet and conformal energies without soft constraints.
+  bool use_lbfgs = false;
 
   // Output
   /// #V by dim list of mesh vertex positions (dim = 2 for parametrization, 3 otherwise)
   Eigen::MatrixXd V_o;
   /// objective value
   double energy;
+  /// set by slim_solve once no step can lower the energy beyond rounding error
+  bool stationary = false;
 
   // INTERNAL
   Eigen::VectorXd M;
@@ -77,6 +85,16 @@ struct SLIMData
   bool has_pre_calc = false;
   int dim;
   slim::Cache cache;
+
+  struct Lbfgs
+  {
+    static constexpr std::size_t memory = 8;
+    std::deque<Eigen::VectorXd> s, y; // differences of iterates and residuals
+    Eigen::VectorXd x, r;             // previous iterate and its residual
+    double predicted = 0;             // energy decrease promised by the last step
+    bool refactorize = true;          // the next step needs a fresh factorization
+    bool light = false;               // it is the Laplacian that is factorized
+  } lbfgs;
 
   #ifdef SLIM_CACHED
   Eigen::SparseMatrix<double> A;

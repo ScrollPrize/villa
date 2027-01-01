@@ -353,6 +353,7 @@ struct Flatboi {
   int max_iter = 50;
   // Relative-energy convergence tolerance; <=0 disables early-stop.
   double conv_tol = 1e-5;
+  bool lbfgs = true;          // see SLIMData::use_lbfgs
   igl::MappingEnergyType energy = igl::MappingEnergyType::SYMMETRIC_DIRICHLET;
   Eigen::MatrixXd V;          // #V x 3
   Eigen::MatrixXi F;          // #F x 3
@@ -489,6 +490,7 @@ struct Flatboi {
       bnd, bnd_uv,
       /*soft_penalty=*/0.0
     );
+    data.use_lbfgs = lbfgs;
 
     std::vector<double> energies;
     energies.reserve(max_iter + 1);
@@ -525,6 +527,13 @@ struct Flatboi {
                   << ", Linf=" << linf
                   << ", AreaErr=" << area << "\n";
         if (wblog) wblog->log_stretch(l2m,l2med,linf,area, /*step=*/it+1);
+      }
+
+      if (data.stationary) {
+        std::cout << "Converged: E is minimal up to rounding error at iter "
+                  << (it+1) << "/" << max_iter << "\n";
+        iters_run = it + 1;
+        break;
       }
 
       // Relative-energy convergence stop. Skip iter 0 (E_prev is the
@@ -895,6 +904,7 @@ struct Options {
   double conv_tol = 0.0;
   float keep_percent = 100.0f;
   bool inpaint = false;
+  bool lbfgs = true;
 };
 
 // The flattened surface, or nullptr when SLIM diverged. Energies and heatmaps
@@ -941,6 +951,7 @@ static std::unique_ptr<QuadSurface> flatten(QuadSurface& surface, const Options&
 
   Flatboi fb(std::move(V), std::move(F), std::move(TC), opt.iters, opt.energy, report_path.string());
   fb.conv_tol = opt.conv_tol;
+  fb.lbfgs = opt.lbfgs;
   WBLogger wblog(run_name, opt.iters);
   auto [uv_out, energies] = fb.slim_run(wblog.enabled() ? &wblog : nullptr);
   bool diverged = !uv_out.allFinite();
@@ -1006,7 +1017,7 @@ static std::unique_ptr<QuadSurface> flatten(QuadSurface& surface, const Options&
 static nlohmann::json parameters(const Options& opt)
 {
   return {{"iterations", opt.iters}, {"energy", opt.energy_label}, {"tolerance", opt.conv_tol},
-          {"keep_percent", opt.keep_percent}, {"inpaint", opt.inpaint}};
+          {"keep_percent", opt.keep_percent}, {"inpaint", opt.inpaint}, {"lbfgs", opt.lbfgs}};
 }
 
 // A stored surface into a new surface object; its reports are published as the
@@ -1089,14 +1100,16 @@ int main(int argc, char** argv) {
   std::string energy_label = "symmetric_dirichlet";
   // Default 0 (disabled) keeps reproducible iteration counts for VC3D and
   // script callers that pass only the iterations. Pass --tol=1e-5 to opt in.
+  // L-BFGS ends earlier regardless once E is minimal up to rounding error.
   double conv_tol = 0.0;
 
   auto print_usage = [&]() {
-    std::cerr << "Usage: " << argv[0] << " <tifxyz-dir> --output=<dir> [--keep=<p>] [--inpaint] [iters=50] [energy] [--tol=<x>]\n"
+    std::cerr << "Usage: " << argv[0] << " <tifxyz-dir> --output=<dir> [--keep=<p>] [--inpaint] [iters=50] [energy] [--tol=<x>] [--no-lbfgs]\n"
               << "       " << argv[0] << " --store <store> --surface <uuid> [--name <name>] [--tag <tag>]...\n"
-              << "                [--volume-uuid <id>] [--keep=<p>] [--inpaint] [iters=50] [energy] [--tol=<x>]\n"
+              << "                [--volume-uuid <id>] [--keep=<p>] [--inpaint] [iters=50] [energy] [--tol=<x>] [--no-lbfgs]\n"
               << "  energy (optional): symmetric_dirichlet (default) or conformal\n"
               << "  --tol=<x>         relative-energy early-stop threshold (0 disables, default)\n"
+              << "  --no-lbfgs        factorize in every iteration instead of reusing a factorization\n"
               << "  a tifxyz surface (directory or stored) is flattened into a new surface: a tifxyz\n"
               << "  directory at --output, or a stored surface (prints surface_uuid:);\n"
               << "  --keep=<p> runs SLIM on ~p percent of the grid points and lifts the UVs to the\n"
@@ -1107,6 +1120,7 @@ int main(int argc, char** argv) {
   std::string tifxyz_output;
   float keep_percent = 100.0f;
   bool inpaint = false;
+  bool lbfgs = true;
   std::vector<std::string> positional;
   try {
     std::vector<std::string> args(argv + 1, argv + argc);
@@ -1124,6 +1138,8 @@ int main(int argc, char** argv) {
         if (!(keep_percent > 0.0f && keep_percent <= 100.0f)) throw std::invalid_argument("--keep must be in (0, 100]");
       } else if (a == "--inpaint") {
         inpaint = true;
+      } else if (a == "--no-lbfgs") {
+        lbfgs = false;
       } else {
         positional.push_back(std::move(a));
       }
@@ -1169,7 +1185,7 @@ int main(int argc, char** argv) {
 
   std::cout << "Using SLIM energy: " << energy_label
             << "  (max_iter=" << iters
-            << ", tol=" << conv_tol << ")\n";
+            << ", tol=" << conv_tol << ", lbfgs=" << (lbfgs ? "on" : "off") << ")\n";
   {
     const char* pn = std::getenv("PASTIX_NUM_THREADS");
     const char* on = std::getenv("OMP_NUM_THREADS");
@@ -1193,7 +1209,7 @@ int main(int argc, char** argv) {
   std::ios::sync_with_stdio(false);
   std::cout.setf(std::ios::unitbuf); // line-buffered: flush on '\n'
 
-  const surface_mode::Options options{iters, energy, energy_label, conv_tol, keep_percent, inpaint};
+  const surface_mode::Options options{iters, energy, energy_label, conv_tol, keep_percent, inpaint, lbfgs};
   try {
     return store_mode ? surface_mode::run_store(*store_output, store_output->surfaces.front(), options)
                       : surface_mode::run_tifxyz(input_path, tifxyz_output, options);

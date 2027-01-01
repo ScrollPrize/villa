@@ -55,9 +55,8 @@ option(VC_ENABLE_TYSAN    "TypeSanitizer (clang-only, LLVM 18+)"         OFF)
 option(VC_ENABLE_NSAN     "NumericalStabilitySanitizer (clang-only, LLVM 19+)" OFF)
 option(VC_ENABLE_COVERAGE "Code coverage instrumentation"                OFF)
 option(VC_TESTING         "Build and run unit tests"                     OFF)
-# flatboi drags in PaStiX (Fortran + autotools + Scotch), which has no
-# practical Windows build — default it off there.
-if(WIN32)
+# flatboi has not been tried with MSVC.
+if(MSVC)
     option(VC_BUILD_FLATBOI "Build the flatboi SLIM flattening tool"      OFF)
 else()
     option(VC_BUILD_FLATBOI "Build the flatboi SLIM flattening tool"      ON)

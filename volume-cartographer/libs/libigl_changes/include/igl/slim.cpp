@@ -114,6 +114,114 @@ namespace igl
 
 
 
+    /// r = rhs - L*x of the SLIM system at the current iterate x, computed from
+    /// the per-triangle data without assembling L. The proxy and the energy share
+    /// their gradient there, so r is -1/2 of the energy gradient.
+    IGL_INLINE Eigen::VectorXd triangle_residual(const igl::SLIMData& s)
+    {
+      const auto W11 = s.W.col(0).array(), W12 = s.W.col(1).array();
+      const auto W21 = s.W.col(2).array(), W22 = s.W.col(3).array();
+      const Eigen::ArrayXd ux = s.Ri.col(0) - s.Ji.col(0), uy = s.Ri.col(2) - s.Ji.col(1);
+      const Eigen::ArrayXd vx = s.Ri.col(1) - s.Ji.col(2), vy = s.Ri.col(3) - s.Ji.col(3);
+      // M * W'W, the stiffness of each triangle in the uv plane
+      const Eigen::ArrayXd uu = s.M.array() * (W11.square() + W21.square());
+      const Eigen::ArrayXd uv = s.M.array() * (W11 * W12 + W21 * W22);
+      const Eigen::ArrayXd vv = s.M.array() * (W12.square() + W22.square());
+      Eigen::VectorXd r(2 * s.v_n);
+      r.head(s.v_n) = s.Dx.transpose() * (uu * ux + uv * vx).matrix() + s.Dy.transpose() * (uu * uy + uv * vy).matrix();
+      r.tail(s.v_n) = s.Dx.transpose() * (uv * ux + vv * vx).matrix() + s.Dy.transpose() * (uv * uy + vv * vy).matrix();
+      return r;
+    }
+
+    /// Laplacian weighted with the mean stiffness of each triangle. On a nearly
+    /// isometric map it is close to the diagonal blocks of L, and one factorization
+    /// of half the size serves both coordinates.
+    IGL_INLINE Eigen::SparseMatrix<double> weighted_laplacian(const igl::SLIMData& s)
+    {
+      const Eigen::VectorXd w = 0.5 * s.M.cwiseProduct(s.W.rowwise().squaredNorm());
+      Eigen::SparseMatrix<double> K =
+        Eigen::SparseMatrix<double>(s.Dx.transpose() * w.asDiagonal() * s.Dx) +
+        Eigen::SparseMatrix<double>(s.Dy.transpose() * w.asDiagonal() * s.Dy);
+      K.diagonal().array() += s.proximal_p;
+      K.makeCompressed();
+      return K;
+    }
+
+    /// One quasi-Newton step: z = H*r, where H is the inverse of the last
+    /// factorized matrix corrected by the L-BFGS pairs collected since then.
+    IGL_INLINE void lbfgs_step(igl::SLIMData& s, Eigen::MatrixXd& uv)
+    {
+      auto& h = s.lbfgs;
+      const Eigen::VectorXd x = Eigen::Map<const Eigen::VectorXd>(uv.data(), uv.size());
+      const Eigen::VectorXd r = triangle_residual(s);
+
+      // Within 5% of the isometric energy the Laplacian does as well as L.
+      const double isometric = 4 * s.M.sum() / s.mesh_area;
+      const bool light = s.slim_energy == igl::MappingEnergyType::SYMMETRIC_DIRICHLET &&
+        s.energy < 1.05 * isometric;
+      auto& solver = light ? s.cache.laplacian : s.cache.solver;
+      if (light != h.light || !solver)
+        h.refactorize = true;
+
+      if (!h.refactorize)
+      {
+        Eigen::VectorXd ds = x - h.x, dy = h.r - r;
+        if (ds.dot(dy) > 1e-12 * ds.norm() * dy.norm())
+        {
+          h.s.push_back(std::move(ds));
+          h.y.push_back(std::move(dy));
+          if (h.s.size() > h.memory)
+          {
+            h.s.pop_front();
+            h.y.pop_front();
+          }
+        }
+      }
+
+      Eigen::VectorXd z;
+      for (;;)
+      {
+        if (h.refactorize)
+        {
+          h = {};
+          h.light = light;
+          Eigen::SparseMatrix<double> A;
+          if (light)
+            A = weighted_laplacian(s);
+          else
+            build_linear_system(s, A);
+          if (!solver)
+          {
+            solver = std::make_unique<Cholesky>();
+            solver->analyzePattern(A);
+          }
+          solver->factorize(A);
+        }
+
+        const int m = static_cast<int>(h.s.size());
+        std::vector<double> rho(m), alpha(m);
+        Eigen::VectorXd q = r;
+        for (int i = m - 1; i >= 0; i--)
+        {
+          rho[i] = 1.0 / h.s[i].dot(h.y[i]);
+          alpha[i] = rho[i] * h.s[i].dot(q);
+          q -= alpha[i] * h.y[i];
+        }
+        z = solver->solve(q);
+        for (int i = 0; i < m; i++)
+          z += (alpha[i] - rho[i] * h.y[i].dot(z)) * h.s[i];
+
+        h.predicted = r.dot(z);
+        h.refactorize = !(h.predicted > 0) && m > 0; // not a descent direction
+        if (!h.refactorize)
+          break;
+      }
+
+      h.x = x;
+      h.r = r;
+      Eigen::Map<Eigen::VectorXd>(uv.data(), uv.size()) += z;
+    }
+
     IGL_INLINE void solve_weighted_arap(
       igl::SLIMData& s,
       const Eigen::MatrixXd & /*V*/,
@@ -122,6 +230,14 @@ namespace igl
       Eigen::VectorXi & /*soft_b_p*/,
       Eigen::MatrixXd & /*soft_bc_p*/)
     {
+      if (s.use_lbfgs && s.dim == 2 && s.soft_const_p == 0 &&
+          (s.slim_energy == igl::MappingEnergyType::SYMMETRIC_DIRICHLET ||
+           s.slim_energy == igl::MappingEnergyType::CONFORMAL))
+      {
+        lbfgs_step(s, uv);
+        return;
+      }
+
       Eigen::SparseMatrix<double> L;
       build_linear_system(s,L);
 
@@ -134,7 +250,7 @@ namespace igl
          topology has the same vertex, face and nonzero counts. */
       if (!s.cache.solver)
       {
-        s.cache.solver=std::make_unique<igl::Pastix6LLT>();
+        s.cache.solver=std::make_unique<Cholesky>();
         s.cache.solver->analyzePattern(L);
       }
       s.cache.solver->factorize(L);
@@ -813,6 +929,7 @@ IGL_INLINE void igl::slim_precompute(
 {
   if (F.cols()==3) igl::slim::detail::validate_triangle_input(V.rows(),F);
   data.cache=igl::slim::Cache{};
+  data.lbfgs={};
   data.has_pre_calc=false;
   data.Dz.resize(0,0);
 #ifdef SLIM_CACHED
@@ -859,8 +976,10 @@ IGL_INLINE void igl::slim_precompute(
 
 IGL_INLINE Eigen::MatrixXd igl::slim_solve(igl::SLIMData &data, int iter_num)
 {
-  for (int i = 0; i < iter_num; i++)
+  data.stationary = false;
+  for (int i = 0; i < iter_num && !data.stationary; i++)
   {
+    const double old_energy = data.energy * data.mesh_area;
     Eigen::MatrixXd dest_res;
     dest_res = data.V_o;
 
@@ -876,7 +995,17 @@ IGL_INLINE Eigen::MatrixXd igl::slim_solve(igl::SLIMData &data, int iter_num)
       data.V_o, 
       dest_res, 
       compute_energy,
-      data.energy * data.mesh_area) / data.mesh_area;
+      old_energy) / data.mesh_area;
+
+    // A full step along z = H*r should lower the energy by r'z. Factorize again
+    // if this one achieved less than a tenth of that, and stop once the promised
+    // decrease is lost in the rounding error of the energy.
+    const double predicted = data.lbfgs.predicted;
+    if (predicted > 0)
+    {
+      data.stationary = predicted < 1e-13 * old_energy;
+      data.lbfgs.refactorize = old_energy - data.energy * data.mesh_area < 0.1 * predicted;
+    }
   }
   return data.V_o;
 }

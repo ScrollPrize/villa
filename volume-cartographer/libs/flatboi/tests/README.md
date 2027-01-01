@@ -3,7 +3,9 @@
 The regression executable compares direct triangle assembly with the generic
 sparse-product implementation. It covers supported energies, soft constraints,
 cache ownership, reinitialization with changed topology, tetrahedral fallback,
-input bounds and nonfinite-result rejection. Synthetic cases do not require
+input bounds and nonfinite-result rejection. For L-BFGS it checks the residual
+against the assembled system and the energy gradient, and the converged energy
+against repeated factorization. Synthetic cases do not require
 downloads. An optional OBJ adds real-surface coverage.
 
 ## Build and run
@@ -19,6 +21,8 @@ cmake --build build --target check_slim_assembly --parallel 1
 
 `check_slim_assembly` builds the executable and runs it with two PaStiX/BLAS/OpenMP
 threads. A failed assertion or invalid numerical comparison exits nonzero.
+Configure with `-DFLATBOI_USE_PASTIX=OFF` to run it on the Eigen factorization
+that Windows builds use.
 The Linux flatboi CI job runs this target alongside the application build.
 Named cases use the repository's `vc_test.hpp` runner. Numerical failures
 report the energy, iteration and matrix coefficient or RHS row.

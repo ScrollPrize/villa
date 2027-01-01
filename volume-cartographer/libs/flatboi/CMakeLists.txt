@@ -3,6 +3,15 @@ include(FetchContent)
 # libigl (igl::core) is provided by cmake/FetchLibigl.cmake, included from the
 # top-level CMakeLists.
 
+# PaStiX (Fortran + autotools + Scotch) has no practical Windows build. There
+# flatboi factorizes with Eigen, on one thread.
+if(WIN32)
+    option(FLATBOI_USE_PASTIX "Factorize with PaStiX instead of Eigen" OFF)
+else()
+    option(FLATBOI_USE_PASTIX "Factorize with PaStiX instead of Eigen" ON)
+endif()
+
+if(FLATBOI_USE_PASTIX)
 # PaStiX 6.x — the SPD solver SLIM uses inside slim.cpp. CHOLMOD plateaus at
 # ~1.4× cores on SLIM-shaped sparse SPD systems; PaStiX's task scheduler hits
 # 2.5–3× and runs ~8× faster end-to-end. Pulled via FetchContent because no
@@ -99,6 +108,7 @@ endif()
 
 set(BUILD_SHARED_LIBS "${_flatboi_saved_bsl}")
 unset(_flatboi_saved_bsl)
+endif() # FLATBOI_USE_PASTIX
 
 add_executable(flatboi flatboi.cpp)
 
@@ -107,10 +117,14 @@ add_executable(flatboi flatboi.cpp)
 set_target_properties(flatboi PROPERTIES
     AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
 
-# SLIM caches sparse assembly and PaStiX symbolic analysis while the mesh
-# topology is fixed.
-target_compile_definitions(flatboi PRIVATE SLIM_CACHED PASTIX6)
-target_link_libraries(flatboi PRIVATE igl::core pastix spm OpenMP::OpenMP_CXX ${OpenCV_LIBS} vc_core vc_inpaint)
+# SLIM caches sparse assembly and symbolic analysis while the mesh topology is
+# fixed.
+target_compile_definitions(flatboi PRIVATE SLIM_CACHED)
+target_link_libraries(flatboi PRIVATE igl::core OpenMP::OpenMP_CXX ${OpenCV_LIBS} vc_core vc_inpaint)
+if(FLATBOI_USE_PASTIX)
+    target_compile_definitions(flatboi PRIVATE PASTIX6)
+    target_link_libraries(flatboi PRIVATE pastix spm)
+endif()
 
 option(FLATBOI_BUILD_SLIM_TESTS "Build SLIM assembly and cache regression checks" ${VC_TESTING})
 if(FLATBOI_BUILD_SLIM_TESTS)

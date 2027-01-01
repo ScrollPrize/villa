@@ -1,11 +1,15 @@
 add_executable(test_slim_assembly test_slim_assembly.cpp)
 set_target_properties(test_slim_assembly PROPERTIES
     AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
-target_compile_definitions(test_slim_assembly PRIVATE SLIM_CACHED PASTIX6)
+target_compile_definitions(test_slim_assembly PRIVATE SLIM_CACHED)
 target_include_directories(test_slim_assembly PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/../../../core/test")
 target_link_libraries(test_slim_assembly PRIVATE
-    igl::core pastix spm OpenMP::OpenMP_CXX)
+    igl::core OpenMP::OpenMP_CXX)
+if(FLATBOI_USE_PASTIX)
+    target_compile_definitions(test_slim_assembly PRIVATE PASTIX6)
+    target_link_libraries(test_slim_assembly PRIVATE pastix spm)
+endif()
 
 # This directory is added before the top-level instrumentation flags, so apply
 # them explicitly to the test without instrumenting the PaStiX dependencies.
