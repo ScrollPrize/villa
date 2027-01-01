@@ -1109,7 +1109,8 @@ int main(int argc, char *argv[])
         ("flip-normals", po::bool_switch()->default_value(false), "Negate surface normals (reverses slice ordering along the normal)")
         ("auto-flip-normals", po::bool_switch()->default_value(false),
             "Estimate the scroll centre from the full surface around the scan's z axis. Flip if the rendered "
-            "part's normals point away from it. Stops with an error if that part is too flat or too mixed to tell")
+            "part's normals point away from it. Stops with an error if that part is too flat or too mixed to tell. "
+            "Assumes an intact roll: on a split or strongly deformed scroll the choice can be wrong")
         // The output size comes from the surface's scale (meta.json). A surface whose measured vertex spacing is more
         // than kScaleTolerance off that scale is rendered anyway with a warning; this switch stops with an error instead.
         ("strict-scale", po::bool_switch()->default_value(false), "Stop with an error instead of rendering a surface whose scale disagrees with its measured vertex spacing by more than 10%")
