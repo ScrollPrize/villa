@@ -148,6 +148,8 @@ private:
     QJsonObject handleCanvasDrag(const QJsonValue& params);
     QJsonObject handleViewerCenterOnPoint(const QJsonValue& params);
     QJsonObject handleViewerZoom(const QJsonValue& params);
+    QJsonObject handleViewerSetFocus(const QJsonValue& params);
+    QJsonObject handleViewerGetView(const QJsonValue& params);
     QJsonObject handleViewerRotate(const QJsonValue& params);
     QJsonObject handleViewerSetAxisAlignedSlices(const QJsonValue& params);
     // viewerRenderSettingsJson() builds the shared get/set reply body.

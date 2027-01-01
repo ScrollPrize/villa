@@ -149,7 +149,7 @@ async def vc3d_grow_surface_from_seed(
 ) -> dict[str, Any]:
     """Create a new surface by growing it from a 3D seed point
     (headless GrowPatch). Async: returns a jobId; the new surface's UUID is the
-    finished job's output.
+    finished job's outputPath (vc3d_job_status / vc3d_wait_job).
 
     seed: volume-space {"x","y","z"} seed point.
     volume_id: vpkg volume id; default is the current volume.

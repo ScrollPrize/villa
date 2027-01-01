@@ -15,9 +15,13 @@ void AgentBridgeServer::registerJobHandlers()
             .name = QStringLiteral("job.status"),
             .params = params,
             .errors = {-32602, -32007},
+            // The MCP tool trims progressHistory/consoleTail to the newest
+            // entries; these limits never reach the bridge.
             .mcp = {
                 .tool = QStringLiteral("vc3d_job_status"),
                 .snakeCaseParams = true,
+                .extraParams = {QStringLiteral("history_limit"),
+                                QStringLiteral("tail_limit")},
             },
         },
         [this](const QJsonValue& p) { return handleJobStatus(p); });

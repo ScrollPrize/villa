@@ -222,6 +222,8 @@ def check_rpc_describe(
 ) -> None:
     expected = {
         "viewer.center_on_point",
+        "viewer.set_focus",
+        "viewer.get_view",
         "viewer.zoom",
         "viewer.rotate",
         "viewer.set_axis_aligned_slices",
@@ -281,10 +283,10 @@ def check_rpc_describe(
         coverage = description.get("coverage", {})
         complete = (
             description.get("undocumented") == []
-            and coverage.get("described") == 111
-            and coverage.get("registered") == 111
+            and coverage.get("described") == 113
+            and coverage.get("registered") == 113
             and coverage.get("complete") is True
-            and len(snapshot["methods"]) == 111
+            and len(snapshot["methods"]) == 113
         )
         rendered = json.dumps(snapshot, indent=2, sort_keys=True) + "\n"
         if update_snapshot:
@@ -422,6 +424,40 @@ def check_viewer_normalization(client: BridgeClient, results: Results) -> None:
         "representative clamp/range cases passed"
         if not failures else "; ".join(failures[:4]),
     )
+
+
+def check_viewer_focus(client: BridgeClient, results: Results) -> None:
+    """set_focus moves the slice planes; get_view reports what a viewer shows."""
+    try:
+        point = {"x": 5.0, "y": 9.0, "z": 11.0}
+        focus, _ = client.call("viewer.set_focus", {"point": point}, timeout=RPC_TIMEOUT)
+        state, _ = client.call("state.get", {}, timeout=RPC_TIMEOUT)
+        xy, _ = client.call("viewer.get_view", {"viewer": "xy plane"}, timeout=RPC_TIMEOUT)
+        yz, _ = client.call("viewer.get_view", {"viewer": "seg yz"}, timeout=RPC_TIMEOUT)
+        polled = (state.get("focusPoi") or {}).get("position") or {}
+        xy_center = xy.get("center") or {}
+        yz_center = yz.get("center") or {}
+        corners = xy.get("corners") or {}
+        results.record(
+            "viewer_set_focus_moves_slices",
+            focus.get("position") == point
+            and polled == point
+            # The xy plane shows z = 11 and the yz plane x = 5, centered on the point.
+            and abs(xy_center.get("z", -1) - 11.0) < 1e-3
+            and abs(xy_center.get("x", -1) - 5.0) < 1.0 and abs(xy_center.get("y", -1) - 9.0) < 1.0
+            and abs(yz_center.get("x", -1) - 5.0) < 1e-3
+            and set(corners) == {"topLeft", "topRight", "bottomLeft", "bottomRight"}
+            and xy.get("viewportPixels", {}).get("width", 0) > 0,
+            f"focus={focus} polled={polled} xy={xy} yz_center={yz_center}",
+        )
+    except Exception as error:  # noqa: BLE001
+        results.record("viewer_set_focus_moves_slices", False, f"{type(error).__name__}: {error}")
+
+    try:
+        client.call("viewer.set_focus", {"point": {"x": 5.0, "y": 9.0, "z": 99.0}}, timeout=RPC_TIMEOUT)
+        results.record("viewer_set_focus_rejects_outside_point", False, "accepted a point outside the volume")
+    except BridgeError as e:
+        results.record("viewer_set_focus_rejects_outside_point", e.code == -32003, f"code={e.code}")
 
 
 def check_canvas_normalization(client: BridgeClient, results: Results) -> None:
@@ -1212,6 +1248,8 @@ def main() -> int:
             )
             check_viewer_normalization(client, results)
             require_running(proc, results, "viewer normalization")
+            check_viewer_focus(client, results)
+            require_running(proc, results, "viewer focus")
             check_canvas_normalization(client, results)
 
             check_volume_attach(client, results, tmp_path, project)
