@@ -192,11 +192,7 @@ def load_model(
         Wrapped model implementing InferenceModel protocol
     """
     try:
-        try:
-            checkpoint = torch.load(model_path, map_location='cpu', weights_only=False)
-        except Exception as e:
-            logger.warning(f"Full checkpoint load failed: {e}, retrying with weights_only=True")
-            checkpoint = torch.load(model_path, map_location='cpu', weights_only=True)
+        checkpoint = torch.load(model_path, map_location='cpu', weights_only=True, mmap=True)
 
         state_dict = _extract_state_dict(checkpoint)
         inferred_depth = infer_resnet_depth(state_dict)
