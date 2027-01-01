@@ -1377,6 +1377,71 @@ void checkDraftRecovery(const fs::path& sourcePath, const fs::path& directory)
     });
     std::cout << "real draft recovery: " << sourcePath << ", " << original.points.size() << " vertices preserved\n";
 }
+// A published surface has one row whichever scan is open: the scan's own copy,
+// else one held for another scan of the sample.
+void checkOtherScanCopies(const fs::path& directory)
+{
+    const auto root = directory / "scan-a.zarr";
+    vcr::zarr::Writer::create(root / "0", {.shape = {4, 4, 4}, .chunks = {4, 4, 4}, .compressor = "", .overwrite = true});
+    std::ofstream(root / "meta.json") << nlohmann::json{{"type", "vol"}, {"uuid", "scan-a"}, {"name", "scan-a"},
+        {"format", "zarr"}, {"width", 4}, {"height", 4}, {"slices", 4}, {"voxelsize", 1.0}}.dump();
+    const auto volume = Volume::New(root);
+    auto graph = std::make_shared<vcr::catalog::RegistrationGraph>();
+    for (const std::string scan : {"scan-b", "scan-c"})
+        graph->add({"catalog:s:" + scan + ":scan-a", "", scan, "scan-a", vcr::catalog::Affine::scale(2), "catalog"});
+    OpenOptions options; options.author = "other-scan-test"; options.catalogTransforms = graph;
+    const auto path = directory / "other-scans.vcobj";
+    { auto store = ObjectStore::create(path, options); }
+    auto session = std::make_shared<ObjectStoreSession>();
+    const auto attachment = session->attach(path, options);
+    const auto add = [&](const std::string& scan, const std::string& segment) {
+        ObjectRecord record; record.uuid = util::newUuid(); record.kind = "surface"; record.name = segment + "@" + scan;
+        nlohmann::json meta{{"coordinates", volumeCoordinates(scan, 1)}};
+        if (!segment.empty()) meta["catalog"] = {{"sample", "s"}, {"segment", segment}, {"volume", scan}};
+        record.meta = meta.dump();
+        storeSurface(*session, attachment, record,
+                     vc::geometry::encode(vc::geometry::Surface{2, 2, {1, 1}, {{0,0,1}, {1,0,1}, {0,1,1}, {1,1,1}}}));
+        return record.uuid;
+    };
+    const auto own = add("scan-a", "both");
+    const auto copy = add("scan-b", "both");
+    const auto onlyB = add("scan-b", "elsewhere");
+    const auto onlyC = add("scan-c", "elsewhere");
+    const auto drawn = add("scan-b", "");
+    SurfaceCatalog catalog(session);
+    const auto pump = [&](const std::function<bool()>& done, const char* message) {
+        QElapsedTimer timer; timer.start();
+        while (!done() && timer.elapsed() < 10000) {
+            for (const auto& event : session->takeEvents()) catalog.handle(event);
+            QCoreApplication::processEvents();
+            QThread::msleep(1);
+        }
+        require(done(), message);
+    };
+    const auto listsOnce = [&] {
+        return !catalog.loading() && catalog.rows().size() == 3 && catalog.row(own) && !catalog.row(copy) &&
+               bool(catalog.row(onlyB)) != bool(catalog.row(onlyC)) && catalog.row(drawn);
+    };
+    catalog.setSource(attachment, volume, {"scan-a", 1});
+    pump(listsOnce, "a surface without a copy in the open scan is listed once, from another scan");
+    require(catalog.row(catalog.row(onlyB) ? onlyB : onlyC)->mapping == VolumeAffine::scale(2),
+            "it is read in the open scan's voxels");
+    session->editRecords(attachment, {copy}, [](ObjectRecord& record) { record.name = "renamed"; });
+    session->editRecords(attachment, {own}, [](ObjectRecord& record) { record.name = "renamed"; });
+    pump([&] { return listsOnce() && catalog.row(own)->record.name == "renamed"; }, "edits keep one row per surface");
+    // Deleting the listed copy deletes the surface: no other copy takes its place,
+    // now or on the next full read.
+    const auto deleted = catalog.row(onlyB) ? onlyB : onlyC;
+    (void)session->editCurrent(attachment, {own, deleted}, [](const StoreReader&, const std::string& uuid) {
+        return std::vector<TransactionOperation>{RetireObjectOp{uuid}};
+    });
+    const auto listsDrawn = [&] { return !catalog.loading() && catalog.rows().size() == 1 && catalog.row(drawn); };
+    pump(listsDrawn, "a deleted surface leaves the list");
+    catalog.setSource(std::nullopt, nullptr, {});
+    catalog.setSource(attachment, volume, {"scan-a", 1});
+    pump([&] { return !catalog.loading() && !catalog.rows().empty(); }, "the list is read again");
+    require(listsDrawn(), "another scan's copy does not replace a deleted surface");
+}
 }
 
 int main(int argc, char** argv)
@@ -1389,6 +1454,7 @@ int main(int argc, char** argv)
         checkCorrectionSnapshots(fs::path(dir.path().toStdString()));
         checkToolMappingGuards(fs::path(dir.path().toStdString()));
         checkSelectedRegionInput(fs::path(dir.path().toStdString()));
+        checkOtherScanCopies(fs::path(dir.path().toStdString()));
         checkGrowthExclusionSaves(fs::path(dir.path().toStdString()));
         checkInpaintSupportFollowsGeometry(fs::path(dir.path().toStdString()));
         checkPartialDraftHiddenCoordinates(fs::path(dir.path().toStdString()));
