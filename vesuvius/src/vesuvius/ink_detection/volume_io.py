@@ -75,6 +75,19 @@ def select_volume_level(
         raise FileNotFoundError(message) from exc
 
 
+def list_volume_array_keys(root: Any) -> list[str]:
+    """Names of the arrays in a Zarr group, also when the host cannot list it."""
+    try:
+        return [str(key) for key in root.array_keys()]
+    except (ValueError, PermissionError):
+        # Plain HTTP has no listing and some S3 hosts refuse it; the OME
+        # metadata still names the pyramid levels.
+        multiscales = root.attrs.get("multiscales")
+        if not multiscales:
+            raise
+        return [str(dataset["path"]) for dataset in multiscales[0]["datasets"]]
+
+
 def open_volume(
     path: str | Path,
     resolution: int | str,

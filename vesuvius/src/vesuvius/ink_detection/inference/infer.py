@@ -44,6 +44,7 @@ from vesuvius.ink_detection.inference.inference_runtime import (
 )
 from vesuvius.ink_detection.models.model import make_model
 from vesuvius.ink_detection.volume_io import (
+    list_volume_array_keys,
     open_volume,
     open_volume_root,
     select_volume_level,
@@ -363,7 +364,7 @@ def choose_pyramid_array(
 
     if hasattr(root, "shape"):
         return "0", root
-    available = [str(key) for key in root.array_keys()]
+    available = list_volume_array_keys(root)
     if preferred_key not in available:
         # HTTP-backed stores may allow direct key access without directory
         # listing, so probe the requested level before treating the group empty.
