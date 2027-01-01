@@ -22,8 +22,8 @@ struct Listing {
 
 // Open Data catalogs hold each surface once per scan of a sample, every copy
 // mapped into the others through the catalog's scan-to-scan registrations.
-// A copy reached only through one of those is another scan's, not listed;
-// superseded volumes and users' registrations are kept.
+// A copy reached only through one of those is another scan's; superseded
+// volumes and users' registrations are not.
 bool otherScanCopy(const VolumeTransforms& transforms, const nlohmann::json& meta, const std::string& volume)
 {
     const auto coordinates = meta.value("coordinates", nlohmann::json::object());
@@ -38,7 +38,16 @@ bool otherScanCopy(const VolumeTransforms& transforms, const nlohmann::json& met
     });
 }
 
-// The rows of `requested` (all when nullopt) in the volume.
+// The published segment a catalog surface is a copy of; empty for others.
+std::string catalogSegment(const nlohmann::json& meta)
+{
+    const auto catalog = meta.value("catalog", nlohmann::json::object());
+    if (!catalog.is_object() || !catalog.contains("segment") || !catalog["segment"].is_string()) return {};
+    return catalog.value("sample", std::string{}) + '/' + catalog["segment"].get<std::string>();
+}
+
+// The rows of `requested` (all when nullopt) in the volume. Of a segment's
+// copies the volume's own is listed, or one of another scan's when it has none.
 Listing list(ObjectStoreSession& session, const std::vector<AttachmentIdentity>& listed, const VolumeVoxels& volume,
              const std::optional<std::vector<std::string>>& requested, const std::atomic_bool& cancel)
 {
@@ -54,18 +63,30 @@ Listing list(ObjectStoreSession& session, const std::vector<AttachmentIdentity>&
     std::map<AttachmentIdentity, std::shared_ptr<const VolumeTransforms>, decltype([](const auto& a, const auto& b) {
         return std::tie(a.storeUuid, a.generation) < std::tie(b.storeUuid, b.generation);
     })> transforms;
+    std::set<std::string> own;
+    std::map<std::string, SurfaceCatalog::Row> otherScans;
     for (auto& [attachment, record] : session.selectObjects(listed, selection)) {
         if (cancel.load()) break;
         auto& mapping = transforms[attachment];
         if (!mapping) mapping = std::make_shared<const VolumeTransforms>(session.volumeTransforms(attachment));
         const auto meta = nlohmann::json::parse(record.meta);
-        if (otherScanCopy(*mapping, meta, volume.volume)) continue;
+        const auto segment = catalogSegment(meta);
+        // Which copy is listed depends on the others: read them all.
+        if (requested && !segment.empty()) return list(session, listed, volume, std::nullopt, cancel);
         SurfaceCatalog::Row row;
         row.mapping = mapping->toVolume(meta, volume.volume, volume.scale);
         row.record = std::move(record);
         row.source = attachment;
+        if (!segment.empty() && otherScanCopy(*mapping, meta, volume.volume)) {
+            const auto [kept, added] = otherScans.try_emplace(segment, row);
+            if (!added && row.record.uuid < kept->second.record.uuid) kept->second = std::move(row);
+            continue;
+        }
+        if (!segment.empty()) own.insert(segment);
         listing.rows.push_back(std::move(row));
     }
+    for (auto& [segment, row] : otherScans)
+        if (!own.contains(segment)) listing.rows.push_back(std::move(row));
     return listing;
 }
 }
@@ -191,8 +212,8 @@ void SurfaceCatalog::schedule()
             if (!requested) loading_ = false;
             if (result.error != error_) { error_ = result.error; emit errorChanged(error_); }
             if (result.error.isEmpty()) {
-                if (!requested) rows_.clear();
-                else for (const auto& uuid : *requested) rows_.erase(uuid);
+                if (!result.value.requested) rows_.clear();
+                else for (const auto& uuid : *result.value.requested) rows_.erase(uuid);
                 for (auto& row : result.value.rows) rows_[row.record.uuid] = std::move(row);
                 emit rowsChanged();
             }
