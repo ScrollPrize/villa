@@ -50,7 +50,11 @@ def parser() -> argparse.ArgumentParser:
     cli.add_argument("--out", type=Path, help="New output directory, never overwritten")
     cli.add_argument("--vox-um", type=float, help="Isotropic CT pitch in micrometres")
     cli.add_argument("--down", type=int, default=4, help="Lateral downsampling factor (default: 4)")
-    cli.add_argument("--seed-vox", type=float, help="Approximate CT core offset (vox) to resolve competing peaks")
+    cli.add_argument(
+        "--seed-vox",
+        type=float,
+        help="Patch-specific CT core offset (vox) to resolve competing peaks in this slab (not a scroll-wide constant)",
+    )
     cli.add_argument("--historical", action="store_true", help="Replay the archived reduced-grid constraint")
     cli.add_argument("--save-diagnostics", action="store_true", help="Write alignment.npz and alignment.json")
     cli.add_argument(

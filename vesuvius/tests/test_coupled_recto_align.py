@@ -83,12 +83,52 @@ def test_disconnected_pieces_are_solved_independently():
     slab[:, :, :48] = left[:, :, :48]
     slab[:, :, 48:] = right[:, :, 48:]
 
-    result = align_slab(slab, valid, vox_um=9.612, down=2)
+    result = align_slab(slab, valid, vox_um=9.612, down=2, with_carto=True)
     assert result["meta"]["components"] == 2
+    assert len(result["meta"]["component_recto_offsets_vox"]) == 2
     assert result["meta"]["dense_violations"] == 0
+    assert result["carto"]["summary"]["components"] == 2
     np.testing.assert_allclose(result["z_core_v5"][4:44, 4:40], -4.0, atol=0.35)
     np.testing.assert_allclose(result["z_core_v5"][4:44, 56:92], +4.0, atol=0.35)
     assert np.all(result["z_recto_v5"][~valid] == 0)
+
+
+@pytest.mark.parametrize("widths", [(36, 84), (84, 36), (36, 36)])
+def test_disconnected_recto_offset_isolated_from_other_fragment_profile(widths):
+    """Widening a disconnected right fragment (sigma 0.85 -> 1.8) must not shift left core or left recto."""
+    left_w, right_w = widths
+    z = normal_axis()[:, None, None]
+
+    def make_slab(right_sigma: float):
+        slab = np.full((49, 48, left_w + right_w + 24), 32, dtype=np.uint8)
+        valid = np.zeros(slab.shape[1:], dtype=bool)
+        for start, width, sigma in [(4, left_w, 0.85), (20 + left_w, right_w, right_sigma)]:
+            profile = sum(175.0 * np.exp(-0.5 * ((z - d) / sigma) ** 2) for d in (-9.0, 0.0, 9.0))
+            slab[:, 4:44, start:start + width] = np.clip(32.0 + profile, 0, 255).astype(np.uint8)
+            valid[4:44, start:start + width] = True
+        return slab, valid
+
+    left_area = np.s_[4:44, 4:4 + left_w]
+    cube_narrow, mask = make_slab(0.85)
+    cube_wide, _ = make_slab(1.8)
+
+    res_narrow = align_slab(cube_narrow, mask, vox_um=9.612, down=2)
+    res_wide = align_slab(cube_wide, mask, vox_um=9.612, down=2)
+    res_left_only = align_slab(cube_narrow[:, 4:44, 4:4 + left_w], np.ones((40, left_w), dtype=bool), vox_um=9.612, down=2)
+
+    assert res_narrow["meta"]["components"] == 2
+    assert res_wide["meta"]["components"] == 2
+    # Both tracked core and exported recto on the unchanged left fragment are strictly invariant.
+    np.testing.assert_array_equal(res_narrow["z_core_v5"][left_area], res_wide["z_core_v5"][left_area])
+    np.testing.assert_array_equal(res_narrow["z_recto_v5"][left_area], res_wide["z_recto_v5"][left_area])
+    # Exact equivalence with solving the tight left rectangle alone.
+    np.testing.assert_array_equal(res_narrow["z_core_v5"][left_area], res_left_only["z_core_v5"])
+    np.testing.assert_array_equal(res_narrow["z_recto_v5"][left_area], res_left_only["z_recto_v5"])
+    # Meanwhile the wider right component receives its own larger CT half-thickness estimate.
+    h_left_a, h_right_a = res_narrow["meta"]["component_recto_offsets_vox"]
+    h_left_b, h_right_b = res_wide["meta"]["component_recto_offsets_vox"]
+    assert h_left_a == pytest.approx(h_left_b)
+    assert h_right_b > h_right_a + 0.5
 
 
 def test_five_voxel_drift_and_input_immutability():
@@ -100,6 +140,7 @@ def test_five_voxel_drift_and_input_immutability():
     half = result["meta"]["recto_export_offset_vox"]
     assert 1.2 <= half <= 3.2
     assert half == result["meta"]["h_recto_med"]
+    assert result["meta"]["component_recto_offsets_vox"] == [half]
     np.testing.assert_allclose(result["z_recto_v5"], min(5 + half, 8), atol=0.1)
 
 

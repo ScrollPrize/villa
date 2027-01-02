@@ -440,6 +440,104 @@ def _track_single_component(
     }
 
 
+def _component_crop(comp_mask: np.ndarray, H: int, W: int, down: int) -> tuple[int, int, int, int, np.ndarray, int]:
+    ys, xs = np.nonzero(comp_mask)
+    r0, r1 = int(ys.min()), int(ys.max()) + 1
+    c0, c1 = int(xs.min()), int(xs.max()) + 1
+    # Pad tiny bounding crops to satisfy the 8x8 minimum while keeping only comp_mask valid.
+    if r1 - r0 < 8:
+        r0 = max(0, min(r0, H - 8))
+        r1 = min(H, r0 + 8)
+    if c1 - c0 < 8:
+        c0 = max(0, min(c0, W - 8))
+        c1 = min(W, c0 + 8)
+    sub_mask = comp_mask[r0:r1, c0:c1]
+    sub_down = max(1, min(int(down), min(r1 - r0, c1 - c0) // 8))
+    return r0, r1, c0, c1, sub_mask, sub_down
+
+
+def _isolated_component_cube(
+    cube49: np.ndarray, valid: np.ndarray, r0: int, r1: int, c0: int, c1: int, sub_mask: np.ndarray
+) -> np.ndarray:
+    sub_cube = cube49[:, r0:r1, c0:c1]
+    other_valid = valid[r0:r1, c0:c1] & ~sub_mask
+    if other_valid.any():
+        sub_cube = np.where(other_valid[None, :, :], 0, sub_cube)
+    return sub_cube
+
+
+def _merge_component_metas(
+    comp_metas: list[dict],
+    z_tg: np.ndarray,
+    dz_zm: np.ndarray,
+    valid: np.ndarray,
+    n_comp: int,
+    t0: float,
+) -> dict:
+    lower_clear = min(m["lower_clearance_vox"] for m in comp_metas)
+    upper_clear = min(m["upper_clearance_vox"] for m in comp_metas)
+    measured_vals = [
+        m["measured_sheet_separation_vox"] for m in comp_metas if m["measured_sheet_separation_vox"] is not None
+    ]
+    return {
+        "d_min_vox": min(m["d_min_vox"] for m in comp_metas),
+        "edge_limited": any(m["edge_limited"] for m in comp_metas),
+        "lower_boundary_limited": any(m["lower_boundary_limited"] for m in comp_metas),
+        "upper_boundary_limited": any(m["upper_boundary_limited"] for m in comp_metas),
+        "projection": "isotonic",
+        "lower_clearance_vox": lower_clear,
+        "upper_clearance_vox": upper_clear,
+        "dense_min_gap_vox": min(lower_clear, upper_clear),
+        "measured_sheet_separation_vox": min(measured_vals) if measured_vals else None,
+        "dense_violations": sum(m["dense_violations"] for m in comp_metas),
+        "dense_corrected": sum(m["dense_corrected"] for m in comp_metas),
+        "pitch_vox": round(float(np.median([m["pitch_vox"] for m in comp_metas])), 2),
+        "k_center_vox": round(float(np.median([m["k_center_vox"] for m in comp_metas])), 2),
+        "z_core_v5_p05_p50_p95": [round(float(x), 2) for x in np.percentile(z_tg[valid], [5, 50, 95])],
+        "dz_zero_med_p05_p50_p95": [round(float(x), 2) for x in np.percentile(dz_zm[valid], [5, 50, 95])],
+        "dz_abs_max_vox": round(float(np.abs(dz_zm[valid]).max()), 2),
+        "min_gap_vox": round(min(m["min_gap_vox"] for m in comp_metas), 2),
+        "med_gap_vox": round(float(np.median([m["med_gap_vox"] for m in comp_metas])), 2),
+        "crossings": sum(m["crossings"] for m in comp_metas),
+        "cliffs": sum(m["cliffs"] for m in comp_metas),
+        "components": n_comp,
+        "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+    }
+
+
+def _merge_component_cartos(
+    sub_cartos: list[tuple[np.ndarray, np.ndarray, dict]],
+    shape_dhw: tuple[int, int, int],
+    valid: np.ndarray,
+    vox_um: float,
+) -> dict:
+    D, H, W = shape_dhw
+    sample = sub_cartos[0][2]
+    merged: dict = {}
+    for key, val in sample.items():
+        if key in ("valid", "summary"):
+            continue
+        arr = np.asarray(val)
+        if arr.dtype == bool:
+            full = np.zeros((H, W), dtype=bool)
+        elif key == "geom_uncertainty_vox":
+            full = np.full((H, W), 6.0, dtype=np.float32)
+        else:
+            full = np.zeros((H, W), dtype=arr.dtype)
+        for comp_mask, sub_mask, sub_carto in sub_cartos:
+            full[comp_mask] = sub_carto[key][sub_mask]
+        merged[key] = full
+    merged["valid"] = valid.copy()
+    merged["summary"] = {
+        "shape_dhw": [int(D), int(H), int(W)],
+        "vox_um": float(vox_um),
+        "valid_px": int(valid.sum()),
+        "components": len(sub_cartos),
+        "component_summaries": [sc["summary"] for _, _, sc in sub_cartos],
+    }
+    return merged
+
+
 def track_papyrus_v5_coupled(
     cube49: np.ndarray,
     z_ax: np.ndarray,
@@ -483,20 +581,10 @@ def track_papyrus_v5_coupled(
     comp_metas = []
     for cid in range(1, n_comp + 1):
         comp_mask = labels == cid
-        ys, xs = np.nonzero(comp_mask)
-        r0, r1 = int(ys.min()), int(ys.max()) + 1
-        c0, c1 = int(xs.min()), int(xs.max()) + 1
-        # Pad tiny bounding crops to satisfy the 8x8 minimum while keeping only comp_mask valid.
-        if r1 - r0 < 8:
-            r0 = max(0, min(r0, H - 8))
-            r1 = min(H, r0 + 8)
-        if c1 - c0 < 8:
-            c0 = max(0, min(c0, W - 8))
-            c1 = min(W, c0 + 8)
-        sub_mask = comp_mask[r0:r1, c0:c1]
-        sub_down = max(1, min(int(down), min(r1 - r0, c1 - c0) // 8))
+        r0, r1, c0, c1, sub_mask, sub_down = _component_crop(comp_mask, H, W, down)
+        sub_cube = _isolated_component_cube(cube49, valid, r0, r1, c0, c1, sub_mask)
         sub = _track_single_component(
-            cube49[:, r0:r1, c0:c1],
+            sub_cube,
             z_ax,
             sub_mask,
             down=sub_down,
@@ -511,44 +599,18 @@ def track_papyrus_v5_coupled(
         conf_full[comp_mask] = sub["conf_v5"][sub_mask]
         comp_metas.append(sub["meta"])
 
-    lower_clear = min(m["lower_clearance_vox"] for m in comp_metas)
-    upper_clear = min(m["upper_clearance_vox"] for m in comp_metas)
-    measured_vals = [m["measured_sheet_separation_vox"] for m in comp_metas if m["measured_sheet_separation_vox"] is not None]
     return {
         "z_lower_v5": z_lo,
         "z_core_v5": z_tg,
         "z_upper_v5": z_hi,
         "dz_zero_med": dz_zm,
         "conf_v5": conf_full,
-        "meta": {
-            "d_min_vox": min(m["d_min_vox"] for m in comp_metas),
-            "edge_limited": any(m["edge_limited"] for m in comp_metas),
-            "lower_boundary_limited": any(m["lower_boundary_limited"] for m in comp_metas),
-            "upper_boundary_limited": any(m["upper_boundary_limited"] for m in comp_metas),
-            "projection": "isotonic",
-            "lower_clearance_vox": lower_clear,
-            "upper_clearance_vox": upper_clear,
-            "dense_min_gap_vox": min(lower_clear, upper_clear),
-            "measured_sheet_separation_vox": min(measured_vals) if measured_vals else None,
-            "dense_violations": sum(m["dense_violations"] for m in comp_metas),
-            "dense_corrected": sum(m["dense_corrected"] for m in comp_metas),
-            "pitch_vox": round(float(np.median([m["pitch_vox"] for m in comp_metas])), 2),
-            "k_center_vox": round(float(np.median([m["k_center_vox"] for m in comp_metas])), 2),
-            "z_core_v5_p05_p50_p95": [round(float(x), 2) for x in np.percentile(z_tg[valid], [5, 50, 95])],
-            "dz_zero_med_p05_p50_p95": [round(float(x), 2) for x in np.percentile(dz_zm[valid], [5, 50, 95])],
-            "dz_abs_max_vox": round(float(np.abs(dz_zm[valid]).max()), 2),
-            "min_gap_vox": round(min(m["min_gap_vox"] for m in comp_metas), 2),
-            "med_gap_vox": round(float(np.median([m["med_gap_vox"] for m in comp_metas])), 2),
-            "crossings": sum(m["crossings"] for m in comp_metas),
-            "cliffs": sum(m["cliffs"] for m in comp_metas),
-            "components": n_comp,
-            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 1),
-        },
+        "meta": _merge_component_metas(comp_metas, z_tg, dz_zm, valid, n_comp, t0),
     }
 
 
 def recto_offset(carto: dict, tracking: dict) -> tuple[np.ndarray, float, int]:
-    """Estimate common half-thickness recto offset from CT without ink labels."""
+    """Estimate a constant half-thickness recto offset for a component from CT without ink labels."""
     valid = carto["valid"]
     clean = valid & ~carto["contact_mask"] & ~carto["crack_mask"]
     region = clean if clean.sum() > 200 else valid
@@ -567,23 +629,113 @@ def align_slab(
     with_carto: bool = False,
     seed_vox: float | None = None,
 ) -> dict:
-    """Return normal displacements in voxels. Input samples are never modified."""
+    """Return normal displacements in voxels. Input samples are never modified.
+
+    In production mode, disconnected valid components are solved independently
+    for both coupled core tracking and CT half-thickness recto offset estimation
+    so changes in one fragment cannot shift another disconnected fragment.
+    Within each connected component, the recto offset is a single scalar median
+    added to ``z_core_v5`` (bounded to ``[1.2, 3.2]`` voxels).
+    """
     if not np.isfinite(vox_um) or vox_um <= 0:
         raise ValueError("vox_um must be finite and positive")
-    valid = np.asarray(valid, dtype=bool)
     axis = normal_axis()
-    tracking = track_papyrus_v5_coupled(cube49, axis, valid, down=down, historical=historical, seed_vox=seed_vox)
-    carto = map_sheets_pure_ct(cube49, axis, valid, vox_um=vox_um, down=down, max_core_dz=3.0)
-    offset, half, count = recto_offset(carto, tracking)
-    if not np.isfinite(offset).all():
-        raise ArithmeticError("Nonfinite recto offset")
-    tracking["z_recto_v5"] = offset
-    tracking["meta"].update(
-        h_recto_med=half,
-        recto_export_offset_vox=half,
-        clean_count=count,
-        used_all_valid=count <= 200,
+    cube49, axis, valid = _validate(cube49, axis, valid, down)
+
+    if historical or bool(valid.all()):
+        n_comp = 1
+        labels = None
+    else:
+        labels, n_comp = label(valid, structure=np.ones((3, 3), dtype=int))
+
+    if n_comp <= 1:
+        tracking = _track_single_component(
+            cube49, axis, valid, down=down, max_drift_vox=8.0, historical=historical, seed_vox=seed_vox
+        )
+        carto = map_sheets_pure_ct(cube49, axis, valid, vox_um=vox_um, down=down, max_core_dz=3.0)
+        offset, half, count = recto_offset(carto, tracking)
+        if not np.isfinite(offset).all():
+            raise ArithmeticError("Nonfinite recto offset")
+        tracking["z_recto_v5"] = offset
+        tracking["meta"].update(
+            h_recto_med=half,
+            recto_export_offset_vox=half,
+            component_recto_offsets_vox=[half],
+            clean_count=count,
+            used_all_valid=count <= 200,
+        )
+        if with_carto:
+            tracking["carto"] = carto
+        return tracking
+
+    t0 = time.perf_counter()
+    _, H, W = cube49.shape
+    z_lo = np.zeros((H, W), dtype=np.float32)
+    z_tg = np.zeros((H, W), dtype=np.float32)
+    z_hi = np.zeros((H, W), dtype=np.float32)
+    dz_zm = np.zeros((H, W), dtype=np.float32)
+    conf_full = np.zeros((H, W), dtype=np.float32)
+    offset_full = np.zeros((H, W), dtype=np.float32)
+
+    comp_metas: list[dict] = []
+    comp_halves: list[float] = []
+    comp_cleans: list[int] = []
+    sub_cartos: list[tuple[np.ndarray, np.ndarray, dict]] = []
+
+    for cid in range(1, n_comp + 1):
+        comp_mask = labels == cid
+        r0, r1, c0, c1, sub_mask, sub_down = _component_crop(comp_mask, H, W, down)
+        sub_cube = _isolated_component_cube(cube49, valid, r0, r1, c0, c1, sub_mask)
+        sub_track = _track_single_component(
+            sub_cube,
+            axis,
+            sub_mask,
+            down=sub_down,
+            max_drift_vox=8.0,
+            historical=False,
+            seed_vox=seed_vox,
+        )
+        sub_carto = map_sheets_pure_ct(
+            sub_cube,
+            axis,
+            sub_mask,
+            vox_um=vox_um,
+            down=sub_down,
+            max_core_dz=3.0,
+        )
+        sub_offset, sub_half, sub_clean = recto_offset(sub_carto, sub_track)
+        if not np.isfinite(sub_offset).all():
+            raise ArithmeticError("Nonfinite recto offset")
+        z_lo[comp_mask] = sub_track["z_lower_v5"][sub_mask]
+        z_tg[comp_mask] = sub_track["z_core_v5"][sub_mask]
+        z_hi[comp_mask] = sub_track["z_upper_v5"][sub_mask]
+        dz_zm[comp_mask] = sub_track["dz_zero_med"][sub_mask]
+        conf_full[comp_mask] = sub_track["conf_v5"][sub_mask]
+        offset_full[comp_mask] = sub_offset[sub_mask]
+        comp_metas.append(sub_track["meta"])
+        comp_halves.append(sub_half)
+        comp_cleans.append(sub_clean)
+        if with_carto:
+            sub_cartos.append((comp_mask, sub_mask, sub_carto))
+
+    meta = _merge_component_metas(comp_metas, z_tg, dz_zm, valid, n_comp, t0)
+    med_half = float(np.median(comp_halves))
+    meta.update(
+        h_recto_med=med_half,
+        recto_export_offset_vox=med_half,
+        component_recto_offsets_vox=comp_halves,
+        clean_count=sum(comp_cleans),
+        used_all_valid=any(c <= 200 for c in comp_cleans),
     )
+    out: dict = {
+        "z_lower_v5": z_lo,
+        "z_core_v5": z_tg,
+        "z_upper_v5": z_hi,
+        "dz_zero_med": dz_zm,
+        "conf_v5": conf_full,
+        "z_recto_v5": offset_full,
+        "meta": meta,
+    }
     if with_carto:
-        tracking["carto"] = carto
-    return tracking
+        out["carto"] = _merge_component_cartos(sub_cartos, cube49.shape, valid, vox_um)
+    return out

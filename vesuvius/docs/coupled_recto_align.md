@@ -11,12 +11,14 @@ oriented normals before voxelization or ink inference.
    normals `dP/dcol × dP/drow` are computed without differentiating across
    holes or grid borders. Vertices without full `±12`-voxel support in the CT
    volume are frozen byte-for-byte.
-2. **Coupled three-sheet DP tracking.** A 3D structure-tensor coherent slope
-   field and coupled 2D dynamic programming track the target sheet core together
-   with its lower and upper neighboring sheets (`z_lower_v5`, `z_core_v5`,
-   `z_upper_v5`). Disconnected valid pieces are solved independently on their
-   bounding crops so separate fragments cannot pull each other across masked
-   gaps.
+2. **Coupled three-sheet DP tracking & per-component isolation.** A 3D
+   structure-tensor coherent slope field and coupled 2D dynamic programming
+   track the target sheet core together with its lower and upper neighboring
+   sheets (`z_lower_v5`, `z_core_v5`, `z_upper_v5`). In production mode,
+   disconnected valid pieces are solved independently on their bounding crops
+   for **both** core tracking and CT half-thickness recto offset estimation, so
+   changes in one fragment cannot pull either `z_core_v5` or `z_recto_v5` on
+   another disconnected fragment.
 3. **Exact L2 monotone separation (`enforce_monotone_separation`).** Adjacent
    sheets are projected onto `gap >= d_min_vox` both on the coarse grid and
    after cubic interpolation back to the vertex grid (`dense_violations == 0`
@@ -26,10 +28,11 @@ oriented normals before voxelization or ink inference.
    `edge_limited: true` (plus `lower_boundary_limited` /
    `upper_boundary_limited`), records both `lower_clearance_vox` and
    `upper_clearance_vox`, and reports `measured_sheet_separation_vox` using
-   **only** the observed neighbor(s) rather than the slab edge. The exported
-   surface applies an additional CT-estimated half-thickness recto offset
-   (`recto_export_offset_vox`, bounded to `[1.2, 3.2]` voxels) from the tracked
-   sheet core.
+   **only** the observed neighbor(s) rather than the slab edge. For each
+   connected component, the exported surface applies a single scalar
+   CT-estimated half-thickness recto offset (bounded to `[1.2, 3.2]` voxels,
+   recorded per component in `component_recto_offsets_vox` and summarized in
+   `recto_export_offset_vox`) on top of `z_core_v5`.
 5. **Atomic no-replace export and signed-normal verification (`--verify` /
    `--verify-only`).** Output `.tifxyz` directories are staged in a hidden
    sibling directory, verified by readback, and renamed atomically without
@@ -38,9 +41,13 @@ oriented normals before voxelization or ink inference.
    `max ||(aligned - reference) - z_recto_v5 * n|| <= atol_vox`, explicitly
    rejecting reversed-normal outputs or mutated frozen vertices.
 
-> **Scope note:** Geometric ordering and CT separation checks prevent adjacent
-> sheet crossings within the slab, but do not by themselves establish physical
-> winding identity across a scroll. Always inspect cross-sections before
+> **Scope & stitching note:** Geometric ordering and CT separation checks
+> prevent adjacent sheet crossings within the slab, but do not by themselves
+> establish physical winding identity across a scroll. Within any connected
+> component, the exported recto face applies a component-wide scalar
+> half-thickness offset; when stitching separately aligned overlapping crops of
+> the same surface, compare **both** `z_core_v5` and `z_recto_v5` on shared
+> vertices before blending across a seam. Always inspect cross-sections before
 > trusting a surface as winding ground truth.
 
 ## Usage
@@ -69,8 +76,10 @@ vesuvius.coupled_recto_align \
 
 For Zarr v3 or `.vcd3d.zarr` volumes (for example public `PHerc0841` level-2
 volumes), pass `--vc-reader --anonymous`. When a slab contains two competing
-sheet peaks at similar depth, supply a CT-based `--seed-vox` anchor (never an
-ink prediction).
+sheet peaks at similar depth, supply a **patch-specific** CT-based `--seed-vox`
+anchor (never an ink prediction, and never assumed reusable across unrelated
+sub-crops of a scroll — for instance `--seed-vox -5.5` in the `PHerc0841 w00`
+check below applies only to that patch).
 
 ## Reproducible multi-scroll checks (CPU)
 
