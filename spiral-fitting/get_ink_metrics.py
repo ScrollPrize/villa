@@ -564,11 +564,15 @@ def run_main(argv):
     fold_out = {}
     log_dir = os.path.join(work_dir, 'logs')
     os.makedirs(log_dir, exist_ok=True)
+    log_encoding = sys.stdout.encoding or 'utf-8'
     for i, fold in enumerate(folds):
         slot = slots[i % len(slots)]
         fold_out[fold] = os.path.join(work_dir, f'pred_fold_{fold}')
         os.makedirs(fold_out[fold], exist_ok=True)
         env = os.environ.copy()
+        # The failure handler prints this worker's log to our stdout, so the
+        # worker writes it in that encoding.
+        env['PYTHONIOENCODING'] = f'{log_encoding}:backslashreplace'
         if device == 'cuda':
             env['CUDA_VISIBLE_DEVICES'] = str(gpus[i % len(gpus)])
         set_nnunet_env()
@@ -599,7 +603,8 @@ def run_main(argv):
     if failed:
         for fold in failed:
             print(f'\n----- fold {fold} log tail -----')
-            with open(os.path.join(log_dir, f'fold_{fold}.log')) as f:
+            with open(os.path.join(log_dir, f'fold_{fold}.log'),
+                      encoding=log_encoding, errors='backslashreplace') as f:
                 print(''.join(f.readlines()[-40:]))
         raise SystemExit(f'prediction failed for folds {failed}; see logs in {log_dir}')
     print(f'prediction done in {time.time() - t0:.1f}s')

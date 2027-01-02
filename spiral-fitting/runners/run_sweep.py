@@ -170,7 +170,11 @@ def _relay_child_output(
             log.flush()
             if _LIVE_OUTPUT_RE.match(line):
                 with console_lock:
-                    console.write(f"[{stem}] {line}")
+                    message = f"[{stem}] {line}"
+                    try:
+                        console.write(message)
+                    except UnicodeEncodeError:
+                        console.write(message.encode("ascii", "backslashreplace").decode("ascii"))
                     console.flush()
     finally:
         stream.close()
@@ -187,6 +191,7 @@ def _start_child(
     # run_single passes its environment to fit_spiral, so this also makes the
     # fitter's stdout loss records observable immediately through the pipe.
     env["PYTHONUNBUFFERED"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"
     process = subprocess.Popen(
         command,
         stdout=subprocess.PIPE,
@@ -250,7 +255,7 @@ def execute(args: argparse.Namespace) -> int:
                 group = free_groups.pop(0)
                 attempts[stem] = attempts.get(stem, 0) + 1
                 log_path = logs_dir / f"{stem}.log"
-                log = log_path.open("a")
+                log = log_path.open("a", encoding="utf-8")
                 log.write(f"\n=== attempt {attempts[stem]} GPUs {','.join(map(str, group))} ===\n")
                 log.flush()
                 command = child_command(args, stem, config, group)
