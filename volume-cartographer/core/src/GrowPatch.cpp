@@ -2071,6 +2071,7 @@ static void local_optimization(const cv::Rect &roi, const cv::Mat_<uchar> &mask,
 struct LocalOptimizationConfig {
     int max_iterations = 1000;
     bool use_dense_qr = false;
+    bool hold_center = false;  // the vertex the solve is centred on stays where it is
 };
 
 struct LocalOptTimingAccumulator {
@@ -2152,7 +2153,7 @@ static float local_optimization(int radius, const cv::Vec2i &p, TraceParameters 
                 if (!problem.HasParameterBlock(&params.dpoints(op)[0])) {
                     continue;
                 }
-                if (cv::norm(p-op) > radius) {
+                if (cv::norm(p-op) > radius || (solver_config && solver_config->hold_center && op == p)) {
                     problem.SetParameterBlockConstant(&params.dpoints(op)[0]);
                 }
             }
@@ -3438,7 +3439,10 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
     //just continue on resume no additional global opt
     if (!resume_surf) {
         if (!neural_tracer) {
-            local_optimization(8, {y0,x0}, trace_params, trace_data, active_loss_for_gen(generation), true);
+            // The first square starts as a speck in the XY plane, and has to grow and turn onto the sheet. Left free, it
+            // can slide to a neighbouring sheet meanwhile, so its vertex at the seed point stays there for this solve.
+            constexpr LocalOptimizationConfig first_square{.hold_center = true};
+            local_optimization(8, {y0,x0}, trace_params, trace_data, active_loss_for_gen(generation), true, false, &first_square);
         }
     }
     else
