@@ -104,7 +104,9 @@ class PhysicalFile {
     // pack is read by every worker of a parallel read at once.
     std::shared_ptr<const ReadMapping> mapping_;
 public:
-    PhysicalFile(const std::filesystem::path& path, bool writable, bool create = false)
+    // `map` false reads through SQLite's file alone. Mapping opens and closes the path a second
+    // time, and on POSIX systems that close drops every lock this process holds on the file.
+    PhysicalFile(const std::filesystem::path& path, bool writable, bool create = false, bool map = true)
         : path_((create ? std::filesystem::absolute(path) : std::filesystem::canonical(path)).string())
     {
         applySqliteRuntimeDefaults();  // before SQLite's first use (the VFS lookup initializes it)
@@ -128,7 +130,7 @@ public:
                 + ", errno " + std::to_string(openErrno) + " (" + std::strerror(openErrno)
                 + ") " + detail.data());
         }
-        if (!writable) mapping_ = sharedReadMapping(path_);
+        if (!writable && map) mapping_ = sharedReadMapping(path_);
     }
     ~PhysicalFile() { if (file_) file_->pMethods->xClose(file_); }
     // The read-only mapping's bytes from `offset`, or null (writable, or out of range).
@@ -929,7 +931,8 @@ bool isBuildingPackedDatabasePath(const std::filesystem::path& path) { return pa
 bool isPackedStore(const std::filesystem::path& path)
 {
     if (!std::filesystem::is_regular_file(path) || std::filesystem::file_size(path) < 8) return false;
-    PhysicalFile file(path, false);
+    // The path may be a plain store this process has open: its locks must survive this look.
+    PhysicalFile file(path, /*writable=*/false, /*create=*/false, /*map=*/false);
     char value[8]; file.read(value, sizeof(value), 0);
     return std::memcmp(value, magic, sizeof(value)) == 0;
 }
