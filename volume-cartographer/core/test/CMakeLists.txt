@@ -659,3 +659,5 @@ vc_add_test(NAME test_sheet_seed)
 vc_add_test(NAME test_foldbridge_walk)
 
 vc_add_test(NAME test_merger_sheet_lock LIBS doctest::doctest vc_tracer)
+
+vc_add_test(NAME test_growpatch_scroll LIBS doctest::doctest vc_tracer)
