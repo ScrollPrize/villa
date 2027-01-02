@@ -5,10 +5,13 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <bit>
 #include <cmath>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <cstdint>
 #include <limits>
 #include <future>
 #include <thread>
@@ -19,6 +22,7 @@
 #include <unordered_set>
 #include <unordered_map>
 #include <utility>
+#include <vector>
 
 #include <nlohmann/json.hpp>
 #include <opencv2/core.hpp>
@@ -75,12 +79,16 @@ struct Pose {
     bool reflected() const { return r00 * r11 - r01 * r10 < 0.0; }
 };
 
+struct TileBox {
+    float lo[3];
+    float hi[3];
+};
+
+// Compact 8-byte grid sample index (down from 64 bytes). XYZ, metric UV, and
+// finite-difference tangents are reconstructed on demand from LoadedSurface.
 struct SamplePoint {
-    int row = 0, col = 0;  // stored grid vertex
-    Vec2 uv;  // metric (voxel) parameterization: grid index / scale
-    cv::Vec3f xyz;
-    cv::Vec3f tangentU;  // d(xyz)/d(u), d(xyz)/d(v)
-    cv::Vec3f tangentV;
+    int row = 0;
+    int col = 0;
 };
 
 struct LoadedSurface {
@@ -92,6 +100,9 @@ struct LoadedSurface {
     cv::Vec2f scale = {1.0f, 1.0f};
     std::vector<SamplePoint> samples;                  // strided by sampleSpacing
     cv::Vec3f bboxLow, bboxHigh;
+    std::array<double, 3> gridLow{INFINITY, INFINITY, INFINITY};
+    std::array<double, 3> gridHigh{-INFINITY, -INFINITY, -INFINITY};
+    std::vector<TileBox> tileBoxes;
 };
 
 std::uint64_t splitmix64(std::uint64_t value)
@@ -100,6 +111,134 @@ std::uint64_t splitmix64(std::uint64_t value)
     value = (value ^ (value >> 30)) * 0xbf58476d1ce4e5b9ULL;
     value = (value ^ (value >> 27)) * 0x94d049bb133111ebULL;
     return value ^ (value >> 31);
+}
+
+// Conservative 1-bit 3D brick occupancy filter built directly from precomputed
+// 8x8 tile boxes of the eligible target surfaces (no vertex re-scan).
+class TargetTileOccupancy {
+public:
+    void build(const std::vector<LoadedSurface>& surfaces, const std::vector<size_t>& targets, float tolerance)
+    {
+        valid_ = false;
+        empty_ = false;
+        brick_ = 0.0;
+        bits_.clear();
+        if (targets.empty() || !(tolerance >= 0.0f) || !std::isfinite(tolerance)) return;
+        double globalLo[3] = {INFINITY, INFINITY, INFINITY};
+        double globalHi[3] = {-INFINITY, -INFINITY, -INFINITY};
+        std::size_t totalTiles = 0;
+        for (size_t ti : targets) {
+            const auto& s = surfaces[ti];
+            if (s.tileBoxes.empty()) continue;
+            totalTiles += s.tileBoxes.size();
+            for (int a = 0; a < 3; ++a) {
+                globalLo[a] = std::min(globalLo[a], s.gridLow[a]);
+                globalHi[a] = std::max(globalHi[a], s.gridHigh[a]);
+            }
+        }
+        if (totalTiles == 0) {
+            empty_ = true;
+            valid_ = true;
+            return;
+        }
+        const double tol = double(tolerance);
+        const double epsF = double(std::numeric_limits<float>::epsilon());
+        for (int a = 0; a < 3; ++a) {
+            const double maxCoord = std::max(std::abs(globalLo[a]), std::abs(globalHi[a]));
+            const double outer = (maxCoord + tol + 2.0) * 1.001;
+            const double slackMax = 16.0 * epsF * (outer + tol + 2.0) + 1e-7 * (outer + 1.0);
+            pad_[a] = tol + slackMax;
+            origin_[a] = globalLo[a] - pad_[a];
+            limit_[a] = globalHi[a] + pad_[a];
+            if (!std::isfinite(origin_[a]) || !std::isfinite(limit_[a]) || !(limit_[a] >= origin_[a])) return;
+        }
+        double brick = 8.0;
+        for (int iter = 0; iter < 60; ++iter) {
+            const double nx = std::floor((limit_[0] - origin_[0]) / brick) + 1.0;
+            const double ny = std::floor((limit_[1] - origin_[1]) / brick) + 1.0;
+            const double nz = std::floor((limit_[2] - origin_[2]) / brick) + 1.0;
+            if (nx >= 1.0 && ny >= 1.0 && nz >= 1.0 && nx * ny * nz <= 2097152.0 &&
+                nx <= 65536.0 && ny <= 65536.0 && nz <= 65536.0) {
+                dims_[0] = static_cast<std::size_t>(nx);
+                dims_[1] = static_cast<std::size_t>(ny);
+                dims_[2] = static_cast<std::size_t>(nz);
+                brick_ = brick;
+                invBrick_ = 1.0 / brick;
+                break;
+            }
+            brick *= 2.0;
+            if (!std::isfinite(brick)) return;
+        }
+        if (brick_ <= 0.0) return;
+        const std::size_t totalBits = dims_[0] * dims_[1] * dims_[2];
+        bits_.assign((totalBits + 63) / 64, 0ULL);
+        for (size_t ti : targets) {
+            for (const auto& box : surfaces[ti].tileBoxes) {
+                std::size_t loIdx[3];
+                std::size_t hiIdx[3];
+                for (int a = 0; a < 3; ++a) {
+                    const double bLo = double(box.lo[a]) - pad_[a];
+                    const double bHi = double(box.hi[a]) + pad_[a];
+                    const double fLo = std::floor(((bLo - origin_[a]) * invBrick_) * (1.0 - 1e-12) - 1e-9);
+                    const double fHi = std::floor(((bHi - origin_[a]) * invBrick_) * (1.0 + 1e-12) + 1e-9);
+                    loIdx[a] = fLo <= 0.0 ? 0 : std::min(dims_[a] - 1, static_cast<std::size_t>(fLo));
+                    hiIdx[a] = fHi <= 0.0 ? 0 : std::min(dims_[a] - 1, static_cast<std::size_t>(fHi));
+                }
+                for (std::size_t z = loIdx[2]; z <= hiIdx[2]; ++z) {
+                    const std::size_t zBase = z * dims_[1];
+                    for (std::size_t y = loIdx[1]; y <= hiIdx[1]; ++y) {
+                        const std::size_t yBase = (zBase + y) * dims_[0];
+                        for (std::size_t x = loIdx[0]; x <= hiIdx[0]; ++x) {
+                            const std::size_t idx = yBase + x;
+                            bits_[idx >> 6] |= (std::uint64_t(1) << (idx & 63));
+                        }
+                    }
+                }
+            }
+        }
+        valid_ = true;
+    }
+
+    bool mayHit(const cv::Vec3f& q) const
+    {
+        if (!valid_) return true;
+        if (empty_) return false;
+        std::size_t idx3[3];
+        for (int a = 0; a < 3; ++a) {
+            const double v = double(q[a]);
+            if (!(v >= origin_[a] && v <= limit_[a])) return false;
+            const double scaled = (v - origin_[a]) * invBrick_;
+            if (!(scaled >= 0.0)) return false;
+            const std::size_t bi = static_cast<std::size_t>(scaled);
+            idx3[a] = bi < dims_[a] ? bi : (dims_[a] - 1);
+        }
+        const std::size_t bit = (idx3[2] * dims_[1] + idx3[1]) * dims_[0] + idx3[0];
+        return (bits_[bit >> 6] & (std::uint64_t(1) << (bit & 63))) != 0;
+    }
+
+private:
+    bool valid_ = false;
+    bool empty_ = false;
+    double pad_[3]{0.0, 0.0, 0.0};
+    double origin_[3]{0.0, 0.0, 0.0};
+    double limit_[3]{0.0, 0.0, 0.0};
+    double brick_ = 0.0;
+    double invBrick_ = 0.0;
+    std::size_t dims_[3]{0, 0, 0};
+    std::vector<std::uint64_t> bits_;
+};
+
+// Exact predicate equivalent to tangentsAt(points, row, col, scale).has_value()
+// without computing derivative vectors for unused seed samples.
+bool hasTangentsAt(const cv::Mat_<cv::Vec3f>& points, int row, int col)
+{
+    auto valid = [&](int r, int c) { return vc::geometry::validSurfacePoint(points(r, c)); };
+    const bool hasU = (col + 1 < points.cols && valid(row, col + 1)) ||
+                      (col > 0 && valid(row, col - 1));
+    if (!hasU) return false;
+    const bool hasV = (row + 1 < points.rows && valid(row + 1, col)) ||
+                      (row > 0 && valid(row - 1, col));
+    return hasV;
 }
 
 // Tangent frame at a grid vertex, derivatives w.r.t. metric UV.
@@ -135,74 +274,177 @@ std::optional<std::pair<cv::Vec3f, cv::Vec3f>> tangentsAt(
 std::optional<cv::Vec3f> sampleXyz(const LoadedSurface& surface, Vec2 uv)
 {
     const auto* points = surface.points;
-    double col = uv.x * surface.scale[0];
-    double row = uv.y * surface.scale[1];
-    const int c0 = int(std::floor(col));
-    const int r0 = int(std::floor(row));
-    if (c0 < 0 || r0 < 0 || c0 + 1 >= points->cols || r0 + 1 >= points->rows) return std::nullopt;
-    const auto& p00 = (*points)(r0, c0);
-    const auto& p10 = (*points)(r0, c0 + 1);
-    const auto& p01 = (*points)(r0 + 1, c0);
-    const auto& p11 = (*points)(r0 + 1, c0 + 1);
+    const double col = uv.x * surface.scale[0];
+    const double row = uv.y * surface.scale[1];
+    if (!(col >= 0.0 && col < double(points->cols - 1) &&
+          row >= 0.0 && row < double(points->rows - 1)))
+        return std::nullopt;
+    const int c0 = static_cast<int>(col);
+    const int r0 = static_cast<int>(row);
+    const auto* rPtr0 = &(*points)(r0, c0);
+    const auto* rPtr1 = &(*points)(r0 + 1, c0);
+    const auto& p00 = rPtr0[0];
+    const auto& p10 = rPtr0[1];
+    const auto& p01 = rPtr1[0];
+    const auto& p11 = rPtr1[1];
     if (p00[0] == -1.0f || p10[0] == -1.0f || p01[0] == -1.0f || p11[0] == -1.0f) return std::nullopt;
     const double fx = col - c0, fy = row - r0;
+    const double omx = 1.0 - fx, omy = 1.0 - fy;
     auto interp = [&](float a, float b, float c, float d) {
-        return float((1 - fy) * ((1 - fx) * a + fx * b) + fy * ((1 - fx) * c + fx * d));
+        return float(omy * (omx * a + fx * b) + fy * (omx * c + fx * d));
     };
     return cv::Vec3f{interp(p00[0], p10[0], p01[0], p11[0]),
                      interp(p00[1], p10[1], p01[1], p11[1]),
                      interp(p00[2], p10[2], p01[2], p11[2])};
 }
 
-std::optional<LoadedSurface> loadSurface(const detail::GeometryLoader& load, const objects::ObjectRecord& object,
-                                     const SurfaceOverlapParams& params, DetectorReport& report, double sourceScale,
-                                     const std::optional<std::string>& geometryRevision = std::nullopt)
+std::optional<LoadedSurface> buildLoadedSurface(const objects::ObjectRecord& object,
+                                                objects::detail::GeometrySnapshot snapshot,
+                                                const SurfaceOverlapParams& params, double sourceScale,
+                                                bool buildTiles, std::string& problem)
 {
     LoadedSurface surface;
     try {
-        surface.grid = detail::scaledSurfaceGrid(detail::surfaceGrid(load(object, geometryRevision)), sourceScale,
-                                                 params.volumeUuid.has_value());
+        std::shared_ptr<SurfaceGrid> rawGrid;
+        {
+            auto localSnapshot = std::move(snapshot);
+            rawGrid = detail::surfaceGrid(localSnapshot);
+        }
+        surface.grid = detail::scaledSurfaceGrid(rawGrid, sourceScale, params.volumeUuid.has_value());
         surface.coordinateProvenance = detail::coordinateProvenance(object, params);
         surface.uuid = object.uuid;
         surface.scale = surface.grid->scale();
         if (!(surface.scale[0] > 0) || !(surface.scale[1] > 0)) {
-            report.problems.push_back(object.uuid + ": invalid scale, skipped");
+            problem = object.uuid + ": invalid scale, skipped";
             return std::nullopt;
         }
-
     } catch (const std::exception& e) {
-        report.problems.push_back(object.uuid + ": load failed: " + e.what());
+        problem = object.uuid + ": load failed: " + e.what();
         return std::nullopt;
     }
+
     const auto* points = surface.grid->rawPointsPtr();
     surface.points = points;
+    const int rows = points->rows;
+    const int cols = points->cols;
     const int stepR = std::max(1, int(std::llround(params.sampleSpacing * surface.scale[1])));
     const int stepC = std::max(1, int(std::llround(params.sampleSpacing * surface.scale[0])));
     surface.bboxLow = {1e30f, 1e30f, 1e30f};
     surface.bboxHigh = {-1e30f, -1e30f, -1e30f};
-    for (int row = 0; row < points->rows; ++row) {
-        for (int col = 0; col < points->cols; ++col) {
-            const cv::Vec3f p = (*points)(row, col);
+
+    // Fuse bbox, strided sample selection, and exact 8x8 tile bounds (matching
+    // SurfaceIndex::rebuild) into one sequential pass over `points`.
+    const bool collectTiles = buildTiles && rows >= 2 && cols >= 2;
+    const int nTileCols = collectTiles ? ((cols - 2) / 8 + 1) : 0;
+    constexpr float kInf = std::numeric_limits<float>::infinity();
+    const TileBox emptyTile{{kInf, kInf, kInf}, {-kInf, -kInf, -kInf}};
+    std::vector<TileBox> curTileRow;
+    std::vector<TileBox> nextTileRow;
+    if (collectTiles) {
+        curTileRow.assign(static_cast<std::size_t>(nTileCols), emptyTile);
+        nextTileRow.assign(static_cast<std::size_t>(nTileCols), emptyTile);
+        const int nTileRows = (rows - 2) / 8 + 1;
+        surface.tileBoxes.reserve(static_cast<std::size_t>(nTileRows) * static_cast<std::size_t>(nTileCols));
+    }
+    auto expandTile = [](TileBox& box, const cv::Vec3f& pt) {
+        box.lo[0] = std::min(box.lo[0], pt[0]);
+        box.lo[1] = std::min(box.lo[1], pt[1]);
+        box.lo[2] = std::min(box.lo[2], pt[2]);
+        box.hi[0] = std::max(box.hi[0], pt[0]);
+        box.hi[1] = std::max(box.hi[1], pt[1]);
+        box.hi[2] = std::max(box.hi[2], pt[2]);
+    };
+    auto flushTileRow = [&](std::vector<TileBox>& rowBoxes) {
+        for (auto& box : rowBoxes) {
+            if (std::isfinite(box.lo[0])) {
+                for (int a = 0; a < 3; ++a) {
+                    surface.gridLow[a] = std::min(surface.gridLow[a], double(box.lo[a]));
+                    surface.gridHigh[a] = std::max(surface.gridHigh[a], double(box.hi[a]));
+                }
+                surface.tileBoxes.push_back(box);
+                box = emptyTile;
+            }
+        }
+    };
+
+    int nextSampleRow = 0;
+    for (int row = 0; row < rows; ++row) {
+        const bool sampleRow = (row == nextSampleRow);
+        if (sampleRow) nextSampleRow += stepR;
+        const bool tileBoundary = collectTiles && row > 0 && (row & 7) == 0;
+        const bool startsNextTileRow = tileBoundary && (row + 1 < rows);
+        const auto* rowPtr = cols > 0 ? &(*points)(row, 0) : nullptr;
+        int nextSampleCol = 0;
+        for (int col = 0; col < cols; ++col) {
+            bool sampleCol = false;
+            if (sampleRow) {
+                sampleCol = (col == nextSampleCol);
+                if (sampleCol) nextSampleCol += stepC;
+            }
+            const cv::Vec3f p = rowPtr[col];
             if (p[0] == -1.0f || !std::isfinite(p[0]) || !std::isfinite(p[1]) || !std::isfinite(p[2])) continue;
-            surface.bboxLow = {std::min(surface.bboxLow[0], p[0]), std::min(surface.bboxLow[1], p[1]), std::min(surface.bboxLow[2], p[2])};
-            surface.bboxHigh = {std::max(surface.bboxHigh[0], p[0]), std::max(surface.bboxHigh[1], p[1]), std::max(surface.bboxHigh[2], p[2])};
-            if (row % stepR != 0 || col % stepC != 0) continue;
-            auto tangents = tangentsAt(*points, row, col, surface.scale);
-            if (!tangents) continue;
-            SamplePoint sample;
-            sample.row = row;
-            sample.col = col;
-            sample.uv = {col / double(surface.scale[0]), row / double(surface.scale[1])};
-            sample.xyz = p;
-            sample.tangentU = tangents->first;
-            sample.tangentV = tangents->second;
-            surface.samples.push_back(std::move(sample));
+            surface.bboxLow[0] = std::min(surface.bboxLow[0], p[0]);
+            surface.bboxLow[1] = std::min(surface.bboxLow[1], p[1]);
+            surface.bboxLow[2] = std::min(surface.bboxLow[2], p[2]);
+            surface.bboxHigh[0] = std::max(surface.bboxHigh[0], p[0]);
+            surface.bboxHigh[1] = std::max(surface.bboxHigh[1], p[1]);
+            surface.bboxHigh[2] = std::max(surface.bboxHigh[2], p[2]);
+            // Matches SurfaceGrid::valid / vc::geometry::validSurfacePoint (p[0]!=-1 and finite already checked).
+            if (collectTiles && p[1] != -1.0f && p[2] > 0.0f) {
+                if ((col & 7) != 0) {
+                    const auto tc = static_cast<std::size_t>(col >> 3);
+                    expandTile(curTileRow[tc], p);
+                    if (startsNextTileRow) expandTile(nextTileRow[tc], p);
+                } else if (col == 0) {
+                    expandTile(curTileRow[0], p);
+                    if (startsNextTileRow) expandTile(nextTileRow[0], p);
+                } else {
+                    const auto tc0 = static_cast<std::size_t>((col >> 3) - 1);
+                    expandTile(curTileRow[tc0], p);
+                    if (startsNextTileRow) expandTile(nextTileRow[tc0], p);
+                    const int tc1 = col >> 3;
+                    if (tc1 < nTileCols) {
+                        const auto utc1 = static_cast<std::size_t>(tc1);
+                        expandTile(curTileRow[utc1], p);
+                        if (startsNextTileRow) expandTile(nextTileRow[utc1], p);
+                    }
+                }
+            }
+            if (sampleCol && hasTangentsAt(*points, row, col))
+                surface.samples.push_back(SamplePoint{row, col});
+        }
+        if (tileBoundary) {
+            flushTileRow(curTileRow);
+            if (startsNextTileRow) std::swap(curTileRow, nextTileRow);
         }
     }
     if (surface.samples.empty()) {
-        report.problems.push_back(object.uuid + ": no usable samples, skipped");
+        problem = object.uuid + ": no usable samples, skipped";
         return std::nullopt;
     }
+    if (collectTiles) {
+        if (((rows - 1) & 7) != 0) flushTileRow(curTileRow);
+        surface.tileBoxes.shrink_to_fit();
+    }
+    surface.samples.shrink_to_fit();
+    return surface;
+}
+
+std::optional<LoadedSurface> loadSurface(const detail::GeometryLoader& load, const objects::ObjectRecord& object,
+                                     const SurfaceOverlapParams& params, DetectorReport& report, double sourceScale,
+                                     const std::optional<std::string>& geometryRevision = std::nullopt)
+{
+    objects::detail::GeometrySnapshot snapshot;
+    try {
+        snapshot = load(object, geometryRevision);
+    } catch (const std::exception& e) {
+        report.problems.push_back(object.uuid + ": load failed: " + e.what());
+        return std::nullopt;
+    }
+    std::string problem;
+    auto surface = buildLoadedSurface(object, std::move(snapshot), params, sourceScale,
+                                      !geometryRevision.has_value(), problem);
+    if (!surface && !problem.empty()) report.problems.push_back(std::move(problem));
     return surface;
 }
 
@@ -217,162 +459,381 @@ struct Correspondence {
 
 // Keep the lowest splitmix64(cell) ranks, discarding cells that cannot survive
 // once the correspondence cap is reached.
-// This bounds memory when collecting many targets during one seed pass.
+// Flat open-addressed hash table + lazy binary max-heap (zero tree allocations).
 class CorrespondenceCollector {
 public:
     explicit CorrespondenceCollector(size_t limit) : limit_(limit) {}
-    void add(Correspondence c)
+
+    bool atLimit() const { return items_.size() == limit_; }
+
+    const float* findDistance(std::uint64_t cell, std::uint64_t rank) const
     {
-        auto found = byCell_.find(c.cell);
-        if (found != byCell_.end()) {
-            if (c.distance < found->second.distance) found->second = c;
+        if (slots_.empty()) return nullptr;
+        const std::size_t mask = slots_.size() - 1;
+        std::size_t pos = bucket(rank, mask);
+        while (true) {
+            const std::uint32_t entry = slots_[pos];
+            if (entry == 0) return nullptr;
+            const auto& item = items_[entry - 1];
+            if (item.cell == cell) return &item.distance;
+            pos = (pos + 1) & mask;
+        }
+    }
+
+    std::uint64_t worstRank()
+    {
+        ensureHeap();
+        return heap_[0].rank;
+    }
+
+    void addWithRank(Correspondence c, std::uint64_t rank)
+    {
+        if (!slots_.empty()) {
+            const std::size_t mask = slots_.size() - 1;
+            std::size_t pos = bucket(rank, mask);
+            while (true) {
+                const std::uint32_t entry = slots_[pos];
+                if (entry == 0) break;
+                auto& existing = items_[entry - 1];
+                if (existing.cell == c.cell) {
+                    if (c.distance < existing.distance) existing = c;
+                    return;
+                }
+                pos = (pos + 1) & mask;
+            }
+        }
+        if (items_.size() == limit_) {
+            ensureHeap();
+            if (rank > heap_[0].rank) return; // splitmix64 is a bijection: no ties
+            const std::uint32_t victimIdx = heap_[0].itemIdx;
+            const std::uint64_t victimCell = items_[victimIdx].cell;
+            eraseFromTable(victimCell, heap_[0].rank);
+            items_[victimIdx] = c;
+            insertIntoTable(c.cell, rank, victimIdx);
+            heap_[0] = HeapEntry{rank, victimIdx};
+            siftDown(0);
             return;
         }
-        if (byCell_.size() == limit_) {
-            if (ranks_.empty())
-                for (const auto& [cell, value] : byCell_) ranks_.emplace(splitmix64(cell), cell);
-            const auto rank = splitmix64(c.cell);
-            auto worst = std::prev(ranks_.end());
-            if (rank > worst->first) return; // splitmix64 is a bijection: no ties
-            byCell_.erase(worst->second);
-            ranks_.erase(worst);
-            ranks_.emplace(rank, c.cell);
-        }
-        byCell_.emplace(c.cell, c);
+        if ((items_.size() + 1) * 2 > slots_.size()) growTable();
+        const auto newIdx = static_cast<std::uint32_t>(items_.size());
+        items_.push_back(c);
+        insertIntoTable(c.cell, rank, newIdx);
     }
+
+    void add(Correspondence c)
+    {
+        const auto rank = splitmix64(c.cell);
+        addWithRank(std::move(c), rank);
+    }
+
     void merge(const CorrespondenceCollector& other)
     {
-        for (const auto& [cell, c] : other.byCell_) add(c);
+        for (const auto& c : other.take()) add(c);
     }
+
     std::vector<Correspondence> take() const
     {
-        std::vector<Correspondence> out;
-        out.reserve(byCell_.size());
-        for (const auto& [cell, c] : byCell_) out.push_back(c);
+        std::vector<Correspondence> out = items_;
+        std::sort(out.begin(), out.end(),
+                  [](const Correspondence& a, const Correspondence& b) { return a.cell < b.cell; });
         return out;
     }
+
 private:
+    struct HeapEntry {
+        std::uint64_t rank = 0;
+        std::uint32_t itemIdx = 0;
+    };
+
+    static std::size_t bucket(std::uint64_t rank, std::size_t mask)
+    {
+        return static_cast<std::size_t>(rank ^ (rank >> 32) ^ (rank >> 16)) & mask;
+    }
+
+    void growTable()
+    {
+        std::size_t newCap = slots_.empty() ? 64 : (slots_.size() * 2);
+        const std::size_t maxNeeded = limit_ <= (std::numeric_limits<std::size_t>::max() / 4)
+            ? std::max<std::size_t>(64, std::bit_ceil(limit_ * 2))
+            : newCap;
+        if (newCap > maxNeeded) newCap = maxNeeded;
+        slots_.assign(newCap, 0);
+        const std::size_t mask = newCap - 1;
+        for (std::uint32_t i = 0; i < static_cast<std::uint32_t>(items_.size()); ++i) {
+            const std::uint64_t r = splitmix64(items_[i].cell);
+            std::size_t pos = bucket(r, mask);
+            while (slots_[pos] != 0) pos = (pos + 1) & mask;
+            slots_[pos] = i + 1;
+        }
+    }
+
+    void insertIntoTable(std::uint64_t /*cell*/, std::uint64_t rank, std::uint32_t itemIdx)
+    {
+        const std::size_t mask = slots_.size() - 1;
+        std::size_t pos = bucket(rank, mask);
+        while (slots_[pos] != 0) pos = (pos + 1) & mask;
+        slots_[pos] = itemIdx + 1;
+    }
+
+    void eraseFromTable(std::uint64_t cell, std::uint64_t rank)
+    {
+        const std::size_t mask = slots_.size() - 1;
+        std::size_t pos = bucket(rank, mask);
+        while (true) {
+            const std::uint32_t entry = slots_[pos];
+            if (items_[entry - 1].cell == cell) break;
+            pos = (pos + 1) & mask;
+        }
+        std::size_t empty = pos;
+        std::size_t scan = (pos + 1) & mask;
+        while (slots_[scan] != 0) {
+            const std::uint32_t entry = slots_[scan];
+            const std::uint64_t r = splitmix64(items_[entry - 1].cell);
+            const std::size_t ideal = bucket(r, mask);
+            if (((scan - ideal) & mask) >= ((scan - empty) & mask)) {
+                slots_[empty] = entry;
+                empty = scan;
+            }
+            scan = (scan + 1) & mask;
+        }
+        slots_[empty] = 0;
+    }
+
+    void ensureHeap()
+    {
+        if (!heap_.empty()) return;
+        heap_.resize(items_.size());
+        for (std::uint32_t i = 0; i < static_cast<std::uint32_t>(items_.size()); ++i)
+            heap_[i] = HeapEntry{splitmix64(items_[i].cell), i};
+        for (std::size_t i = heap_.size() / 2; i > 0; --i)
+            siftDown(i - 1);
+    }
+
+    void siftDown(std::size_t idx)
+    {
+        const std::size_t n = heap_.size();
+        const HeapEntry moving = heap_[idx];
+        while (true) {
+            const std::size_t left = idx * 2 + 1;
+            if (left >= n) break;
+            const std::size_t right = left + 1;
+            const std::size_t child = (right < n && heap_[right].rank > heap_[left].rank) ? right : left;
+            if (moving.rank >= heap_[child].rank) break;
+            heap_[idx] = heap_[child];
+            idx = child;
+        }
+        heap_[idx] = moving;
+    }
+
     size_t limit_;
-    std::map<uint64_t, Correspondence> byCell_;
-    std::map<uint64_t, uint64_t> ranks_;
+    std::vector<Correspondence> items_;
+    std::vector<std::uint32_t> slots_;
+    std::vector<HeapEntry> heap_;
 };
 
-void addCorrespondence(const SamplePoint& sample, const LoadedSurface& target,
+void addCorrespondence(const LoadedSurface& seed, const SamplePoint& sample, const LoadedSurface& target,
     const SurfaceIndex::LookupResult& hit, const SurfaceOverlapParams& params,
     CorrespondenceCollector& collector)
 {
+    const Vec2 seedUv{sample.col / double(seed.scale[0]), sample.row / double(seed.scale[1])};
+    const auto cx = std::uint32_t(std::int32_t(std::floor(seedUv.x / params.thinningSpacing)));
+    const auto cy = std::uint32_t(std::int32_t(std::floor(seedUv.y / params.thinningSpacing)));
+    const std::uint64_t cell = (std::uint64_t(cy) << 32) | cx;
+    const std::uint64_t rank = splitmix64(cell);
+
+    const float* existingDist = collector.findDistance(cell, rank);
+    if (!existingDist && collector.atLimit() && rank > collector.worstRank()) return;
+
     const auto* targetPoints = target.points;
     const cv::Vec2f grid = hit.grid;
     const Vec2 targetUv{grid[0] / double(target.scale[0]), grid[1] / double(target.scale[1])};
     const auto targetXyz = sampleXyz(target, targetUv);
     if (!targetXyz) return;
-    const cv::Vec3f delta = *targetXyz - sample.xyz;
+    const cv::Vec3f seedXyz = (*seed.points)(sample.row, sample.col);
+    const cv::Vec3f delta = *targetXyz - seedXyz;
     const float distance = std::sqrt(delta.dot(delta));
     if (distance > params.tolerance) return;
+    if (existingDist && !(distance < *existingDist)) return;
+
     const int row = std::clamp(int(std::lround(grid[1])), 0, targetPoints->rows - 1);
     const int col = std::clamp(int(std::lround(grid[0])), 0, targetPoints->cols - 1);
-    const auto tangents = tangentsAt(*targetPoints, row, col, target.scale);
-    if (!tangents) return;
+    const auto targetTangents = tangentsAt(*targetPoints, row, col, target.scale);
+    if (!targetTangents) return;
+    const auto seedTangents = tangentsAt(*seed.points, sample.row, sample.col, seed.scale);
+    if (!seedTangents) return;
+
     Correspondence c;
-    c.seed = sample.uv;
+    c.seed = seedUv;
     c.target = targetUv;
-    c.seedTangentU = sample.tangentU;
-    c.seedTangentV = sample.tangentV;
-    c.targetTangentU = tangents->first;
-    c.targetTangentV = tangents->second;
+    c.seedTangentU = seedTangents->first;
+    c.seedTangentV = seedTangents->second;
+    c.targetTangentU = targetTangents->first;
+    c.targetTangentV = targetTangents->second;
     c.distance = distance;
-    const auto cx = std::uint32_t(std::int32_t(std::floor(c.seed.x / params.thinningSpacing)));
-    const auto cy = std::uint32_t(std::int32_t(std::floor(c.seed.y / params.thinningSpacing)));
-    c.cell = (std::uint64_t(cy) << 32) | cx;
-    collector.add(c);
+    c.cell = cell;
+    collector.addWithRank(std::move(c), rank);
 }
 
-std::map<size_t, CorrespondenceCollector> harvestTargets(const LoadedSurface& seed,
-    const std::vector<LoadedSurface>& surfaces, const std::vector<size_t>& targets,
-    const SurfaceIndex& index, const SurfaceOverlapParams& params,
-    const std::atomic_bool* cancel, Profile& profile, const objects::util::ProgressCallback& progress)
-{
-    std::map<size_t, CorrespondenceCollector> matches;
-    if (targets.empty()) return matches;
-    std::unordered_map<SurfaceGrid*, size_t> targetIndex;
+using LocalSlots = std::vector<std::optional<CorrespondenceCollector>>;
+using TargetMatches = std::vector<std::pair<size_t, CorrespondenceCollector>>;
+
+struct SeedHarvestContext {
+    std::unordered_map<SurfaceGrid*, size_t> targetSlot;
     std::unordered_set<SurfaceGrid*> included;
-    for (const auto ti : targets) {
-        targetIndex.emplace(surfaces[ti].grid.get(), ti);
-        included.insert(surfaces[ti].grid.get());
+    TargetTileOccupancy occupancy;
+    float tolF = 0.0f;
+
+    void init(const std::vector<LoadedSurface>& surfaces, const std::vector<size_t>& targets, float tolerance)
+    {
+        tolF = tolerance;
+        targetSlot.reserve(targets.size() * 2 + 1);
+        included.reserve(targets.size() * 2 + 1);
+        for (size_t slot = 0; slot < targets.size(); ++slot) {
+            const auto ti = targets[slot];
+            targetSlot.emplace(surfaces[ti].grid.get(), slot);
+            included.insert(surfaces[ti].grid.get());
+        }
+        occupancy.build(surfaces, targets, tolF);
     }
-    using Matches = std::map<size_t, CorrespondenceCollector>;
-    std::atomic_size_t completed{0};
-    const auto label = seed.uuid + " -> " + std::to_string(targets.size()) + " surfaces";
-    auto harvestRange = [&](size_t begin, size_t end) {
-        Matches local;
-        SurfaceIndex::SurfaceFilter filter;
-        filter.includeRaw = &included;
-        std::array<cv::Vec3f, 512> points;
-        for (size_t first = begin; first < end; first += points.size()) {
-            if (cancel && cancel->load()) return local;
-            const size_t count = std::min(points.size(), end - first);
-            for (size_t i = 0; i < count; ++i) points[i] = seed.samples[first+i].xyz;
-            index.locateAllBatch(std::span(points.data(), count), float(params.tolerance), filter,
-                [&](size_t i, const auto& hits) {
-                    const auto& sample = seed.samples[first+i];
-                    // Same traversal and tie handling as individual locate()
-                    // calls, amortizing the shared lock across this batch.
+};
+
+LocalSlots harvestSampleRange(const LoadedSurface& seed, const std::vector<LoadedSurface>& surfaces,
+                              const std::vector<size_t>& targets, const SeedHarvestContext& ctx,
+                              const SurfaceIndex& index, const SurfaceOverlapParams& params,
+                              size_t begin, size_t end, const std::atomic_bool* cancel,
+                              std::atomic_size_t* completed)
+{
+    LocalSlots local(targets.size());
+    SurfaceIndex::SurfaceFilter filter{};
+    if (targets.size() == 1) {
+        filter.only = surfaces[targets[0]].grid.get();
+    } else {
+        filter.includeRaw = &ctx.included;
+    }
+    const auto& seedPoints = *seed.points;
+    std::array<cv::Vec3f, 512> points;
+    std::array<size_t, 512> sampleIndices;
+    for (size_t first = begin; first < end; first += points.size()) {
+        if (cancel && cancel->load()) return local;
+        const size_t count = std::min(points.size(), end - first);
+        size_t surviving = 0;
+        for (size_t i = 0; i < count; ++i) {
+            const auto& sp = seed.samples[first + i];
+            const cv::Vec3f pt = seedPoints(sp.row, sp.col);
+            if (!ctx.occupancy.mayHit(pt)) continue;
+            points[surviving] = pt;
+            sampleIndices[surviving] = first + i;
+            ++surviving;
+        }
+        if (surviving > 0) {
+            index.locateAllBatch(std::span(points.data(), surviving), ctx.tolF, filter,
+                [&](size_t bi, const auto& hits) {
+                    const auto& sample = seed.samples[sampleIndices[bi]];
                     for (const auto& hit : hits) {
-                        const auto ti = targetIndex.at(hit.surface.get());
-                        auto [it, inserted] = local.try_emplace(ti, params.maxCorrespondences);
-                        addCorrespondence(sample, surfaces[ti], hit, params, it->second);
+                        const auto found = ctx.targetSlot.find(hit.surface.get());
+                        if (found == ctx.targetSlot.end()) continue;
+                        const size_t slot = found->second;
+                        if (!local[slot]) local[slot].emplace(params.maxCorrespondences);
+                        addCorrespondence(seed, sample, surfaces[targets[slot]], hit, params, *local[slot]);
                     }
                 });
-            completed.fetch_add(count, std::memory_order_relaxed);
         }
-        return local;
-    };
-    const size_t requested = params.workers ? size_t(params.workers)
-        : std::min(8u, std::max(1u, std::thread::hardware_concurrency()));
-    const size_t workers = std::min(requested, std::max(size_t(1), seed.samples.size() / 16384));
+        if (completed) completed->fetch_add(count, std::memory_order_relaxed);
+    }
+    return local;
+}
+
+TargetMatches harvestTargets(const LoadedSurface& seed,
+    const std::vector<LoadedSurface>& surfaces, const std::vector<size_t>& targets,
+    const SurfaceIndex& index, const SurfaceOverlapParams& params,
+    const std::atomic_bool* cancel, uint64_t& queryCounter,
+    const objects::util::ProgressCallback& progress, std::size_t maxWorkers)
+{
+    TargetMatches matches;
+    if (targets.empty()) return matches;
+
+    SeedHarvestContext ctx;
+    ctx.init(surfaces, targets, float(params.tolerance));
+
+    std::atomic_size_t completed{0};
+    const auto label = progress
+        ? (seed.uuid + " -> " + std::to_string(targets.size()) + " surfaces")
+        : std::string{};
+
+    const size_t workers = std::min(maxWorkers, std::max(size_t(1), seed.samples.size() / 1024));
     objects::util::reportProgress(progress, "searching", 0, seed.samples.size(), label);
-    std::vector<std::future<Matches>> jobs;
-    // Even one worker uses an asynchronous range so the caller can keep
-    // reporting progress and checking cancellation during a long search.
-    for (size_t worker = 0; worker < workers; ++worker) {
-        const size_t begin = seed.samples.size() * worker / workers;
-        const size_t end = seed.samples.size() * (worker + 1) / workers;
-        jobs.push_back(std::async(std::launch::async, harvestRange, begin, end));
-    }
-    for (auto& job : jobs) {
-        while (job.wait_for(std::chrono::milliseconds(100)) != std::future_status::ready)
-            objects::util::reportProgress(progress, "searching",
-                completed.load(std::memory_order_relaxed), seed.samples.size(), label);
-        // Ranges merge in source order, preserving first-sample wins on exact
-        // distance ties. A globally retained cell must be in each range's top K
-        // if present there, so the per-range caps preserve the final selection.
-        for (auto& [ti, collector] : job.get()) {
-            auto [it, inserted] = matches.try_emplace(ti, params.maxCorrespondences);
-            it->second.merge(collector);
+
+    LocalSlots merged(targets.size());
+    if (workers == 1 && !progress) {
+        merged = harvestSampleRange(seed, surfaces, targets, ctx, index, params,
+                                    0, seed.samples.size(), cancel, &completed);
+    } else {
+        std::vector<std::future<LocalSlots>> jobs;
+        jobs.reserve(workers);
+        for (size_t worker = 0; worker < workers; ++worker) {
+            const size_t begin = seed.samples.size() * worker / workers;
+            const size_t end = seed.samples.size() * (worker + 1) / workers;
+            jobs.push_back(std::async(std::launch::async,
+                [&, begin, end]() {
+                    return harvestSampleRange(seed, surfaces, targets, ctx, index, params,
+                                              begin, end, cancel, &completed);
+                }));
+        }
+        for (auto& job : jobs) {
+            if (progress) {
+                while (job.wait_for(std::chrono::milliseconds(100)) != std::future_status::ready)
+                    objects::util::reportProgress(progress, "searching",
+                        completed.load(std::memory_order_relaxed), seed.samples.size(), label);
+            }
+            auto rangeSlots = job.get();
+            for (size_t slot = 0; slot < targets.size(); ++slot) {
+                if (!rangeSlots[slot]) continue;
+                if (!merged[slot]) {
+                    merged[slot] = std::move(rangeSlots[slot]);
+                } else {
+                    merged[slot]->merge(*rangeSlots[slot]);
+                }
+            }
         }
     }
-    profile.queries += completed.load();
+
+    queryCounter += completed.load();
     objects::util::reportProgress(progress, "searching",
         completed.load(), seed.samples.size(), label);
+
+    for (size_t slot = 0; slot < targets.size(); ++slot) {
+        if (merged[slot]) matches.emplace_back(targets[slot], std::move(*merged[slot]));
+    }
     return matches;
 }
 
-double tangentMismatchSq(const Pose& pose, const Correspondence& v)
+struct UvPair {
+    Vec2 target;
+    Vec2 seed;
+};
+
+struct TangentPrep {
+    cv::Vec3f seedU, seedV;
+    cv::Vec3d unitTargetU, unitTargetV;
+    bool validU = false;
+    bool validV = false;
+};
+
+double tangentMismatchSqFast(const Pose& pose, const TangentPrep& t)
 {
-    auto normDiffSq = [](const cv::Vec3f& a, const cv::Vec3f& b) {
-        const double an = std::sqrt(double(a.dot(a)));
+    auto normDiffSq = [](bool validA, const cv::Vec3d& unitA, const cv::Vec3f& b) {
         const double bn = std::sqrt(double(b.dot(b)));
-        if (!(an > 1e-8) || !(bn > 1e-8)) return 0.0;
-        const cv::Vec3d d = cv::Vec3d(a) / an - cv::Vec3d(b) / bn;
+        if (!validA || !(bn > 1e-8)) return 0.0;
+        const cv::Vec3d d = unitA - cv::Vec3d(b) / bn;
         return d.dot(d);
     };
     // target(t) == seed(R t + tr), hence J_target == J_seed R.
-    const cv::Vec3f predU = float(pose.r00) * v.seedTangentU + float(pose.r10) * v.seedTangentV;
-    const cv::Vec3f predV = float(pose.r01) * v.seedTangentU + float(pose.r11) * v.seedTangentV;
-    return normDiffSq(v.targetTangentU, predU) + normDiffSq(v.targetTangentV, predV);
+    const cv::Vec3f predU = float(pose.r00) * t.seedU + float(pose.r10) * t.seedV;
+    const cv::Vec3f predV = float(pose.r01) * t.seedU + float(pose.r11) * t.seedV;
+    return normDiffSq(t.validU, t.unitTargetU, predU) + normDiffSq(t.validV, t.unitTargetV, predV);
 }
 
-Pose twoPointPose(const Correspondence& a, const Correspondence& b, bool reflection, bool& valid)
+Pose twoPointPose(const UvPair& a, const UvPair& b, bool reflection, bool& valid)
 {
     const Vec2 sourceDelta = b.target - a.target;
     const Vec2 targetDelta = b.seed - a.seed;
@@ -398,24 +859,24 @@ Pose twoPointPose(const Correspondence& a, const Correspondence& b, bool reflect
     return pose;
 }
 
-Pose weightedPose(const std::vector<Correspondence>& values, const std::vector<std::uint8_t>& included,
+Pose weightedPose(const std::vector<UvPair>& uvs, const std::vector<std::uint8_t>& included,
                   const std::vector<double>& weights, bool reflection)
 {
     double total = 0;
     Vec2 sourceMean, targetMean;
-    for (size_t i = 0; i < values.size(); ++i) {
+    for (size_t i = 0; i < uvs.size(); ++i) {
         if (!included[i]) continue;
         total += weights[i];
-        sourceMean = sourceMean + values[i].target * weights[i];
-        targetMean = targetMean + values[i].seed * weights[i];
+        sourceMean = sourceMean + uvs[i].target * weights[i];
+        targetMean = targetMean + uvs[i].seed * weights[i];
     }
     sourceMean = sourceMean / total;
     targetMean = targetMean / total;
     double cosineTerm = 0, sineTerm = 0;
-    for (size_t i = 0; i < values.size(); ++i) {
+    for (size_t i = 0; i < uvs.size(); ++i) {
         if (!included[i]) continue;
-        const Vec2 src = values[i].target - sourceMean;
-        const Vec2 tgt = values[i].seed - targetMean;
+        const Vec2 src = uvs[i].target - sourceMean;
+        const Vec2 tgt = uvs[i].seed - targetMean;
         if (reflection) {
             cosineTerm += weights[i] * (tgt.x * src.x - tgt.y * src.y);
             sineTerm += weights[i] * (tgt.x * src.y + tgt.y * src.x);
@@ -438,32 +899,32 @@ Pose weightedPose(const std::vector<Correspondence>& values, const std::vector<s
     return pose;
 }
 
-std::pair<double, double> spreads(const std::vector<Correspondence>& values,
+std::pair<double, double> spreads(const std::vector<UvPair>& uvs,
                                   const std::vector<std::uint8_t>& included)
 {
     Vec2 mean;
     size_t count = 0;
-    for (size_t i = 0; i < values.size(); ++i)
+    for (size_t i = 0; i < uvs.size(); ++i)
         if (included[i]) {
-            mean = mean + values[i].seed;
+            mean = mean + uvs[i].seed;
             ++count;
         }
     if (count == 0) return {0, 0};
     mean = mean / double(count);
     double xx = 0, xy = 0, yy = 0;
-    for (size_t i = 0; i < values.size(); ++i) {
+    for (size_t i = 0; i < uvs.size(); ++i) {
         if (!included[i]) continue;
-        const Vec2 d = values[i].seed - mean;
+        const Vec2 d = uvs[i].seed - mean;
         xx += d.x * d.x; xy += d.x * d.y; yy += d.y * d.y;
     }
     const double angle = 0.5 * std::atan2(2 * xy, xx - yy);
     const Vec2 major{std::cos(angle), std::sin(angle)};
     const Vec2 minor{-major.y, major.x};
     double majLo = 1e300, majHi = -1e300, minLo = 1e300, minHi = -1e300;
-    for (size_t i = 0; i < values.size(); ++i) {
+    for (size_t i = 0; i < uvs.size(); ++i) {
         if (!included[i]) continue;
-        const double a = dot(values[i].seed, major);
-        const double b = dot(values[i].seed, minor);
+        const double a = dot(uvs[i].seed, major);
+        const double b = dot(uvs[i].seed, minor);
         majLo = std::min(majLo, a); majHi = std::max(majHi, a);
         minLo = std::min(minLo, b); minHi = std::max(minHi, b);
     }
@@ -484,15 +945,32 @@ struct FitResult {
 FitResult fitPair(const std::vector<Correspondence>& values, const SurfaceOverlapParams& params, std::uint64_t seed)
 {
     FitResult result;
-    if (values.size() < params.minInliers) {
+    const std::size_t n = values.size();
+    if (n < params.minInliers) {
         result.rejection = "insufficient_correspondences";
         return result;
     }
+
+    std::vector<UvPair> uvs(n);
+    std::vector<TangentPrep> tangents(n);
+    for (std::size_t i = 0; i < n; ++i) {
+        const auto& v = values[i];
+        uvs[i] = UvPair{v.target, v.seed};
+        TangentPrep tp;
+        tp.seedU = v.seedTangentU;
+        tp.seedV = v.seedTangentV;
+        const double anU = std::sqrt(double(v.targetTangentU.dot(v.targetTangentU)));
+        tp.validU = (anU > 1e-8);
+        if (tp.validU) tp.unitTargetU = cv::Vec3d(v.targetTangentU) / anU;
+        const double anV = std::sqrt(double(v.targetTangentV.dot(v.targetTangentV)));
+        tp.validV = (anV > 1e-8);
+        if (tp.validV) tp.unitTargetV = cv::Vec3d(v.targetTangentV) / anV;
+        tangents[i] = tp;
+    }
+
     const double thresholdSq = params.uvInlierTolerance * params.uvInlierTolerance;
     constexpr double tangentThresholdSq = 1.0;
-    auto isInlier = [&](const Pose& pose, const Correspondence& v) {
-        return normSq(pose.apply(v.target) - v.seed) <= thresholdSq && tangentMismatchSq(pose, v) <= tangentThresholdSq;
-    };
+
     std::size_t bestCount = 0;
     double bestError = std::numeric_limits<double>::infinity();
     Pose bestPose;
@@ -501,27 +979,31 @@ FitResult fitPair(const std::vector<Correspondence>& values, const SurfaceOverla
     std::uint64_t state = seed;
     while (hypotheses < limit) {
         state = splitmix64(state);
-        const std::size_t first = state % values.size();
+        const std::size_t first = state % n;
         state = splitmix64(state);
-        std::size_t second = state % (values.size() - 1);
+        std::size_t second = state % (n - 1);
         if (second >= first) ++second;
         for (int reflected = 0; reflected <= (params.allowReflection ? 1 : 0) && hypotheses < limit;
              ++reflected, ++hypotheses) {
             bool valid = false;
-            const Pose pose = twoPointPose(values[first], values[second], reflected != 0, valid);
+            const Pose pose = twoPointPose(uvs[first], uvs[second], reflected != 0, valid);
             if (!valid) continue;
             std::size_t count = 0;
             double error = 0;
-            for (const auto& v : values)
-                if (isInlier(pose, v)) {
+            for (std::size_t i = 0; i < n; ++i) {
+                const std::size_t maxPossible = count + (n - i);
+                if (maxPossible < bestCount || (maxPossible == bestCount && !(error < bestError))) break;
+                const double errSq = normSq(pose.apply(uvs[i].target) - uvs[i].seed);
+                if (errSq <= thresholdSq && tangentMismatchSqFast(pose, tangents[i]) <= tangentThresholdSq) {
                     ++count;
-                    error += normSq(pose.apply(v.target) - v.seed);
+                    error += errSq;
                 }
+            }
             if (count > bestCount || (count == bestCount && error < bestError)) {
                 bestCount = count;
                 bestError = error;
                 bestPose = pose;
-                const double ratio = double(count) / double(values.size());
+                const double ratio = double(count) / double(n);
                 const double success = ratio * ratio;
                 if (success >= 1.0) {
                     limit = std::min(limit, hypotheses + 1);
@@ -539,24 +1021,29 @@ FitResult fitPair(const std::vector<Correspondence>& values, const SurfaceOverla
     }
     const bool reflection = bestPose.reflected();
     const double huberDelta = std::min(1.0, params.uvInlierTolerance);
-    std::vector<std::uint8_t> included(values.size(), 0);
-    std::vector<double> weights(values.size(), 0.0);
+    std::vector<std::uint8_t> included(n, 0);
+    std::vector<double> weights(n, 0.0);
     Pose refitted = bestPose;
     auto refitRounds = [&](int rounds) {
         for (int it = 0; it < rounds; ++it) {
-            for (size_t i = 0; i < values.size(); ++i) {
-                included[i] = isInlier(refitted, values[i]) ? 1 : 0;
-                if (!included[i]) continue;
-                const double residual = std::sqrt(normSq(refitted.apply(values[i].target) - values[i].seed));
+            for (size_t i = 0; i < n; ++i) {
+                const double errSq = normSq(refitted.apply(uvs[i].target) - uvs[i].seed);
+                const bool inl = (errSq <= thresholdSq &&
+                                  tangentMismatchSqFast(refitted, tangents[i]) <= tangentThresholdSq);
+                included[i] = inl ? 1 : 0;
+                if (!inl) continue;
+                const double residual = std::sqrt(errSq);
                 weights[i] = (residual <= huberDelta || residual == 0.0) ? 1.0 : huberDelta / residual;
             }
-            refitted = weightedPose(values, included, weights, reflection);
+            refitted = weightedPose(uvs, included, weights, reflection);
         }
     };
     refitRounds(6);
     std::size_t finalCount = 0;
-    for (size_t i = 0; i < values.size(); ++i) {
-        included[i] = isInlier(refitted, values[i]) ? 1 : 0;
+    for (size_t i = 0; i < n; ++i) {
+        const double errSq = normSq(refitted.apply(uvs[i].target) - uvs[i].seed);
+        included[i] = (errSq <= thresholdSq &&
+                       tangentMismatchSqFast(refitted, tangents[i]) <= tangentThresholdSq) ? 1 : 0;
         finalCount += included[i] ? 1 : 0;
     }
     if (finalCount < params.minInliers) {
@@ -566,12 +1053,12 @@ FitResult fitPair(const std::vector<Correspondence>& values, const SurfaceOverla
     }
     refitRounds(3);
     double squaredError = 0;
-    for (size_t i = 0; i < values.size(); ++i)
-        if (included[i]) squaredError += normSq(refitted.apply(values[i].target) - values[i].seed);
+    for (size_t i = 0; i < n; ++i)
+        if (included[i]) squaredError += normSq(refitted.apply(uvs[i].target) - uvs[i].seed);
     result.rms = std::sqrt(squaredError / double(finalCount));
     result.inliers = finalCount;
     result.pose = refitted;
-    const auto [major, minor] = spreads(values, included);
+    const auto [major, minor] = spreads(uvs, included);
     result.majorSpread = major;
     result.minorSpread = minor;
     if (major + 1e-9 < params.minMajorSpread) {
@@ -603,17 +1090,22 @@ Consistency visitOverlapAgreements(const LoadedSurface& seed, const LoadedSurfac
 {
     Consistency result;
     const double agreementSq = agreementRadius * agreementRadius;
+    const auto& seedPoints = *seed.points;
+    const double scaleU = double(seed.scale[0]);
+    const double scaleV = double(seed.scale[1]);
     for (const auto& sample : seed.samples) {
         ++result.total;
-        const Vec2 uv = seedToTarget.apply(sample.uv);
+        const Vec2 sampleUv{sample.col / scaleU, sample.row / scaleV};
+        const Vec2 uv = seedToTarget.apply(sampleUv);
         const auto other = sampleXyz(target, uv);
         if (!other) continue;
         ++result.samples;
-        const cv::Vec3f d = *other - sample.xyz;
+        const cv::Vec3f sampleXyzVal = seedPoints(sample.row, sample.col);
+        const cv::Vec3f d = *other - sampleXyzVal;
         const double distanceSq = double(d.dot(d));
         if (distanceSq <= agreementSq) {
             ++result.agreements;
-            accept(sample, uv, *other, distanceSq);
+            accept(sample, uv, sampleXyzVal, *other, distanceSq);
         }
     }
     return result;
@@ -623,7 +1115,7 @@ Consistency overlapConsistency(const LoadedSurface& seed, const LoadedSurface& t
                                double agreementRadius)
 {
     return visitOverlapAgreements(seed, target, targetToSeed.inverse(), agreementRadius,
-        [](const SamplePoint&, Vec2, const cv::Vec3f&, double) {});
+        [](const SamplePoint&, Vec2, const cv::Vec3f&, const cv::Vec3f&, double) {});
 }
 
 bool bboxOverlap(const LoadedSurface& a, const LoadedSurface& b, double pad)
@@ -631,6 +1123,103 @@ bool bboxOverlap(const LoadedSurface& a, const LoadedSurface& b, double pad)
     for (int i = 0; i < 3; ++i)
         if (a.bboxLow[i] - pad > b.bboxHigh[i] || b.bboxLow[i] - pad > a.bboxHigh[i]) return false;
     return true;
+}
+
+struct EvaluatedPair {
+    std::optional<LinkCandidate> candidate;
+    std::string rejection;
+    uint64_t fitCount = 0;
+    double fitSeconds = 0.0;
+    double agreementSeconds = 0.0;
+};
+
+EvaluatedPair evaluatePair(const LoadedSurface& seed, size_t seedPairIdx,
+                           const LoadedSurface& target, size_t targetPairIdx,
+                           const std::vector<Correspondence>& correspondences,
+                           const SurfaceOverlapParams& params, double agreementRadius, bool profileEnabled)
+{
+    EvaluatedPair out;
+    if (correspondences.size() < params.minInliers) return out;
+    const std::uint64_t pairSeed = splitmix64(std::uint64_t(seedPairIdx + 1) * 0x9E3779B9ULL ^
+                                              std::uint64_t(targetPairIdx + 1));
+    out.fitCount = 1;
+    FitResult fit = [&] {
+        PhaseTimer timer(profileEnabled ? &out.fitSeconds : nullptr);
+        return fitPair(correspondences, params, pairSeed);
+    }();
+    if (!fit.accepted) {
+        out.rejection = fit.rejection.empty() ? "rejected" : fit.rejection;
+        return out;
+    }
+    const Consistency consistency = [&] {
+        PhaseTimer timer(profileEnabled ? &out.agreementSeconds : nullptr);
+        return overlapConsistency(seed, target, fit.pose, agreementRadius);
+    }();
+    if (consistency.samples < params.minInliers) {
+        out.rejection = "insufficient_overlap_samples";
+        return out;
+    }
+    const double agreementRatio = double(consistency.agreements) / double(consistency.samples);
+    if (agreementRatio < params.minAgreementRatio) {
+        out.rejection = "overlap_conflict";
+        return out;
+    }
+    double overlapFraction = 0.0;
+    if (params.minOverlapFraction > 0.0) {
+        PhaseTimer timer(profileEnabled ? &out.agreementSeconds : nullptr);
+        const Consistency reverse = overlapConsistency(target, seed, fit.pose.inverse(), agreementRadius);
+        const double seedFraction = consistency.total ? double(consistency.agreements) / double(consistency.total) : 0.0;
+        const double targetFraction = reverse.total ? double(reverse.agreements) / double(reverse.total) : 0.0;
+        overlapFraction = std::min(seedFraction, targetFraction);
+        if (overlapFraction < params.minOverlapFraction) {
+            out.rejection = "insufficient_overlap_fraction";
+            return out;
+        }
+    }
+
+    LinkCandidate candidate;
+    candidate.aUuid = seed.uuid;
+    candidate.bUuid = target.uuid;
+    candidate.kind = params.edgeKind;
+    candidate.aAnchor.wholeGeometry = true;
+    candidate.bAnchor.wholeGeometry = true;
+    candidate.score = agreementRatio;
+    nlohmann::json fitMeta{{"correspondences", correspondences.size()},
+                           {"inliers", fit.inliers},
+                           {"rms", fit.rms},
+                           {"major_spread", fit.majorSpread},
+                           {"minor_spread", fit.minorSpread},
+                           {"agreement_ratio", agreementRatio},
+                           {"reflected", fit.pose.reflected()},
+                           {"pose", {fit.pose.r00, fit.pose.r01, fit.pose.tx,
+                                     fit.pose.r10, fit.pose.r11, fit.pose.ty}}};
+    if (params.minOverlapFraction > 0.0) fitMeta["overlap_fraction"] = overlapFraction;
+    auto metadata = nlohmann::json{{"fit", std::move(fitMeta)}, {"coordinate_frame", nullptr}};
+    if (params.volumeUuid) {
+        metadata["coordinate_frame"] = {{"volume_uuid", *params.volumeUuid},
+            {"objects", {{seed.uuid, seed.coordinateProvenance}, {target.uuid, target.coordinateProvenance}}}};
+        metadata["fit"]["pose_units"] = "volume_voxels";
+        // Stored edges reorder endpoints, so name the pose direction by UUID.
+        metadata["fit"]["pose_from"] = target.uuid;
+        metadata["fit"]["pose_to"] = seed.uuid;
+        metadata["fit"]["grid_scales"] = {{seed.uuid, {seed.scale[0], seed.scale[1]}},
+                                          {target.uuid, {target.scale[0], target.scale[1]}}};
+        metadata["fit"]["agreement_radius"] = agreementRadius;
+    }
+    candidate.meta = metadata.dump();
+    out.candidate = std::move(candidate);
+    return out;
+}
+
+void runWorkers(size_t count, auto work)
+{
+    if (count == 0) return;
+    std::vector<std::future<void>> jobs;
+    jobs.reserve(count - 1);
+    for (size_t i = 1; i < count; ++i)
+        jobs.push_back(std::async(std::launch::async, work, i));
+    work(0);
+    for (auto& job : jobs) job.get();
 }
 
 void validateParams(const SurfaceOverlapParams& params)
@@ -678,10 +1267,6 @@ detail::Detection detail::detectSurfaceOverlaps(StoredGeometry& inputs,
     const auto fresh = detail::newAmong(params.newUuids, {&selected}, "surface-overlap");
     const auto scales = detail::coordinateScales(selected, params);
     std::set<std::string> failed; // surfaces that could not be loaded (their edges stay)
-    const detail::GeometryLoader loader = [&inputs](const objects::ObjectRecord& object,
-                                                    const std::optional<std::string>& revision) {
-        return inputs.load(object, revision);
-    };
 
     // An incremental run loads the new surfaces and the selected surfaces
     // whose stored bounds come within the pair search's bbox pad of one.
@@ -705,22 +1290,100 @@ detail::Detection detail::detectSurfaceOverlaps(StoredGeometry& inputs,
         objects = selected;
     }
 
+    const size_t requestedWorkers = params.workers ? size_t(params.workers)
+        : std::min(8u, std::max(1u, std::thread::hardware_concurrency()));
+
     std::vector<LoadedSurface> surfaces;
+    surfaces.reserve(objects.size());
     std::vector<size_t> seedIndex;  // per loaded surface: its index for pair seeds
+    seedIndex.reserve(objects.size());
+    const detail::GeometryLoader loader = [&inputs](const objects::ObjectRecord& object,
+                                                    const std::optional<std::string>& revision) {
+        return inputs.load(object, revision);
+    };
     size_t loadedCount = 0;
-    for (size_t oi = 0; oi < objects.size(); ++oi) {
-        const auto& object = objects[oi];
-        objects::util::reportProgress(progress, "loading surfaces", loadedCount++, objects.size(), object.uuid);
-        if (cancelled()) {
-            report.problems.push_back("surface-overlap: cancelled during loading");
-            detection.publish = false;
-            return detection;
+    if (requestedWorkers <= 1 || objects.size() <= 1) {
+        for (size_t oi = 0; oi < objects.size(); ++oi) {
+            const auto& object = objects[oi];
+            objects::util::reportProgress(progress, "loading surfaces", loadedCount++, objects.size(), object.uuid);
+            if (cancelled()) {
+                report.problems.push_back("surface-overlap: cancelled during loading");
+                detection.publish = false;
+                return detection;
+            }
+            PhaseTimer loadingTimer(profile.enabled ? &profile.loading : nullptr);
+            if (auto loaded = loadSurface(loader, object, params, report, scales.at(object.uuid))) {
+                surfaces.push_back(std::move(*loaded));
+                seedIndex.push_back(fresh ? selectionIndex[oi] : surfaces.size() - 1);
+            } else failed.insert(object.uuid);
         }
-        PhaseTimer loadingTimer(profile.enabled ? &profile.loading : nullptr);
-        if (auto loaded = loadSurface(loader, object, params, report, scales.at(object.uuid))) {
-            surfaces.push_back(std::move(*loaded));
-            seedIndex.push_back(fresh ? selectionIndex[oi] : surfaces.size() - 1);
-        } else failed.insert(object.uuid);
+    } else {
+        struct LoadSlot {
+            size_t oi = 0;
+            bool hasSnapshot = false;
+            objects::detail::GeometrySnapshot snapshot;
+            std::optional<LoadedSurface> surface;
+            std::string problem;
+        };
+        constexpr std::size_t kMaxBatchBytes = 16u * 1024u * 1024u;
+        std::vector<LoadSlot> batch;
+        batch.reserve(requestedWorkers);
+        size_t oi = 0;
+        while (oi < objects.size()) {
+            batch.clear();
+            std::size_t batchBytes = 0;
+            while (oi < objects.size() && batch.size() < requestedWorkers &&
+                   (batch.empty() || batchBytes < kMaxBatchBytes)) {
+                const auto& object = objects[oi];
+                objects::util::reportProgress(progress, "loading surfaces", loadedCount++, objects.size(), object.uuid);
+                if (cancelled()) {
+                    report.problems.push_back("surface-overlap: cancelled during loading");
+                    detection.publish = false;
+                    return detection;
+                }
+                PhaseTimer loadingTimer(profile.enabled ? &profile.loading : nullptr);
+                LoadSlot slot;
+                slot.oi = oi;
+                try {
+                    slot.snapshot = loader(object, std::nullopt);
+                    slot.hasSnapshot = true;
+                    for (const auto& [name, bytes] : slot.snapshot.arrays) {
+                        (void)name;
+                        batchBytes += bytes.size();
+                    }
+                } catch (const std::exception& e) {
+                    slot.problem = object.uuid + ": load failed: " + e.what();
+                }
+                batch.push_back(std::move(slot));
+                ++oi;
+            }
+
+            {
+                PhaseTimer loadingTimer(profile.enabled ? &profile.loading : nullptr);
+                std::vector<size_t> workIndices;
+                workIndices.reserve(batch.size());
+                for (size_t bi = 0; bi < batch.size(); ++bi)
+                    if (batch[bi].hasSnapshot) workIndices.push_back(bi);
+
+                runWorkers(workIndices.size(), [&](size_t i) {
+                    auto& slot = batch[workIndices[i]];
+                    const auto& object = objects[slot.oi];
+                    slot.surface = buildLoadedSurface(object, std::move(slot.snapshot), params,
+                                                      scales.at(object.uuid), true, slot.problem);
+                });
+            }
+
+            for (auto& slot : batch) {
+                const auto& object = objects[slot.oi];
+                if (slot.surface) {
+                    surfaces.push_back(std::move(*slot.surface));
+                    seedIndex.push_back(fresh ? selectionIndex[slot.oi] : surfaces.size() - 1);
+                } else {
+                    if (!slot.problem.empty()) report.problems.push_back(std::move(slot.problem));
+                    failed.insert(object.uuid);
+                }
+            }
+        }
     }
     objects::util::reportProgress(progress, "loading surfaces", objects.size(), objects.size());
     std::vector<char> isNew(surfaces.size(), 0);
@@ -728,21 +1391,37 @@ detail::Detection detail::detectSurfaceOverlaps(StoredGeometry& inputs,
         for (size_t i = 0; i < surfaces.size(); ++i) isNew[i] = fresh->contains(surfaces[i].uuid);
     // Pairs examined: all of them, or those with a new surface.
     auto pairsAfter = [&](size_t si) -> uint64_t {
-        if (!fresh || isNew[si]) return surfaces.size() - si - 1;
-        return uint64_t(std::count(isNew.begin() + si + 1, isNew.end(), 1));
+        if (!fresh || isNew[si]) return surfaces.size() > si ? (surfaces.size() - si - 1) : 0;
+        return uint64_t(std::count(isNew.begin() + static_cast<std::ptrdiff_t>(si + 1), isNew.end(), 1));
     };
     report.objectsConsidered = int64_t(surfaces.size());
     for (const auto& surface : surfaces) profile.samples += surface.samples.size();
 
-    // Triangle-accurate spatial index over every loaded surface, as in
+    // Precompute eligible bbox-overlapping targets per seed and omit any surface
+    // that is never a target (always including surfaces[0]) from the spatial index.
+    std::vector<std::vector<size_t>> allTargets(surfaces.size());
+    std::vector<char> everTarget(surfaces.size(), 0);
+    for (std::size_t si = 0; si < surfaces.size(); ++si) {
+        const LoadedSurface& seed = surfaces[si];
+        auto& targets = allTargets[si];
+        for (size_t ti = si + 1; ti < surfaces.size(); ++ti) {
+            if ((!fresh || isNew[si] || isNew[ti]) && bboxOverlap(seed, surfaces[ti], params.tolerance)) {
+                targets.push_back(ti);
+                everTarget[ti] = 1;
+            }
+        }
+        profile.bboxPairs += targets.size();
+    }
+
+    // Triangle-accurate spatial index over every target surface, as in
     // vc_seg_add_overlap; each seed sample queries all eligible targets at once.
     objects::util::reportProgress(progress, "building surface spatial index");
     SurfaceIndex index;
-
     {
         std::vector<SurfaceIndex::SurfacePtr> grids;
         grids.reserve(surfaces.size());
-        for (const auto& surface : surfaces) grids.push_back(surface.grid);
+        for (size_t i = 0; i < surfaces.size(); ++i)
+            if (everTarget[i]) grids.push_back(surfaces[i].grid);
         PhaseTimer indexTimer(profile.enabled ? &profile.index : nullptr);
         index.rebuild(grids);
     }
@@ -752,21 +1431,19 @@ detail::Detection detail::detectSurfaceOverlaps(StoredGeometry& inputs,
     std::map<std::string, std::size_t> rejections;
     uint64_t totalPairs = 0;
     for (size_t si = 0; si < surfaces.size(); ++si) totalPairs += pairsAfter(si);
-    uint64_t processedPairs = 0;
     objects::util::reportProgress(progress, "checking surface pairs", 0, totalPairs);
+
+    uint64_t processedPairs = 0;
     for (std::size_t si = 0; si < surfaces.size(); ++si) {
         const LoadedSurface& seed = surfaces[si];
         const auto item = "surface " + std::to_string(si + 1) + "/" + std::to_string(surfaces.size());
         const auto surfaceProgress = objects::util::subtaskProgress(progress, "checking surface pairs",
             processedPairs, totalPairs, item);
-        std::vector<size_t> targets;
-        for (size_t ti = si + 1; ti < surfaces.size(); ++ti)
-            if ((!fresh || isNew[si] || isNew[ti]) && bboxOverlap(seed, surfaces[ti], params.tolerance))
-                targets.push_back(ti);
-        profile.bboxPairs += targets.size();
+        const auto& targets = allTargets[si];
         auto matches = [&] {
             PhaseTimer timer(profile.enabled ? &profile.harvest : nullptr);
-            return harvestTargets(seed, surfaces, targets, index, params, cancel, profile, surfaceProgress);
+            return harvestTargets(seed, surfaces, targets, index, params, cancel,
+                                  profile.queries, surfaceProgress, requestedWorkers);
         }();
         if (cancelled()) {
             report.problems.push_back("surface-overlap: cancelled");
@@ -774,83 +1451,29 @@ detail::Detection detail::detectSurfaceOverlaps(StoredGeometry& inputs,
             return detection;
         }
         objects::util::reportProgress(surfaceProgress, "fitting overlaps");
-        for (auto& [ti, collector] : matches) {
-            if (cancelled()) {
-                report.problems.push_back("surface-overlap: cancelled");
-                detection.publish = false;
-                return detection;
-            }
-            const LoadedSurface& target = surfaces[ti];
-            const auto correspondences = collector.take();
-            if (correspondences.size() < params.minInliers) continue;
-            const std::uint64_t pairSeed = splitmix64(std::uint64_t(seedIndex[si] + 1) * 0x9E3779B9ULL ^
-                                                      std::uint64_t(seedIndex[ti] + 1));
-            ++profile.fitPairs;
-            FitResult fit = [&] {
-                PhaseTimer timer(profile.enabled ? &profile.fit : nullptr);
-                return fitPair(correspondences, params, pairSeed);
-            }();
-            if (!fit.accepted) {
-                ++rejections[fit.rejection.empty() ? "rejected" : fit.rejection];
-                continue;
-            }
-            const Consistency consistency = [&] {
-                PhaseTimer timer(profile.enabled ? &profile.agreement : nullptr);
-                return overlapConsistency(seed, target, fit.pose, agreementRadius);
-            }();
-            if (consistency.samples < params.minInliers) {
-                ++rejections["insufficient_overlap_samples"];
-                continue;
-            }
-            const double agreementRatio = double(consistency.agreements) / double(consistency.samples);
-            if (agreementRatio < params.minAgreementRatio) {
-                ++rejections["overlap_conflict"];
-                continue;
-            }
-            double overlapFraction = 0.0;
-            if (params.minOverlapFraction > 0.0) {
-                PhaseTimer timer(profile.enabled ? &profile.agreement : nullptr);
-                const Consistency reverse = overlapConsistency(target, seed, fit.pose.inverse(), agreementRadius);
-                const double seedFraction = consistency.total ? double(consistency.agreements) / double(consistency.total) : 0.0;
-                const double targetFraction = reverse.total ? double(reverse.agreements) / double(reverse.total) : 0.0;
-                overlapFraction = std::min(seedFraction, targetFraction);
-                if (overlapFraction < params.minOverlapFraction) {
-                    ++rejections["insufficient_overlap_fraction"];
-                    continue;
-                }
-            }
 
-            LinkCandidate candidate;
-            candidate.aUuid = seed.uuid;
-            candidate.bUuid = target.uuid;
-            candidate.kind = params.edgeKind;
-            candidate.aAnchor.wholeGeometry = true;
-            candidate.bAnchor.wholeGeometry = true;
-            candidate.score = agreementRatio;
-            nlohmann::json fitMeta{{"correspondences", correspondences.size()},
-                                   {"inliers", fit.inliers},
-                                   {"rms", fit.rms},
-                                   {"major_spread", fit.majorSpread},
-                                   {"minor_spread", fit.minorSpread},
-                                   {"agreement_ratio", agreementRatio},
-                                   {"reflected", fit.pose.reflected()},
-                                   {"pose", {fit.pose.r00, fit.pose.r01, fit.pose.tx,
-                                             fit.pose.r10, fit.pose.r11, fit.pose.ty}}};
-            if (params.minOverlapFraction > 0.0) fitMeta["overlap_fraction"] = overlapFraction;
-            auto metadata = nlohmann::json{{"fit", std::move(fitMeta)}, {"coordinate_frame", nullptr}};
-            if (params.volumeUuid) {
-                metadata["coordinate_frame"] = {{"volume_uuid", *params.volumeUuid},
-                    {"objects", {{seed.uuid, seed.coordinateProvenance}, {target.uuid, target.coordinateProvenance}}}};
-                metadata["fit"]["pose_units"] = "volume_voxels";
-                // Stored edges reorder endpoints, so name the pose direction by UUID.
-                metadata["fit"]["pose_from"] = target.uuid;
-                metadata["fit"]["pose_to"] = seed.uuid;
-                metadata["fit"]["grid_scales"] = {{seed.uuid, {seed.scale[0], seed.scale[1]}},
-                                                  {target.uuid, {target.scale[0], target.scale[1]}}};
-                metadata["fit"]["agreement_radius"] = agreementRadius;
+        std::vector<EvaluatedPair> evals(matches.size());
+        std::atomic_size_t nextMatch{0};
+        runWorkers(std::min(requestedWorkers, matches.size()), [&](size_t) {
+            while (!cancelled()) {
+                const size_t mi = nextMatch.fetch_add(1, std::memory_order_relaxed);
+                if (mi >= matches.size()) break;
+                const auto& [ti, collector] = matches[mi];
+                evals[mi] = evaluatePair(seed, seedIndex[si], surfaces[ti], seedIndex[ti],
+                                         collector.take(), params, agreementRadius, profile.enabled);
             }
-            candidate.meta = metadata.dump();
-            candidates.push_back(std::move(candidate));
+        });
+        if (cancelled()) {
+            report.problems.push_back("surface-overlap: cancelled");
+            detection.publish = false;
+            return detection;
+        }
+        for (auto& ev : evals) {
+            profile.fitPairs += ev.fitCount;
+            profile.fit += ev.fitSeconds;
+            profile.agreement += ev.agreementSeconds;
+            if (!ev.rejection.empty()) ++rejections[ev.rejection];
+            if (ev.candidate) candidates.push_back(std::move(*ev.candidate));
         }
         processedPairs += pairsAfter(si);
         objects::util::reportProgress(progress, "checking surface pairs", processedPairs, totalPairs, item);
@@ -866,7 +1489,7 @@ detail::Detection detail::detectSurfaceOverlaps(StoredGeometry& inputs,
         for (const auto& object : selected) selectedUuids.push_back(object.uuid);
         detection.scope = detail::incrementalScope(params.edgeKind, selectedUuids, *fresh, failed);
     } else {
-        detection.scope = StaleEdgeScope{{params.edgeKind}, {}};
+        detection.scope = StaleEdgeScope{{params.edgeKind}, {}, {}};
         for (const auto& surface : surfaces) detection.scope.objectUuids.push_back(surface.uuid);
     }
     detection.candidates = std::move(candidates);
@@ -949,17 +1572,18 @@ public:
         const Pose aToB = from == edge.aUuid ? pose : pose.inverse();
         std::vector<OverlapCorrespondence> agreeing;
         visitOverlapAgreements(a, b, aToB, agreementRadius,
-            [&](const SamplePoint& sample, Vec2 uv, const cv::Vec3f& other, double distanceSq) {
+            [&](const SamplePoint& sample, Vec2 uv, const cv::Vec3f& sampleXyzVal, const cv::Vec3f& other, double distanceSq) {
                 OverlapCorrespondence pair;
                 pair.aGrid = {double(sample.row), double(sample.col)};
                 pair.bGrid = {uv.y * b.scale[1], uv.x * b.scale[0]};
-                pair.aXyz = {sample.xyz[0], sample.xyz[1], sample.xyz[2]};
+                pair.aXyz = {sampleXyzVal[0], sampleXyzVal[1], sampleXyzVal[2]};
                 pair.bXyz = {other[0], other[1], other[2]};
                 pair.distance = std::sqrt(distanceSq);
                 agreeing.push_back(pair);
             });
         if (agreeing.empty()) throw std::runtime_error("no agreeing correspondences under the stored pose");
         const auto count = std::min(agreeing.size(), params_.maxPairs);
+        out.pairs.reserve(count);
         for (size_t i = 0; i < count; ++i) out.pairs.push_back(agreeing[i * agreeing.size() / count]);
         out.aGeometryRevision = a.revision;
         out.bGeometryRevision = b.revision;
@@ -1004,6 +1628,7 @@ std::vector<OverlapCorrespondences> materializeEach(OverlapMaterializer& materia
     const std::function<std::string(const Edge&)>& name, const std::function<OverlapEdgeView(const Edge&)>& read)
 {
     std::vector<OverlapCorrespondences> result;
+    result.reserve(edges.size());
     for (const auto& edge : edges) {
         OverlapCorrespondences out;
         out.edgeUuid = name(edge);
