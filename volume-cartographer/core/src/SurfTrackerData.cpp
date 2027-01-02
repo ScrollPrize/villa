@@ -3,6 +3,7 @@
 
 #include <iostream>
 #include <stdexcept>
+#include <utility>
 
 resId_t::resId_t() : _type(0), _sm(nullptr)
 {
@@ -112,7 +113,7 @@ cv::Vec3d SurfTrackerData::lookup_int(QuadSurface *sm, const cv::Vec2i& p)
     if (it == _data.end())
         throw std::runtime_error("error, lookup failed!");
     cv::Vec2d l = it->second;
-    const auto points = sm->rawPoints();
+    const auto& points = *std::as_const(*sm).rawPointsPtr();
     if (!loc_valid(points, l))
         return {-1, -1, -1};
 
@@ -128,7 +129,7 @@ bool SurfTrackerData::valid_int(QuadSurface *sm, const cv::Vec2i& p)
     if (it == _data.end())
         return false;
     cv::Vec2d l = it->second;
-    const auto points = sm->rawPoints();
+    const auto& points = *std::as_const(*sm).rawPointsPtr();
     return loc_valid(points, l);
 }
 
@@ -138,7 +139,7 @@ cv::Vec3d SurfTrackerData::lookup_int_loc(QuadSurface *sm, const cv::Vec2f& l)
         static_cast<double>(l[0]),
         static_cast<double>(l[1])
     };
-    const auto points = sm->rawPoints();
+    const auto& points = *std::as_const(*sm).rawPointsPtr();
     if (!loc_valid(points, loc))
         return {-1, -1, -1};
 

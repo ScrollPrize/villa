@@ -262,6 +262,18 @@ TEST_CASE("lookup_int_loc rejects a sentinel in the final complete quad")
         == cv::Vec3d(-1, -1, -1));
 }
 
+TEST_CASE("lookups keep the surface's spline")
+{
+    QuadSurface qs(makePlanarGrid(4, 4), cv::Vec2f(1, 1));
+    SurfTrackerData d;
+    d.loc(&qs, {0, 0}) = {1.25, 1.5};
+    const auto spline = qs.pointSurface();
+    CHECK(d.valid_int(&qs, {0, 0}));
+    CHECK(d.lookup_int(&qs, {0, 0})[0] == doctest::Approx(1.5));
+    CHECK(SurfTrackerData::lookup_int_loc(&qs, {1.25f, 1.5f})[0] == doctest::Approx(1.5));
+    CHECK(qs.pointSurface() == spline);
+}
+
 TEST_CASE("flip_x mirrors x coords around x0")
 {
     auto pts = makePlanarGrid(8, 8);
