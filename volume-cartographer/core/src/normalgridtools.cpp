@@ -12,6 +12,28 @@
 
 namespace vc::core::util {
 
+namespace {
+
+// Sum of cos^2 of the angle between each normal and the direction from the candidate to its
+// point. It runs 10^7 times per slice, so the direction is normalised inline, with the double norm
+// and float scale of cv::normalize(InputArray, InputOutputArray) and so to the same bits: the call
+// itself spends far longer in OpenCV's array dispatch than on two floats.
+double alignment_score(const std::vector<cv::Point2f>& points, const std::vector<cv::Vec2f>& normals,
+                       const cv::Vec2f& candidate)
+{
+    double score = 0.0;
+    for (size_t j = 0; j < points.size(); ++j) {
+        const float dx = points[j].x - candidate[0], dy = points[j].y - candidate[1];
+        const double norm = std::sqrt((double)dx * dx + (double)dy * dy);
+        const float scale = norm > std::numeric_limits<double>::epsilon() ? (float)(1.0 / norm) : 0.0f;
+        const double cos_angle = cv::Vec2f(dx * scale, dy * scale).dot(normals[j]);
+        score += cos_angle * cos_angle;
+    }
+    return score;
+}
+
+} // namespace
+
 cv::Vec2f align_and_extract_umbilicus(const GridStore& grid_store, std::optional<std::uint32_t> seed,
                                       float uncrush) {
     auto segments = grid_store.get_all();
@@ -183,17 +205,7 @@ cv::Vec2f align_and_extract_umbilicus(const GridStore& grid_store, std::optional
         cv::Vec2f candidate_umbilicus(x_dist(gen), y_dist(gen));
 
         // b. Score the candidate
-        double current_score = 0.0;
-        for (size_t j = 0; j < sample_points.size(); ++j) {
-            const auto& point = sample_points[j];
-            const auto& normal = sample_normals[j];
-
-            cv::Vec2f umbilicus_to_segment = cv::Vec2f(point) - candidate_umbilicus;
-            cv::normalize(umbilicus_to_segment, umbilicus_to_segment);
-
-            double cos_angle = umbilicus_to_segment.dot(normal);
-            current_score += cos_angle * cos_angle;
-        }
+        const double current_score = alignment_score(sample_points, sample_normals, candidate_umbilicus);
 
         // c. Update best estimate
         if (current_score > best_score) {
