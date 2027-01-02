@@ -849,7 +849,7 @@ static cv::Mat_<cv::Vec3d> surftrack_genpoints_hr(SurfTrackerData &data, cv::Mat
                             float fy = sy/step;
                             // Interpolate the correspondence parameters, then evaluate the bicubic XYZ surface.
                             const cv::Vec2f l = vcr::sampling::bilinear(l00, l01, l10, l11, fx, fy);
-                            if (loc_valid(sm->rawPoints(), l)) {
+                            if (loc_valid(*std::as_const(*sm).rawPointsPtr(), l)) {
                                 const cv::Vec3d expected = position(fx, fy);
                                 cv::Vec3d sample = SurfTrackerData::lookup_int_loc(sm,l);
                                 const cv::Vec3d delta = sample - expected;
