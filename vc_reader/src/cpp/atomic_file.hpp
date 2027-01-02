@@ -34,12 +34,12 @@ public:
     explicit AtomicFile(const std::string& path) : path_(path)
     {
         const auto parent = utf8Path(path).parent_path();
-        if (!parent.empty()) std::filesystem::create_directories(parent);
+        if (!parent.empty()) std::filesystem::create_directories(platform::long_path(parent));
         tmp_ = vcr::temporary_path(path);
         fd_ = platform::open_file(utf8Path(tmp_), O_RDWR | O_CREAT | O_TRUNC, 0644);
         if (fd_ < 0) throw std::system_error(errno, std::generic_category(), "create " + tmp_);
     }
-    ~AtomicFile() { if (fd_ >= 0) ::close(fd_); if (!tmp_.empty()) { std::error_code ignored; std::filesystem::remove(utf8Path(tmp_), ignored); } }
+    ~AtomicFile() { if (fd_ >= 0) ::close(fd_); if (!tmp_.empty()) { std::error_code ignored; std::filesystem::remove(platform::long_path(utf8Path(tmp_)), ignored); } }
     AtomicFile(const AtomicFile&) = delete;
     AtomicFile& operator=(const AtomicFile&) = delete;
     int fd() const noexcept { return fd_; }
@@ -85,6 +85,12 @@ inline void atomic_write(const std::string& path, const std::uint8_t* data, std:
     AtomicFile file(path);
     file.write(data, n);
     file.publish();
+}
+
+inline void atomic_cache_write(const std::string& path, const std::uint8_t* data, std::size_t n)
+{
+    platform::require_plain_path(path);
+    atomic_write(path, data, n);
 }
 
 } // namespace vcr

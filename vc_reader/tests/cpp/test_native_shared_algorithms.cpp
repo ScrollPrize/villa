@@ -139,22 +139,55 @@ void placement()
 void atomicFiles()
 {
     namespace fs = std::filesystem;
-    const auto path = fs::temp_directory_path() / ("vcr-atomic-" + std::to_string(::getpid()));
+    const auto folder = "vcr-atomic-long-" + std::to_string(::getpid());
+    auto base = fs::absolute(fs::temp_directory_path());
+    if ((base / folder).native().size() >= 200) base = fs::current_path();
+    const auto path = base / ("vcr-atomic-" + std::to_string(::getpid()));
     struct Cleanup { fs::path p; ~Cleanup() { std::error_code ec; fs::remove(p, ec); } } cleanup{path};
     const std::uint8_t first[]{1, 2, 3};
-    vcr::atomic_write(path.string(), first, 3);
+    const auto fileName = vcr::utf8String(path);
+    vcr::atomic_write(fileName, first, 3);
     std::string temporary;
     {
-        vcr::AtomicFile abandoned(path.string()); temporary = abandoned.temporary_path();
+        vcr::AtomicFile abandoned(fileName); temporary = abandoned.temporary_path();
         abandoned.write(first, 1);
     }
-    check(!fs::exists(temporary) && fs::file_size(path) == 3, "aborted publication cleans up and preserves destination");
-    vcr::atomic_write(path.string(), first, 1);
+    check(!fs::exists(vcr::utf8Path(temporary)) && fs::file_size(path) == 3,
+          "aborted publication cleans up and preserves destination");
+    vcr::atomic_write(fileName, first, 1);
     check(fs::file_size(path) == 1, "atomic replacement");
     const fs::path relative = "vcr-atomic-relative-" + std::to_string(::getpid());
     Cleanup relativeCleanup{relative};
     vcr::atomic_write(relative.string(), first, 3);
     check(fs::file_size(relative) == 3, "publication to a bare relative filename");
+
+    for (const std::string server : {"//server/share/", "\\\\server\\share\\"}) {
+        const auto network = vcr::utf8Path(server + std::string(250 - server.size(), 'n'));
+        check(vcr::platform::long_path(network) == network, "a long network path was rewritten");
+    }
+
+    struct Tree { fs::path p; ~Tree() { std::error_code ec; fs::remove_all(p, ec); } }
+        tree{base / folder};
+    if (tree.p.native().size() >= 200) return;
+    const auto directory = tree.p / std::string(200 - tree.p.native().size(), 'd');
+    const auto longest = directory / std::string(259 - directory.native().size() - 1, 'f');
+    const auto file = vcr::utf8String(longest);
+    vcr::atomic_write(file, first, 3);
+    vcr::atomic_cache_write(file, first, 2);
+    {
+        vcr::AtomicFile abandoned(file);
+        abandoned.write(first, 1);
+    }
+    check(fs::file_size(longest) == 2 && std::distance(fs::directory_iterator(directory), {}) == 1,
+          "publication under a name that leaves no room for its temporary");
+
+#ifdef _WIN32
+    bool refused = false;
+    try { vcr::atomic_cache_write(file + "g", first, 3); }
+    catch (const std::system_error& e) { refused = e.code() == std::errc::filename_too_long; }
+    check(refused && std::distance(fs::directory_iterator(directory), {}) == 1,
+          "a name of more than 259 characters was published");
+#endif
 }
 }
 int main()

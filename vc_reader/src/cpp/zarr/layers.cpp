@@ -371,6 +371,7 @@ bool detail::writeCacheMetadata(const fs::path& path, const std::string& data, c
             break;
         }
     if (!root) {
+        platform::require_plain_path(utf8String(path));
         atomicWrite(path, data);
         return true;
     }

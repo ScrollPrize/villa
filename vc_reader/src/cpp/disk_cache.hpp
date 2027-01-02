@@ -138,6 +138,7 @@ public:
     void write(const std::string& path, const std::uint8_t* data, std::size_t size, bool owned_file = false)
     {
         check_path(path);
+        platform::require_plain_path(path);
         if (!leaves_free_space(size))
             return;
         // The payload goes to its per-thread temporary outside the index's lock, so writers
@@ -178,7 +179,7 @@ public:
         std::lock_guard lock(mutex_);
         if (!leaves_free_space(size))
             return false;
-        atomic_write(path, data, size);
+        atomic_cache_write(path, data, size);
         return true;
     }
 
@@ -211,6 +212,7 @@ public:
             }
             return {fd, 0};
         }
+        platform::require_plain_path(path);
         // Only callers for the same object wait through its network request.
         // Keep the lock file: unlinking it could split concurrent lock owners.
         const auto locks = root_ / ".vc_reader_locks";
@@ -313,6 +315,7 @@ public:
                    const std::function<std::optional<std::int64_t>(const std::function<bool(std::int64_t)>&)>& write)
     {
         check_path(path);
+        platform::require_plain_path(path);
         std::lock_guard lock(mutex_);
         if (!reconciled_) transaction([&] { reconcile(); });
         std::unique_ptr<AtomicFile> reservation;  // its temporary: `path`.tmp.*, never published
@@ -394,6 +397,7 @@ public:
     bool publish_file(const std::string& path, std::size_t size, const std::function<bool(int fd)>& fill)
     {
         check_path(path);
+        platform::require_plain_path(path);
         std::unique_ptr<AtomicFile> output;
         std::string temporary;
         {
@@ -545,7 +549,7 @@ private:
             if (errno == EWOULDBLOCK || errno == EAGAIN) return false;
             throw std::system_error(errno, std::generic_category(), "check download lock");
         }
-        std::filesystem::remove(utf8Path(path));
+        std::filesystem::remove(platform::long_path(utf8Path(path)));
         return true;
     }
 

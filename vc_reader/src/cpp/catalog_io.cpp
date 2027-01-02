@@ -83,6 +83,8 @@ CatalogLoadResult loadCatalog(const std::string& source,const CatalogLoadOptions
         bool onDisk=response.status==304;
         // A cache folder that cannot be written does not make the downloaded catalog unusable,
         // but readers of the cache file do not see it: onDisk stays false.
+        // Not atomic_cache_write: nothing else in this static library uses its path check, so on
+        // Windows it would link platform_io a second time beside the copy in libvc_objects.dll.
         if(!options.cacheFile.empty())try {
             if(response.status!=304) {
                 atomic_write(utf8String(options.cacheFile), reinterpret_cast<const std::uint8_t*>(body.data()), body.size());

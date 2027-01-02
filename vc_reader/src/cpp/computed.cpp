@@ -71,6 +71,7 @@ std::unique_ptr<Array> open(const Options& options, ChunkCompute compute)
             if (!attrs || *attrs != attributes)
                 throw std::runtime_error(utf8String(dir) + " holds computed chunks of another identity");
         } else {
+            platform::require_plain_path(utf8String(dir / ".zattrs"));
             zarr::atomicWrite(dir / ".zattrs", attributes.dump());
             zarr::atomicWrite(dir / ".zarray", stored.dump());
         }
