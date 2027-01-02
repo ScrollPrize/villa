@@ -440,7 +440,7 @@ def _track_single_component(
     }
 
 
-def _component_crop(comp_mask: np.ndarray, H: int, W: int, down: int) -> tuple[int, int, int, int, np.ndarray, int]:
+def _component_crop(comp_mask: np.ndarray, H: int, W: int) -> tuple[int, int, int, int, np.ndarray]:
     ys, xs = np.nonzero(comp_mask)
     r0, r1 = int(ys.min()), int(ys.max()) + 1
     c0, c1 = int(xs.min()), int(xs.max()) + 1
@@ -452,8 +452,7 @@ def _component_crop(comp_mask: np.ndarray, H: int, W: int, down: int) -> tuple[i
         c0 = max(0, min(c0, W - 8))
         c1 = min(W, c0 + 8)
     sub_mask = comp_mask[r0:r1, c0:c1]
-    sub_down = max(1, min(int(down), min(r1 - r0, c1 - c0) // 8))
-    return r0, r1, c0, c1, sub_mask, sub_down
+    return r0, r1, c0, c1, sub_mask
 
 
 def _isolated_component_cube(
@@ -550,10 +549,11 @@ def track_papyrus_v5_coupled(
 ) -> dict:
     """Track three sheet cores in a 49-plane half-voxel normal slab.
 
-    In production mode, disconnected valid pieces are solved independently on
-    their bounding crops so separated surface fragments cannot pull each other
-    across invalid regions. ``historical=True`` replays the archived coarse-grid
-    constraint on the full array.
+    In production mode, every connected valid component (whether single or
+    multiple) is solved independently on its tight bounding crop (padded to
+    8x8 only when smaller than 8 px) so canvas padding and unrelated fragments
+    cannot shift a component. ``historical=True`` replays the archived
+    coarse-grid constraint on the full array.
     """
     cube49, z_ax, valid = _validate(cube49, z_ax, valid, down)
     if not 0 < max_drift_vox <= 8:
@@ -564,14 +564,9 @@ def track_papyrus_v5_coupled(
             cube49, z_ax, valid, down=down, max_drift_vox=max_drift_vox, historical=historical, seed_vox=seed_vox
         )
 
-    labels, n_comp = label(valid, structure=np.ones((3, 3), dtype=int))
-    if n_comp <= 1:
-        return _track_single_component(
-            cube49, z_ax, valid, down=down, max_drift_vox=max_drift_vox, historical=False, seed_vox=seed_vox
-        )
-
     t0 = time.perf_counter()
     _, H, W = cube49.shape
+    labels, n_comp = label(valid, structure=np.ones((3, 3), dtype=int))
     z_lo = np.zeros((H, W), dtype=np.float32)
     z_tg = np.zeros((H, W), dtype=np.float32)
     z_hi = np.zeros((H, W), dtype=np.float32)
@@ -581,13 +576,13 @@ def track_papyrus_v5_coupled(
     comp_metas = []
     for cid in range(1, n_comp + 1):
         comp_mask = labels == cid
-        r0, r1, c0, c1, sub_mask, sub_down = _component_crop(comp_mask, H, W, down)
+        r0, r1, c0, c1, sub_mask = _component_crop(comp_mask, H, W)
         sub_cube = _isolated_component_cube(cube49, valid, r0, r1, c0, c1, sub_mask)
         sub = _track_single_component(
             sub_cube,
             z_ax,
             sub_mask,
-            down=sub_down,
+            down=int(down),
             max_drift_vox=max_drift_vox,
             historical=False,
             seed_vox=seed_vox,
@@ -631,9 +626,10 @@ def align_slab(
 ) -> dict:
     """Return normal displacements in voxels. Input samples are never modified.
 
-    In production mode, disconnected valid components are solved independently
-    for both coupled core tracking and CT half-thickness recto offset estimation
-    so changes in one fragment cannot shift another disconnected fragment.
+    In production mode, every connected valid component (whether a single
+    padded island or multiple disconnected islands) is solved independently on
+    its tight bounding crop (padded to 8x8 only when smaller than 8 px) for
+    both coupled core tracking and CT half-thickness recto offset estimation.
     Within each connected component, the recto offset is a single scalar median
     added to ``z_core_v5`` (bounded to ``[1.2, 3.2]`` voxels).
     """
@@ -643,12 +639,6 @@ def align_slab(
     cube49, axis, valid = _validate(cube49, axis, valid, down)
 
     if historical or bool(valid.all()):
-        n_comp = 1
-        labels = None
-    else:
-        labels, n_comp = label(valid, structure=np.ones((3, 3), dtype=int))
-
-    if n_comp <= 1:
         tracking = _track_single_component(
             cube49, axis, valid, down=down, max_drift_vox=8.0, historical=historical, seed_vox=seed_vox
         )
@@ -670,6 +660,7 @@ def align_slab(
 
     t0 = time.perf_counter()
     _, H, W = cube49.shape
+    labels, n_comp = label(valid, structure=np.ones((3, 3), dtype=int))
     z_lo = np.zeros((H, W), dtype=np.float32)
     z_tg = np.zeros((H, W), dtype=np.float32)
     z_hi = np.zeros((H, W), dtype=np.float32)
@@ -681,16 +672,19 @@ def align_slab(
     comp_halves: list[float] = []
     comp_cleans: list[int] = []
     sub_cartos: list[tuple[np.ndarray, np.ndarray, dict]] = []
+    single_full_canvas = False
 
     for cid in range(1, n_comp + 1):
         comp_mask = labels == cid
-        r0, r1, c0, c1, sub_mask, sub_down = _component_crop(comp_mask, H, W, down)
+        r0, r1, c0, c1, sub_mask = _component_crop(comp_mask, H, W)
+        if n_comp == 1 and r0 == 0 and r1 == H and c0 == 0 and c1 == W:
+            single_full_canvas = True
         sub_cube = _isolated_component_cube(cube49, valid, r0, r1, c0, c1, sub_mask)
         sub_track = _track_single_component(
             sub_cube,
             axis,
             sub_mask,
-            down=sub_down,
+            down=int(down),
             max_drift_vox=8.0,
             historical=False,
             seed_vox=seed_vox,
@@ -700,7 +694,7 @@ def align_slab(
             axis,
             sub_mask,
             vox_um=vox_um,
-            down=sub_down,
+            down=int(down),
             max_core_dz=3.0,
         )
         sub_offset, sub_half, sub_clean = recto_offset(sub_carto, sub_track)
@@ -737,5 +731,9 @@ def align_slab(
         "meta": meta,
     }
     if with_carto:
-        out["carto"] = _merge_component_cartos(sub_cartos, cube49.shape, valid, vox_um)
+        out["carto"] = (
+            sub_cartos[0][2]
+            if single_full_canvas
+            else _merge_component_cartos(sub_cartos, cube49.shape, valid, vox_um)
+        )
     return out

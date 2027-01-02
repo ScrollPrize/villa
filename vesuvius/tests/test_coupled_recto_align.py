@@ -12,6 +12,7 @@ import tifffile
 import zarr
 
 from vesuvius.coupled_recto_align import (
+    Surface,
     align_slab,
     enforce_monotone_separation,
     normal_axis,
@@ -129,6 +130,40 @@ def test_disconnected_recto_offset_isolated_from_other_fragment_profile(widths):
     h_left_b, h_right_b = res_wide["meta"]["component_recto_offsets_vox"]
     assert h_left_a == pytest.approx(h_left_b)
     assert h_right_b > h_right_a + 0.5
+
+
+@pytest.mark.parametrize("down", [1, 2, 4])
+def test_padded_single_component_matches_paired_and_tight_crop(down):
+    """Masking out a distant second island on the same canvas must leave the remaining island unchanged."""
+    y, x = np.indices((48, 144))
+    left = (4 <= y) & (y < 44) & (4 <= x) & (x < 40)
+    right = (4 <= y) & (y < 44) & (56 <= x) & (x < 140)
+    xyz = np.stack([x, y, np.full_like(x, 12)], axis=-1).astype(np.float64)
+    dz = np.arange(25)[:, None, None] - 12 - np.where(left, (x - 4) * 3.0 / 35.0 - 1.5, 0.0)
+    volume = (32 + sum(175 * np.exp(-0.5 * ((dz - p) / 0.85) ** 2) for p in (-9, 0, 9))).astype(np.uint8)
+
+    def sample(mask: np.ndarray):
+        surface = Surface(Path("."), xyz, mask, b"{}")
+        cube, used = sample_slab(volume, surface, *surface_normals(surface))
+        np.testing.assert_array_equal(used, mask)
+        return cube, used
+
+    cube_both, mask_both = sample(left | right)
+    cube_single, mask_single = sample(left)
+    np.testing.assert_array_equal(cube_both[:, left], cube_single[:, left])
+
+    res_both = align_slab(cube_both, mask_both, vox_um=9.612, down=down)
+    res_single = align_slab(cube_single, mask_single, vox_um=9.612, down=down)
+    res_tight = align_slab(cube_single[:, 4:44, 4:40], mask_single[4:44, 4:40], vox_um=9.612, down=down)
+
+    assert res_both["meta"]["components"] == 2
+    assert res_single["meta"]["components"] == 1
+    for field in ("z_core_v5", "z_recto_v5"):
+        np.testing.assert_array_equal(res_both[field][left], res_single[field][left])
+        np.testing.assert_array_equal(res_single[field][left].reshape(40, 36), res_tight[field])
+    assert res_single["meta"]["component_recto_offsets_vox"][0] == pytest.approx(
+        res_both["meta"]["component_recto_offsets_vox"][0]
+    )
 
 
 def test_five_voxel_drift_and_input_immutability():

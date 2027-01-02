@@ -11,14 +11,17 @@ oriented normals before voxelization or ink inference.
    normals `dP/dcol × dP/drow` are computed without differentiating across
    holes or grid borders. Vertices without full `±12`-voxel support in the CT
    volume are frozen byte-for-byte.
-2. **Coupled three-sheet DP tracking & per-component isolation.** A 3D
-   structure-tensor coherent slope field and coupled 2D dynamic programming
+2. **Coupled three-sheet DP tracking & uniform per-component bounding crops.** A
+   3D structure-tensor coherent slope field and coupled 2D dynamic programming
    track the target sheet core together with its lower and upper neighboring
    sheets (`z_lower_v5`, `z_core_v5`, `z_upper_v5`). In production mode,
-   disconnected valid pieces are solved independently on their bounding crops
-   for **both** core tracking and CT half-thickness recto offset estimation, so
-   changes in one fragment cannot pull either `z_core_v5` or `z_recto_v5` on
-   another disconnected fragment.
+   **every** connected valid component — whether a single padded island or
+   multiple disconnected islands — is solved independently on its tight
+   bounding crop (padded to `8×8` only when smaller than 8 pixels) for **both**
+   core tracking and CT half-thickness recto offset estimation. Canvas padding
+   and unrelated disconnected fragments (including when another island appears
+   or disappears from the validity mask) therefore cannot shift `z_core_v5` or
+   `z_recto_v5`.
 3. **Exact L2 monotone separation (`enforce_monotone_separation`).** Adjacent
    sheets are projected onto `gap >= d_min_vox` both on the coarse grid and
    after cubic interpolation back to the vertex grid (`dense_violations == 0`
