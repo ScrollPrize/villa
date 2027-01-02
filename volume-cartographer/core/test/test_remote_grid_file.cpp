@@ -10,7 +10,10 @@
 #include "vc/core/util/GridStore.hpp"
 #include "vc/core/util/RemoteGridFile.hpp"
 
+#include <vc_reader/native/platform_io.hpp>
+
 #include <atomic>
+#include <bit>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -153,13 +156,13 @@ namespace {
 bool publishHere(const std::string& path, const std::function<bool(int)>& fill)
 {
     const std::string temporary = path + ".tmp";
-    const int fd = ::open(temporary.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    const int fd = vcr::platform::open_file(temporary, O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (fd < 0) return false;
     const bool ok = fill(fd);
     ::close(fd);
-    if (ok && ::rename(temporary.c_str(), path.c_str()) == 0) return true;
-    ::unlink(temporary.c_str());
-    return false;
+    if (ok) vcr::platform::replace_file(temporary, path, false);
+    else fs::remove(temporary);
+    return ok;
 }
 
 // A budget asking `charge` whether each write fits (a whole pack, or what an
@@ -293,6 +296,20 @@ TEST_CASE("Remote grid: a later opener replays the pack; a damaged, cut-off or s
         for (const auto& rect : rects) CHECK(points(again.get(rect)) == points(whole.get(rect)));
     }
     CHECK(remote.requests == 1);  // only its version, checked once
+
+    // One that another reader is appending to, and so has locked, is waited for.
+    {
+        const int appending = vcr::platform::open_file(pack, O_RDWR | O_APPEND);
+        REQUIRE(vcr::platform::lock_exclusive(appending, true) == 0);
+        std::jthread release([appending] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            ::close(appending);
+        });
+        remote.requests = 0;
+        GridStore again(open(remote, local));
+        for (const auto& rect : rects) CHECK(points(again.get(rect)) == points(whole.get(rect)));
+        CHECK(remote.requests == 1);
+    }
 
     // Not a pack: a new one.
     {
@@ -560,14 +577,16 @@ TEST_CASE("Remote grid: corrupt files raise or read nothing, never past the mirr
     {
         remote.bytes = good;
         // paths offset beyond the metadata
-        const uint32_t huge = __builtin_bswap32(0x7fffffffu);
+        const uint32_t huge = std::byteswap(0x7fffffffu);
         std::memcpy(remote.bytes.data() + 40, &huge, 4);
+        const auto baseline = RemoteGridFile::residentTotal();
         CHECK_THROWS(open(remote, s.dir / "b" / "g.grid"));
+        CHECK(RemoteGridFile::residentTotal() == baseline);
     }
     SUBCASE("bucket index out of bounds")
     {
         remote.bytes = good;
-        const uint32_t huge = __builtin_bswap32(0x7ffffff0u);
+        const uint32_t huge = std::byteswap(0x7ffffff0u);
         for (int i = 0; i < 2000; ++i) std::memcpy(remote.bytes.data() + 52 + 4 * i, &huge, 4);
         GridStore partial(open(remote, s.dir / "c" / "g.grid"));
         for (const auto& rect : randomRects(13, 40)) (void)partial.get(rect);  // no crash
@@ -578,10 +597,10 @@ TEST_CASE("Remote grid: corrupt files raise or read nothing, never past the mirr
         remote.bytes = good;
         uint32_t buckets = 0;
         std::memcpy(&buckets, good.data() + 28, 4);
-        buckets = __builtin_bswap32(buckets);
+        buckets = std::byteswap(buckets);
         const uint32_t bucketsOffset = 52;
         const uint64_t flat = bucketsOffset + (uint64_t(buckets) + 1) * 4;
-        const uint32_t huge = __builtin_bswap32(0x7ffffff0u);
+        const uint32_t huge = std::byteswap(0x7ffffff0u);
         for (int i = 0; i < 3000; ++i) std::memcpy(remote.bytes.data() + flat + 4 * i, &huge, 4);
         GridStore partial(open(remote, s.dir / "d" / "g.grid"));
         for (const auto& rect : randomRects(14, 40)) (void)partial.get(rect);  // no crash

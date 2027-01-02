@@ -49,6 +49,31 @@ void* anonAlloc(std::size_t bytes)
 #endif
 }
 
+void* anonReserve(std::size_t bytes)
+{
+#if defined(_WIN32)
+    void* ptr = ::VirtualAlloc(nullptr, bytes, MEM_RESERVE, PAGE_READWRITE);
+    if (!ptr) {
+        throw std::bad_alloc();
+    }
+    return ptr;
+#else
+    return anonAlloc(bytes);
+#endif
+}
+
+void anonCommit(void* ptr, std::size_t bytes)
+{
+#if defined(_WIN32)
+    if (bytes != 0 && !::VirtualAlloc(ptr, bytes, MEM_COMMIT, PAGE_READWRITE)) {
+        throw std::bad_alloc();
+    }
+#else
+    (void)ptr;
+    (void)bytes;
+#endif
+}
+
 void anonFree(void* ptr, std::size_t bytes) noexcept
 {
     if (!ptr) {

@@ -165,6 +165,11 @@ jobs:
           }
           Remove-Item -LiteralPath $venv -Recurse -Force
 
+      - name: Test partial normal-grid reads
+        run: |
+          ninja -C build/ci-windows-mingw test_remote_grid_file
+          ctest --test-dir build/ci-windows-mingw --no-tests=error --output-on-failure -R '^test_remote_grid_file$'
+
       - name: Report compiler cache statistics
         if: always()
         run: '"${SCCACHE_PATH}" --show-stats'

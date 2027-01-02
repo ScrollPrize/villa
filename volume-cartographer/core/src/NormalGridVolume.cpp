@@ -449,13 +449,6 @@
                 std::max<std::int64_t>(0, vc::settings::remoteOpenOptions(root).cacheMinFreeBytes.value_or(0)));
             const char* rr = std::getenv("VC_NORMAL_GRID_RANGE_READS");
             range_reads = range_reads_allowed && rr && std::string(rr) == "1";
-#ifdef _WIN32
-            if (range_reads) {
-                std::cerr << "VC_NORMAL_GRID_RANGE_READS is not available on Windows; normal grids are read whole"
-                          << std::endl;
-                range_reads = false;
-            }
-#endif
             if (const auto cap = env_bytes("VC_NORMAL_GRID_RANGE_MEMORY_BYTES")) range_memory_cap = *cap;
             // Range reads are many small requests, so latency, not bandwidth, bounds
             // them: they read further ahead with more in flight than whole files

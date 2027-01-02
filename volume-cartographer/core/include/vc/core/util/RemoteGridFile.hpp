@@ -146,6 +146,8 @@ private:
     // Fetched bytes not yet in the pack, by offset.
     using Pieces = std::vector<std::pair<uint64_t, std::string>>;
 
+    // Delegation ensures the destructor releases the mapping and its charge if opening fails.
+    explicit RemoteGridFile(const Options& options);
     void allocate();
     bool reuse();
     void create(const Options& options);

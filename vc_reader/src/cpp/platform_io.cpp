@@ -138,8 +138,11 @@ int fstat(int fd, FileStat& out)
     out.size = static_cast<std::int64_t>(st.st_size);
     out.regular = (st.st_mode & _S_IFMT) == _S_IFREG;
     out.directory = (st.st_mode & _S_IFMT) == _S_IFDIR;
-    out.device = static_cast<std::uint64_t>(st.st_dev);
-    out.inode = static_cast<std::uint64_t>(st.st_ino);
+    BY_HANDLE_FILE_INFORMATION info{};
+    if (::GetFileInformationByHandle(os_handle(fd), &info)) {
+        out.device = info.dwVolumeSerialNumber;
+        out.inode = static_cast<std::uint64_t>(info.nFileIndexHigh) << 32 | info.nFileIndexLow;
+    }
     out.modified = {static_cast<std::int64_t>(st.st_mtime), 0};
     out.changed = {static_cast<std::int64_t>(st.st_ctime), 0};
     return 0;
