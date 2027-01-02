@@ -72,6 +72,10 @@ sparse voxel results must fit in memory; interpolation queries are batched.
 Regression checks use synthetic planes, curved patches, masks and affines:
 `python -m pytest tests/test_voxelize_tifxyz.py` from `vesuvius/`.
 
+To refine a `tifxyz` grid along oriented CT normals using coupled three-sheet
+tracking and verify signed displacements before voxelization, see
+[Coupled CT recto alignment](docs/coupled_recto_align.md).
+
 ## 📓 Introductory notebooks
 To get started, we recommend these notebooks that jump right in:
 
